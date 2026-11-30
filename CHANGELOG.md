@@ -16,6 +16,9 @@
   schedules, `train`), collections helpers, `evolve` integrators (euler, midpoint, rk4, symplectic, verlet, rk45),
   `physics.constants`.
 - **`match` and `evolve`** in native programs; `u.<unit>` values; tensors with units.
+- **Graph networks and mixtures of experts in native programs:** `layers.graph` / `batch_graphs`, segment
+  sum / mean / max / softmax (`segment_sum` in C with its gradient), GCN, GraphSAGE, GAT, GIN, GINE, graph pooling,
+  `moe` and `transformer_block(ffn="moe")`, `fit(graph=)` and `fit_batches`; same results as `apsi run`.
 - Worker threads leave one core to the operating system and run below normal priority.
 - **The standard library in native programs:** `linalg` (LU, Cholesky, QR, symmetric and general eigenproblems,
   SVD, least squares), `stats` (every distribution, test and model of `apsi run`, the same results), `sci` (FFT,

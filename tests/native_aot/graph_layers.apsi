@@ -1,0 +1,36 @@
+use layers
+use nn
+# node classification on a small graph (two communities)
+let edges = [[0, 1], [1, 2], [2, 0], [3, 4], [4, 5], [5, 3], [2, 3]]
+let g = layers.graph(edges=edges, n=6, undirected=true)
+print(g, g.edges)
+let X = tensor([[1.0, 0.0], [0.9, 0.1], [0.8, 0.2], [0.1, 0.9], [0.0, 1.0], [0.2, 0.8]])
+let y = tensor([0, 0, 0, 1, 1, 1], "int64")
+let s = layers.segment_sum(X, tensor([0, 0, 1, 1, 1, 2], "int64"), 3)
+print(s, layers.segment_mean(X, [0, 0, 1, 1, 1, 2], 3)[1], layers.segment_count([0, 0, 1], 2))
+print(layers.segment_max(X, [0, 0, 1, 1, 1, 2], 3)[1], float(sum(layers.segment_softmax(tensor([1.0, 2.0, 3.0]), [0, 0, 1], 2))))
+for net in [layers.gcn_net(2, 8, 2, dropout=0.0), layers.gat_net(2, 4, 2, heads=2, dropout=0.0), layers.sequential([layers.sage(2, 8), layers.activation("relu"), layers.sage(8, 2, "max")])]:
+    let p0 = net.init(1)
+    let r = layers.fit(net, p0, X, y, loss="cross_entropy", opt=adam(0.05), epochs=60, verbose=false, graph=g)
+    let pred = argmax(net(r.params, X, false, graph=g), axis=-1)
+    print(net.describe(), r.history[59] < r.history[0], pred.tolist())
+# graph classification with batched graphs
+var items = []
+for k in range(6):
+    let tri = layers.graph(edges=[[0, 1], [1, 2], [2, 0]], n=3, undirected=true)
+    let line = layers.graph(edges=[[0, 1], [1, 2]], n=3, undirected=true)
+    items.append((ones(3, 1), tri if k % 2 == 0 else line, k % 2))
+let b = layers.batch_graphs(items)
+print(shape(b[0]), b[2].graphs, b[2].n, shape(b[1]))
+let gnet = layers.gin_net(1, 8, 2, layers=2, pool="sum")
+let rg = layers.fit_batches(gnet, gnet.init(2), [(b[0], tensor(b[1], "int64"), b[2])], loss="cross_entropy", opt=adam(0.05), epochs=40, verbose=false)
+print(len(rg.history), rg.history[39] < rg.history[0])
+# a mixture of experts and a transformer block that uses one
+let m = layers.moe(8, experts=4, top_k=2, ff=16)
+let pm = m.init(3)
+let xm = randn(2, 5, 8, seed=4)
+print(shape(m(pm, xm)), m)
+let tb = layers.transformer_block(8, heads=2, ffn="moe", experts=4, top_k=1)
+print(shape(tb(tb.init(5), xm)))
+let vg = value_and_grad(fn(q) => sum(m(q, xm) ** 2))(pm)
+print(shape(vg[1].Wg), float(sum(abs(vg[1].Wr))) > 0)

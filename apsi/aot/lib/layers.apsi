@@ -9,9 +9,20 @@ fn _randn(seed, *dims) = randn(*dims, seed=seed)
 
 fn _glorot(seed, n_in, n_out) = _randn(seed, n_in, n_out) * sqrt(2.0 / (n_in + n_out))
 
+var _CTX = {"graph": none}
+
 class Layer:
     fn init(self, seed=0) = record()
-    fn __call__(self, params, x, train=false) = self.apply(params, x, train)
+    fn __call__(self, params, x, train=false, **ctx):
+        # context (graph=…) reaches the graph layers inside, however deep
+        if "graph" in ctx:
+            let old = _CTX["graph"]
+            _CTX["graph"] = ctx["graph"]
+            try:
+                return self.apply(params, x, train)
+            finally:
+                _CTX["graph"] = old
+        return self.apply(params, x, train)
     fn apply(self, params, x, train=false) = x
     fn describe(self) = "layer"
     fn children(self) = []
@@ -370,7 +381,7 @@ class Parallel(Layer):
     fn describe(self) = f"parallel({len(self.branches)}, {self.combine})"
 
 class TransformerBlock(Layer):
-    fn __init__(self, d, heads=4, ff=none, causal=false, dropout=0.0, activation="gelu", kv_heads=none, rope=false, rope_base=10000.0, qk_norm=false, norm="layer", ffn="mlp"):
+    fn __init__(self, d, heads=4, ff=none, causal=false, dropout=0.0, activation="gelu", kv_heads=none, rope=false, rope_base=10000.0, qk_norm=false, norm="layer", ffn="mlp", experts=8, top_k=2):
         self.d = int(d)
         self.norm_kind = str(norm).lower()
         self.ffn_kind = str(ffn).lower()
@@ -386,8 +397,13 @@ class TransformerBlock(Layer):
         elif self.ffn_kind == "mlp":
             f = int(ff if ff else 4 * d)
             body = Sequential([Linear(d, f), Activation(activation), Dropout(dropout), Linear(f, d)])
+        elif self.ffn_kind == "moe":
+            f = int(ff if ff else (8 * int(d)) // 3)
+            body = MoE(d, experts, top_k, f, "silu" if str(activation).lower() == "gelu" else activation)
+            if dropout:
+                body = Sequential([body, Dropout(dropout)])
         else:
-            raise NotImplementedError(f"transformer_block: ffn '{ffn}' is not in native programs (mlp, swiglu)")
+            raise ShapeError(f"transformer_block: ffn '{ffn}' (mlp, swiglu, moe)")
         self.mlp = Residual(body, pre_norm=mk())
         self.heads = int(heads)
         self.ff = f
@@ -444,7 +460,7 @@ fn residual(inner, pre_norm=none) = Residual(inner, pre_norm)
 fn parallel(branches, combine="concat") = Parallel(branches, combine)
 fn custom_layer(init, forward, name="model", parts=none) = CustomLayer(init, forward, name, parts)
 fn lambda_layer(f, name="lambda", torch_fn=none) = LambdaLayer(f, name)
-fn transformer_block(d, heads=4, ff=none, causal=false, dropout=0.0, activation="gelu", kv_heads=none, rope=false, rope_base=10000.0, qk_norm=false, norm="layer", ffn="mlp", experts=8, top_k=2) = TransformerBlock(d, heads, ff, causal, dropout, activation, kv_heads, rope, rope_base, qk_norm, norm, ffn)
+fn transformer_block(d, heads=4, ff=none, causal=false, dropout=0.0, activation="gelu", kv_heads=none, rope=false, rope_base=10000.0, qk_norm=false, norm="layer", ffn="mlp", experts=8, top_k=2) = TransformerBlock(d, heads, ff, causal, dropout, activation, kv_heads, rope, rope_base, qk_norm, norm, ffn, experts, top_k)
 
 fn transformer_encoder(d, heads=4, layers=2, ff=none, causal=false, dropout=0.0, norm="layer", ffn="mlp", kv_heads=none, rope=false, qk_norm=false, activation="gelu"):
     var blocks = [TransformerBlock(d, heads, ff, causal, dropout, activation, kv_heads, rope, 10000.0, qk_norm, norm, ffn) for i in range(layers)]
@@ -547,11 +563,14 @@ fn _loss_fn(loss):
         return _bce
     raise ValueError(f"fit(): unknown loss '{loss}' (choose from mse, cross_entropy, mae, bce or pass a function)")
 
-fn fit(model, params, X, y=none, loss="mse", opt=none, epochs=10, batch_size=none, seed=0, verbose=true, clip=none, schedule=none, val=none, backend="numpy"):
-    let lf = _loss_fn(loss)
+fn fit(model, params, X, y=none, loss="mse", opt=none, epochs=10, batch_size=none, seed=0, verbose=true, clip=none, schedule=none, val=none, backend="numpy", graph=none, mask=none, **more):
+    # graph / mask: node-level graph tasks — the whole graph every step, only the nodes where mask is true count
+    let lf0 = loss if callable(loss) else _loss_fn(loss)
     let o = opt if opt != none else adam(1e-3)
     let target = X if y == none else y
-    fn objective(p, xb, yb) = lf(model(p, xb, true), yb)
+    let midx = tensor([i for i in range(len(mask)) if mask[i]], "int64") if mask != none else none
+    fn lf(pred, yb) = lf0(pred[midx], yb[midx]) if midx != none else lf0(pred, yb)
+    fn objective(p, xb, yb) = lf(model(p, xb, true, graph=graph), yb) if graph != none else lf(model(p, xb, true), yb)
     let vg = value_and_grad(objective)
     let n = shape(X)[0]
     var history = []
@@ -589,7 +608,7 @@ fn fit(model, params, X, y=none, loss="mse", opt=none, epochs=10, batch_size=non
             total = total / n
         history.append(total)
         if val != none:
-            val_hist.append(float(lf(model(p, val[0], false), val[1])))
+            val_hist.append(float(lf0(model(p, val[0], false), val[1])))
         if verbose and (ep % max(1, epochs // 10) == 0 or ep == epochs - 1):
             print(f"epoch {ep + 1}/{epochs}  loss {total:.6g}" + (f"  val {val_hist[len(val_hist) - 1]:.6g}" if val != none else ""))
     seed_pop()
@@ -600,10 +619,476 @@ fn predict(model, params, X, backend="numpy") = model(params, X, false)
 fn _not_native(what):
     raise NotImplementedError(f"layers.{what} is not in native programs yet; run this program with apsi run")
 
-fn graph(edges=none, n=none, src=none, dst=none, self_loops=true, undirected=false, batch=none, types=none, reverse=false, node_types=none, edge_features=none, leading=none) = _not_native("graph")
-fn gcn(n_in, n_out, bias=true) = _not_native("gcn")
-fn gat(n_in, n_out, heads=4, concat=true, slope=0.2) = _not_native("gat")
-fn sage(n_in, n_out, aggregate="mean") = _not_native("sage")
-fn gin(n_in, n_out, hidden=none) = _not_native("gin")
-fn moe(d, experts=8, top_k=2, ff=none, act="silu") = _not_native("moe")
-fn fit_batches(model, params, batches, loss="cross_entropy", opt=none, epochs=1) = _not_native("fit_batches")
+# =============================================================== graph ops (differentiable in the data)
+let _segsum = __builtin("segment_sum")
+
+fn segment_sum(data, ids, n) = _segsum(data, _ids(ids), int(n))
+
+fn _ids(x) = tensor(x, "int64") if not str(type(x)).startswith("Tensor[") else (x if str(type(x)).endswith("int64]") else tensor(x, "int64"))
+
+fn segment_count(ids, n) = _segsum(ones(len(_ids(ids)), 1), _ids(ids), int(n))[:, 0]
+
+fn segment_mean(data, ids, n):
+    let i = _ids(ids)
+    let s = _segsum(data, i, int(n))
+    let c = segment_count(i, n)
+    let c1 = where(c > 0, c, 1.0)
+    return s / reshape(c1, [int(n)] + [1] * (ndim(s) - 1))
+
+fn segment_max(data, ids, n):
+    # the per-segment maximum (no gradient through the choice); empty segments are 0
+    let i = _ids(ids).tolist()
+    let d = tensor(data)
+    var out = [none] * int(n)
+    for k in range(len(i)):
+        let row = d[k]
+        out[i[k]] = row if out[i[k]] is none else where(row > out[i[k]], row, out[i[k]])
+    let z = zeros_like(d[0]) if len(i) > 0 else zeros(1)
+    return stack([o if o is not none else z for o in out], axis=0)
+
+fn segment_softmax(scores, ids, n):
+    # a softmax of the scores within each segment (over the incoming edges of every node)
+    let i = _ids(ids)
+    let m = segment_max(stop_gradient(scores), i, n)[i]
+    let e = exp(scores - m)
+    let den = _segsum(e, i, int(n))[i]
+    return e / (den + 1e-16)
+
+fn gather(x, ids) = x[_ids(ids)]
+
+class Graph:
+    # n nodes and directed edges src -> dst (self loops added unless self_loops=false); batch: the graph of each node
+    var src = none
+    var dst = none
+    var n = 0
+    var edges = 0
+    var in_degree = none
+    var out_degree = none
+    var batch = none
+    var graphs = 1
+    var efeat = none
+    var rel = none
+    var relations = 1
+    fn __repr__(self) = f"graph({self.n} nodes, {self.edges} edges" + (f", {self.relations} relations" if self.relations > 1 else "") + ")"
+    fn __str__(self) = self.__repr__()
+    fn adjacency(self):
+        var a = zeros(self.n, self.n)
+        let s = self.src.tolist()
+        let d = self.dst.tolist()
+        for k in range(len(s)):
+            a[d[k], s[k]] = a[d[k], s[k]] + 1.0
+        return a
+
+fn _make_graph(src0, dst0, n, self_loops, undirected, rel0, efeat0):
+    var src = list(src0)
+    var dst = list(dst0)
+    var rel = list(rel0) if rel0 != none else [0] * len(src)
+    var ef = efeat0
+    if undirected:
+        src = src + list(dst0)
+        dst = dst + list(src0)
+        rel = rel + rel
+        if ef != none:
+            ef = ef + ef
+    if self_loops:
+        var s2 = []
+        var d2 = []
+        var r2 = []
+        var e2 = []
+        for k in range(len(src)):
+            if src[k] != dst[k]:
+                s2.append(src[k])
+                d2.append(dst[k])
+                r2.append(rel[k])
+                if ef != none:
+                    e2.append(ef[k])
+        for i in range(int(n)):
+            s2.append(i)
+            d2.append(i)
+            r2.append(0)
+            if ef != none:
+                e2.append([0.0] * len(ef[0]))
+        src = s2
+        dst = d2
+        rel = r2
+        ef = e2 if ef != none else none
+    for k in range(len(src)):
+        if src[k] >= n or dst[k] >= n or src[k] < 0 or dst[k] < 0:
+            raise ShapeError(f"graph(): edge refers to a node outside 0..{int(n) - 1}")
+    var g = Graph()
+    g.src = tensor(src, "int64")
+    g.dst = tensor(dst, "int64")
+    g.n = int(n)
+    g.edges = len(src)
+    g.rel = tensor(rel, "int64")
+    g.relations = max(rel) + 1 if len(rel) > 0 else 1
+    g.efeat = tensor(ef) if ef != none else none
+    var ind = [0.0] * int(n)
+    var outd = [0.0] * int(n)
+    for k in range(len(src)):
+        ind[dst[k]] = ind[dst[k]] + 1.0
+        outd[src[k]] = outd[src[k]] + 1.0
+    g.in_degree = tensor(ind)
+    g.out_degree = tensor(outd)
+    g.batch = tensor([0] * int(n), "int64")
+    g.graphs = 1 if n else 0
+    return g
+
+fn graph(edges=none, n=none, src=none, dst=none, self_loops=true, undirected=false, batch=none, types=none,
+         reverse=false, node_types=none, edge_features=none, leading=none):
+    # graph(edges=[[0, 1], [1, 2]], n=3) or graph(src=…, dst=…, n=…); batch assigns nodes to graphs (graph_pool)
+    var s = []
+    var d = []
+    if edges != none:
+        for e in (edges.tolist() if str(type(edges)).startswith("Tensor") else edges):
+            s.append(int(e[0]))
+            d.append(int(e[1]))
+    elif src != none and dst != none:
+        s = [int(v) for v in (src.tolist() if str(type(src)).startswith("Tensor") else src)]
+        d = [int(v) for v in (dst.tolist() if str(type(dst)).startswith("Tensor") else dst)]
+    else:
+        raise RuntimeError("graph() needs edges=[[from, to], …] or src= and dst=")
+    var nn = n
+    if nn == none:
+        nn = max(s + d + [-1]) + 1
+    var rel = [int(v) for v in (types.tolist() if str(type(types)).startswith("Tensor") else types)] if types != none else [0] * len(s)
+    var ef = (edge_features.tolist() if str(type(edge_features)).startswith("Tensor") else [list(r) for r in edge_features]) if edge_features != none else none
+    if reverse:
+        let R = max(rel) + 1 if len(rel) > 0 else 1
+        let s0 = s
+        s = s + d
+        d = d + s0
+        rel = rel + [r + R for r in rel]
+        if ef != none:
+            ef = ef + ef
+    var g = _make_graph(s, d, nn, self_loops, undirected, rel, ef)
+    if batch != none:
+        let b = [int(v) for v in (batch.tolist() if str(type(batch)).startswith("Tensor") else batch)]
+        g.batch = tensor(b, "int64")
+        g.graphs = max(b) + 1 if len(b) > 0 else 0
+    return g
+
+fn batch_graphs(items):
+    # graphs of different sizes as one batch: [(x, graph), …] -> (x, graph); [(x, graph, y), …] -> (x, y, graph)
+    if len(items) == 0:
+        raise RuntimeError("batch_graphs: no graphs")
+    var xs = []
+    var src = []
+    var dst = []
+    var rel = []
+    var bt = []
+    var ef = []
+    var ys = []
+    var off = 0
+    var gcount = 0
+    var has_ef = true
+    var with_y = true
+    for it in items:
+        if it[1].efeat == none:
+            has_ef = false
+        if len(it) < 3:
+            with_y = false
+    var node_y = false
+    if with_y:
+        node_y = true
+        var any_multi = false
+        for it in items:
+            let yv = tensor(it[2])
+            if ndim(yv) < 1 or shape(yv)[0] != it[1].n:
+                node_y = false
+            if it[1].n != 1:
+                any_multi = true
+        node_y = node_y and any_multi
+    for gi in range(len(items)):
+        let it = items[gi]
+        let g = it[1]
+        let x = tensor(it[0])
+        if shape(x)[0] != g.n:
+            raise ShapeError(f"batch_graphs: graph {gi} has {g.n} nodes, its features {shape(x)[0]} rows")
+        xs.append(x)
+        src.extend([v + off for v in g.src.tolist()])
+        dst.extend([v + off for v in g.dst.tolist()])
+        rel.extend(g.rel.tolist())
+        bt.extend([v + gcount for v in g.batch.tolist()])
+        gcount = gcount + max(1, g.graphs)
+        if has_ef:
+            ef.extend(g.efeat.tolist())
+        if with_y:
+            ys.append(tensor(it[2]))
+        off = off + g.n
+    var gb = _make_graph(src, dst, off, false, false, rel, ef if has_ef else none)
+    gb.batch = tensor(bt, "int64")
+    gb.graphs = gcount
+    let X = concat(xs, axis=0)
+    if not with_y:
+        return (X, gb)
+    return (X, concat(ys, axis=0) if node_y else stack(ys, axis=0), gb)
+
+fn _graph():
+    let g = _CTX["graph"]
+    if g == none:
+        raise RuntimeError("graph layers need the graph: model(params, X, graph=g)  (create g with graph(edges, n))")
+    return g
+
+class GCN(Layer):
+    # graph convolution (Kipf & Welling): h_i = Σ_j x_j W / sqrt(deg_i deg_j)
+    fn __init__(self, n_in, n_out, bias=true):
+        self.n_in = int(n_in)
+        self.n_out = int(n_out)
+        self.bias = bias
+    fn init(self, seed=0) = record(W=_glorot(seed, self.n_in, self.n_out), b=zeros(self.n_out))
+    fn apply(self, p, x, train=false):
+        let g = _graph()
+        let h = x @ p.W
+        let dd = g.in_degree[g.dst] * g.in_degree[g.src]
+        let norm = 1.0 / sqrt(where(dd > 1.0, dd, 1.0))
+        let out = _segsum(h[g.src] * reshape(norm, g.edges, 1), g.dst, g.n)
+        return out + p.b if self.bias else out
+    fn describe(self) = f"gcn({self.n_in} → {self.n_out})"
+
+class SAGE(Layer):
+    # GraphSAGE: h_i = x_i W_self + mean_{j→i} x_j W_neigh
+    fn __init__(self, n_in, n_out, aggregate="mean"):
+        self.n_in = int(n_in)
+        self.n_out = int(n_out)
+        if aggregate not in ["mean", "sum", "max"]:
+            raise RuntimeError("sage(): aggregate must be mean, sum or max")
+        self.agg = aggregate
+    fn init(self, seed=0) = record(Ws=_glorot(_sub(seed, 0), self.n_in, self.n_out), Wn=_glorot(_sub(seed, 1), self.n_in, self.n_out), b=zeros(self.n_out))
+    fn apply(self, p, x, train=false):
+        let g = _graph()
+        let msg = x[g.src]
+        var neigh = none
+        if self.agg == "mean":
+            neigh = segment_mean(msg, g.dst, g.n)
+        elif self.agg == "sum":
+            neigh = _segsum(msg, g.dst, g.n)
+        else:
+            neigh = segment_max(msg, g.dst, g.n)
+        return x @ p.Ws + neigh @ p.Wn + p.b
+    fn describe(self) = f"sage({self.n_in} → {self.n_out}, {self.agg})"
+
+class GAT(Layer):
+    # graph attention with several heads (concatenated, or averaged with concat=false)
+    fn __init__(self, n_in, n_out, heads=4, concat=true, slope=0.2):
+        self.n_in = int(n_in)
+        self.n_out = int(n_out)
+        self.h = int(heads)
+        self.cat = concat
+        self.slope = float(slope)
+    fn init(self, seed=0) = record(W=_glorot(_sub(seed, 0), self.n_in, self.n_out * self.h),
+                                   a_src=_randn(_sub(seed, 1), self.h, self.n_out) * 0.1,
+                                   a_dst=_randn(_sub(seed, 2), self.h, self.n_out) * 0.1,
+                                   b=zeros(self.n_out * self.h if self.cat else self.n_out))
+    fn apply(self, p, x, train=false):
+        let g = _graph()
+        let h = reshape(x @ p.W, g.n, self.h, self.n_out)
+        let e_src = sum(h * p.a_src, axis=-1)
+        let e_dst = sum(h * p.a_dst, axis=-1)
+        let e0 = e_src[g.src] + e_dst[g.dst]
+        let e = where(e0 > 0, e0, e0 * self.slope)
+        let alpha = segment_softmax(e, g.dst, g.n)
+        let out = _segsum(h[g.src] * reshape(alpha, g.edges, self.h, 1), g.dst, g.n)
+        let o = reshape(out, g.n, self.h * self.n_out) if self.cat else mean(out, axis=1)
+        return o + p.b
+    fn describe(self) = f"gat({self.n_in} → {self.n_out} × {self.h} heads" + ("" if self.cat else ", averaged") + ")"
+
+class GIN(Layer):
+    # graph isomorphism network layer: MLP((1 + eps) x_i + Σ_j x_j)
+    fn __init__(self, n_in, n_out, hidden=none):
+        let hd = int(hidden) if hidden != none else int(n_out)
+        self.n_in = int(n_in)
+        self.n_out = int(n_out)
+        self.mlp = Sequential([Linear(n_in, hd), Activation("relu"), Linear(hd, n_out)])
+    fn init(self, seed=0) = record(eps=zeros(1), mlp=self.mlp.init(seed))
+    fn apply(self, p, x, train=false):
+        let g = _graph()
+        let keep = [k for k in range(g.edges) if g.src[k] != g.dst[k]]
+        let ki = tensor(keep, "int64")
+        let agg = _segsum(x[g.src[ki]], g.dst[ki], g.n)
+        return self.mlp(p.mlp, (1.0 + p.eps) * x + agg, train)
+    fn describe(self) = f"gin({self.n_in} → {self.n_out})"
+
+class GINE(Layer):
+    # GIN with edge features: MLP((1 + eps) x_i + Σ_j relu(x_j + e_ji W_e + b_e))
+    fn __init__(self, n_in, n_out, edge_dim, hidden=none):
+        let hd = int(hidden) if hidden != none else int(n_out)
+        self.n_in = int(n_in)
+        self.n_out = int(n_out)
+        self.edge_dim = int(edge_dim)
+        self.edge = Linear(edge_dim, n_in)
+        self.mlp = Sequential([Linear(n_in, hd), Activation("relu"), Linear(hd, n_out)])
+    fn init(self, seed=0) = record(eps=zeros(1), edge=self.edge.init(_sub(seed, 1)), mlp=self.mlp.init(seed))
+    fn apply(self, p, x, train=false):
+        let g = _graph()
+        if g.efeat == none:
+            raise ShapeError("gine needs a graph with edge_features=")
+        if shape(g.efeat)[1] != self.edge_dim:
+            raise ShapeError(f"gine: edges have {shape(g.efeat)[1]} features, the layer takes {self.edge_dim}")
+        let keep = tensor([k for k in range(g.edges) if g.src[k] != g.dst[k]], "int64")
+        let msg = relu(x[g.src[keep]] + self.edge(p.edge, g.efeat[keep]))
+        let agg = _segsum(msg, g.dst[keep], g.n)
+        return self.mlp(p.mlp, (1.0 + p.eps) * x + agg, train)
+    fn describe(self) = f"gine({self.n_in} → {self.n_out}, edges {self.edge_dim})"
+
+class GraphPool(Layer):
+    # node features -> one vector per graph (mean, sum or max over each graph's nodes)
+    fn __init__(self, how="mean"):
+        self.how = how
+    fn apply(self, p, x, train=false):
+        let g = _graph()
+        if self.how == "sum":
+            return _segsum(x, g.batch, g.graphs)
+        if self.how == "max":
+            return segment_max(x, g.batch, g.graphs)
+        return segment_mean(x, g.batch, g.graphs)
+    fn describe(self) = f"graph_pool({self.how})"
+
+fn gcn(n_in, n_out, bias=true) = GCN(n_in, n_out, bias)
+fn gat(n_in, n_out, heads=4, concat=true, slope=0.2) = GAT(n_in, n_out, heads, concat, slope)
+fn sage(n_in, n_out, aggregate="mean") = SAGE(n_in, n_out, aggregate)
+fn gin(n_in, n_out, hidden=none) = GIN(n_in, n_out, hidden)
+fn gine(n_in, n_out, edge_dim, hidden=none) = GINE(n_in, n_out, edge_dim, hidden)
+fn graph_pool(how="mean") = GraphPool(how)
+
+fn gcn_net(n_in, hidden, classes, layers=2, dropout=0.5):
+    var L = []
+    var d = int(n_in)
+    for i in range(int(layers) - 1):
+        L = L + [Dropout(dropout), GCN(d, hidden), Activation("relu")]
+        d = int(hidden)
+    return Sequential(L + [Dropout(dropout), GCN(d, classes)])
+
+fn gat_net(n_in, hidden, classes, heads=4, dropout=0.3) = Sequential([Dropout(dropout), GAT(n_in, hidden, heads), Activation("elu"), Dropout(dropout), GAT(int(hidden) * int(heads), classes, 1, false)])
+
+fn gin_net(n_in, hidden, classes, layers=3, pool="sum"):
+    var L = []
+    var d = int(n_in)
+    for i in range(int(layers)):
+        L = L + [GIN(d, hidden), Activation("relu")]
+        d = int(hidden)
+    return Sequential(L + [GraphPool(pool), Linear(d, classes)])
+
+# =============================================================== mixture of experts
+class MoE(Layer):
+    # a router picks the top_k of `experts` gated feed-forward blocks for every row; the output is their sum
+    # weighted by a softmax over the chosen router scores
+    fn __init__(self, d, experts=8, top_k=2, ff=none, act="silu"):
+        self.d = int(d)
+        self.E = int(experts)
+        self.k = int(top_k)
+        if self.k < 1 or self.k > self.E:
+            raise ShapeError(f"moe: top_k={self.k} must be between 1 and experts={self.E}")
+        self.ff = int(ff) if ff != none else (8 * self.d) // 3
+        self.act = str(act).lower()
+        if self.act not in ["silu", "swish", "gelu", "relu"]:
+            raise ShapeError(f"moe: act '{act}' (silu, gelu, relu)")
+    fn init(self, seed=0):
+        let d = self.d
+        let f = self.ff
+        return record(Wr=_glorot(_sub(seed, 0), d, self.E) * 0.1,
+                      Wg=stack([_glorot(_sub(seed, 10 + e), d, f) for e in range(self.E)], axis=0),
+                      Wu=stack([_glorot(_sub(seed, 100 + e), d, f) for e in range(self.E)], axis=0),
+                      Wd=stack([_glorot(_sub(seed, 1000 + e), f, d) for e in range(self.E)], axis=0))
+    fn _act(self, t):
+        if self.act == "gelu":
+            return gelu(t)
+        if self.act == "relu":
+            return relu(t)
+        return t * sigmoid(t)
+    fn apply(self, p, x, train=false):
+        let sh = shape(x)
+        var M = 1
+        for v in sh[0:len(sh) - 1]:
+            M = M * v
+        let xf = reshape(x, M, self.d)
+        let logits = xf @ p.Wr
+        let lv = stop_gradient(logits).tolist()
+        var rows = []
+        var flat = []
+        for r in range(M):
+            let order = sorted(list(range(self.E)), key=fn(e) => -lv[r][e])
+            for j in range(self.k):
+                rows.append(r)
+                flat.append(order[j])
+        let sel = reshape(reshape(logits, M * self.E)[tensor([rows[i] * self.E + flat[i] for i in range(len(rows))], "int64")], M, self.k)
+        let gate = reshape(softmax(sel, axis=-1), M * self.k)
+        var parts = []
+        var where_ = []
+        for e in range(self.E):
+            let pos = [i for i in range(len(flat)) if flat[i] == e]
+            if len(pos) == 0:
+                continue
+            let pr = tensor([rows[i] for i in pos], "int64")
+            let xe = xf[pr]
+            let ye = (self._act(xe @ p.Wg[e]) * (xe @ p.Wu[e])) @ p.Wd[e]
+            parts.append(ye * reshape(gate[tensor(pos, "int64")], len(pos), 1))
+            where_.extend([rows[i] for i in pos])
+        let out = _segsum(concat(parts, axis=0), tensor(where_, "int64"), M)
+        return reshape(out, *sh)
+    fn describe(self) = f"moe(d={self.d}, {self.E} experts, top {self.k}, ff={self.ff})"
+
+fn moe(d, experts=8, top_k=2, ff=none, act="silu") = MoE(d, experts, top_k, ff, act)
+
+fn _all_finite(tree):
+    var bad = []
+    tree_map(fn(l) => bad.append(1) if not isfinite(float(sum(l))) else none, tree)
+    return len(bad) == 0
+
+fn fit_batches(model, params, batches, loss="cross_entropy", opt=none, epochs=1, backend="auto", device="cuda",
+               verbose=true, clip=none, schedule=none, precision="auto", compensated=none, every=none, accumulate=1,
+               stages=none, freeze=none, train_only=none, steps=none, checkpoint=none, save_every=none, resume=true,
+               callback=none, recompute=none, exact_sums=none, groups=none, state=none, prefetch=false):
+    # train on batches that each bring their own shapes and graph: a list of (inputs, targets[, graph]) or a function
+    # epoch -> such a list; each step averages `accumulate` batches; a step whose gradient is not finite is skipped
+    let lf = loss if callable(loss) else _loss_fn(loss)
+    let o = opt if opt != none else adam(1e-3)
+    let E = int(epochs)
+    let ev = int(every) if every != none else max(1, E // 10)
+    let A = max(1, int(accumulate))
+    let want = int(steps) if steps != none else none
+    var history = []
+    var step = 0
+    var p = params
+    var stop = false
+    let last = E if want == none else 1 << 30
+    for ep in range(last):
+        if stop:
+            break
+        let items = list(batches(ep)) if callable(batches) else list(batches)
+        var tot = 0.0
+        var seen = 0
+        for s0 in range(0, len(items), A):
+            let chunk = items[s0:min(s0 + A, len(items))]
+            var gsum = none
+            for it in chunk:
+                let xb = it[0]
+                let yb = it[1]
+                let g = it[2] if len(it) > 2 else none
+                var r = none
+                if g != none:
+                    r = value_and_grad(fn(q) => lf(model(q, xb, true, graph=g), yb))(p)
+                else:
+                    r = value_and_grad(fn(q) => lf(model(q, xb, true), yb))(p)
+                tot = tot + float(r[0])
+                seen = seen + 1
+                gsum = r[1] if gsum == none else tree_map(fn(a, b) => a + b, gsum, r[1])
+            var gr = tree_map(fn(a) => a / len(chunk), gsum) if len(chunk) > 1 else gsum
+            if _all_finite(gr):
+                if clip:
+                    gr = clip_grad_norm(gr, clip)
+                if schedule != none:
+                    set_lr(o, schedule(step))
+                p = o.step(p, gr)
+            step = step + 1
+            if want != none and step >= want:
+                stop = true
+                break
+        if seen == 0:
+            continue
+        history.append(tot / seen)
+        if callback != none:
+            callback(record(epoch=ep, step=step, loss=history[len(history) - 1]))
+        if verbose and (ep % ev == 0 or ep == last - 1 or stop):
+            print(f"epoch {ep:4}  loss {history[len(history) - 1]:.5f}  ({seen} batches, step {step})")
+    return record(params=p, history=history, device="processor")

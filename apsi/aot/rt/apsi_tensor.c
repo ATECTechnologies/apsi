@@ -1236,7 +1236,7 @@ static AV d_where(AV c, AV a, AV b) {
 
 /* ================================================================== automatic differentiation */
 enum { N_LEAF, N_ADD, N_SUB, N_MUL, N_DIV, N_POW, N_NEG, N_MATMUL, N_UNARY, N_SUM, N_MEAN, N_RESHAPE, N_TRANSPOSE,
-       N_INDEX, N_SOFTMAX, N_LOGSOFTMAX, N_MAXRED, N_CONCAT, N_STACK, N_WHERE, N_MAXIMUM, N_PERMUTE, N_ABS, N_SQRT_Q, N_CONV2D, N_MAXPOOL };
+       N_INDEX, N_SOFTMAX, N_LOGSOFTMAX, N_MAXRED, N_CONCAT, N_STACK, N_WHERE, N_MAXIMUM, N_PERMUTE, N_ABS, N_SQRT_Q, N_CONV2D, N_MAXPOOL, N_SEGSUM };
 static void conv_backward(AV g, AV a, AV b, AV opts); static void pool_backward(AV g, AV a, AV idx);
 static int64_t node_ids = 0;
 static AV node_new(AV val, int op, AV a, AV b, AV x) {
@@ -1464,6 +1464,7 @@ static void backward_one(ANode *n) {
         for (int64_t i = 0; i < pl->len; i++) inv[perm[i]] = (int)i;
         acc_grad(a, t_permute_any(g, (int)pl->len, inv)); break;
     }
+    case N_SEGSUM: acc_grad(a, a_tensor_getitem(g, n->x)); break;      /* the rows each segment took */
     case N_INDEX: {
         AV z = a_obj(t_like(TT(dva), TT(dva)->dt == DT_F32 ? DT_F32 : DT_F64)); A_PUSH(z);
         t_setitem(z, n->x, deepval(g), 1);
@@ -1949,6 +1950,24 @@ BI(tb_logsumexp) {
     return reduce(R_LOGSUMEXP, x, axis_kw(n, a, kw, 1), 0, 0);
 }
 static AV tb_cumsum_h(int n, AV *a, ADict *kw, AV self);
+/* segment_sum(data, ids, n): out[k] = the sum of the rows data[i] with ids[i] == k (differentiable) */
+static AV seg_sum_any(AV data, AV ids, int64_t n) {
+    if (is_n(data)) {
+        AV v = seg_sum_any(ND(data)->val, ids, n); int sp = a_ntmp; A_PUSH(v);
+        AV r = node_new(v, N_SEGSUM, data, A_NONE, ids); a_ntmp = sp; return r;
+    }
+    AV d = as_tensor(data); ATensor *D = TT(d);
+    if (D->nd < 1) a_error("ValueError", "segment_sum: the data needs at least one axis");
+    int64_t sh[MAXD]; sh[0] = n; for (int i = 1; i < D->nd; i++) sh[i] = D->sh[i];
+    AV z = a_obj(t_new(D->dt == DT_F32 ? DT_F32 : DT_F64, D->nd, sh)); int sp = a_ntmp; A_PUSH(z);
+    if (D->sh[0]) t_setitem(z, ids, d, 1);
+    a_ntmp = sp; return z;
+}
+BI(tb_segment_sum) {
+    (void)self; (void)kw; if (n < 3) a_error("TypeError", "segment_sum(data, ids, n)");
+    AV ids = a[1]; if (!is_t(ids)) ids = t_from(ids, DT_I64);
+    return seg_sum_any(a[0], ids, a[2].i);
+}
 BI(tb_cumsum) {
     int any = 0; for (int i = 0; i < n && i < 3; i++) if (on_dev(val_of(a[i]))) any = 1;
     if (!any || is_n(a[0])) return tb_cumsum_h(n, a, kw, self);
@@ -2258,7 +2277,7 @@ static const TEnt tensor_builtins[] = {
     {"concat", tb_concat}, {"stack", tb_stack}, {"matmul", tb_matmul}, {"dot", tb_dot}, {"outer", tb_outer},
     {"softmax", tb_softmax}, {"log_softmax", tb_log_softmax}, {"mean", tb_mean}, {"prod", tb_prod}, {"std", tb_std},
     {"var", tb_var}, {"argmax", tb_argmax}, {"argmin", tb_argmin}, {"norm", tb_norm}, {"logsumexp", tb_logsumexp},
-    {"cumsum", tb_cumsum}, {"where", tb_where}, {"clip", tb_clip}, {"sort", tb_sort}, {"relu", tb_relu},
+    {"cumsum", tb_cumsum}, {"segment_sum", tb_segment_sum}, {"where", tb_where}, {"clip", tb_clip}, {"sort", tb_sort}, {"relu", tb_relu},
     {"sigmoid", tb_sigmoid}, {"softplus", tb_softplus}, {"silu", tb_silu}, {"gelu", tb_gelu}, {"sign", tb_sign},
     {"grad", tb_grad}, {"value_and_grad", tb_value_and_grad}, {"stop_gradient", tb_stop_gradient},
     {"record", tb_record}, {"item", tb_item}, {"to_float", tb_to_float}, {"tolist", tb_tolist},
