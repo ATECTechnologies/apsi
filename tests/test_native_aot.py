@@ -228,6 +228,33 @@ def test_tls_server_native(tmp_path):
         proc.wait(timeout=10)
 
 
+def test_mysql_native(tmp_path):
+    """db.mysql natively against a small MySQL protocol server: three ways of logging in (native password,
+    caching_sha2 with RSA, an authentication switch), placeholders, typed rows, OK packets, errors; the same output
+    as apsi run."""
+    pytest.importorskip("cryptography")
+    import socket
+    sys.path.insert(0, HERE)
+    import fake_mysql
+    from apsi.aot.build import build
+    prog = os.path.join(HERE, "native_net", "mysql_client.apsi")
+    exe = build(prog, str(tmp_path / "my"))
+    outs = []
+    for mode in ["native", "sha2", "switch"]:
+        with socket.socket() as s0:
+            s0.bind(("127.0.0.1", 0))
+            port = s0.getsockname()[1]
+        fake_mysql.serve(port, mode, "s3cret")
+        got = subprocess.run([exe], env=dict(os.environ, PORT=str(port)), capture_output=True, text=True, timeout=60)
+        assert got.returncode == 0, got.stderr
+        outs.append(got.stdout)
+    assert outs[0] == outs[1] == outs[2]
+    assert "error: MySQL error 1064" in outs[0] and "42 2.5 héllo none" in outs[0]
+    want = subprocess.run([sys.executable, "-m", "apsi", "run", "--allow-net", "--allow-env", prog], capture_output=True,
+                          text=True, timeout=120, env=dict(os.environ, PORT=str(port), PYTHONPATH=os.path.dirname(os.path.abspath(HERE))))
+    assert want.stdout == outs[0], want.stderr
+
+
 def test_runtime_version_matches():
     import re
     import apsi

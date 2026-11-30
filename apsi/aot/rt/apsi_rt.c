@@ -2209,7 +2209,17 @@ static AV m_bytes_replace(int n, AV *a, ADict *kw, AV s) {
     while ((j = bytes_find(t, p, i)) >= 0) { sb_put(&b, t->s + i, j - i); sb_put(&b, q->s, q->len); i = j + p->len; }
     sb_put(&b, t->s + i, t->len - i); AV r = a_bytes(b.p ? b.p : "", b.n); free(b.p); return r;
 }
-static AV m_bytes_strip(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AStr *t = STR(s); int64_t i = 0, j = t->len; while (i < j && strchr(" \t\n\r\v\f", t->s[i]) && t->s[i]) i++; while (j > i && strchr(" \t\n\r\v\f", t->s[j - 1]) && t->s[j - 1]) j--; return a_bytes(t->s + i, j - i); }
+static AV bytes_strip(int n, AV *a, AV s, int left, int right) {
+    AStr *t = STR(s); const char *set = " \t\n\r\v\f"; int64_t sl = 6;
+    if (n > 0 && a[0].t != T_NONE) { if (!(a_is(a[0], O_BYTES) || a_is(a[0], O_STR))) a_error("TypeError", "a bytes-like object is required"); set = STR(a[0])->s; sl = STR(a[0])->len; }
+    int64_t i = 0, j = t->len;
+    if (left) while (i < j && memchr(set, t->s[i], (size_t)sl)) i++;
+    if (right) while (j > i && memchr(set, t->s[j - 1], (size_t)sl)) j--;
+    return a_bytes(t->s + i, j - i);
+}
+static AV m_bytes_strip(int n, AV *a, ADict *kw, AV s) { (void)kw; return bytes_strip(n, a, s, 1, 1); }
+static AV m_bytes_lstrip(int n, AV *a, ADict *kw, AV s) { (void)kw; return bytes_strip(n, a, s, 1, 0); }
+static AV m_bytes_rstrip(int n, AV *a, ADict *kw, AV s) { (void)kw; return bytes_strip(n, a, s, 0, 1); }
 static AV m_bytes_upper(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AV r = a_bytes(STR(s)->s, STR(s)->len); for (int64_t i = 0; i < STR(r)->len; i++) if (STR(r)->s[i] >= 'a' && STR(r)->s[i] <= 'z') STR(r)->s[i] -= 32; return r; }
 static AV m_bytes_lower(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AV r = a_bytes(STR(s)->s, STR(s)->len); for (int64_t i = 0; i < STR(r)->len; i++) if (STR(r)->s[i] >= 'A' && STR(r)->s[i] <= 'Z') STR(r)->s[i] += 32; return r; }
 static AV b_complex(int n, AV *a, ADict *kw, AV self) { (void)self; if (n == 0) return a_cplx(0, 0); return a_cplx_builtin("complex", n, a, kw); }
@@ -2233,7 +2243,7 @@ static AV b_bytearray(int n, AV *a, ADict *kw, AV self) {
 #define BA_READ(f) static AV f##_ba(int n, AV *a, ADict *kw, AV s) { return f(n, a, kw, ba_bytes(s)); }
 #define BA_MAKE(f) static AV f##_ba(int n, AV *a, ADict *kw, AV s) { AV r = f(n, a, kw, ba_bytes(s)); int sp = a_ntmp; A_PUSH(r); r = ba_from(r); a_ntmp = sp; return r; }
 BA_READ(m_bytes_decode) BA_READ(m_bytes_hex) BA_READ(m_bytes_startswith) BA_READ(m_bytes_endswith) BA_READ(m_bytes_find)
-BA_READ(m_bytes_count) BA_READ(m_bytes_index) BA_MAKE(m_bytes_join) BA_MAKE(m_bytes_replace) BA_MAKE(m_bytes_strip)
+BA_READ(m_bytes_count) BA_READ(m_bytes_index) BA_MAKE(m_bytes_join) BA_MAKE(m_bytes_replace) BA_MAKE(m_bytes_strip) BA_MAKE(m_bytes_lstrip) BA_MAKE(m_bytes_rstrip)
 BA_MAKE(m_bytes_upper) BA_MAKE(m_bytes_lower)
 static AV m_bytes_split_ba(int n, AV *a, ADict *kw, AV s) {
     AV r = m_bytes_split(n, a, kw, ba_bytes(s)); int sp = a_ntmp; A_PUSH(r);
@@ -2683,12 +2693,12 @@ static AV method_of(AV o, const char *name) {
     case O_BYTES:
         M("decode", m_bytes_decode); M("hex", m_bytes_hex); M("startswith", m_bytes_startswith); M("endswith", m_bytes_endswith);
         M("find", m_bytes_find); M("count", m_bytes_count); M("index", m_bytes_index); M("split", m_bytes_split); M("join", m_bytes_join);
-        M("replace", m_bytes_replace); M("strip", m_bytes_strip); M("upper", m_bytes_upper); M("lower", m_bytes_lower);
+        M("replace", m_bytes_replace); M("strip", m_bytes_strip); M("lstrip", m_bytes_lstrip); M("rstrip", m_bytes_rstrip); M("upper", m_bytes_upper); M("lower", m_bytes_lower);
         break;
     case O_BYTEARRAY:
         M("decode", m_bytes_decode_ba); M("hex", m_bytes_hex_ba); M("startswith", m_bytes_startswith_ba); M("endswith", m_bytes_endswith_ba);
         M("find", m_bytes_find_ba); M("count", m_bytes_count_ba); M("index", m_bytes_index_ba); M("split", m_bytes_split_ba); M("join", m_bytes_join_ba);
-        M("replace", m_bytes_replace_ba); M("strip", m_bytes_strip_ba); M("upper", m_bytes_upper_ba); M("lower", m_bytes_lower_ba);
+        M("replace", m_bytes_replace_ba); M("strip", m_bytes_strip_ba); M("lstrip", m_bytes_lstrip_ba); M("rstrip", m_bytes_rstrip_ba); M("upper", m_bytes_upper_ba); M("lower", m_bytes_lower_ba);
         M("append", m_ba_append); M("extend", m_ba_extend); M("pop", m_ba_pop); M("insert", m_ba_insert); M("remove", m_ba_remove);
         M("reverse", m_ba_reverse); M("clear", m_ba_clear); M("copy", m_ba_copy);
         break;
@@ -2768,6 +2778,19 @@ static AV b_int(int n, AV *a, ADict *kw, AV self) {
 
         errno = 0; long long r = strtoll(STR(st)->s, &end, base);
         if (errno == ERANGE && base == 10) { AV big = a_big_parse(STR(st)->s); if (big.t != T_NONE) return big; }
+        if (errno == ERANGE && base >= 2 && base <= 36) {        /* beyond 64 bits in another base: digit by digit */
+            const char *q = STR(st)->s; int neg = 0;
+            if (*q == '+' || *q == '-') neg = *q++ == '-';
+            if (q[0] == '0' && ((base == 16 && (q[1] == 'x' || q[1] == 'X')) || (base == 8 && (q[1] == 'o' || q[1] == 'O')) || (base == 2 && (q[1] == 'b' || q[1] == 'B')))) q += 2;
+            int sp = a_ntmp; AV acc = a_int(0); A_PUSH(acc);
+            for (; *q; q++) {
+                if (*q == '_') continue;
+                int d = *q >= '0' && *q <= '9' ? *q - '0' : *q >= 'a' && *q <= 'z' ? *q - 'a' + 10 : *q >= 'A' && *q <= 'Z' ? *q - 'A' + 10 : 99;
+                if (d >= base) a_error("ValueError", "invalid literal for int() with base %d: '%s'", base, STR(v)->s);
+                acc = a_binop(OP_ADD, a_binop(OP_MUL, acc, a_int(base)), a_int(d)); a_tmp[sp] = acc;
+            }
+            a_ntmp = sp; return neg ? a_unop(OP_NEG, acc) : acc;
+        }
         if (end == STR(st)->s || *end) a_error("ValueError", "invalid literal for int(): '%s'", STR(v)->s);
         return a_int(r);
     }
@@ -2930,6 +2953,19 @@ static AV b_divmod(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)
 static AV b_pow(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
     if (n == 3 && a[2].t != T_NONE) {                            /* pow(b, e, m): modular, as Python */
+        if ((a[0].t == T_INT || a_is(a[0], O_BIG)) && (a[1].t == T_INT || a_is(a[1], O_BIG)) && (a[2].t == T_INT || a_is(a[2], O_BIG))
+            && (a[0].t != T_INT || a[1].t != T_INT || a[2].t != T_INT)) {          /* big integers: square and multiply */
+            if (a_compare(OP_LT, a[1], a_int(0))) a_error("ValueError", "pow() with a negative exponent and a modulus is not supported natively");
+            int sp = a_ntmp; AV m = a[2], r = a_binop(OP_MOD, a_int(1), m), b = a_binop(OP_MOD, a[0], m), e = a[1];
+            A_PUSH(r); A_PUSH(b); A_PUSH(e);
+            while (a_compare(OP_GT, e, a_int(0))) {
+                AV bit = a_binop(OP_MOD, e, a_int(2));
+                if (bit.i) { r = a_binop(OP_MOD, a_binop(OP_MUL, r, b), m); a_tmp[sp] = r; }
+                e = a_binop(OP_FLOORDIV, e, a_int(2)); a_tmp[sp + 2] = e;
+                if (a_compare(OP_GT, e, a_int(0))) { b = a_binop(OP_MOD, a_binop(OP_MUL, b, b), m); a_tmp[sp + 1] = b; }
+            }
+            a_ntmp = sp; return r;
+        }
         if (a[0].t != T_INT || a[1].t != T_INT || a[2].t != T_INT) { AV p = a_binop(OP_POW, a[0], a[1]); return a_binop(OP_MOD, p, a[2]); }
         int64_t m = a[2].i, e = a[1].i; if (m == 0) a_error("ValueError", "pow() 3rd argument cannot be 0");
         if (e < 0) a_error("ValueError", "pow() with a negative exponent and a modulus is not supported natively");
@@ -3305,9 +3341,33 @@ static AV b_write_err(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; 
 static AV b_flush_out(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; fflush(stdout); return A_NONE; }
 static AV b_isnan(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("isnan", 1)(n, a, kw, self); (void)n; (void)kw; (void)self; return a_bool(a[0].t == T_FLOAT && isnan(a[0].f)); }
 static AV b_isfinite(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("isfinite", 1)(n, a, kw, self); (void)n; (void)kw; (void)self; return a_bool(a[0].t != T_FLOAT || isfinite(a[0].f)); }
-static AV b_hex(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; char t[40]; long long v = a[0].i; snprintf(t, sizeof t, "%s0x%llx", v < 0 ? "-" : "", v < 0 ? -v : v); return a_str(t); }
-static AV b_oct(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; char t[40]; long long v = a[0].i; snprintf(t, sizeof t, "%s0o%llo", v < 0 ? "-" : "", v < 0 ? -v : v); return a_str(t); }
-static AV b_bin(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; AV s = a_format(a_int(a[0].i < 0 ? -a[0].i : a[0].i), "b"); SB b = {0}; sb_puts(&b, a[0].i < 0 ? "-0b" : "0b"); sb_put(&b, STR(s)->s, STR(s)->len); return sb_done(&b); }
+/* hex / oct / bin of an integer beyond 64 bits: chunks of digits by repeated division */
+static AV big_radix(AV v, int base, const char *prefix) {
+    int neg = a_compare(OP_LT, v, a_int(0)); int sp = a_ntmp;
+    AV x = neg ? a_unop(OP_NEG, v) : v; A_PUSH(x);
+    int per = base == 16 ? 15 : base == 8 ? 20 : 60; int64_t chunk = 1; for (int i = 0; i < per; i++) chunk *= base;
+    char *digs = NULL; size_t nd = 0, cap = 0;
+    while (a_compare(OP_GT, x, a_int(0))) {
+        AV r = a_binop(OP_MOD, x, a_int(chunk)); int64_t q = r.i;
+        x = a_binop(OP_FLOORDIV, x, a_int(chunk)); a_tmp[sp] = x;
+        int last = !a_compare(OP_GT, x, a_int(0));
+        for (int i = 0; i < per; i++) {
+            if (last && q == 0 && i > 0) break;
+            if (nd + 1 >= cap) { cap = cap ? cap * 2 : 64; digs = (char *)realloc(digs, cap); }
+            digs[nd++] = "0123456789abcdef"[q % base]; q /= base;
+        }
+    }
+    SB b = {0}; if (neg) sb_puts(&b, "-"); sb_puts(&b, prefix);
+    if (!nd) sb_puts(&b, "0");
+    for (size_t i = nd; i > 0; i--) sb_put(&b, &digs[i - 1], 1);
+    free(digs); a_ntmp = sp; return sb_done(&b);
+}
+static AV b_hex(int n, AV *a, ADict *kw, AV self) {
+    if (a_is(a[0], O_BIG)) return big_radix(a[0], 16, "0x"); (void)n; (void)kw; (void)self; char t[40]; long long v = a[0].i; snprintf(t, sizeof t, "%s0x%llx", v < 0 ? "-" : "", v < 0 ? -v : v); return a_str(t); }
+static AV b_oct(int n, AV *a, ADict *kw, AV self) {
+    if (a_is(a[0], O_BIG)) return big_radix(a[0], 8, "0o"); (void)n; (void)kw; (void)self; char t[40]; long long v = a[0].i; snprintf(t, sizeof t, "%s0o%llo", v < 0 ? "-" : "", v < 0 ? -v : v); return a_str(t); }
+static AV b_bin(int n, AV *a, ADict *kw, AV self) {
+    if (a_is(a[0], O_BIG)) return big_radix(a[0], 2, "0b"); (void)n; (void)kw; (void)self; AV s = a_format(a_int(a[0].i < 0 ? -a[0].i : a[0].i), "b"); SB b = {0}; sb_puts(&b, a[0].i < 0 ? "-0b" : "0b"); sb_put(&b, STR(s)->s, STR(s)->len); return sb_done(&b); }
 static AV b_callable(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_bool(a[0].t == T_OBJ && (a[0].o->kind == O_FUNC || a[0].o->kind == O_BUILTIN || a[0].o->kind == O_BOUND || a[0].o->kind == O_CLASS)); }
 static AV b_getattr(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV v = a_getattr(a[0], STR(a_to_str(a[1]))->s); if (v.t == 255) { if (n > 2) return a[2]; a_error("AttributeError", "'%s' object has no attribute '%s'", tname(a[0]), STR(a[1])->s); } return v; }
 static AV b_hasattr(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_bool(a_getattr(a[0], STR(a_to_str(a[1]))->s).t != 255); }

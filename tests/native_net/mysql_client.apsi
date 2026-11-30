@@ -1,0 +1,17 @@
+use db
+let my = db.mysql("mysql://shop:s3cret@127.0.0.1:" + getenv("PORT") + "/shop")
+print(my.server_version)
+print(my.query("select ?, ?, ?, ?, ?", 1, "it's \"q\"", none, true, [1, 2]).scalar())
+print(my.query("select $2, $1 -- ? stays", "a", 2.5).scalar())
+let r = my.query("select types")
+let row = r[0]
+print(row.i, row.f, row.s, row.n, row.j, row.b, float(row.d), str(row.t))
+let o = my.query("insert into item values (?)", "x")
+print(o.rowcount, o.insert_id)
+print(my.insert_many("item", [[1, "a"], [2, "b"]], columns=["id", "name"]))
+try:
+    my.query("bad")
+except db.DatabaseError as e:
+    print("error:", e)
+print(my.ping())
+my.close()

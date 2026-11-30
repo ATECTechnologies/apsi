@@ -179,16 +179,19 @@ static AV net_connect(const char *host, int64_t port, double timeout) {
     return a_int(s + 1);
 }
 
-static AV net_tls(NetConn *c, const char *host) {
+static AV net_tls(NetConn *c, const char *host, int verify) {
 #ifdef _WIN32
-    (void)c; (void)host;
+    (void)c; (void)host; (void)verify;
     return net_err("OSError", "TLS on a raw connection is not available in native programs on Windows yet (HTTPS works: it goes through WinHTTP)");
 #else
     if (!ossl_load()) return net_err("OSError", "TLS needs OpenSSL's libssl (install the openssl package; APSI_LIBSSL can name the library file)");
     void *s = ossl.ssl_new(ossl.ctx); if (!s) return net_err("OSError", "TLS: cannot start a session");
     ossl.set_fd(s, (int)c->fd);
     ossl.ctrl(s, 55, 0, (void *)host);                         /* SSL_set_tlsext_host_name: SNI */
-    if (ossl.set1_host) ossl.set1_host(s, host);              /* the certificate must name this host */
+    if (!verify) {                                              /* encrypted, certificate not checked (asked for by name) */
+        void (*set_verify)(void *, int, void *) = NULL; *(void **)&set_verify = dlsym(ossl.ssl, "SSL_set_verify");
+        if (set_verify) set_verify(s, 0, NULL);
+    } else if (ossl.set1_host) ossl.set1_host(s, host);        /* the certificate must name this host */
     if (ossl.connect(s) != 1) {
         char m[512] = "TLS handshake failed";
         long vr = ossl.verify_result ? ossl.verify_result(s) : 0;
@@ -349,7 +352,7 @@ static AV net_posix_http(const char *method, const char *url, AV headers, AV bod
         int ok = r.len > 12 && r.p[9] == '2'; free(r.p);
         if (!ok) { net_close(c); return net_err("ConnectionError", "the proxy refused the tunnel"); }
     }
-    if (https) { AV t = net_tls(c, u.host); if (t.t != T_NONE) { net_close(c); return t; } }
+    if (https) { AV t = net_tls(c, u.host, 1); if (t.t != T_NONE) { net_close(c); return t; } }
     if (pe && !https) snprintf(m, sizeof m, "%s %s HTTP/1.1\r\n", method, url); else snprintf(m, sizeof m, "%s %s HTTP/1.1\r\n", method, u.path);
     fr_put(&rq, m, strlen(m));
     if ((u.port == 80 && !https) || (u.port == 443 && https)) snprintf(m, sizeof m, "Host: %s\r\n", u.host); else snprintf(m, sizeof m, "Host: %s:%d\r\n", u.host, u.port);
@@ -406,7 +409,7 @@ static AV net_posix_http(const char *method, const char *url, AV headers, AV bod
 BI(lb_net) {
     (void)self; (void)kw; const char *op = lib_str(a[0], "net")->s;
     if (!strcmp(op, "connect")) return net_connect(lib_str(a[1], "net")->s, a[2].i, n > 3 ? a_c_f64(a[3]) : 0);
-    if (!strcmp(op, "tls")) return net_tls(net_get(a[1]), lib_str(a[2], "net")->s);
+    if (!strcmp(op, "tls")) return net_tls(net_get(a[1]), lib_str(a[2], "net")->s, n > 3 ? a_truthy(a[3]) : 1);
     if (!strcmp(op, "send")) {
         NetConn *c = net_get(a[1]); AStr *d = lib_str(a[2], "net");
         if (net_send_all(c, d->s, d->len) < 0) return net_err("ConnectionResetError", "the connection was closed by the other side");

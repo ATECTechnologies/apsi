@@ -882,10 +882,546 @@ fn postgres(url=none, host="localhost", port=5432, user=none, password=none, dat
     return c
 
 fn _net_only(name) = DatabaseError(f"db.{name}() needs a network client that native programs do not have yet; run this program with apsi run")
-fn mysql(url=none, **kw):
-    raise _net_only("mysql")
-fn mariadb(url=none, **kw):
-    raise _net_only("mariadb")
+# ---------------------------------------------------------------- MySQL / MariaDB (the client/server protocol)
+class MySQLError(DatabaseError):
+    var kind = "DatabaseError"
+
+fn _xorb(a, b):
+    var out = []
+    for i in range(len(a)):
+        out.append(bxor(a[i], b[i % len(b)]))
+    return bytes(out)
+
+fn _sha1(b) = __hash(b, "sha1", "raw")
+fn _sha256(b) = __hash(b, "sha256", "raw")
+
+fn _my_native(password, nonce):
+    if password == "" or password == none:
+        return b""
+    let p1 = _sha1(password.encode())
+    return _xorb(p1, _sha1(nonce + _sha1(p1)))
+
+fn _my_sha2(password, nonce):
+    if password == "" or password == none:
+        return b""
+    let p1 = _sha256(password.encode())
+    return _xorb(p1, _sha256(_sha256(p1) + nonce))
+
+fn _le(n, k):
+    var out = []
+    for i in range(k):
+        out.append((n >> (8 * i)) & 255)
+    return bytes(out)
+
+fn _rle(b, o, k):
+    var v = 0
+    for i in range(k):
+        v = v | (b[o + i] << (8 * i))
+    return v
+
+fn _lenenc_int(n):
+    if n < 251:
+        return bytes([n])
+    if n < 65536:
+        return b"\xfc" + _le(n, 2)
+    if n < 16777216:
+        return b"\xfd" + _le(n, 3)
+    return b"\xfe" + _le(n, 8)
+
+class _MyReader:
+    var d = b""
+    var i = 0
+    fn byte(self):
+        let b = self.d[self.i]
+        self.i = self.i + 1
+        return b
+    fn take(self, n):
+        let v = self.d[self.i:self.i + n]
+        self.i = self.i + n
+        return v
+    fn u16(self) = _rle(self.take(2), 0, 2)
+    fn u32(self) = _rle(self.take(4), 0, 4)
+    fn lenenc(self):
+        let b = self.byte()
+        if b < 251:
+            return b
+        if b == 0xFB:
+            return none
+        if b == 0xFC:
+            return _rle(self.take(2), 0, 2)
+        if b == 0xFD:
+            return _rle(self.take(3), 0, 3)
+        return _rle(self.take(8), 0, 8)
+    fn lenenc_bytes(self):
+        let n = self.lenenc()
+        return none if n == none else self.take(n)
+    fn nul(self):
+        let j = self.d.find(b"\x00", self.i)
+        let v = self.d[self.i:j]
+        self.i = j + 1
+        return v
+    fn rest(self):
+        let v = self.d[self.i:]
+        self.i = len(self.d)
+        return v
+
+fn _myr(d):
+    var r = _MyReader()
+    r.d = d
+    r.i = 0
+    return r
+
+let _MY_ESC = {"\x00": "\\0", "\n": "\\n", "\r": "\\r", "\\": "\\\\", "'": "\\'", "\"": "\\\"", "\x1a": "\\Z"}
+
+fn _my_escape(v):
+    # a value as an SQL literal for the text protocol (utf8mb4 connection)
+    if v == none:
+        return "NULL"
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if v != v or v == inf or v == -inf:
+            raise MySQLError("MySQL cannot store NaN or infinity")
+        return repr(v)
+    if isinstance(v, bytes):
+        return "X'" + v.hex() + "'"
+    if isinstance(v, list) or isinstance(v, tuple):
+        return "(" + ", ".join([_my_escape(x) for x in v]) + ")" if len(v) > 0 else "(NULL)"
+    var t = json_str(v) if isinstance(v, dict) else str(v)
+    var out = []
+    for ch in t:
+        out.append(_MY_ESC[ch] if ch in _MY_ESC else ch)
+    return "'" + "".join(out) + "'"
+
+fn _my_bind(sql, params):
+    # escaped values into ?, %s or $N placeholders (never inside string literals or comments)
+    if len(params) == 0:
+        return sql
+    var out = []
+    var i = 0
+    let n = len(sql)
+    var k = 0
+    while i < n:
+        let c = sql[i]
+        if c == "'" or c == "\"" or c == "`":
+            var j = i + 1
+            while j < n:
+                if sql[j] == "\\":
+                    j = j + 2
+                    continue
+                if sql[j] == c:
+                    if j + 1 < n and sql[j + 1] == c:
+                        j = j + 2
+                        continue
+                    break
+                j = j + 1
+            out.append(sql[i:j + 1])
+            i = j + 1
+            continue
+        if sql[i:i + 2] == "--" or c == "#":
+            var j = sql.find("\n", i)
+            if j < 0:
+                j = n
+            out.append(sql[i:j])
+            i = j
+            continue
+        if sql[i:i + 2] == "/*":
+            var j = sql.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append(sql[i:j])
+            i = j
+            continue
+        if c == "?" or sql[i:i + 2] == "%s":
+            if k >= len(params):
+                raise MySQLError(f"the query has more placeholders than the {len(params)} value(s) given")
+            out.append(_my_escape(params[k]))
+            k = k + 1
+            i = i + (1 if c == "?" else 2)
+            continue
+        if c == "$" and i + 1 < n and sql[i + 1].isdigit():
+            var j = i + 1
+            while j < n and sql[j].isdigit():
+                j = j + 1
+            let idx = int(sql[i + 1:j]) - 1
+            if idx < 0 or idx >= len(params):
+                raise MySQLError(f"${idx + 1} has no value ({len(params)} given)")
+            out.append(_my_escape(params[idx]))
+            k = max(k, idx + 1)
+            i = j
+            continue
+        out.append(c)
+        i = i + 1
+    if k < len(params):
+        raise MySQLError(f"{len(params)} values given but the query uses {k}")
+    return "".join(out)
+
+let _MY_INT = {1, 2, 3, 8, 9, 13}
+let _MY_BLOB = {249, 250, 251, 252, 253, 254, 15}
+
+fn _my_decode(t, charset, raw):
+    # values as native programs keep them: numbers, decimals as floats, dates and times as text, JSON parsed
+    if raw == none:
+        return none
+    if t in _MY_INT:
+        return int(raw.decode())
+    if t == 4 or t == 5 or t == 0 or t == 246:
+        return float(raw.decode())
+    if t == 7 or t == 12 or t == 10:
+        let s = raw.decode()
+        return none if s.startswith("0000") else s
+    if t == 245:
+        return json_parse(raw.decode())
+    if t == 16:
+        var v = 0
+        for b in raw:
+            v = (v << 8) | b
+        return v
+    if t in _MY_BLOB and charset == 63:
+        return raw
+    return raw.decode("utf-8", "replace")
+
+fn _der_len(d, i):
+    let b = d[i]
+    if b < 128:
+        return [b, i + 1]
+    var n = 0
+    for k in range(b & 127):
+        n = (n << 8) | d[i + 1 + k]
+    return [n, i + 1 + (b & 127)]
+
+fn _der_ints(d):
+    # the INTEGERs of an RSA public key (SubjectPublicKeyInfo or PKCS#1), in order
+    var out = []
+    var i = 0
+    var stack = [[0, len(d)]]
+    while len(stack) > 0:
+        let top = stack.pop()
+        i = top[0]
+        let end = top[1]
+        var todo = []
+        while i < end:
+            let tag = d[i]
+            let ln = _der_len(d, i + 1)
+            let body = ln[1]
+            if tag == 0x30:
+                todo.append([body, body + ln[0]])
+            elif tag == 0x03:
+                todo.append([body + 1, body + ln[0]])
+            elif tag == 0x02:
+                out.append(int(d[body:body + ln[0]].hex(), 16) if ln[0] > 0 else 0)
+            i = body + ln[0]
+        todo.reverse()
+        stack.extend(todo)
+    return out
+
+fn _i2b(x, k):
+    var h = hex(x)[2:]
+    h = "0" * (2 * k - len(h)) + h
+    return bytes.fromhex(h)
+
+fn _mgf1(seed, n):
+    var out = b""
+    var c = 0
+    while len(out) < n:
+        out = out + _sha1(seed + bytes([(c >> 24) & 255, (c >> 16) & 255, (c >> 8) & 255, c & 255]))
+        c = c + 1
+    return out[0:n]
+
+fn _rsa_oaep(pem, msg):
+    # RSA-OAEP with SHA-1 (as MySQL's caching_sha2_password asks) on the server's public key
+    let body = "".join([l for l in pem.decode().split("\n") if not l.startswith("-----")]).strip()
+    let ints = _der_ints(__b64dec(body, "raw"))
+    let nmod = ints[0]
+    let e = ints[1]
+    let k = (len(hex(nmod)) - 2 + 1) // 2
+    let hl = 20
+    if len(msg) > k - 2 * hl - 2:
+        raise MySQLError("the password is too long for the server's RSA key")
+    let db = _sha1(b"") + bytes([0] * (k - len(msg) - 2 * hl - 2)) + b"\x01" + msg
+    let seed = __random_bytes(hl, "raw")
+    let mdb = _xorb(db, _mgf1(seed, k - hl - 1))
+    let ms = _xorb(seed, _mgf1(mdb, hl))
+    let em = b"\x00" + ms + mdb
+    return _i2b(pow(int(em.hex(), 16), e, nmod), k)
+
+class MySQL:
+    var s = none
+    var seq = 0
+    var tls = false
+    var host = "localhost"
+    var port = 3306
+    var user = "root"
+    var database = none
+    var server_version = ""
+    var caps = 0
+    var thread_id = 0
+    fn _read(self):
+        var data = b""
+        while true:
+            let head = self.s.read(4)
+            let n = head[0] | (head[1] << 8) | (head[2] << 16)
+            self.seq = (head[3] + 1) & 255
+            data = data + self.s.read(n)
+            if n < 16777215:
+                return data
+    fn _write(self, payload0):
+        var payload = payload0
+        while true:
+            let part = payload[0:16777215]
+            payload = payload[16777215:]
+            self.s.send(_le(len(part), 3) + bytes([self.seq]) + part)
+            self.seq = (self.seq + 1) & 255
+            if len(part) < 16777215:
+                return none
+    fn _error(self, p):
+        let r = _myr(p)
+        r.byte()
+        let code = r.u16()
+        var state = none
+        if r.d[r.i:r.i + 1] == b"#":
+            r.byte()
+            state = r.take(5).decode()
+        let msg = r.rest().decode("utf-8", "replace")
+        var e = MySQLError(f"MySQL error {code}: {msg}")
+        e.code = state if state != none else str(code)
+        e.detail = code
+        return e
+    fn _scramble(self, plugin, password, nonce):
+        if plugin == "mysql_native_password":
+            return _my_native(password, nonce)
+        if plugin == "caching_sha2_password":
+            return _my_sha2(password, nonce)
+        if plugin == "mysql_clear_password":
+            if not self.tls:
+                raise MySQLError("the server asks for the password in clear text; connect with ?ssl=true")
+            return password.encode() + b"\x00"
+        raise MySQLError(f"unsupported MySQL authentication plugin '{plugin}'")
+    fn _handshake(self, password, ssl_mode):
+        let p = self._read()
+        if p[0] == 0xFF:
+            raise self._error(p)
+        let r = _myr(p)
+        if r.byte() != 10:
+            raise MySQLError("unsupported MySQL protocol version")
+        self.server_version = r.nul().decode()
+        self.thread_id = r.u32()
+        var nonce = r.take(8)
+        r.byte()
+        var caps = r.u16()
+        r.byte()
+        r.u16()
+        caps = caps | (r.u16() << 16)
+        let alen = r.byte()
+        r.take(10)
+        if caps & 0x8000:
+            let more = r.take(max(13, alen - 8)) if alen else r.take(13)
+            nonce = nonce + more[0:len(more) - 1]
+        let plugin = r.nul().decode() if (caps & 0x80000) and r.i < len(r.d) else "mysql_native_password"
+        var want = 1 | 2 | 4 | 0x200 | 0x2000 | 0x8000 | 0x10000 | 0x20000 | 0x80000 | 0x200000 | 0x1000000
+        if self.database:
+            want = want | 8
+        self.caps = (want & caps) | 0x200
+        if ssl_mode in ["REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY", "PREFERRED"]:
+            if caps & 0x800:
+                self.caps = self.caps | 0x800
+                self._write(_le(self.caps, 4) + _le(16777216, 4) + bytes([45]) + bytes([0] * 23))
+                if ssl_mode == "VERIFY_IDENTITY" or ssl_mode == "VERIFY_CA":
+                    _netcall(__net("tls", self.s.h, str(self.host)))
+                else:
+                    _netcall(__net("tls", self.s.h, str(self.host), false))
+                self.tls = true
+            elif ssl_mode != "PREFERRED":
+                raise MySQLError("the MySQL server does not offer TLS but ssl-mode=REQUIRED was asked for")
+        let auth = self._scramble(plugin, password, nonce)
+        var body = _le(self.caps, 4) + _le(16777216, 4) + bytes([45]) + bytes([0] * 23) + self.user.encode() + b"\x00"
+        body = body + ((_lenenc_int(len(auth)) + auth) if self.caps & 0x200000 else (bytes([len(auth)]) + auth))
+        if self.database:
+            body = body + self.database.encode() + b"\x00"
+        body = body + plugin.encode() + b"\x00"
+        self._write(body)
+        self._auth_result(plugin, password, nonce)
+    fn _auth_result(self, plugin0, password, nonce0):
+        var plugin = plugin0
+        var nonce = nonce0
+        while true:
+            let p = self._read()
+            let k = p[0]
+            if k == 0x00:
+                return none
+            if k == 0xFF:
+                raise self._error(p)
+            if k == 0xFE:
+                let r = _myr(p)
+                r.byte()
+                plugin = r.nul().decode()
+                nonce = r.rest().rstrip(b"\x00")
+                self._write(self._scramble(plugin, password, nonce))
+                continue
+            if k == 0x01 and plugin == "caching_sha2_password":
+                if p[1:2] == b"\x03":
+                    continue
+                if p[1:2] == b"\x04":
+                    if self.tls:
+                        self._write(password.encode() + b"\x00")
+                        continue
+                    self._write(b"\x02")
+                    let key = self._read()[1:]
+                    self._write(_rsa_oaep(key, _xorb(password.encode() + b"\x00", nonce)))
+                    continue
+            raise MySQLError(f"unexpected reply during MySQL authentication (0x{k:02x})")
+    fn _command(self, code, payload=b""):
+        self.seq = 0
+        self._write(bytes([code]) + payload)
+    fn _read_results(self):
+        var last = _result([], [], "OK 0", 0)
+        while true:
+            let p = self._read()
+            if p[0] == 0xFF:
+                raise self._error(p)
+            if p[0] == 0x00:
+                let r = _myr(p)
+                r.byte()
+                let affected = r.lenenc()
+                let insert_id = r.lenenc()
+                let status = r.u16()
+                last = _result([], [], f"OK {affected}", affected if affected != none else 0)
+                last.insert_id = insert_id
+                if not status & 8:
+                    return last
+                continue
+            let ncols = _myr(p).lenenc()
+            var cols = []
+            for ci in range(ncols):
+                let c = _myr(self._read())
+                for z in range(4):
+                    c.lenenc_bytes()
+                let name = c.lenenc_bytes().decode()
+                c.lenenc_bytes()
+                c.lenenc()
+                let charset = c.u16()
+                c.u32()
+                let typ = c.byte()
+                c.u16()
+                cols.append([name, typ, charset])
+            let deprecate = self.caps & 0x1000000
+            if not deprecate:
+                self._read()
+            var rows = []
+            var status = 0
+            while true:
+                let q = self._read()
+                if q[0] == 0xFE and (len(q) < 16777215 if deprecate else len(q) < 9):
+                    let rr = _myr(q)
+                    rr.byte()
+                    if deprecate:
+                        rr.lenenc()
+                        rr.lenenc()
+                    else:
+                        rr.u16()
+                    status = rr.u16()
+                    break
+                if q[0] == 0xFF:
+                    raise self._error(q)
+                let rr = _myr(q)
+                rows.append([_my_decode(c[1], c[2], rr.lenenc_bytes()) for c in cols])
+            last = _result([c[0] for c in cols], rows, f"SELECT {len(rows)}", len(rows))
+            if not status & 8:
+                return last
+    fn query(self, sql, *params):
+        self._command(0x03, _my_bind(str(sql), params).encode("utf-8"))
+        return self._read_results()
+    fn execute(self, sql) = self.query(sql)
+    fn insert_many(self, table, rows0, columns=none, chunk=1000):
+        let rows = [list(r.values()) if isinstance(r, dict) else list(r) for r in rows0]
+        if len(rows) == 0:
+            return 0
+        let cols = (" (" + ", ".join([_mident(c) for c in columns]) + ")") if columns != none else ""
+        var n = 0
+        self.query("start transaction")
+        try:
+            for st in range(0, len(rows), chunk):
+                let part = rows[st:st + chunk]
+                let values = ", ".join(["(" + ", ".join([_my_escape(v) for v in r]) + ")" for r in part])
+                self.query(f"insert into {_mident(table)}{cols} values {values}")
+                n = n + len(part)
+        except Exception as e:
+            self.query("rollback")
+            raise
+        self.query("commit")
+        return n
+    fn transaction(self):
+        var t = _Tx()
+        t.conn = self
+        return t
+    fn ping(self):
+        self._command(0x0E)
+        let p = self._read()
+        if p[0] == 0xFF:
+            raise self._error(p)
+        return true
+    fn close(self):
+        try:
+            self._command(0x01)
+        except Exception:
+            pass
+        try:
+            self.s.close()
+        except Exception:
+            pass
+    fn __enter__(self) = self
+    fn __exit__(self, kind, value, tb):
+        self.close()
+        return false
+    fn __str__(self) = f"<mysql {self.user}@{self.host}:{self.port}/{self.database if self.database != none else ''} server {self.server_version}>"
+    fn __repr__(self) = self.__str__()
+
+fn _mident(name):
+    let st = str(name)
+    if st == "" or "\x00" in st:
+        raise MySQLError(f"invalid name {repr(name)}")
+    return ".".join(["`" + part.replace("`", "``") + "`" for part in st.split(".")])
+
+fn mysql(url=none, host="localhost", port=3306, user=none, password=none, database=none, timeout=10.0, ssl_mode=none, charset="utf8mb4"):
+    var h = host
+    var pt = port
+    var us = user
+    var pw = _plainv(password)
+    var dbn = database
+    var mode = ssl_mode
+    if url != none:
+        let u = _parse_url(_plainv(url))
+        if u.scheme != "mysql" and u.scheme != "mariadb":
+            raise MySQLError("db.mysql: the URL must start with mysql:// or mariadb://")
+        if u.host != none:
+            h = u.host
+        if u.port != none:
+            pt = u.port
+        if u.user != none:
+            us = u.user
+        if u.password != none:
+            pw = u.password
+        if u.path.lstrip("/") != "":
+            dbn = u.path.lstrip("/")
+        let q = u.params
+        let m = q.get("ssl-mode", q.get("sslmode", "REQUIRED" if q.get("ssl") in ["true", "1"] else none))
+        if mode == none:
+            mode = m
+    var c = MySQL()
+    c.host = str(h)
+    c.port = int(pt)
+    c.user = str(us) if us != none else "root"
+    c.database = dbn
+    c.s = _connect(c.host, c.port, timeout)
+    try:
+        c._handshake(str(pw) if pw != none else "", str(mode).upper() if mode != none else "")
+    except Exception as e:
+        c.s.close()
+        raise
+    return c
+
+fn mariadb(url=none, **kw) = mysql(url, **kw)
 fn mongo(url=none, **kw):
     raise _net_only("mongo")
 fn pool(url, size=8, **kw):
