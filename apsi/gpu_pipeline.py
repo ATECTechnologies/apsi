@@ -270,6 +270,11 @@ class Stage:
         self.extra.append(b)
         return b
 
+    def alloc16(self, n16):
+        b = self.ops.alloc16(max(1, n16))
+        self.extra.append(b)
+        return b
+
     def use_slot(self, m):
         self.net.arena = self.slots[m % len(self.slots)]
         return self.net.arena
@@ -383,10 +388,7 @@ def fit_pipeline(ops_list, model, params, X, y, loss, opt, epochs, batch_size, s
                 o = st.ops
                 st.lo, st.hi = nP * k // R, nP * (k + 1) // R
                 ln = max(1, st.hi - st.lo)
-                st.st1, st.st2 = st.alloc(ln), (st.alloc(ln) if adam else None)
-                o.fill((st.st1, 0), ln, 0.0)
-                if st.st2 is not None:
-                    o.fill((st.st2, 0), ln, 0.0)
+                _moments(st, ln, adam, _bf16_state(opt, adam))
                 st.SQ, st.TMP = st.alloc(1), st.alloc(ln)
                 st.COMP = st.alloc(ln) if comp else None
                 if st.COMP is not None:
@@ -819,14 +821,19 @@ class SegStage(Stage):
 
 def fit_batches_pipeline(ops_list, model, params, batches, loss, opt, epochs, verbose, clip, schedule_fn, precision,
                          stages=None, micro=None, compensated=False, every=None, freeze=None, train_only=None,
-                         exact=False):
+                         exact=False, steps=None, checkpoint=None, save_every=None, resume=True, callback=None,
+                         state=None):
     """fit_batches on several cards: the model (a dag or a sequence) cut into stages at the points that balance the
     work, `micro` batches of a step flowing through them in a one-forward-one-backward order, the pipeline copied
     over the cards left (replicas). Every batch may bring its own shapes and graph. One step averages the gradients
-    of its batches."""
+    of its batches. steps= / checkpoint= / save_every= / resume= / callback= / state= work as on one card; a
+    checkpoint keeps every weight by its place in the model, so it resumes on one card or on another number of
+    cards (and the other way round)."""
+    import os
     from . import ops as aops, thermal
     from .stdlib import Adam, AdamW, SGD
-    from .gpu_train import TrainError, LOSSES, _batch_parts, _host_loss, native_opt, _Freeze
+    from .gpu_train import (TrainError, LOSSES, _batch_parts, _host_loss, native_opt, _Freeze, CKPT_STATE,
+                            pipe_ckpt_save, pipe_ckpt_load)
     loss = _host_loss(loss)
     custom = callable(loss)
     loss_fn, loss = (loss, "custom") if custom else (None, str(loss))
@@ -882,16 +889,15 @@ def fit_batches_pipeline(ops_list, model, params, batches, loss, opt, epochs, ve
                 o = st.ops
                 st.lo, st.hi = nP * k // R, nP * (k + 1) // R
                 ln = max(1, st.hi - st.lo)
-                st.st1, st.st2 = st.alloc(ln), (st.alloc(ln) if adam else None)
+                _moments(st, ln, adam, _bf16_state(opt, adam))
                 st.SQ, st.TMP = st.alloc(1), st.alloc(ln)
                 st.COMP = st.alloc(ln) if compensated else None
                 if exact:                                # the step's gradients summed in double-float
                     st.HI, st.LO = st.alloc(nP), st.alloc(nP)
                     o.fill((st.HI, 0), nP, 0.0)
                     o.fill((st.LO, 0), nP, 0.0)
-                for b_ in (st.st1, st.st2, st.COMP):
-                    if b_ is not None:
-                        o.fill((b_, 0), ln, 0.0)
+                if st.COMP is not None:
+                    o.fill((st.COMP, 0), ln, 0.0)
         shared = _shared_params(grid[0])
         for row in grid:                                 # a shared weight counts once in the gradient's norm
             for st in row:
@@ -901,30 +907,70 @@ def fit_batches_pipeline(ops_list, model, params, batches, loss, opt, epochs, ve
         t, step, history = int(getattr(opt, "t", 0)), 0, []
         E = int(epochs)
         every = int(every or max(1, E // 10))
-        for ep in range(E):
-            items = first_items if ep == 0 else list(batches(ep) if callable(batches) else batches)
-            losses = []
-            per = per_step
-            for s0 in range(0, len(items), per):
-                chunk = items[s0:s0 + per]
-                parts = [chunk[r::R] for r in range(R)]
-                lr = float(aops.raw(schedule_fn(step))) if schedule_fn is not None else float(opt.lr)
-                losses += _seg_step(grid, parts, inputs, output, loss, loss_fn, len(chunk))
-                for row in grid:
-                    _sum_shared(row, shared)
-                t += 1
-                if native_opt(opt):
-                    _update(grid, opt, adam, wd, lr, t, clip, None)
-                else:
-                    _host_update(grid, opt, clip, lr)
-                step += 1
-                for row in grid:
-                    for st in row:
-                        st.gov.tick(st.ops.sync)
-            history.append(float(np.mean(losses)))
-            if verbose and (ep % every == 0 or ep == E - 1):
-                print(f"epoch {ep:4}  loss {history[-1]:.5f}  ({S} stages x {R} replicas, {len(items)} batches)")
-        opt.t = t
+        want = int(steps) if steps else None             # a number of optimizer steps instead of epochs
+        start_ep, skip = 0, 0
+        CKPT_STATE[0] = state
+        if checkpoint and resume and os.path.exists(str(checkpoint)):
+            t, step, start_ep, skip = pipe_ckpt_load(str(checkpoint), grid, params, model)
+            opt.t = t
+            if verbose:
+                print(f"resumed from {checkpoint}: step {step}, epoch {start_ep}, batch {skip}")
+        last = start_ep + E if want is None else 1 << 30
+        pos = [start_ep, skip]                           # where the next step starts (epoch, batch)
+
+        def saved():
+            pipe_ckpt_save(str(checkpoint), grid, params, t, step, pos[0], pos[1], model)
+
+        stop = False
+        try:
+            for ep in range(start_ep, last):
+                if stop:
+                    break
+                items = first_items if ep == 0 else list(batches(ep) if callable(batches) else batches)
+                losses = []
+                first = skip if ep == start_ep else 0    # resumed: these batches were already trained on
+                for s0 in range(first, len(items), per_step):
+                    chunk = items[s0:s0 + per_step]
+                    parts = [chunk[r::R] for r in range(R)]
+                    lr = float(aops.raw(schedule_fn(step))) if schedule_fn is not None else float(opt.lr)
+                    losses += _seg_step(grid, parts, inputs, output, loss, loss_fn, len(chunk))
+                    for row in grid:
+                        _sum_shared(row, shared)
+                    t += 1
+                    if native_opt(opt):
+                        _update(grid, opt, adam, wd, lr, t, clip, None)
+                    else:
+                        _host_update(grid, opt, clip, lr)
+                    step += 1
+                    for row in grid:
+                        for st in row:
+                            st.gov.tick(st.ops.sync)
+                    pos[:] = [ep, s0 + per_step] if s0 + per_step < len(items) else [ep + 1, 0]
+                    if checkpoint and save_every and step % int(save_every) == 0:
+                        saved()
+                    if want is not None and step >= want:
+                        stop = True
+                        break
+                if not losses:                           # (resumed after this epoch's last batch: nothing left)
+                    continue
+                history.append(float(np.mean(losses)))
+                if callback is not None:
+                    callback(Record(epoch=ep, step=step, loss=history[-1]))
+                if verbose and (ep % every == 0 or ep == last - 1 or stop):
+                    print(f"epoch {ep:4}  loss {history[-1]:.5f}  ({S} stages x {R} replicas, {len(items)} batches, "
+                          f"step {step})")
+            opt.t = t
+            if checkpoint:
+                saved()
+        except BaseException:                            # a crash or Ctrl+C: what was learned is kept
+            if checkpoint:
+                try:
+                    saved()
+                    if verbose:
+                        print(f"training stopped at step {step}; saved to {checkpoint} (run again to resume)")
+                except Exception:                        # noqa: BLE001  (a card itself may be gone)
+                    pass
+            raise
         out = _gather_params(params, grid[0])
         temps = [st.gov.status() for row in grid for st in row]
     finally:
@@ -933,8 +979,23 @@ def fit_batches_pipeline(ops_list, model, params, batches, loss, opt, epochs, ve
                 st.net.clear_graphs()
                 st.close()
     return Record(params=out, history=history, stages=list(sizes), replicas=R, micro_batches=M, gpu_temperatures=temps,
-                  device=f"{S * R} GPUs, a {len(nodes)}-node model split into {S} stages"
-                         + (f" x {R} replicas" if R > 1 else ""))
+                  step=step, device=f"{S * R} GPUs, a {len(nodes)}-node model split into {S} stages"
+                                    + (f" x {R} replicas" if R > 1 else ""))
+
+
+def _moments(st, ln, adam, m16):
+    """A stage copy's optimizer moments for its slice of ln weights (bfloat16 with state="bf16"), cleared."""
+    if m16:
+        st.st1, st.st2 = st.alloc16(ln), st.alloc16(ln)
+    else:
+        st.st1, st.st2 = st.alloc(ln), (st.alloc(ln) if adam else None)
+    for b_ in (st.st1, st.st2):
+        if b_ is not None:
+            st.ops.fill((b_, 0), (ln + 1) // 2 if m16 else ln, 0.0)
+
+
+def _bf16_state(opt, adam):
+    return adam and str(getattr(opt, "state", "fp32")).lower() in ("bf16", "bfloat16")
 
 
 def _shared_params(row):

@@ -6478,15 +6478,13 @@ def fit_batches(model, params, batches, loss="cross_entropy", opt=None, epochs=1
             if ops is None:
                 raise TrainError(f"no GPU to train on: {why}")
     if isinstance(ops, (list, tuple)):
-        if len(ops) > 1 and (steps or checkpoint):
-            raise TrainError("steps= and checkpoint= train on one card for now: give one card (device=\"cuda:0\"), "
-                             "or epochs= on several")
         if len(ops) > 1:                                 # the model split across the cards, copied over the rest
             from .gpu_pipeline import fit_batches_pipeline
             return fit_batches_pipeline(list(ops), model, params, batches, loss, opt, epochs, verbose, clip, schedule,
                                         precision, stages, max(1, int(accumulate or 1)),
                                         _want_comp(compensated, params, precision), every, freeze, train_only,
-                                        _want_exact(exact_sums, params))
+                                        _want_exact(exact_sums, params), steps=steps, checkpoint=checkpoint,
+                                        save_every=save_every, resume=resume, callback=callback, state=state)
         ops = ops[0]
     loss = _host_loss(loss)
     custom = callable(loss)
@@ -6811,7 +6809,7 @@ def fit_batches(model, params, batches, loss="cross_entropy", opt=None, epochs=1
         net.close()
     return Record(params=out_params, history=history, device=getattr(ops, "name", "?"),
                   gpu_memory_mb=round(getattr(ops, "peak", ops.used) / 2 ** 20),
-                  recomputed=sum(1 for nd in net.ck if not nd.live), blocks=len(net.ck))
+                  recomputed=sum(1 for nd in net.ck if not nd.live), blocks=len(net.ck), step=step)
 
 
 class _Live:
@@ -6913,9 +6911,8 @@ def _ckpt_save(path, ops, net, st1, st2, COMP, t, step, epoch, batch=0, model=No
         from .layers import state_arrays
         data.update(state_arrays(model))                 # running statistics of stateful layers
     _extra_save(data, net.__dict__.get("_bt"), CKPT_STATE[0])
-    tmp = f"{path}.tmp.npz"
-    np.savez(tmp, **data)
-    os.replace(tmp, path)
+    data["SRS"] = np.array([getattr(ops, "_srs", 0)], np.int64)
+    _atomic_savez(path, data)
 
 
 def _ckpt_load(path, ops, net, st1, st2, COMP, model=None):
@@ -6926,24 +6923,30 @@ def _ckpt_load(path, ops, net, st1, st2, COMP, model=None):
             restore_state_arrays(model, z)
         meta = [int(v) for v in z["meta"]] + [0]
         n, t, step, epoch, batch = meta[:5]
-        if n != net.n:
-            raise TrainError(f"the checkpoint {path} is of a model with {n:,} weights, this one has {net.n:,}: "
-                             "a different model (delete the file or give another checkpoint=)")
-        if ("layout" in z.files and not np.array_equal(z["layout"], _layout_of(net))) or \
-                ("layout" not in z.files and getattr(net, "segments", None)):
-            raise TrainError(f"the checkpoint {path} keeps its weights in another order (another model, other "
-                             "parameter groups= or an older Apsi): delete the file or give another checkpoint=")
-        ops.put(net.P, z["P"].astype(np.float32))
+        own = _layout_of(net)
+        if "layout" in z.files:
+            remap = _ckpt_remap(path, z["layout"], own, net.n)       # (another card count: weight by weight)
+        else:
+            if getattr(net, "segments", None):
+                raise TrainError(f"the checkpoint {path} keeps its weights in another order (other parameter "
+                                 "groups= or an older Apsi): delete the file or give another checkpoint=")
+            if n != net.n:
+                raise TrainError(f"the checkpoint {path} is of a model with {n:,} weights, this one has {net.n:,}: "
+                                 "a different model (delete the file or give another checkpoint=)")
+            remap = None
+        if remap is not None and "P" in z.files:
+            ops.put(net.P, remap(z["P"], ops.get(net.P, net.n)).astype(np.float32))
+        else:
+            ops.put(net.P, z["P"].astype(np.float32))
         for name, b_ in (("M", st1), ("V", st2), ("C", COMP)):
             if b_ is not None and name in z.files:
-                a = z[name]
-                if isinstance(b_, Buf16):                # bfloat16 moments: their bits (from float32 values: rounded)
-                    ops.put16(b_, a if a.dtype == np.uint16 else
-                              (np.asarray(a, np.float32).view(np.uint32) + np.uint32(0x7FFF) +
-                               ((np.asarray(a, np.float32).view(np.uint32) >> np.uint32(16)) & np.uint32(1))
-                               >> np.uint32(16)).astype(np.uint16))
+                a = z[name] if remap is None else remap(z[name], np.zeros(net.n, z[name].dtype))
+                if isinstance(b_, Buf16):
+                    ops.put16(b_, _as_bf16_bits(a))
                 else:
                     ops.put(b_, (widen_bf16(a) if a.dtype == np.uint16 else a).astype(np.float32))
+        if "SRS" in z.files:
+            ops._srs = int(z["SRS"][0])
         if "P64" in z.files:
             flat = z["P64"]
             leaves, off = [], 0
@@ -6955,6 +6958,157 @@ def _ckpt_load(path, ops, net, st1, st2, COMP, model=None):
                     leaves.append(a)
             it = iter(leaves)
             net.master = tree_map(lambda a: next(it), net.params_tree)
+    return t, step, epoch, batch
+
+
+def _atomic_savez(path, data):
+    tmp = f"{path}.tmp.npz"
+    np.savez(tmp, **data)
+    os.replace(tmp, path)
+
+
+def _as_bf16_bits(a):
+    """bfloat16 bits from bfloat16 bits or from float32 values (rounded to nearest even)."""
+    a = np.asarray(a)
+    if a.dtype == np.uint16:
+        return a
+    u = np.ascontiguousarray(a, np.float32).view(np.uint32)
+    return ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+
+
+def _ckpt_remap(path, file_layout, own_layout, n_own):
+    """A function (array in the file's order, array in this run's order) -> the second with every weight copied
+    from the first; None when both orders are the same. Every weight is found by its place in the model's tree, so a
+    checkpoint of one card resumes on several and the other way round."""
+    fl = np.asarray(file_layout, np.int64).reshape(-1, 2)
+    ol = np.asarray(own_layout, np.int64).reshape(-1, 2)
+    if fl.shape == ol.shape and np.array_equal(fl, ol):
+        return None
+    if fl.shape != ol.shape or not np.array_equal(fl[:, 1], ol[:, 1]):
+        raise TrainError(f"the checkpoint {path} is of another model ({len(fl)} weight arrays, {int(fl[:, 1].sum()):,} "
+                         f"weights; this one {len(ol)}, {int(ol[:, 1].sum()):,}): delete the file or give another "
+                         "checkpoint=")
+
+    def remap(src, dst):
+        dst = np.array(dst, copy=True)
+        for (fo, k), (oo, _) in zip(fl, ol):
+            dst[oo:oo + k] = src[fo:fo + k]
+        return dst
+    return remap
+
+
+def _tree_layout(params):
+    """The weights of a tree laid end to end (tree order): the order checkpoints written on several cards use."""
+    leaves = [a for a in tree_leaves(params) if isinstance(a, np.ndarray)]
+    off, rows = 0, []
+    for a in leaves:
+        rows.append([off, a.size])
+        off += a.size
+    return leaves, np.array(rows, np.int64).reshape(-1, 2), off
+
+
+def _stage_of(grid, a):
+    for s, st in enumerate(grid[0]):
+        o = st.net.offsets.get(id(a))
+        if o is not None:
+            return s, o
+    raise TrainError("a weight of the model is on no stage")
+
+
+def pipe_ckpt_save(path, grid, params, t, step, epoch, batch=0, model=None):
+    """A checkpoint of a model split over cards (stages x copies): the weights, the optimizer's moments (each copy
+    holds a slice) and the carried rounding error, laid out in tree order, written atomically."""
+    for row in grid:
+        for st in row:
+            st.ops.sync()
+    leaves, layout, n = _tree_layout(params)
+    S = len(grid[0])
+    full = {}
+
+    def stage_vec(s, name):
+        """One stage's whole vector: the weights (first copy) or a moment gathered from every copy's slice."""
+        head = grid[0][s]
+        if name == "P":
+            return head.ops.get(head.net.P, head.net.n)
+        attr = {"M": "st1", "V": "st2", "C": "COMP"}[name]
+        if getattr(head, attr, None) is None:
+            return None
+        parts = []
+        for row in grid:
+            st = row[s]
+            k = st.hi - st.lo
+            if k > 0:
+                b_ = getattr(st, attr)
+                parts.append(st.ops.get16(b_, k) if isinstance(b_, Buf16) else st.ops.get(b_, k))
+        return np.concatenate(parts) if parts else np.zeros(0, np.float32)
+    data = {}
+    for name in ("P", "M", "V", "C"):
+        vecs = [stage_vec(s, name) for s in range(S)]
+        if any(v is None for v in vecs):
+            continue
+        out = np.zeros(n, vecs[0].dtype)
+        for (o, k), a in zip(layout, leaves):
+            s, so = _stage_of(grid, a)
+            out[o:o + k] = vecs[s][so:so + k]
+        data[name] = out
+    data["meta"] = np.array([n, t, step, epoch, batch], np.int64)
+    data["layout"] = layout
+    data["SRS"] = np.array([getattr(st.ops, "_srs", 0) for row in grid for st in row], np.int64)
+    if model is not None:
+        from .layers import state_arrays
+        data.update(state_arrays(model))
+    _extra_save(data, None, CKPT_STATE[0])
+    _atomic_savez(path, data)
+
+
+def pipe_ckpt_load(path, grid, params, model=None):
+    """Puts a checkpoint (written on one card or on any number of cards) into the stages and their copies."""
+    leaves, own, n = _tree_layout(params)
+    with np.load(path) as z:
+        if "layout" not in z.files:
+            raise TrainError(f"the checkpoint {path} was written by an older Apsi without the place of every weight: "
+                             "resume it on one card, or delete it")
+        remap = _ckpt_remap(path, z["layout"], own, n)
+        _extra_load(z, CKPT_STATE[0])
+        if model is not None:
+            from .layers import restore_state_arrays
+            restore_state_arrays(model, z)
+        meta = [int(v) for v in z["meta"]] + [0]
+        t, step, epoch, batch = meta[1:5]
+        flat = {k: (z[k] if remap is None else remap(z[k], np.zeros(n, z[k].dtype))) for k in ("P", "M", "V", "C")
+                if k in z.files}
+        S = len(grid[0])
+        for s in range(S):
+            head = grid[0][s]
+            for name, attr in (("P", None), ("M", "st1"), ("V", "st2"), ("C", "COMP")):
+                if name not in flat or (attr and getattr(head, attr, None) is None):
+                    continue
+                src = flat[name]
+                vec = head.ops.get(head.net.P, head.net.n) if name == "P" else np.zeros(head.net.n, src.dtype)
+                for (o, k), a in zip(own, leaves):
+                    if id(a) in head.net.offsets:
+                        so = head.net.offsets[id(a)]
+                        vec[so:so + k] = src[o:o + k]
+                for row in grid:
+                    st = row[s]
+                    if name == "P":
+                        st.ops.put(st.net.P, vec.astype(np.float32))
+                        continue
+                    k = st.hi - st.lo
+                    if k <= 0:
+                        continue
+                    b_ = getattr(st, attr)
+                    part = vec[st.lo:st.hi]
+                    if isinstance(b_, Buf16):
+                        st.ops.put16(b_, _as_bf16_bits(part))
+                    else:
+                        st.ops.put(b_, (widen_bf16(part) if part.dtype == np.uint16 else part).astype(np.float32))
+        if "SRS" in z.files:
+            srs = [int(v) for v in z["SRS"]]
+            cards = [st.ops for row in grid for st in row]
+            if len(srs) == len(cards):
+                for o_, v in zip(cards, srs):
+                    o_._srs = v
     return t, step, epoch, batch
 
 

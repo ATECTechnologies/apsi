@@ -23,6 +23,12 @@
   `mix_hop`, `graph_memory`, `pick_rows`, `hgt`, `typed_linear` / `typed_norm`, `k_hop`, `hop_distances`,
   `eccentricity`, `graph_transformer_net`), `dag` with merges, `siamese`, `autoencoder`, `vae`, `scale`, `bilinear`,
   `grad_scale`, `checkpoint`, `tied_output`, `model_state`; `describe()` and `summary` print what `apsi run` prints.
+- **Long runs on several cards:** `steps=`, `checkpoint=`, `save_every=`, `resume=`, `callback=` and `state=` in
+  `fit_batches` on several cards; a checkpoint keeps every weight by its place in the model, so a run resumes on
+  another number of cards, or moves between one card and several; `adamw(state="bf16")` halves the optimizer's memory
+  on several cards too (12 bytes per parameter without the protections that are on below 2 B).
+- **Data-center cards are not paced:** B200, H100, A100, L40 and the like run at their own limits unless
+  `APSI_GPU_TEMP` is set.
 - Worker threads leave one core to the operating system and run below normal priority.
 - **The standard library in native programs:** `linalg` (LU, Cholesky, QR, symmetric and general eigenproblems,
   SVD, least squares), `stats` (every distribution, test and model of `apsi run`, the same results), `sci` (FFT,

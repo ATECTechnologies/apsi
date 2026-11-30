@@ -312,6 +312,7 @@ the speed stay level, and a card that stays cool is never slowed.
 |---|---|
 | `APSI_GPU_TEMP=79` | the ceiling in °C (default 79: held at 78–79); any value from 50 to 95 |
 | `APSI_GPU_TEMP=off` | no control (the card's own limits only) |
+| (not set, data-center card) | B200, H100, A100, L40 and the like are cooled by the server: no pacing unless `APSI_GPU_TEMP` is set, so rented time is not spent waiting |
 | `APSI_GPU_TEMP=max` | the card's full default power limit for the run (put back at exit), its own fan curve and temperature limits (about 83 °C): the speed PyTorch gets when nothing holds the temperature |
 
 **Fixed power, the fans hold the temperature.** With the rights to set the card's limits (administrator, or the
@@ -560,7 +561,7 @@ protection costs and what turning it off changes: [TRAINING.md](TRAINING.md#9-wh
 |---|---|---|
 | `APSI_NO_GPU=1` | | everything on the processor |
 | `APSI_GPU_WEIGHTS` | `auto` | `bf16`, `int8`, `fp8`, `fp6`, `fp6_e2m3`, `int4`, `fp4` |
-| `APSI_GPU_TEMP` | `77` | temperature target in °C; `off` for none |
+| `APSI_GPU_TEMP` | `79` | temperature ceiling in °C; `off` for none; not set on a data-center card: none |
 | `APSI_CPU_TEMP` | `77` | the processor's target in °C; `off` for none |
 | `APSI_GPU_POWER` | | `80` (% of the default) or `130W`: a lower power limit while Apsi runs — cooler at almost the same speed; needs an administrator / root |
 | `APSI_TENSOR_CORES` | `1` | `0`: float32 kernels only |

@@ -54,6 +54,19 @@ class Thermal(unittest.TestCase):
         self.assertIs(thermal.governor(None), thermal.NULL)
         thermal.NULL.tick()
 
+    def test_data_center_cards_are_not_paced(self):
+        """Server-cooled cards run at their own limits unless APSI_GPU_TEMP asks otherwise."""
+        for name in ("NVIDIA B200", "NVIDIA H100 80GB HBM3", "NVIDIA A100-SXM4-80GB", "NVIDIA L40S", "NVIDIA GB200"):
+            self.assertTrue(thermal.datacenter(name), name)
+        for name in ("NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 4090", "NVIDIA RTX A4000", "Tesla T4"):
+            self.assertFalse(thermal.datacenter(name), name)
+
+        class Card:
+            name, index = "NVIDIA B200", 7
+        env = {k: v for k, v in os.environ.items() if k != "APSI_GPU_TEMP"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertIs(thermal.governor(Card()), thermal.NULL)
+
 
 class SimulatedCard(unittest.TestCase):
     """A card whose die jumps with every change of load (a fast part, 0.3 s) on top of the slow heating of the cooler

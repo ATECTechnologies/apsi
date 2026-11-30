@@ -212,13 +212,29 @@ For each parameter, training on the card keeps:
 |---|---|---|
 | the weight (float32) | 4 | always |
 | its gradient | 4 | always |
-| Adam's two moments | 8 | `adam`, `adamw` (SGD with momentum: 4, plain SGD: 0) |
+| Adam's two moments | 8 (4 with `state="bf16"`) | `adam`, `adamw` (SGD with momentum: 4, plain SGD: 0) |
 | the carried rounding error of the update | 4 | compensated updates, on below 2 B parameters |
 | the double-float gradient sum | 8 | exact sums, on below 2 B parameters, with `accumulate` > 1 or several cards |
 
 So AdamW with every protection on needs about 28 bytes per parameter, plus the activations of one micro-batch
 (which grow with batch size × sequence length × width × layers). A 125 M-parameter model: about 3.5 GB before
 activations, comfortable on a 12 GB card.
+
+On several cards the model is cut into stages, so each card keeps these bytes for its own stage only, and copies of
+a stage share its optimizer moments. Above 2 B parameters the two protections are off by default, so AdamW needs
+16 bytes per parameter, and 12 with `adamw(lr, state="bf16")` (the moments in bfloat16 with stochastic rounding, on
+one card or several). For example, 24 B parameters on three 180 GB cards: 24 B × 12 bytes / 3 cards = 96 GB of
+model state per card, which leaves room for the activations. At 28 bytes per parameter (every protection on) the
+same model needs 224 GB per card, which does not fit.
+
+`steps=`, `checkpoint=`, `save_every=` and `resume=` work the same on several cards as on one. A checkpoint keeps every
+weight by its place in the model, so a run can be resumed on another number of cards, or moved from one card to
+several and back:
+
+```
+let r = fit_batches(model, p, data, opt=adamw(1e-4, state="bf16"), device="cuda:all", steps=200000,
+                    checkpoint="run.npz", save_every=500)        # run again after a stop: it resumes at the last save
+```
 
 ### Activations: recomputed when they do not fit (`recompute=`)
 
@@ -264,7 +280,7 @@ When the card still runs out, the error says how much was in use; then lower the
 | The loss stays exactly the same number | every step was skipped by the guard: the gradient is inf/NaN every time | check the data and the loss (a log of 0, a division by 0, labels out of range); `APSI_GPU_GUARD=0` shows where the NaN first appears |
 | The loss is `nan` in the history | a NaN in the **loss** of a batch (the guard protects the weights, not the reported loss) | the same checks; the weights are still finite |
 | "the checkpoint … is of a model with N weights" | the file belongs to another model or another size | another `checkpoint=` path, or `resume=false` to start over |
-| "steps= and checkpoint= train on one card for now" | `device="cuda:all"` together with `steps=` / `checkpoint=` | `device="cuda:0"` with `accumulate=` for the same result, or train by `epochs=` on many cards |
+| "the checkpoint … is of another model" | the file's weights (their number and sizes, in model order) differ from this model's | another `checkpoint=` path, or `resume=false` to start over |
 | "the card ran out of memory" | the model, the optimizer state and the activations do not fit | `recompute=true`; a smaller batch and a larger `accumulate` (the same result); several cards (`device="cuda:all"`) |
 | Training is very slow and the computer's memory is full | Windows lent the card the computer's memory (a "note: … GB asked of a … GB card" line) | `recompute=true`, or a smaller batch with a larger `accumulate` |
 | Two runs on the card differ | `APSI_GPU_DETERMINISTIC=0`, or a different number of cards with exact sums off | turn both back on (the defaults) |

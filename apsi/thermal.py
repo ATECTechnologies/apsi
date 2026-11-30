@@ -10,6 +10,8 @@ settles in the band rather than swinging. A cool card is never slowed.
     APSI_GPU_TEMP=79        the ceiling in degrees Celsius (default 79): the card is held just under it (78-79), as much
                             power as that temperature allows and never more heat
     APSI_GPU_TEMP=off       no control (the card's own limits only)
+                            Data-center cards (B200, H100, A100, L40 …: cooled by the server) are not paced unless
+                            APSI_GPU_TEMP is set: rented time is not spent waiting for a card that is not too hot.
     APSI_CPU_TEMP=77        the same for the processor during training and answering on it (Linux sensors; on
                             Windows the ACPI thermal zone, which needs an administrator)
 
@@ -17,6 +19,7 @@ hub.gpu_status() (thermal.status()) -> {"temperature_c", "target_c", "paced_frac
 """
 import ctypes
 import os
+import re
 import sys
 import threading
 import time
@@ -25,6 +28,15 @@ _lock = threading.Lock()
 _nvml = None
 _nvml_failed = None
 _govs = {}
+
+
+_DATACENTER = re.compile(r"\b(G?B[123]00|H[12]00|H800|GH200|A100|A800|A30|A40|L40S?|L4|L20|MI[23]\d\dX?)\b",
+                         re.I)
+
+
+def datacenter(name):
+    """Whether a card of this name is a data-center card (server cooling: no pacing by default)."""
+    return bool(_DATACENTER.search(str(name or "")))
 
 
 def _target():
@@ -280,6 +292,8 @@ def governor(dev):
     target = _target()
     if (target is None and not _max_mode()) or dev is None:
         return NULL
+    if not os.environ.get("APSI_GPU_TEMP", "").strip() and datacenter(getattr(dev, "name", "")):
+        return NULL                                 # server-cooled: the card's own limits, no waiting
     key = getattr(dev, "index", 0)
     with _lock:
         g = _govs.get(key)

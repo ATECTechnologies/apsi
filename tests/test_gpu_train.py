@@ -568,6 +568,54 @@ let lay = gpu_layer(scale_fwd, scale_bwd, init=scale_init, name="scale")
             np.testing.assert_allclose(ref, r.history, rtol=1e-5)
         self.assertEqual((len(r.stages), r.replicas), (2, 2))
 
+    def test_steps_and_checkpoints_on_several_cards(self):
+        """steps= / checkpoint= on several (emulated) cards: a run stopped and resumed gives the weights of one
+        unbroken run, bit for bit; a checkpoint keeps every weight by its place in the model, so it resumes on one
+        card, on another number of cards, and the other way round; state="bf16" moments work on several cards."""
+        import tempfile
+        rng = np.random.default_rng(3)
+        m = L.mlp([6, 24, 24, 24, 4], "tanh")
+        bs = [(rng.normal(size=(8, 6)), rng.integers(0, 4, 8)) for _ in range(8)]
+        kw = dict(verbose=False, precision="fp32")
+        cards = lambda k: [GT.Emulator() for _ in range(k)]        # noqa: E731
+        full = GT.fit_batches(m, m.init(seed=0), bs, "cross_entropy", opt=Adam(1e-2), ops=cards(2), steps=6, **kw)
+        self.assertEqual(full.step, 6)
+        d = tempfile.mkdtemp()
+        ck = os.path.join(d, "c.npz")
+        GT.fit_batches(m, m.init(seed=0), bs, "cross_entropy", opt=Adam(1e-2), ops=cards(2), steps=3, checkpoint=ck,
+                       **kw)
+        back = GT.fit_batches(m, m.init(seed=0), bs, "cross_entropy", opt=Adam(1e-2), ops=cards(2), steps=6,
+                              checkpoint=ck, **kw)
+        for a_, b_ in zip(tree_leaves(full.params), tree_leaves(back.params)):
+            np.testing.assert_array_equal(np.asarray(a_), np.asarray(b_))
+        # one card -> two cards -> one card, against an unbroken run on one card (same steps: accumulate=4)
+        one = GT.fit_batches(m, m.init(seed=0), bs, "cross_entropy", opt=Adam(1e-2), ops=GT.Emulator(), steps=6,
+                             accumulate=4, **kw)
+        ck2 = os.path.join(d, "x.npz")
+        GT.fit_batches(m, m.init(seed=0), bs, "cross_entropy", opt=Adam(1e-2), ops=GT.Emulator(), steps=2,
+                       accumulate=4, checkpoint=ck2, **kw)
+        GT.fit_batches(m, m.init(seed=0), bs, "cross_entropy", opt=Adam(1e-2), ops=cards(2), steps=4, accumulate=4,
+                       checkpoint=ck2, **kw)
+        mixed = GT.fit_batches(m, m.init(seed=0), bs, "cross_entropy", opt=Adam(1e-2), ops=GT.Emulator(), steps=6,
+                               accumulate=4, checkpoint=ck2, **kw)
+        for a_, b_ in zip(tree_leaves(one.params), tree_leaves(mixed.params)):
+            np.testing.assert_allclose(np.asarray(a_), np.asarray(b_), rtol=1e-5, atol=1e-6)
+        # a different model: refused with a message
+        other = L.mlp([6, 8, 4], "tanh")
+        with self.assertRaises(GT.TrainError):
+            GT.fit_batches(other, other.init(seed=0), bs, "cross_entropy", opt=Adam(1e-2), ops=cards(2), steps=7,
+                           checkpoint=ck, **kw)
+        # bfloat16 moments on several cards: half the optimizer memory, still learns, resumes
+        ck3 = os.path.join(d, "b.npz")
+        r16 = GT.fit_batches(m, m.init(seed=0), bs, "cross_entropy", opt=adamw(1e-2, state="bf16"), ops=cards(3),
+                             epochs=6, checkpoint=ck3, **kw)
+        self.assertLess(r16.history[-1], r16.history[0])
+        with np.load(ck3) as z:
+            self.assertEqual(z["M"].dtype, np.uint16)
+        r16b = GT.fit_batches(m, m.init(seed=0), bs, "cross_entropy", opt=adamw(1e-2, state="bf16"), ops=cards(2),
+                              steps=r16.step + 2, checkpoint=ck3, **kw)
+        self.assertEqual(r16b.step, r16.step + 2)
+
     def test_heterogeneous_graphs(self):
         """typed_linear, typed_norm and hgt (a type per node, keys through each relation, one softmax over a node's
         in-edges, the typed encoder layer): training on the card equals NumPy, with a different graph every batch."""
