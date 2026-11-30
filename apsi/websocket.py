@@ -473,6 +473,13 @@ class Client:
             if not self.closed:
                 self.sock.settimeout(None)
 
+    def receive_json(self, timeout=None):
+        m = self.receive(timeout)
+        return None if m is None else json.loads(m)
+
+    def send_json(self, obj):
+        return self.send(json.dumps(obj, default=str))
+
     def __iter__(self):
         while True:
             m = self.receive()

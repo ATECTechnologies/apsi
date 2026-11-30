@@ -64,6 +64,47 @@ static int ossl_load(void) {
 }
 #endif
 
+/* ---- TLS for the HTTP / WebSocket server (POSIX: OpenSSL; Windows: serve behind a proxy) */
+#ifndef _WIN32
+static struct { void *ctx; const void *(*server_method)(void); int (*use_chain)(void *, const char *); int (*use_key)(void *, const char *, int);
+                int (*check_key)(const void *); int (*accept)(void *); int (*pending)(const void *); } osrv;
+static int srv_tls_setup(const char *cert, const char *key, char *err, size_t errn) {
+    if (!ossl_load()) { snprintf(err, errn, "TLS needs OpenSSL's libssl on this machine (or set APSI_LIBSSL)"); return 0; }
+    *(void **)&osrv.server_method = dlsym(ossl.ssl, "TLS_server_method"); *(void **)&osrv.use_chain = dlsym(ossl.ssl, "SSL_CTX_use_certificate_chain_file");
+    *(void **)&osrv.use_key = dlsym(ossl.ssl, "SSL_CTX_use_PrivateKey_file"); *(void **)&osrv.check_key = dlsym(ossl.ssl, "SSL_CTX_check_private_key");
+    *(void **)&osrv.accept = dlsym(ossl.ssl, "SSL_accept"); *(void **)&osrv.pending = dlsym(ossl.ssl, "SSL_pending");
+    if (!osrv.server_method || !osrv.use_chain || !osrv.use_key || !osrv.accept) { snprintf(err, errn, "this libssl has no TLS server functions"); return 0; }
+    osrv.ctx = ossl.ctx_new(osrv.server_method());
+    if (!osrv.ctx) { snprintf(err, errn, "TLS: no server context"); return 0; }
+    if (osrv.use_chain(osrv.ctx, cert) != 1) { snprintf(err, errn, "TLS: cannot read the certificate %s", cert); return 0; }
+    if (osrv.use_key(osrv.ctx, key, 1) != 1) { snprintf(err, errn, "TLS: cannot read the private key %s", key); return 0; }      /* SSL_FILETYPE_PEM */
+    if (osrv.check_key && osrv.check_key(osrv.ctx) != 1) { snprintf(err, errn, "TLS: the private key does not match the certificate"); return 0; }
+    return 1;
+}
+static void *srv_tls_new(sock_t fd) { void *s = ossl.ssl_new(osrv.ctx); if (s && ossl.set_fd(s, (int)fd) != 1) { ossl.free_(s); return NULL; } return s; }
+static int srv_tls_hs(void *ssl) {
+    int r = osrv.accept(ssl); if (r == 1) return 1;
+    int e = ossl.get_error(ssl, r); return e == 2 ? 0 : e == 3 ? 2 : -1;      /* SSL_ERROR_WANT_READ / WANT_WRITE */
+}
+static long srv_tls_io(void *ssl, char *buf, size_t n, int write) {
+    int k = (int)(n > (1u << 30) ? (1u << 30) : n);
+    int r = write ? ossl.write(ssl, buf, k) : ossl.read(ssl, buf, k);
+    if (r > 0) return r;
+    int e = ossl.get_error(ssl, r);
+    if (e == 2 || e == 3) return -1;
+    return e == 6 ? 0 : -2;                                                        /* SSL_ERROR_ZERO_RETURN: closed */
+}
+static int srv_tls_pending(void *ssl) { return osrv.pending ? osrv.pending(ssl) : 0; }
+static void srv_tls_free(void *ssl) { if (ossl.shutdown) ossl.shutdown(ssl); ossl.free_(ssl); }
+#else
+static int srv_tls_setup(const char *cert, const char *key, char *err, size_t errn) { (void)cert; (void)key; snprintf(err, errn, "TLS serving is not in native Windows programs yet: serve HTTP behind Caddy / IIS / a tunnel"); return 0; }
+static void *srv_tls_new(sock_t fd) { (void)fd; return NULL; }
+static int srv_tls_hs(void *ssl) { (void)ssl; return -1; }
+static long srv_tls_io(void *ssl, char *buf, size_t n, int write) { (void)ssl; (void)buf; (void)n; (void)write; return -2; }
+static int srv_tls_pending(void *ssl) { (void)ssl; return 0; }
+static void srv_tls_free(void *ssl) { (void)ssl; }
+#endif
+
 /* ---- connections: a table of open sockets (and their TLS sessions), handed to Apsi as small integers */
 typedef struct { sock_t fd; void *tls; int used; double timeout; } NetConn;
 static NetConn *net_tab; static int net_n;

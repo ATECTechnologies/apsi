@@ -137,6 +137,97 @@ def test_http_server_native(tmp_path):
         proc.wait(timeout=10)
 
 
+def test_websocket_native(tmp_path):
+    """Native WebSocket routes (message mode, rooms, on_close) and the native client, ws:// end to end."""
+    import socket
+    import time
+    from apsi.aot.build import build
+    srv = tmp_path / "wsrv.apsi"
+    srv.write_text('use web\nlet app = server(log=false)\n'
+                   'fn echo(ws, msg):\n    ws.send("echo:" + msg)\n'
+                   'fn chat(ws, msg):\n    ws.join("lobby")\n    app.room("lobby").send({"from": ws.params["name"], "text": msg})\n'
+                   'app.websocket("/echo", echo)\n'
+                   'app.websocket("/chat/{name}", chat, on_close=fn(ws) => print("closed", ws.params["name"]))\n'
+                   'app.run(port=int(getenv("PORT")))\n')
+    cli = tmp_path / "wcli.apsi"
+    cli.write_text('use web\nlet u = "ws://127.0.0.1:" + getenv("PORT")\n'
+                   'let c = web.websocket_connect(u + "/echo")\nc.send("hello")\nprint(c.receive())\n'
+                   'c.send("x" * 70000)\nprint(len(c.receive()))\n'
+                   'let a = web.websocket_connect(u + "/chat/ann")\nlet b = web.websocket_connect(u + "/chat/bob")\n'
+                   'b.send("hi from bob")\nprint(b.receive())\na.send("hi from ann")\n'
+                   'print(a.receive_json()["from"], b.receive_json()["text"])\nc.close()\na.close()\nb.close()\n')
+    exe = build(str(srv), str(tmp_path / "wsrv"))
+    cexe = build(str(cli), str(tmp_path / "wcli"))
+    with socket.socket() as s0:
+        s0.bind(("127.0.0.1", 0))
+        port = s0.getsockname()[1]
+    env = dict(os.environ, PORT=str(port))
+    proc = subprocess.Popen([exe], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=5).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+        got = subprocess.run([cexe], env=env, capture_output=True, text=True, timeout=60)
+        assert got.stdout == ('echo:hello\n70005\n{"from": "bob", "text": "hi from bob"}\nann hi from ann\n'), got.stderr
+        # an unmasked client frame is a protocol error: the server closes with 1002
+        r = socket.create_connection(("127.0.0.1", port), timeout=5)
+        r.sendall(b"GET /echo HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                  b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            buf += r.recv(4096)
+        assert buf.startswith(b"HTTP/1.1 101") and b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in buf
+        r.sendall(b"\x81\x02hi")
+        frame = r.recv(64)
+        assert frame[0] == 0x88 and frame[2:4] == b"\x03\xea"
+        r.close()
+    finally:
+        proc.terminate()
+        out, _ = proc.communicate(timeout=10)
+    assert b"closed ann" in out and b"closed bob" in out
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not shutil.which("openssl"), reason="needs OpenSSL (POSIX)")
+def test_tls_server_native(tmp_path):
+    """The native server over TLS: HTTPS and wss://, with the native client checking the certificate."""
+    import socket
+    import time
+    from apsi.aot.build import build
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(tmp_path / "key.pem"),
+                    "-out", str(tmp_path / "cert.pem"), "-days", "2", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True)
+    srv = tmp_path / "tsrv.apsi"
+    srv.write_text('use web\nlet app = server(log=false)\napp.get("/", fn(req) => {"secure": true})\n'
+                   'fn echo(ws, msg):\n    ws.send("echo:" + msg)\napp.websocket("/echo", echo)\n'
+                   f'app.run(port=int(getenv("PORT")), tls_cert="{tmp_path / "cert.pem"}", tls_key="{tmp_path / "key.pem"}")\n')
+    cli = tmp_path / "tcli.apsi"
+    cli.write_text('use web\nuse net\nlet c = web.websocket_connect("wss://localhost:" + getenv("PORT") + "/echo")\n'
+                   'c.send("over tls")\nprint(c.receive())\nc.close()\n'
+                   'print(net.get("https://localhost:" + getenv("PORT") + "/").json())\n')
+    exe = build(str(srv), str(tmp_path / "tsrv"))
+    cexe = build(str(cli), str(tmp_path / "tcli"))
+    with socket.socket() as s0:
+        s0.bind(("127.0.0.1", 0))
+        port = s0.getsockname()[1]
+    env = dict(os.environ, PORT=str(port), APSI_CA_FILE=str(tmp_path / "cert.pem"))
+    proc = subprocess.Popen([exe], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=5).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+        got = subprocess.run([cexe], env=env, capture_output=True, text=True, timeout=60)
+        assert got.stdout == 'echo:over tls\n{"secure": true}\n', got.stderr
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
 def test_runtime_version_matches():
     import re
     import apsi

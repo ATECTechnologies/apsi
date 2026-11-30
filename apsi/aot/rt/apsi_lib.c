@@ -351,13 +351,47 @@ BI(lb_npy_save) {
 }
 
 /* ------------------------------------------------------------------ the HTTP server */
-typedef struct { sock_t fd; char *in; size_t inl, incap; char *out; size_t outl, outpos; double deadline; int state, close_after; char peer[64]; } Conn;
-enum { C_HEAD = 0, C_BODY, C_WRITE, C_IDLE };
+typedef struct { sock_t fd; char *in; size_t inl, incap; char *out; size_t outl, outpos; double deadline; int state, close_after; char peer[64];
+                 int ws, ws_open, ws_pinged, fragop; int64_t wsid; char *frag; size_t fragl; double ws_seen;
+                 void *tls; int hs; } Conn;
+/* TLS for the server (OpenSSL, in apsi_net.c): io returns bytes, 0 when closed, -1 to wait, -2 on an error;
+   hs returns 1 when the handshake is done, 0 / 2 to wait for reading / writing, -1 on an error */
+static int srv_tls_setup(const char *cert, const char *key, char *err, size_t errn);
+static void *srv_tls_new(sock_t fd);
+static int srv_tls_hs(void *ssl);
+static long srv_tls_io(void *ssl, char *buf, size_t n, int write);
+static int srv_tls_pending(void *ssl);
+static void srv_tls_free(void *ssl);
+static long conn_recv(Conn *c, char *b, size_t n) {
+    if (c->tls) return srv_tls_io(c->tls, b, n, 0);
+    long g = (long)recv(c->fd, b, (int)n, 0);
+    if (g < 0) return SOCK_WOULDBLOCK(sock_err()) ? -1 : -2;
+    return g;
+}
+static long conn_send(Conn *c, const char *b, size_t n) {
+    if (c->tls) { long r = srv_tls_io(c->tls, (char *)b, n, 1); return r == 0 ? -2 : r; }
+    long g = (long)send(c->fd, b, (int)n, MSG_NOSIGNAL);
+    if (g < 0) return SOCK_WOULDBLOCK(sock_err()) ? -1 : -2;
+    return g;
+}
+/* read what has arrived (a TLS record may hold more than one poll reports): 1 read, 0 nothing yet, -1 closed */
+static int conn_fill(Conn *c) {
+    int any = 0;
+    for (;;) {
+        if (c->incap - c->inl < 16384) { size_t n2 = c->incap ? c->incap * 2 : 32768; char *q = (char *)realloc(c->in, n2 + 1); if (!q) return -1; c->in = q; c->incap = n2; }
+        long got = conn_recv(c, c->in + c->inl, c->incap - c->inl);
+        if (got == -1) return any;
+        if (got <= 0) return -1;
+        c->inl += (size_t)got; any = 1;
+        if (!c->tls || !srv_tls_pending(c->tls)) return 1;
+    }
+}
+enum { C_HEAD = 0, C_BODY, C_WRITE, C_IDLE, C_WS };
 static volatile sig_atomic_t http_stop = 0;
 static void http_on_signal(int s) { (void)s; http_stop = 1; }
 static const char *reason(int st) {
     switch (st) {
-    case 200: return "OK"; case 201: return "Created"; case 202: return "Accepted"; case 204: return "No Content"; case 206: return "Partial Content";
+    case 101: return "Switching Protocols"; case 200: return "OK"; case 201: return "Created"; case 202: return "Accepted"; case 204: return "No Content"; case 206: return "Partial Content";
     case 301: return "Moved Permanently"; case 302: return "Found"; case 303: return "See Other"; case 304: return "Not Modified"; case 307: return "Temporary Redirect"; case 308: return "Permanent Redirect";
     case 400: return "Bad Request"; case 401: return "Unauthorized"; case 403: return "Forbidden"; case 404: return "Not Found"; case 405: return "Method Not Allowed";
     case 408: return "Request Timeout"; case 409: return "Conflict"; case 411: return "Length Required"; case 413: return "Content Too Large"; case 415: return "Unsupported Media Type";
@@ -381,7 +415,93 @@ static void respond_error(Conn *c, int status, const char *msg) {
     respond_raw(c, status, "application/json", b, (size_t)k, 1, "X-Content-Type-Options: nosniff\r\n");
 }
 static int tok_char(int ch) { return ch > 32 && ch < 127 && !strchr("()<>@,;:\\\"/[]?={}", ch); }
-typedef struct { AV handler; int64_t max_body; double t_head, t_body, t_idle; int log; int64_t served; } Srv;
+typedef struct { AV handler; int64_t max_body; double t_head, t_body, t_idle; int log; int64_t served; AV ws_handler; double ping; int64_t max_message; } Srv;
+/* the server's connections (one server runs at a time): __ws_send / __ws_close reach a WebSocket by its id */
+static Conn *srv_cs = NULL; static int srv_nc = 0;
+static void ws_frame(Conn *c, int op, const char *data, size_t n) {
+    unsigned char h[10]; size_t k = 0; h[k++] = (unsigned char)(0x80 | op);
+    if (n < 126) h[k++] = (unsigned char)n;
+    else if (n < 65536) { h[k++] = 126; h[k++] = (unsigned char)(n >> 8); h[k++] = (unsigned char)n; }
+    else { h[k++] = 127; for (int i = 7; i >= 0; i--) h[k++] = (unsigned char)((uint64_t)n >> (8 * i)); }
+    out_add(c, (const char *)h, k); if (n) out_add(c, data, n);
+}
+static void ws_event(Srv *S, const char *kind, Conn *c, AV data) {
+    if (S->ws_handler.t == T_NONE) return;
+    int sp = a_ntmp; AV args[3] = {a_str(kind), a_int(c->wsid), data}; A_PUSH(args[0]); A_PUSH(data);
+    int64_t id = c->wsid; AHandler h;
+    if (!A_TRY(h)) { a_call(S->ws_handler, 3, args, NULL); a_handler = h.prev; }
+    else { AV m = a_to_str(a_exc); fprintf(stderr, "[apsi web] websocket %lld %s handler failed: %s\n", (long long)id, kind, STR(m)->s); }
+    a_ntmp = sp;
+}
+static int utf8_ok(const unsigned char *p, size_t n) {
+    for (size_t i = 0; i < n; ) {
+        unsigned char c = p[i]; size_t k = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        if (!k || i + k > n) return 0;
+        for (size_t j = 1; j < k; j++) if ((p[i + j] & 0xC0) != 0x80) return 0;
+        i += k;
+    }
+    return 1;
+}
+static void ws_fail(Conn *c, int code, const char *why) {
+    char b[128]; size_t n = strlen(why); if (n > 120) n = 120; b[0] = (char)(code >> 8); b[1] = (char)code; memcpy(b + 2, why, n);
+    ws_frame(c, 8, b, n + 2); c->close_after = 1;
+}
+/* the frames that have arrived on a WebSocket: control frames answered here, messages to the program */
+static void ws_frames(Srv *S, Conn *c) {
+    for (;;) {
+        if (c->close_after) { c->inl = 0; return; }
+        unsigned char *p = (unsigned char *)c->in; size_t n = c->inl;
+        if (n < 2) return;
+        int fin = p[0] & 0x80, op = p[0] & 0x0F; uint64_t len = p[1] & 0x7F; size_t at = 2;
+        if (p[0] & 0x70) { ws_fail(c, 1002, "reserved bits set"); return; }
+        if (!(p[1] & 0x80)) { ws_fail(c, 1002, "client frames must be masked"); return; }
+        if (len == 126) { if (n < 4) return; len = ((uint64_t)p[2] << 8) | p[3]; at = 4; }
+        else if (len == 127) { if (n < 10) return; len = 0; for (int i = 0; i < 8; i++) len = (len << 8) | p[2 + i]; at = 10; }
+        if (op >= 8 && (len > 125 || !fin)) { ws_fail(c, 1002, "bad control frame"); return; }
+        if (c->fragl + len > (uint64_t)S->max_message) { ws_fail(c, 1009, "message too big"); return; }
+        if (n < at + 4 + len) return;
+        unsigned char *m = p + at, *d = p + at + 4;
+        for (uint64_t i = 0; i < len; i++) d[i] ^= m[i & 3];
+        size_t used = at + 4 + (size_t)len;
+        c->ws_seen = now_s(); c->ws_pinged = 0;
+        if (op == 9) ws_frame(c, 10, (const char *)d, (size_t)len);
+        else if (op == 10) {}
+        else if (op == 8) {
+            int code = len >= 2 ? (d[0] << 8) | d[1] : 1005;
+            ws_frame(c, 8, (const char *)d, len >= 2 ? 2 : 0); c->close_after = 1;
+            if (c->ws_open) { c->ws_open = 0; ws_event(S, "close", c, a_int(code)); }
+        } else if (op == 1 || op == 2 || op == 0) {
+            if (op != 0 && c->fragl) { ws_fail(c, 1002, "new message inside a fragmented one"); return; }
+            if (op == 0 && !c->fragl && !c->fragop) { ws_fail(c, 1002, "unexpected continuation"); return; }
+            if (op != 0) c->fragop = op;
+            char *q = (char *)realloc(c->frag, c->fragl + (size_t)len + 1); if (!q) { c->close_after = 1; return; }
+            c->frag = q; memcpy(c->frag + c->fragl, d, (size_t)len); c->fragl += (size_t)len;
+            if (fin) {
+                int text = c->fragop == 1; size_t L = c->fragl; c->fragl = 0; c->fragop = 0;
+                memmove(c->in, c->in + used, c->inl - used); c->inl -= used; used = 0;
+                if (text && !utf8_ok((unsigned char *)c->frag, L)) { ws_fail(c, 1007, "invalid UTF-8"); return; }
+                AV msg = text ? a_strn(c->frag, (int64_t)L) : a_bytes(c->frag, (int64_t)L);
+                ws_event(S, "message", c, msg);
+                continue;
+            }
+        } else { ws_fail(c, 1002, "unknown opcode"); return; }
+        memmove(c->in, c->in + used, c->inl - used); c->inl -= used;
+    }
+}
+static Conn *ws_find(int64_t id) { for (int i = 0; i < srv_nc; i++) if (srv_cs[i].ws && srv_cs[i].wsid == id && !srv_cs[i].close_after) return &srv_cs[i]; return NULL; }
+BI(lb_ws_send) {      /* __ws_send(id, text or bytes, binary): queue a message; false when that socket is gone */
+    (void)self; (void)kw; (void)n; Conn *c = ws_find(a[0].i); if (!c) return a_bool(0);
+    AV d = a[1]; int bin = n > 2 && a_truthy(a[2]);
+    if (!(a_is(d, O_STR) || a_is(d, O_BYTES))) d = a_to_str(d);
+    if (c->outl - c->outpos > (8u << 20)) return a_bool(0);          /* a receiver that does not read: back-pressure */
+    ws_frame(c, bin || a_is(d, O_BYTES) ? 2 : 1, STR(d)->s, (size_t)STR(d)->len); return a_bool(1);
+}
+BI(lb_ws_close) {     /* __ws_close(id, code, reason) */
+    (void)self; (void)kw; Conn *c = ws_find(a[0].i); if (!c) return A_NONE;
+    int code = n > 1 ? (int)a[1].i : 1000; const char *why = n > 2 && a_is(a[2], O_STR) ? STR(a[2])->s : "";
+    char b[128]; size_t L = strlen(why); if (L > 120) L = 120; b[0] = (char)(code >> 8); b[1] = (char)code; memcpy(b + 2, why, L);
+    ws_frame(c, 8, b, L + 2); c->close_after = 1; c->ws_open = 0; return A_NONE;
+}
 /* a whole request is in c->in: call the program and queue its answer; returns the bytes the request used, 0: wait for more */
 static size_t http_request(Srv *S, Conn *c) {
     char *end = NULL; size_t hlen = 0;
@@ -443,12 +563,20 @@ static size_t http_request(Srv *S, Conn *c) {
             AV pr = ((AList *)hs.o)->v[i]; if (!(a_is(pr, O_LIST) || a_is(pr, O_TUPLE)) || ((AList *)pr.o)->len != 2) continue;
             AV hk = a_to_str(((AList *)pr.o)->v[0]); A_PUSH(hk); AV hv = a_to_str(((AList *)pr.o)->v[1]); A_PUSH(hv);
             if (strpbrk(STR(hk)->s, "\r\n:") || strpbrk(STR(hv)->s, "\r\n")) continue;      /* no header injection */
+            if (!strcmp(STR(hk)->s, "X-Apsi-WS-Id")) continue;
             out_add(c, STR(hk)->s, (size_t)STR(hk)->len); out_add(c, ": ", 2); out_add(c, STR(hv)->s, (size_t)STR(hv)->len); out_add(c, "\r\n", 2);
         }
         int head_only = !strcmp(method, "HEAD");
+        if (status == 101) {          /* a WebSocket: the program accepted the upgrade and named the socket */
+            out_add(c, "\r\n", 2); c->ws = 1; c->state = C_WRITE; c->close_after = 0;
+            AV idv = A_NONE; if (a_is(hs, O_LIST) || a_is(hs, O_TUPLE)) for (int64_t i = 0; i < ((AList *)hs.o)->len; i++) {
+                AV pr = ((AList *)hs.o)->v[i]; if ((a_is(pr, O_LIST) || a_is(pr, O_TUPLE)) && ((AList *)pr.o)->len == 2 && a_is(((AList *)pr.o)->v[0], O_STR) && !strcmp(STR(((AList *)pr.o)->v[0])->s, "X-Apsi-WS-Id")) idv = ((AList *)pr.o)->v[1]; }
+            c->wsid = idv.t == T_INT ? idv.i : atoll(a_is(idv, O_STR) ? STR(idv)->s : "0");
+        } else {
         k = snprintf(line, sizeof line, "Content-Length: %lld\r\nConnection: %s\r\n\r\n", (long long)STR(body)->len, keep ? "keep-alive" : "close");
         out_add(c, line, (size_t)k); if (!head_only) out_add(c, STR(body)->s, (size_t)STR(body)->len);
         c->state = C_WRITE; c->close_after |= !keep;
+        }
         if (S->log) fprintf(stderr, "[apsi web] %s %s %d %.1f ms\n", method, target, status, (now_s() - t0) * 1e3);
     }
     a_ntmp = sp; S->served++;
@@ -464,7 +592,7 @@ static void set_nonblock(sock_t fd) {
 /* __http_serve(host, port, handler, options): runs until Ctrl+C (or SIGTERM); returns the number of requests served */
 BI(lb_http_serve) {
     (void)self; (void)kw; const char *host = lib_str(a[0], "serve")->s; int64_t port = a[1].i; AV opt = n > 3 ? a[3] : A_NONE;
-    Srv S = {a[2], 1 << 20, 10, 30, 15, 1, 0}; int64_t maxc = 10000;
+    Srv S = {a[2], 1 << 20, 10, 30, 15, 1, 0, A_NONE, 20.0, 16 << 20}; int64_t maxc = 10000; const char *tls_cert = NULL, *tls_key = NULL; int tls_on = 0;
     if (a_is(opt, O_DICT)) {
         AV v; ADict *o = (ADict *)opt.o;
         if (a_dict_get(o, a_str("max_body"), &v)) S.max_body = v.i;
@@ -473,8 +601,13 @@ BI(lb_http_serve) {
         if (a_dict_get(o, a_str("keepalive_timeout"), &v)) S.t_idle = a_c_f64(v);
         if (a_dict_get(o, a_str("max_connections"), &v)) maxc = v.i;
         if (a_dict_get(o, a_str("log"), &v)) S.log = a_truthy(v);
+        if (a_dict_get(o, a_str("ws"), &v)) S.ws_handler = v;
+        if (a_dict_get(o, a_str("ping"), &v)) S.ping = a_c_f64(v);
+        if (a_dict_get(o, a_str("max_message"), &v)) S.max_message = v.i;
+        if (a_dict_get(o, a_str("tls_cert"), &v) && a_is(v, O_STR)) { AV k2; tls_cert = STR(v)->s; if (a_dict_get(o, a_str("tls_key"), &k2) && a_is(k2, O_STR)) tls_key = STR(k2)->s; }
     }
-    int sp = a_ntmp; A_PUSH(S.handler);
+    int sp = a_ntmp; A_PUSH(S.handler); A_PUSH(S.ws_handler); A_PUSH(opt);
+    if (tls_cert) { char err[300]; if (!srv_tls_setup(tls_cert, tls_key ? tls_key : tls_cert, err, sizeof err)) a_error("OSError", "serve: %s", err); tls_on = 1; }
 #ifdef _WIN32
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
 #else
@@ -493,46 +626,77 @@ BI(lb_http_serve) {
 #ifdef SIGTERM
     void (*old_term)(int) = signal(SIGTERM, http_on_signal);
 #endif
-    fprintf(stderr, "[apsi web] listening on http://%s:%lld  (Ctrl+C stops)\n", *host ? host : "0.0.0.0", (long long)port);
-    int cap = 64; Conn *cs = (Conn *)calloc((size_t)cap, sizeof(Conn)); int nc = 0;
+    fprintf(stderr, "[apsi web] listening on %s://%s:%lld  (Ctrl+C stops)\n", tls_on ? "https" : "http", *host ? host : "0.0.0.0", (long long)port);
+    int cap = 64; srv_cs = (Conn *)calloc((size_t)cap, sizeof(Conn)); srv_nc = 0;
     struct pollfd *pf = (struct pollfd *)calloc((size_t)cap + 1, sizeof(struct pollfd));
-    while (!http_stop || nc) {
+    while (!http_stop || srv_nc) {
         int np = 0;
-        if (!http_stop && nc < maxc) { pf[np].fd = L; pf[np].events = POLLIN; pf[np].revents = 0; np++; }
+        if (!http_stop && srv_nc < maxc) { pf[np].fd = L; pf[np].events = POLLIN; pf[np].revents = 0; np++; }
         int base = np;
-        for (int i = 0; i < nc; i++) { pf[np].fd = cs[i].fd; pf[np].events = cs[i].state == C_WRITE ? POLLOUT : POLLIN; pf[np].revents = 0; np++; }
+        for (int i = 0; i < srv_nc; i++) { pf[np].fd = srv_cs[i].fd; pf[np].events = srv_cs[i].hs ? (short)(srv_cs[i].hs == 3 ? POLLOUT : POLLIN) : srv_cs[i].state == C_WRITE ? POLLOUT : srv_cs[i].state == C_WS ? (short)(POLLIN | (srv_cs[i].outl > srv_cs[i].outpos ? POLLOUT : 0)) : POLLIN; pf[np].revents = 0; np++; }
         int r = sock_poll(pf, (unsigned)np, 250);
         double t = now_s();
-        if (http_stop) for (int i = 0; i < nc; i++) if (cs[i].state != C_WRITE) cs[i].deadline = 0;     /* shutting down: finish answers only */
-        if (r > 0 && base && (pf[0].revents & POLLIN)) for (int acc = 0; acc < 64 && nc < maxc; acc++) {
+        if (http_stop) for (int i = 0; i < srv_nc; i++) if (srv_cs[i].state != C_WRITE) srv_cs[i].deadline = 0;     /* shutting down: finish answers only */
+        if (r > 0 && base && (pf[0].revents & POLLIN)) for (int acc = 0; acc < 64 && srv_nc < maxc; acc++) {
             struct sockaddr_storage sa; socklen_t sl = sizeof sa; sock_t fd = accept(L, (struct sockaddr *)&sa, &sl);
             if (fd == SOCK_BAD) break;
             set_nonblock(fd); setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
-            if (nc == cap) { cap *= 2; cs = (Conn *)realloc(cs, sizeof(Conn) * (size_t)cap); pf = (struct pollfd *)realloc(pf, sizeof(struct pollfd) * ((size_t)cap + 1)); }
-            Conn *c = &cs[nc++]; memset(c, 0, sizeof *c); c->fd = fd; c->deadline = t + S.t_head; c->state = C_IDLE;
+            if (srv_nc == cap) { cap *= 2; srv_cs = (Conn *)realloc(srv_cs, sizeof(Conn) * (size_t)cap); pf = (struct pollfd *)realloc(pf, sizeof(struct pollfd) * ((size_t)cap + 1)); }
+            Conn *c = &srv_cs[srv_nc++]; memset(c, 0, sizeof *c); c->fd = fd; c->deadline = t + S.t_head; c->state = C_IDLE;
+            if (tls_on) { c->tls = srv_tls_new(fd); if (!c->tls) { sock_close(fd); srv_nc--; continue; } c->hs = 1; }
             if (sa.ss_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)&sa)->sin_addr, c->peer, sizeof c->peer);
             else inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&sa)->sin6_addr, c->peer, sizeof c->peer);
         }
-        for (int i = 0; i < nc; i++) {
-            Conn *c = &cs[i]; short ev = 0;
+        for (int i = 0; i < srv_nc; i++) {
+            Conn *c = &srv_cs[i]; short ev = 0;
             for (int j = base; j < np; j++) if (pf[j].fd == c->fd) { ev = pf[j].revents; break; }
             int drop = 0;
             if (ev & (POLLERR | POLLNVAL)) drop = 1;
+            else if (c->hs) {                          /* the TLS handshake, step by step */
+                if (ev & (POLLIN | POLLOUT | POLLHUP)) { int h = srv_tls_hs(c->tls); if (h < 0) drop = 1; else if (h == 1) c->hs = 0; else c->hs = h == 2 ? 3 : 1; }
+                if (!drop && t > c->deadline) drop = 1;
+                goto next;
+            }
+            else if (c->state == C_WS) {
+                if ((ev & POLLOUT) && c->outl > c->outpos) {
+                    long put = conn_send(c, c->out + c->outpos, c->outl - c->outpos);
+                    if (put < 0) { if (put == -2) drop = 1; goto next; }
+                    c->outpos += (size_t)put;
+                    if (c->outpos == c->outl) { free(c->out); c->out = NULL; c->outl = c->outpos = 0; if (c->close_after) { drop = 1; goto next; } }
+                }
+                if (ev & (POLLIN | POLLHUP)) {
+                    int f = conn_fill(c);
+                    if (f < 0) { drop = 1; goto next; }
+                    if (!f) goto next;
+                    ws_frames(&S, c);
+                    c = &srv_cs[i];                     /* a handler may have accepted nothing, but stay safe */
+                }
+                if (http_stop && !c->close_after) { ws_frame(c, 8, "\x03\xe9", 2); c->close_after = 1; }
+                if (S.ping > 0 && t - c->ws_seen > S.ping && !c->ws_pinged) { ws_frame(c, 9, "apsi", 4); c->ws_pinged = 1; }
+                if (S.ping > 0 && t - c->ws_seen > 2 * S.ping) drop = 1;
+                if (c->close_after && c->outl == c->outpos) drop = 1;
+                goto next;
+            }
             else if (c->state != C_WRITE && (ev & (POLLIN | POLLHUP))) {
-                if (c->incap - c->inl < 16384) { size_t nc2 = c->incap ? c->incap * 2 : 32768; char *q = (char *)realloc(c->in, nc2 + 1); if (!q) { drop = 1; goto next; } c->in = q; c->incap = nc2; }
-                long got = (long)recv(c->fd, c->in + c->inl, (int)(c->incap - c->inl), 0);
-                if (got <= 0) { if (got < 0 && SOCK_WOULDBLOCK(sock_err())) goto next; drop = 1; goto next; }
+                int f = conn_fill(c);
+                if (f < 0) { drop = 1; goto next; }
+                if (!f) goto next;
                 if (c->state == C_IDLE) { c->state = C_HEAD; c->deadline = t + S.t_head; }
-                c->inl += (size_t)got;
                 if (c->inl > 16384 + (size_t)S.max_body + 64) { respond_error(c, 413, "request too large"); goto next; }
                 size_t used = http_request(&S, c);
                 if (used) { memmove(c->in, c->in + used, c->inl - used); c->inl -= used; }
             } else if (c->state == C_WRITE && (ev & POLLOUT)) {
-                long put = (long)send(c->fd, c->out + c->outpos, (int)(c->outl - c->outpos), MSG_NOSIGNAL);
-                if (put < 0) { if (!SOCK_WOULDBLOCK(sock_err())) drop = 1; goto next; }
+                long put = conn_send(c, c->out + c->outpos, c->outl - c->outpos);
+                if (put < 0) { if (put == -2) drop = 1; goto next; }
                 c->outpos += (size_t)put;
                 if (c->outpos == c->outl) {
                     free(c->out); c->out = NULL; c->outl = c->outpos = 0;
+                    if (c->ws) {                       /* the upgrade is answered: the socket is open */
+                        c->state = C_WS; c->ws_open = 1; c->ws_seen = t; c->deadline = 1e300;
+                        ws_event(&S, "open", c, A_NONE); c = &srv_cs[i];
+                        if (c->inl) ws_frames(&S, c);
+                        goto next;
+                    }
                     if (c->close_after || http_stop) { drop = 1; goto next; }
                     c->state = C_IDLE; c->deadline = t + S.t_idle;
                     if (c->inl) { c->state = C_HEAD; size_t used = http_request(&S, c); if (used) { memmove(c->in, c->in + used, c->inl - used); c->inl -= used; } }   /* a pipelined request */
@@ -542,11 +706,13 @@ BI(lb_http_serve) {
                 if (c->state == C_HEAD || c->state == C_BODY) respond_error(c, 408, "request timeout"); else drop = 1;
             }
         next:
-            if (drop) { sock_close(c->fd); free(c->in); free(c->out); cs[i] = cs[--nc]; i--; }
+            if (drop) {
+                if (c->ws && c->ws_open) { c->ws_open = 0; ws_event(&S, "close", c, a_int(1006)); c = &srv_cs[i]; }
+                if (c->tls) srv_tls_free(c->tls); sock_close(c->fd); free(c->in); free(c->out); free(c->frag); srv_cs[i] = srv_cs[--srv_nc]; i--; }
         }
         a_gc_safe();
     }
-    sock_close(L); free(cs); free(pf);
+    sock_close(L); free(srv_cs); srv_cs = NULL; srv_nc = 0; free(pf);
     signal(SIGINT, old_int);
 #ifdef SIGTERM
     signal(SIGTERM, old_term);
@@ -951,5 +1117,5 @@ static const TEnt lib_builtins[] = {
     {"__password_hash", lb_password_hash}, {"__password_verify", lb_password_verify},
     {"__la", lb_la}, {"__fft", lb_fft}, {"__special", lb_special}, {"__conv2d", lb_conv2d}, {"__maxpool2d", lb_maxpool2d},
     {"__time", lb_time}, {"__sleep", lb_sleep}, {"__fs", lb_fs}, {"__st_load", lb_st_load}, {"__st_save", lb_st_save},
-    {"__npy_load", lb_npy_load}, {"__npy_save", lb_npy_save}, {"__http_serve", lb_http_serve}, {"__is_dev", lb_is_dev}, {"__frombuffer", lb_frombuffer}, {"__pk", lb_pk}, {"__dec", lb_dec}, {"__re", lb_re}, {"__mt", lb_mt}, {"__pymode", lb_pymode}, {"__subclass", lb_subclass}, {"__task", lb_task}, {"__in_task", lb_in_task}, {"__suspend", lb_suspend}, {"__cpu_count", lb_cpu_count}, {"__set_threads", lb_set_threads}, {"__setraw", lb_setraw}, {"__upk", lb_upk}, {"__frame", lb_frame}, {"__sqlite", lb_sqlite}, {"__net", lb_net}, {"__ct", lb_ct}, {"__is_cplx", lb_is_cplx}, {"__ckron", lb_ckron}, {"__is_traced", lb_is_traced}, {"__qfmt", lb_qfmt}, {"__apsi_version", lb_apsi_version}, {"__arity", lb_arity}, {"__localtime", lb_localtime}, {"__isatty", lb_isatty}, {"__rec_dict", lb_rec_dict}, {"__is_rec", lb_is_rec}, {"__argv", lb_argv}, {"__environ_names", lb_environ_names}, {"__builtin", lb_builtin}, {"__setenv", lb_setenv}, {"__gen_step", lb_gen_step}, {"__is_coro", lb_is_coro}, {"__meminfo", lb_meminfo}, {"__disk_free", lb_disk_free},
+    {"__npy_load", lb_npy_load}, {"__npy_save", lb_npy_save}, {"__http_serve", lb_http_serve}, {"__is_dev", lb_is_dev}, {"__frombuffer", lb_frombuffer}, {"__pk", lb_pk}, {"__dec", lb_dec}, {"__re", lb_re}, {"__mt", lb_mt}, {"__pymode", lb_pymode}, {"__subclass", lb_subclass}, {"__task", lb_task}, {"__in_task", lb_in_task}, {"__suspend", lb_suspend}, {"__cpu_count", lb_cpu_count}, {"__set_threads", lb_set_threads}, {"__setraw", lb_setraw}, {"__upk", lb_upk}, {"__frame", lb_frame}, {"__sqlite", lb_sqlite}, {"__net", lb_net}, {"__ct", lb_ct}, {"__is_cplx", lb_is_cplx}, {"__ckron", lb_ckron}, {"__is_traced", lb_is_traced}, {"__qfmt", lb_qfmt}, {"__apsi_version", lb_apsi_version}, {"__arity", lb_arity}, {"__localtime", lb_localtime}, {"__isatty", lb_isatty}, {"__rec_dict", lb_rec_dict}, {"__is_rec", lb_is_rec}, {"__argv", lb_argv}, {"__environ_names", lb_environ_names}, {"__builtin", lb_builtin}, {"__setenv", lb_setenv}, {"__gen_step", lb_gen_step}, {"__is_coro", lb_is_coro}, {"__meminfo", lb_meminfo}, {"__ws_send", lb_ws_send}, {"__ws_close", lb_ws_close}, {"__disk_free", lb_disk_free},
     {NULL, NULL}};

@@ -283,6 +283,10 @@ class App:
         self.trusted = none
         self.t0 = __time()
         self.metrics = {"requests": 0, "errors": 0, "seconds": 0.0, "by_status": {}}
+        self.ws_routes = []
+        self.rooms = {}
+        self.sockets = {}
+        self.ws_next = 0
 
     fn route(self, method, path, handler=none):
         if handler == none:
@@ -479,7 +483,88 @@ class App:
             data = json_parse(data)
         return record(status=resp.status, body=data, headers=resp.headers)
 
+    # ---- WebSocket routes (message mode: handler(ws, msg) for every message)
+    fn websocket(self, path, handler=none, origins=none, max_message=16 << 20, ping=20.0, on_open=none, on_close=none,
+                 subprotocols=none):
+        if handler == none:
+            fn deco(f):
+                self.websocket(path, f, origins, max_message, ping, on_open, on_close, subprotocols)
+                return f
+            return deco
+        if __arity(handler, 2) < 2:
+            raise NotImplementedError("websocket session mode (handler(ws) looping over messages) is not in native programs: write handler(ws, msg), which is called for every message")
+        var r = Route("WS", str(path), handler)
+        r.options = {"origins": list(origins) if origins != none else none, "max_message": int(max_message),
+                     "ping": float(si_magnitude(ping)) if ping != none else 0.0, "on_open": on_open, "on_close": on_close,
+                     "subprotocols": list(subprotocols) if subprotocols != none else []}
+        self.ws_routes.append(r)
+        return handler
+
+    fn room(self, name):
+        if name not in self.rooms:
+            self.rooms[name] = Room(name)
+        return self.rooms[name]
+
+    fn _ws_upgrade(self, raw):
+        let hd = raw["headers"]
+        for wr in self.ws_routes:
+            let params = wr.match(raw["path"])
+            if params == none:
+                continue
+            let key = hd.get("sec-websocket-key", "")
+            if hd.get("sec-websocket-version") != "13" or len(key) != 24:
+                return (400, [["Sec-WebSocket-Version", "13"]], "")
+            let origins = wr.options["origins"]
+            if origins != none and hd.get("origin") not in origins:
+                return (403, [], "")
+            var hs = [["Upgrade", "websocket"], ["Connection", "Upgrade"],
+                      ["Sec-WebSocket-Accept", __b64enc(__hash(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", "sha1", "raw"))]]
+            let want = [x.strip() for x in hd.get("sec-websocket-protocol", "").split(",") if x.strip() != ""]
+            for w in want:
+                if w in wr.options["subprotocols"]:
+                    hs.append(["Sec-WebSocket-Protocol", w])
+                    break
+            self.ws_next = self.ws_next + 1
+            var ws = ServerSocket()
+            ws.app = self
+            ws.route = wr
+            ws.num = self.ws_next
+            ws.id = __hash(str(self.ws_next) + str(__time()), "sha256")[0:12]
+            ws.path = raw["path"]
+            ws.params = params
+            let pq = raw["target"].partition("?")
+            ws.request = Request(raw["method"], raw["path"], _query(pq[2]), hd, raw["body"], raw["peer"])
+            ws.state = {}
+            ws.rooms = []
+            ws.closed = false
+            self.sockets[self.ws_next] = ws
+            hs.append(["X-Apsi-WS-Id", str(self.ws_next)])
+            return (101, hs, "")
+        return (404, [], "no WebSocket route here")
+
+    fn _ws_event(self, kind, num, data):
+        if num not in self.sockets:
+            return none
+        let ws = self.sockets[num]
+        let o = ws.route.options
+        if kind == "open":
+            if o["on_open"] != none:
+                o["on_open"](ws)
+        elif kind == "message":
+            ws.route.handler(ws, data)
+        else:
+            ws.closed = true
+            ws.close_code = data
+            for r in ws.rooms:
+                r.members = [m for m in r.members if m is not ws]
+            self.sockets.pop(num)
+            if o["on_close"] != none:
+                o["on_close"](ws)
+        return none
+
     fn _serve_one(self, raw):
+        if len(self.ws_routes) > 0 and raw["method"] == "GET" and raw["headers"].get("upgrade", "").lower() == "websocket":
+            return self._ws_upgrade(raw)
         let pq = raw["target"].partition("?")
         let req = Request(raw["method"], raw["path"], _query(pq[2]), raw["headers"], raw["body"], raw["peer"])
         let resp = self.dispatch(req)
@@ -489,10 +574,15 @@ class App:
         return (resp.status, hs, resp.body)
 
     fn run(self, host="127.0.0.1", port=8080, tls_cert=none, tls_key=none, processes=1, workers=none):
-        if tls_cert != none:
-            raise NotImplementedError("TLS is not in native programs: serve HTTP behind Caddy / nginx / a tunnel, or use apsi run")
         let opts = {"max_body": self.max_body, "header_timeout": float(self.header_timeout), "body_timeout": float(self.body_timeout),
                     "keepalive_timeout": float(self.keepalive_timeout), "max_connections": self.max_connections, "log": false}
+        if tls_cert != none:
+            opts["tls_cert"] = str(tls_cert)
+            opts["tls_key"] = str(tls_key) if tls_key != none else str(tls_cert)
+        if len(self.ws_routes) > 0:
+            opts["ws"] = fn(kind, num, data) => self._ws_event(kind, num, data)
+            opts["ping"] = min([r.options["ping"] for r in self.ws_routes])
+            opts["max_message"] = max([r.options["max_message"] for r in self.ws_routes])
         return __http_serve(host, int(port), fn(raw) => self._serve_one(raw), opts)
 
 fn server(name="apsi", max_body=1048576, workers=none, max_connections=10000, log=true, handler_timeout=60.0,
@@ -566,5 +656,258 @@ fn require_api_key(keys, header="x-api-key", exempt=[]):
         return none
     return hook
 
+# ---- WebSocket (RFC 6455): server sockets and rooms, and a client
+class WebSocketClosed(RuntimeError):
+    var kind = "WebSocketClosed"
+
+fn _ws_encode(msg):
+    if isinstance(msg, bytes):
+        return [msg, true]
+    if isinstance(msg, str):
+        return [msg, false]
+    return [json_str(msg), false]
+
+class Room:
+    fn __init__(self, name):
+        self.name = name
+        self.members = []
+    fn send(self, msg, exclude=none):
+        let e = _ws_encode(msg)
+        var n = 0
+        for ws in list(self.members):
+            if ws is exclude:
+                continue
+            if __ws_send(ws.num, e[0], e[1]):
+                n = n + 1
+        return n
+    fn __len__(self) = len(self.members)
+
+class ServerSocket:
+    var app = none
+    var route = none
+    var num = 0
+    var id = ""
+    var path = ""
+    var params = {}
+    var request = none
+    var state = {}
+    var rooms = []
+    var closed = false
+    var close_code = none
+    fn send(self, msg):
+        let e = _ws_encode(msg)
+        if not __ws_send(self.num, e[0], e[1]) and self.closed:
+            raise WebSocketClosed("the connection is closed")
+        return self
+    fn send_json(self, obj) = self.send(json_str(obj))
+    fn join(self, room):
+        let r = self.app.room(room)
+        if not any([m is self for m in r.members]):
+            r.members.append(self)
+        if r not in self.rooms:
+            self.rooms.append(r)
+        return r
+    fn leave(self, room):
+        let r = self.app.room(room)
+        r.members = [m for m in r.members if m is not self]
+        self.rooms = [x for x in self.rooms if x is not r]
+    fn close(self, code=1000, reason=""):
+        if not self.closed:
+            __ws_close(self.num, int(code), str(reason))
+            self.closed = true
+    fn __repr__(self) = f"<websocket {self.id} {self.path}>"
+
+fn _ws_frame(op, payload):
+    # a client frame: masked, as RFC 6455 requires
+    let n = len(payload)
+    var head = [0x80 | op]
+    if n < 126:
+        head.append(0x80 | n)
+    elif n < 65536:
+        head = head + [0x80 | 126, (n >> 8) & 255, n & 255]
+    else:
+        head.append(0x80 | 127)
+        for i in range(8):
+            head.append((n >> (8 * (7 - i))) & 255)
+    let key = __random_bytes(4, "raw")
+    let p = bytes(payload)
+    let k = [key[0], key[1], key[2], key[3]]
+    return bytes(head) + key + bytes([bxor(p[i], k[i % 4]) for i in range(len(p))])
+
+class Client:
+    var conn = 0
+    var buf = b""
+    var closed = false
+    var max_message = 16777216
+    var protocol = none
+    var timeout = 10.0
+    fn _fill(self, n):
+        while len(self.buf) < n:
+            let got = __net("recv", self.conn, 65536)
+            if isinstance(got, tuple):
+                raise WebSocketClosed(f"the connection broke: {got[2]}")
+            if len(got) == 0:
+                raise WebSocketClosed("the server closed the connection")
+            self.buf = self.buf + got
+    fn _take(self, n):
+        self._fill(n)
+        let out = self.buf[0:n]
+        self.buf = self.buf[n:]
+        return out
+    fn _send_frame(self, op, payload):
+        let r = __net("send", self.conn, _ws_frame(op, payload))
+        if isinstance(r, tuple):
+            raise WebSocketClosed("the connection is closed")
+    fn send(self, msg):
+        if self.closed:
+            raise WebSocketClosed("the connection is closed")
+        let e = _ws_encode(msg)
+        self._send_frame(2 if e[1] else 1, e[0].encode("utf-8") if isinstance(e[0], str) else e[0])
+        return self
+    fn send_json(self, obj) = self.send(json_str(obj))
+    fn receive(self, timeout=none):
+        # the next message (str for text, bytes for binary), or none when the connection closed
+        if self.closed:
+            return none
+        if timeout != none:
+            __net("timeout", self.conn, float(si_magnitude(timeout)))
+        var parts = b""
+        var mop = 0
+        while true:
+            var h = b""
+            try:
+                h = self._take(2)
+            except WebSocketClosed:
+                self.closed = true
+                return none
+            except TimeoutError:
+                return none
+            let fin = h[0] & 0x80
+            let op = h[0] & 0x0F
+            var n = h[1] & 0x7F
+            if n == 126:
+                let e = self._take(2)
+                n = (e[0] << 8) | e[1]
+            elif n == 127:
+                let e = self._take(8)
+                n = 0
+                for i in range(8):
+                    n = (n << 8) | e[i]
+            if len(parts) + n > self.max_message:
+                self.close(1009)
+                raise WebSocketClosed("message too big")
+            let data = self._take(n) if n > 0 else b""
+            if op == 9:
+                self._send_frame(10, data)
+                continue
+            if op == 10:
+                continue
+            if op == 8:
+                if not self.closed:
+                    try:
+                        self._send_frame(8, data[0:2])
+                    except WebSocketClosed:
+                        pass
+                self.closed = true
+                __net("close", self.conn)
+                return none
+            if op == 1 or op == 2:
+                mop = op
+            parts = parts + data
+            if fin:
+                return parts.decode("utf-8") if mop == 1 else parts
+    fn receive_json(self, timeout=none):
+        let m = self.receive(timeout)
+        return none if m == none else json_parse(m)
+    fn __iter__(self):
+        var out = []
+        while true:
+            let m = self.receive()
+            if m == none:
+                return iter(out)
+            out.append(m)
+    fn close(self, code=1000):
+        if not self.closed:
+            try:
+                self._send_frame(8, bytes([(code >> 8) & 255, code & 255]))
+            except WebSocketClosed:
+                pass
+            self.closed = true
+            __net("close", self.conn)
+    fn __enter__(self) = self
+    fn __exit__(self, *e):
+        self.close()
+        return false
+    fn __repr__(self) = f"<websocket client {'closed' if self.closed else 'open'}>"
+
 fn websocket_connect(url, headers=none, timeout=10.0, subprotocols=none):
-    raise NotImplementedError("websocket_connect is not in native programs yet; run this program with apsi run")
+    let u = str(url)
+    var tls = false
+    var rest = ""
+    if u.startswith("ws://"):
+        rest = u[5:]
+    elif u.startswith("wss://"):
+        rest = u[6:]
+        tls = true
+    else:
+        raise ValueError("websocket_connect() needs a ws:// or wss:// URL")
+    let slash = rest.find("/")
+    let hostport = rest if slash < 0 else rest[0:slash]
+    let path = "/" if slash < 0 else rest[slash:]
+    var host = hostport
+    var port = 443 if tls else 80
+    if hostport.startswith("["):
+        let k = hostport.find("]")
+        host = hostport[1:k]
+        if k + 1 < len(hostport) and hostport[k + 1] == ":":
+            port = int(hostport[k + 2:])
+    elif ":" in hostport:
+        host = hostport[0:hostport.rfind(":")]
+        port = int(hostport[hostport.rfind(":") + 1:])
+    let conn = __net("connect", host, port, float(si_magnitude(timeout)))
+    if isinstance(conn, tuple):
+        raise ConnectionError(f"websocket_connect: cannot reach {host}:{port}: {conn[2]}")
+    if tls:
+        let t = __net("tls", conn, host)
+        if isinstance(t, tuple):
+            raise ConnectionError(f"websocket_connect: TLS with {host} failed: {t[2]}")
+    let key = __b64enc(__random_bytes(16, "raw"))
+    var lines = [f"GET {path} HTTP/1.1", f"Host: {hostport}", "Upgrade: websocket", "Connection: Upgrade",
+                 f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13", f"User-Agent: apsi/{__apsi_version()}"]
+    if subprotocols != none:
+        lines.append("Sec-WebSocket-Protocol: " + ", ".join([str(x) for x in subprotocols]))
+    if headers != none:
+        for k in headers:
+            let v = str(headers[k])
+            if "\r" in v or "\n" in v or "\r" in str(k) or "\n" in str(k):
+                raise ValueError("websocket_connect: a header with a line break")
+            lines.append(f"{k}: {v}")
+    __net("send", conn, ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8"))
+    var c = Client()
+    c.conn = conn
+    c.buf = b""
+    c.timeout = float(si_magnitude(timeout))
+    var head = b""
+    while head.find(b"\r\n\r\n") < 0:
+        let got = __net("recv", conn, 4096)
+        if isinstance(got, tuple) or len(got) == 0:
+            raise ConnectionError("websocket_connect: the server closed the connection during the handshake")
+        head = head + got
+        if len(head) > 65536:
+            raise ConnectionError("websocket_connect: the handshake answer is too large")
+    let k = head.find(b"\r\n\r\n")
+    c.buf = head[k + 4:]
+    let text = head[0:k].decode("latin-1")
+    let hl = text.split("\r\n")
+    if " 101 " not in hl[0] + " ":
+        raise ConnectionError(f"websocket_connect: the server refused the upgrade ({hl[0]})")
+    var got_accept = ""
+    for line in hl[1:]:
+        let pr = line.partition(":")
+        if pr[0].strip().lower() == "sec-websocket-accept":
+            got_accept = pr[2].strip()
+        if pr[0].strip().lower() == "sec-websocket-protocol":
+            c.protocol = pr[2].strip()
+    if got_accept != __b64enc(__hash(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", "sha1", "raw")):
+        raise ConnectionError("websocket_connect: the server's Sec-WebSocket-Accept is wrong")
+    return c
