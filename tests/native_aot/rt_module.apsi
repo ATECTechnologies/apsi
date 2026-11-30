@@ -1,0 +1,40 @@
+# use rt: real-time loops, a scheduler, frame helpers and the video pipeline on a synthetic source
+use rt
+var hits = [0]
+fn step(tick, t):
+    hits[0] = hits[0] + 1
+let st = rt.loop(1000, step, steps=200)
+print(st.ticks + st.missed, hits[0] == st.ticks, st.jitter_p50_us >= 0, str(st).startswith(str(st.ticks) + " ticks"))
+var n = 0
+for k in rt.ticks(2000, steps=50):
+    n = n + 1
+print(n)
+var a = [0]
+var b = [0]
+let s = rt.scheduler()
+fn fast(t):
+    a[0] = a[0] + 1
+fn slow(t):
+    b[0] = b[0] + 1
+s.every(1[ms], fast, name="fast")
+s.every(10[ms], slow, name="slow")
+let rep = s.run(seconds=0.1)
+print([r.name for r in rep], a[0] > 40, b[0] >= 4, rep[0].runs == a[0])
+let cam = rt.synthetic(160, 120, fps=0)
+print(cam)
+let f0 = cam.read()
+let f1 = cam.read()
+print(shape(f0), shape(rt.gray(f0)), float(rt.gray(f0)[0, 0]), shape(rt.resize(f0, 80, 60)), shape(rt.resize(f0, 0.5)), shape(rt.downsample(f0, 4)))
+let m = rt.motion(f0, f1)
+print(m.moved, round(m.fraction, 4), round(m.cx, 2), round(m.cy, 2), m.box)
+print(float(sum(rt.diff(f0, f1, 25.0))), shape(rt.box_blur(rt.gray(f0), 2)), round(float(rt.box_blur(rt.gray(f0), 2)[60, 80])))
+print(float(sum(rt.threshold(f0, 128))) > 0, float(sum(rt.edges(f0))) > 0, rt.size("fhd"), rt.size("1600x900"))
+var seen = [0]
+fn proc(frame, info):
+    seen[0] = seen[0] + 1
+    if info.prev is not none:
+        rt.motion(info.prev_gray, info.gray)
+let report = rt.video(rt.synthetic(160, 120, fps=0), proc, frames=20)
+print(report.frames, seen[0], report.errors, report.dropped >= 0)
+let rep2 = rt.video([f0, f1, f0, f1, f0, f1, f0, f1], proc, warmup=0)
+print(rep2.frames >= 1)

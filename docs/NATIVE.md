@@ -139,6 +139,13 @@ backward pass walks its graph iteratively, so very deep graphs cannot overflow t
 | `layout` | C structs with natural or packed alignment, little / big endian, bit fields, arrays, nested structs, `pack` / `unpack`, views over a `bytearray`, C headers with static assertions, device register maps |
 | `medical` | pharmacokinetics and NCA, SIR / SEIR, epidemiology, diagnostic accuracy, ROC with DeLong, Kaplan–Meier, log-rank, Cox regression, clinical formulas, ECG R-peaks and HRV, DICOM images and series |
 | `env`, `log` | `.env` files and secrets; leveled logging to the console and rotating text / JSON files, timers, reading logs back |
+| `llm` | your own language model (one Apsi file shared with `apsi run`): tokenizers, GQA / RoPE / SwiGLU transformers with mixtures of experts, weighted data, LoRA fine-tuning, chats with a kept key / value cache — see [LLM.md](LLM.md) |
+| `pinn` | physics-informed networks (one Apsi file shared with `apsi run`): first, second and mixed derivatives in one pass, Fourier features, balanced loss terms, learned constants — see [PINN.md](PINN.md) |
+| `hub` | Hugging Face tokenizers (`tokenizer.json`: byte-level BPE, BPE with byte fallback, WordPiece, Unigram), encoders (BERT family) and decoders (GPT-2, Llama, Mistral, Qwen, Gemma) run in float32, Hub downloads into the cache `apsi run` uses |
+| `memory` | RAM / swap / SSD / cgroup measurements, pressure, budgets, pools, `fit_batch`, the two-tier store (`.npy` files shared with `apsi run`); arrays stay in RAM |
+| `rt` | real-time loops, `ticks`, the scheduler, frame helpers (gray, resize, downsample, diff, motion, ema, box_blur, threshold, edges), synthetic and list sources, the video pipeline; frames are float32 0…255 |
+| `web` (more) | WebSocket routes (message mode), rooms and `websocket_connect` (`ws://`, `wss://`); HTTPS / `wss://` serving with `tls_cert` / `tls_key` through OpenSSL on Linux and macOS |
+| `db` (more) | MySQL / MariaDB (native and caching_sha2 passwords, RSA, TLS) and MongoDB (SCRAM, BSON, cursors) written in Apsi; `db.pool` |
 
 Convolutions and max pooling run as C kernels (image columns and the packed matrix product) with their gradients,
 about 1.7× faster than `apsi run` on a small CNN.
@@ -148,13 +155,15 @@ about 1.7× faster than `apsi run` on a small CNN.
 These programs keep running with `apsi run`. A native build that reaches one of them stops with a message that says so.
 
 - graph networks, mixtures of experts and `fit_batches` in `layers`; GGUF, ONNX and PyTorch files in `models`;
-  `text_dataset`, `train_tokenizer` and Parquet in `data`; websockets and TLS in `web` (serve HTTPS through a
-  reverse proxy); `tokens.focus` / `fit_chat` / `outline` (they read Python syntax trees); `db.mysql` / `mongo`, `db.pool`, PostgreSQL / Redis over TLS on Windows; `layout`'s `numpy_dtype()`
-- the modules `hub`, `memory`, `rt` (camera and video), `python`; in programs converted from Python, Python modules
-  other than the stand-ins listed under "Programs converted from Python" 
+  `text_dataset`, `train_tokenizer` and Parquet in `data`; `tokens.focus` / `fit_chat` / `outline` (they read
+  Python syntax trees); PostgreSQL / Redis / MySQL over TLS and TLS serving on Windows; `layout`'s `numpy_dtype()`;
+  WebSocket session mode (`handler(ws)` looping over messages: write `handler(ws, msg)`)
+- `rt.camera` (OpenCV) and the module `python`; in programs converted from Python, Python modules other than the
+  stand-ins listed under "Programs converted from Python"
 - Python modules (`pyimport`, `import numpy`), except `asyncio`
-- random numbers: native programs use their own generator, so a seed gives different numbers than in `apsi run`
-  (the same seed always gives the same numbers in native programs)
+
+Random numbers are the same as in `apsi run`: `seed`, `rand`, `randn`, `randint` and `permutation` draw NumPy's
+Generator (PCG64) sequence bit for bit.
 
 ### Errors
 

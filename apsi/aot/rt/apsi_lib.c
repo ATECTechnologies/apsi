@@ -49,6 +49,48 @@ static double now_s(void) {                 /* wall-clock seconds since 1970 */
 #endif
 }
 BI(lb_time) { (void)self; (void)kw; (void)n; (void)a; return a_float(now_s()); }
+static int64_t mono_ns(void) {             /* a steady clock in nanoseconds (for real-time loops) */
+#ifdef _WIN32
+    static LARGE_INTEGER f; LARGE_INTEGER c; if (!f.QuadPart) QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return (int64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#endif
+}
+BI(lb_mono_ns) { (void)self; (void)kw; (void)n; (void)a; return a_int(mono_ns()); }
+/* __wait_until_ns(deadline, spin): a coarse sleep, then a short spin on the steady clock, so a tick lands within
+   microseconds of its deadline while the processor stays mostly idle */
+BI(lb_wait_until_ns) {
+    (void)self; (void)kw; int64_t dl = a[0].i, spin = n > 1 ? a[1].i : 200000;
+    int64_t rem = dl - mono_ns();
+    if (rem > spin) {
+        int64_t s = rem - spin;
+#ifdef _WIN32
+        Sleep((DWORD)(s / 1000000));
+#else
+        struct timespec ts = {(time_t)(s / 1000000000LL), (long)(s % 1000000000LL)}; while (nanosleep(&ts, &ts) && errno == EINTR) {}
+#endif
+    }
+    while (mono_ns() < dl) {}
+    return A_NONE;
+}
+/* __rt_mode(on): 1 ms timers on Windows, no timer slack on Linux, while a real-time loop runs */
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+BI(lb_rt_mode) {
+    (void)self; (void)kw; (void)n; int on = a_truthy(a[0]);
+#ifdef _WIN32
+    static HMODULE wm; typedef unsigned (WINAPI *TP)(unsigned);
+    if (!wm) wm = LoadLibraryA("winmm.dll");
+    if (wm) { TP f = (TP)(void *)GetProcAddress(wm, on ? "timeBeginPeriod" : "timeEndPeriod"); if (f) f(1); }
+#elif defined(__linux__)
+    prctl(29, on ? 1 : 0, 0, 0, 0);
+#else
+    (void)on;
+#endif
+    return A_NONE;
+}
 BI(lb_sleep) {
     (void)self; (void)kw; (void)n; double s = a_c_f64(a[0]); if (s <= 0) return A_NONE;
 #ifdef _WIN32
@@ -1117,5 +1159,5 @@ static const TEnt lib_builtins[] = {
     {"__password_hash", lb_password_hash}, {"__password_verify", lb_password_verify},
     {"__la", lb_la}, {"__fft", lb_fft}, {"__special", lb_special}, {"__conv2d", lb_conv2d}, {"__maxpool2d", lb_maxpool2d},
     {"__time", lb_time}, {"__sleep", lb_sleep}, {"__fs", lb_fs}, {"__st_load", lb_st_load}, {"__st_save", lb_st_save},
-    {"__npy_load", lb_npy_load}, {"__npy_save", lb_npy_save}, {"__http_serve", lb_http_serve}, {"__is_dev", lb_is_dev}, {"__frombuffer", lb_frombuffer}, {"__pk", lb_pk}, {"__dec", lb_dec}, {"__re", lb_re}, {"__mt", lb_mt}, {"__pymode", lb_pymode}, {"__subclass", lb_subclass}, {"__task", lb_task}, {"__in_task", lb_in_task}, {"__suspend", lb_suspend}, {"__cpu_count", lb_cpu_count}, {"__set_threads", lb_set_threads}, {"__setraw", lb_setraw}, {"__upk", lb_upk}, {"__frame", lb_frame}, {"__sqlite", lb_sqlite}, {"__net", lb_net}, {"__ct", lb_ct}, {"__is_cplx", lb_is_cplx}, {"__ckron", lb_ckron}, {"__is_traced", lb_is_traced}, {"__qfmt", lb_qfmt}, {"__apsi_version", lb_apsi_version}, {"__arity", lb_arity}, {"__localtime", lb_localtime}, {"__isatty", lb_isatty}, {"__rec_dict", lb_rec_dict}, {"__is_rec", lb_is_rec}, {"__argv", lb_argv}, {"__environ_names", lb_environ_names}, {"__builtin", lb_builtin}, {"__setenv", lb_setenv}, {"__gen_step", lb_gen_step}, {"__is_coro", lb_is_coro}, {"__meminfo", lb_meminfo}, {"__ws_send", lb_ws_send}, {"__ws_close", lb_ws_close}, {"__disk_free", lb_disk_free},
+    {"__npy_load", lb_npy_load}, {"__npy_save", lb_npy_save}, {"__http_serve", lb_http_serve}, {"__is_dev", lb_is_dev}, {"__frombuffer", lb_frombuffer}, {"__pk", lb_pk}, {"__dec", lb_dec}, {"__re", lb_re}, {"__mt", lb_mt}, {"__pymode", lb_pymode}, {"__subclass", lb_subclass}, {"__task", lb_task}, {"__in_task", lb_in_task}, {"__suspend", lb_suspend}, {"__cpu_count", lb_cpu_count}, {"__set_threads", lb_set_threads}, {"__setraw", lb_setraw}, {"__upk", lb_upk}, {"__frame", lb_frame}, {"__sqlite", lb_sqlite}, {"__net", lb_net}, {"__ct", lb_ct}, {"__is_cplx", lb_is_cplx}, {"__ckron", lb_ckron}, {"__is_traced", lb_is_traced}, {"__qfmt", lb_qfmt}, {"__apsi_version", lb_apsi_version}, {"__arity", lb_arity}, {"__localtime", lb_localtime}, {"__isatty", lb_isatty}, {"__rec_dict", lb_rec_dict}, {"__is_rec", lb_is_rec}, {"__argv", lb_argv}, {"__environ_names", lb_environ_names}, {"__builtin", lb_builtin}, {"__setenv", lb_setenv}, {"__gen_step", lb_gen_step}, {"__is_coro", lb_is_coro}, {"__meminfo", lb_meminfo}, {"__mono_ns", lb_mono_ns}, {"__wait_until_ns", lb_wait_until_ns}, {"__rt_mode", lb_rt_mode}, {"__ws_send", lb_ws_send}, {"__ws_close", lb_ws_close}, {"__disk_free", lb_disk_free},
     {NULL, NULL}};

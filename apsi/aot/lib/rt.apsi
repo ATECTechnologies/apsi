@@ -1,0 +1,594 @@
+# use rt in native programs: real-time loops (1–2 kHz and beyond) and frame pipelines, timed on the steady clock.
+#   loop(hz, step, seconds, steps, catch_up, on_error)   ticks(hz, seconds, steps)   scheduler(): every / hz / run
+#   frames: gray resize downsample diff motion ema box_blur threshold edges fps_meter
+#   sources: synthetic(width, height, fps, noise), a list of frames; video(source, process, …) -> report
+# Native frames are float32 tensors with values 0…255. rt.camera needs OpenCV and runs with apsi run.
+
+let _SPIN_NS = 200000
+
+fn _seconds(v):
+    if v == none:
+        return none
+    if isinstance(v, int) or isinstance(v, float):
+        return float(v)
+    return float(v / 1[s])
+
+fn _now_ns() = __mono_ns()
+
+fn _pct(xs, q):
+    # the q-th percentile with linear interpolation (as NumPy)
+    if len(xs) == 0:
+        return 0.0
+    let a = sorted(xs)
+    let pos = (len(a) - 1) * q / 100.0
+    let lo = int(pos)
+    let hi = min(lo + 1, len(a) - 1)
+    return a[lo] + (a[hi] - a[lo]) * (pos - lo)
+
+# ------------------------------------------------------------------------------------------- timing
+class Stats:
+    var target_hz = 0.0
+    var ticks = 0
+    var hz = 0.0
+    var missed = 0
+    var errors = 0
+    var jitter_p50_us = 0.0
+    var jitter_p99_us = 0.0
+    var max_late_us = 0.0
+    var busy = 0.0
+    fn __str__(self):
+        let st = f"{self.ticks} ticks at {self.hz:.1f} Hz (target {self.target_hz:g} Hz), lateness p50 {self.jitter_p50_us:.1f} µs / p99 {self.jitter_p99_us:.1f} µs / max {self.max_late_us:.1f} µs, missed {self.missed}, work {self.busy * 100:.1f} % of the time"
+        return st + (f", {self.errors} errors" if self.errors else "")
+    fn __repr__(self) = self.__str__()
+
+fn _stats(hz, late_ns, missed, busy_ns, total_ns, errors):
+    var s = Stats()
+    let lat = [x / 1000.0 for x in late_ns]
+    s.target_hz = hz
+    s.ticks = len(lat)
+    s.hz = s.ticks / (total_ns / 1e9) if total_ns else 0.0
+    s.missed = int(missed)
+    s.errors = int(errors)
+    s.jitter_p50_us = _pct(lat, 50)
+    s.jitter_p99_us = _pct(lat, 99)
+    s.max_late_us = max(lat) if len(lat) > 0 else 0.0
+    s.busy = busy_ns / total_ns if total_ns else 0.0
+    return s
+
+fn loop(hz0, step, seconds=none, steps=none, catch_up=false, on_error="raise"):
+    # call step(tick, t) hz times per second; a tick that cannot start on time is counted as missed and skipped
+    # (catch_up=true runs it late instead), so the rhythm never drifts
+    let hz = float(hz0)
+    if hz <= 0 or hz > 100000:
+        raise ValueError("rt.loop: hz must be between 0 and 100000")
+    let period = int(round(1e9 / hz))
+    var n = none
+    if steps != none:
+        n = int(steps)
+    elif seconds != none:
+        n = int(round(_seconds(seconds) * hz))
+    if n == none:
+        raise ValueError("rt.loop needs seconds= or steps=")
+    var late = []
+    var missed = 0
+    var busy = 0
+    var errors = 0
+    let skip = on_error == "skip"
+    __rt_mode(true)
+    let t0 = _now_ns() + period
+    var k = 0
+    try:
+        while k < n:
+            let deadline = t0 + k * period
+            __wait_until_ns(deadline, _SPIN_NS)
+            let start = _now_ns()
+            late.append(start - deadline)
+            try:
+                step(k, (start - t0) / 1e9)
+            except Exception as e:
+                if not skip:
+                    raise
+                errors = errors + 1
+                if errors == 1:
+                    write_err(f"apsi: rt.loop tick {k} failed ({e}); continuing\n")
+            let end = _now_ns()
+            busy = busy + (end - start)
+            k = k + 1
+            if not catch_up:
+                let behind = (end - t0) // period - k + 1
+                if behind > 0:
+                    missed = missed + behind
+                    k = k + behind
+    finally:
+        __rt_mode(false)
+    let total = _now_ns() - t0 + period
+    return _stats(hz, late, missed, busy, total, errors)
+
+fn ticks(hz0, seconds=none, steps=none):
+    # the tick numbers of a loop at hz, each returned on time: for tick in rt.ticks(1000, seconds=2)
+    let hz = float(hz0)
+    let period = int(round(1e9 / hz))
+    let n = int(steps) if steps != none else int(round(_seconds(seconds) * hz))
+    __rt_mode(true)
+    let t0 = _now_ns() + period
+    var k = 0
+    while k < n:
+        __wait_until_ns(t0 + k * period, _SPIN_NS)
+        yield k
+        k = k + 1
+    __rt_mode(false)
+
+class Scheduler:
+    # many periodic tasks, one precise loop: every(period, fn) — fn(t) with t in seconds
+    var tasks = []
+    fn every(self, period, f, name=none):
+        let p = _seconds(period)
+        if p == none or p <= 0:
+            raise ValueError("every(): the period must be positive (e.g. 1ms)")
+        var nm = name
+        if nm == none:
+            try:
+                nm = f.__name__
+            except Exception:
+                nm = "task"
+        self.tasks.append([int(p * 1e9), 0, f, nm, 0, 0, 0])
+        return self
+    fn hz(self, rate, f, name=none) = self.every(1.0 / float(rate), f, name)
+    fn run(self, seconds=none, on_error="raise"):
+        let start = _now_ns()
+        let end = start + int(_seconds(seconds) * 1e9) if seconds != none else none
+        for t in self.tasks:
+            t[1] = start + t[0]
+        __rt_mode(true)
+        try:
+            while len(self.tasks) > 0:
+                var nxt = self.tasks[0][1]
+                for t in self.tasks:
+                    nxt = min(nxt, t[1])
+                if end != none and nxt > end:
+                    break
+                __wait_until_ns(nxt, _SPIN_NS)
+                let now = _now_ns()
+                for t in self.tasks:
+                    if t[1] <= now:
+                        t[5] = max(t[5], now - t[1])
+                        try:
+                            t[2]((now - start) / 1e9)
+                        except Exception as e:
+                            if on_error != "skip":
+                                raise
+                            t[6] = t[6] + 1
+                            if t[6] == 1:
+                                write_err(f"apsi: task {t[3]} failed ({e}); continuing\n")
+                        t[4] = t[4] + 1
+                        t[1] = t[1] + t[0]
+                        while t[1] <= now:
+                            t[1] = t[1] + t[0]
+        finally:
+            __rt_mode(false)
+        let total = (_now_ns() - start) / 1e9
+        return [record(name=t[3], runs=t[4], rate_hz=t[4] / total if total else 0.0, max_late_us=t[5] / 1000, errors=t[6]) for t in self.tasks]
+
+fn scheduler():
+    var s = Scheduler()
+    s.tasks = []
+    return s
+
+fn backend(name=none):
+    if name != none and str(name) != "cpu":
+        raise ValueError("rt.backend: native programs run the frame helpers on the processor (\"cpu\")")
+    return "cpu"
+
+let has_opencv = false
+
+# ------------------------------------------------------------------------------------------- frames
+fn _f32(x) = tensor(x, "float32") if str(type(x)) != "Tensor[float32]" and not str(type(x)).endswith("float32]") else x
+
+fn gray(rgb):
+    # luminance of an RGB(A) image (BT.601)
+    let a = _f32(rgb)
+    if ndim(a) == 2:
+        return a
+    return a[:, :, 0] * 0.299 + a[:, :, 1] * 0.587 + a[:, :, 2] * 0.114
+
+fn _pick(n, m):
+    # m source indices for m outputs out of n (nearest, as apsi run without OpenCV)
+    return tensor([int(i * (n / m)) for i in range(m)], "int64")
+
+fn resize(img, width, height=none):
+    # resize to width × height (nearest pixels); resize(img, 0.5) scales by a factor
+    let a = _f32(img)
+    let sh = shape(a)
+    var w = width
+    var h = height
+    if h == none:
+        let f = float(width)
+        w = max(1, int(round(sh[1] * f)))
+        h = max(1, int(round(sh[0] * f)))
+    w = int(w)
+    h = int(h)
+    if sh[1] == w and sh[0] == h:
+        return a
+    let rows = a[_pick(sh[0], h)]
+    let cols = _pick(sh[1], w)
+    if ndim(a) == 2:
+        return swapaxes(swapaxes(rows, 0, 1)[cols], 0, 1)
+    return permute(permute(rows, 1, 0, 2)[cols], 1, 0, 2)
+
+fn downsample(img, k0=2):
+    # the mean of k × k blocks (no aliasing from skipping pixels)
+    let k = int(k0)
+    let a = _f32(img)
+    if k <= 1:
+        return a
+    let sh = shape(a)
+    let h = sh[0] // k * k
+    let w = sh[1] // k * k
+    if ndim(a) == 2:
+        return mean(mean(reshape(a[0:h, 0:w], h // k, k, w // k, k), axis=3), axis=1)
+    return mean(mean(reshape(a[0:h, 0:w], h // k, k, w // k, k, sh[2]), axis=3), axis=1)
+
+fn _absdiff(a, b):
+    if shape(a) != shape(b):
+        raise ValueError(f"rt.diff: frame sizes differ ({shape(a)} vs {shape(b)})")
+    return abs(_f32(a) - _f32(b))
+
+fn diff(a, b, threshold=0.0):
+    # |a - b| per pixel (largest channel for colour); with a threshold, a mask of the pixels that changed more
+    var d = _absdiff(a, b)
+    if ndim(d) == 3:
+        d = max(d, axis=2)
+    return d > float(threshold) if threshold else d
+
+fn motion(prev, cur, threshold=25.0, step=none):
+    # did something move? record(moved, fraction, cx, cy, box) in full-frame pixels
+    var p = _f32(prev)
+    var c = _f32(cur)
+    if ndim(p) == 3:
+        p = gray(p)
+        c = gray(c)
+    let sh = shape(p)
+    var st = step if step != none else (2 if sh[0] * sh[1] > 640 * 480 else 1)
+    st = max(1, int(st))
+    if st > 1:
+        let ri = tensor(list(range(0, sh[0], st)), "int64")
+        p = p[ri]
+        c = c[ri]
+        let ci = tensor(list(range(0, sh[1], st)), "int64")
+        p = swapaxes(swapaxes(p, 0, 1)[ci], 0, 1)
+        c = swapaxes(swapaxes(c, 0, 1)[ci], 0, 1)
+    let m = tensor(abs(p - c) > float(threshold), "float64")
+    let n = int(sum(m))
+    if n == 0:
+        return record(moved=false, fraction=0.0, cx=-1.0, cy=-1.0, box=[-1, -1, -1, -1])
+    let cols = sum(m, axis=0).tolist()
+    let rows = sum(m, axis=1).tolist()
+    var cx = 0.0
+    var x0 = -1
+    var x1 = -1
+    for i in range(len(cols)):
+        cx = cx + cols[i] * i
+        if cols[i] > 0:
+            x1 = i
+            if x0 < 0:
+                x0 = i
+    var cy = 0.0
+    var y0 = -1
+    var y1 = -1
+    for i in range(len(rows)):
+        cy = cy + rows[i] * i
+        if rows[i] > 0:
+            y1 = i
+            if y0 < 0:
+                y0 = i
+    let frac = n / (len(rows) * len(cols))
+    return record(moved=frac > 0.001, fraction=frac, cx=cx / n * st, cy=cy / n * st,
+                  box=[x0 * st, y0 * st, x1 * st + st - 1, y1 * st + st - 1])
+
+fn ema(prev, new, alpha=0.2):
+    let a = float(alpha)
+    return _f32(prev) * (1.0 - a) + _f32(new) * a
+
+fn box_blur(img, r0=1):
+    # the mean filter of radius r (summed-area table: the cost does not grow with r)
+    let r = int(r0)
+    let a = _f32(img)
+    if r <= 0:
+        return a
+    let k = 2 * r + 1
+    let sh = shape(a)
+    let H = sh[0]
+    let W = sh[1]
+    let ri = tensor([min(max(i - r - 1, 0), H - 1) for i in range(H + k)], "int64")
+    let ci = tensor([min(max(j - r - 1, 0), W - 1) for j in range(W + k)], "int64")
+    let p = tensor(swapaxes(swapaxes(a[ri], 0, 1)[ci], 0, 1), "float64")
+    let s = cumsum(cumsum(p, axis=0), axis=1)
+    let out = s[k:H + k, k:W + k] - s[0:H, k:W + k] - s[k:H + k, 0:W] + s[0:H, 0:W]
+    return tensor(out / (k * k), "float32")
+
+fn threshold(img, t, high=255):
+    var a = _f32(img)
+    if ndim(a) == 3:
+        a = gray(a)
+    return tensor(where(a > t, float(high), 0.0), "float32")
+
+fn edges(img, low=50, high=150):
+    # the gradient magnitude above `high` (0 / 255)
+    var a = _f32(img)
+    if ndim(a) == 3:
+        a = gray(a)
+    let sh = shape(a)
+    var gx = zeros(sh[0], sh[1], dtype="float32")
+    var gy = zeros(sh[0], sh[1], dtype="float32")
+    gx[:, 1:sh[1] - 1] = a[:, 2:sh[1]] - a[:, 0:sh[1] - 2]
+    gy[1:sh[0] - 1, :] = a[2:sh[0], :] - a[0:sh[0] - 2, :]
+    return tensor(where(sqrt(gx * gx + gy * gy) > high, 255.0, 0.0), "float32")
+
+class FpsMeter:
+    var t = []
+    fn tick(self):
+        self.t.append(_now_ns() / 1e9)
+        if len(self.t) > 240:
+            self.t = self.t[120:]
+        return self.fps()
+    fn fps(self):
+        if len(self.t) < 2:
+            return 0.0
+        return (len(self.t) - 1) / (self.t[len(self.t) - 1] - self.t[0])
+
+fn fps_meter():
+    var m = FpsMeter()
+    m.t = []
+    return m
+
+# ------------------------------------------------------------------------------------------- sources
+let sizes = {"qvga": (320, 240), "vga": (640, 480), "svga": (800, 600), "wvga": (854, 480), "xga": (1024, 768),
+             "hd": (1280, 720), "720p": (1280, 720), "wxga": (1366, 768), "hd+": (1600, 900), "900p": (1600, 900),
+             "fhd": (1920, 1080), "1080p": (1920, 1080), "qhd": (2560, 1440), "1440p": (2560, 1440),
+             "4k": (3840, 2160), "uhd": (3840, 2160), "2160p": (3840, 2160)}
+
+fn size(width, height=none):
+    # (width, height) from 1600, 900 / "1600x900" / "fhd" / "1080p" / (w, h)
+    var w = width
+    var h = height
+    if isinstance(w, tuple) or isinstance(w, list):
+        h = w[1]
+        w = w[0]
+    if isinstance(w, str):
+        let key = w.strip().lower()
+        if key in sizes:
+            return sizes[key]
+        let parts = key.replace("*", "x").partition("x")
+        if parts[1] == "":
+            raise ValueError(f"unknown frame size '{width}': use WIDTHxHEIGHT or one of {', '.join(list(keys(sizes)))}")
+        return (int(parts[0]), int(parts[2]))
+    if h == none:
+        raise ValueError("give both width and height, or a size such as \"1600x900\" or \"fhd\"")
+    let wi = int(w)
+    let hi = int(h)
+    if wi < 16 or hi < 16 or wi > 16384 or hi > 16384:
+        raise ValueError(f"frame size {wi}x{hi} is outside 16..16384")
+    return (wi, hi)
+
+class Source:
+    # frames on demand: the newest one at the moment of asking (older ones are dropped and counted)
+    var width = 0
+    var height = 0
+    var fps = 0.0
+    var name = "source"
+    var t0 = 0
+    var k = 0
+    var dropped = 0
+    var closed = false
+    fn start(self):
+        self.t0 = _now_ns()
+        self.k = 0
+        self.dropped = 0
+        return self
+    fn stop(self):
+        self.closed = true
+    fn _count(self) = -1
+    fn _frame(self, k) = none
+    fn next(self):
+        # [frame, capture time ns] or none when the source has ended
+        var k = self.k
+        var t = _now_ns()
+        if self.fps > 0:
+            let period = int(1e9 / self.fps)
+            var due = (t - self.t0) // period
+            if due < k:
+                __wait_until_ns(self.t0 + k * period, 100000)
+                due = k
+            if due > k:
+                self.dropped = self.dropped + (due - k)
+                k = due
+            t = self.t0 + k * period
+        let n = self._count()
+        if n >= 0 and k >= n:
+            self.closed = true
+            return none
+        self.k = k + 1
+        return [self._frame(k), t]
+    fn read(self) = self._frame(0)
+    fn __str__(self) = f"<{self.name} {self.width}x{self.height} @ {self.fps:g} fps>"
+    fn __repr__(self) = self.__str__()
+
+class Synthetic(Source):
+    # a test source: a textured background with a moving square, at an exact frame rate (fps=0: as fast as asked)
+    var bg = none
+    var side = 8
+    fn _frame(self, k):
+        var buf = self.bg + 0.0
+        let span = max(1, self.width - self.side)
+        var x = (k * 7) % (2 * span)
+        x = x if x < span else 2 * span - x
+        let y = (self.height - self.side) // 2
+        buf[y:y + self.side, x:x + self.side] = 255.0
+        return buf
+    fn read(self):
+        let f = self._frame(self.k)
+        self.k = self.k + 1
+        return f
+
+fn synthetic(width=640, height=none, fps=120.0, noise=false):
+    var h = height
+    if h == none and not (isinstance(width, str) or isinstance(width, tuple) or isinstance(width, list)):
+        h = 480 if int(width) == 640 else int(width) * 9 // 16
+    let wh = size(width, h)
+    var s = Synthetic()
+    s.width = wh[0]
+    s.height = wh[1]
+    s.fps = float(fps)
+    s.name = "synthetic"
+    let W = s.width
+    let H = s.height
+    let xs = [x * 255 // max(1, W - 1) for x in range(W)]
+    var rows = []
+    for y in range(H):
+        let yv = y * 255 // max(1, H - 1)
+        rows.append([bxor(xv, yv) for xv in xs])
+    var base = tensor(rows, "float32")
+    if noise:
+        let noisy = base + tensor(randint(-6, 7, H, W, seed=1), "float32")
+        base = tensor(where(noisy > 255.0, 255.0, where(noisy < 0.0, 0.0, noisy)), "float32")
+    s.bg = stack([base, base, base], axis=2)
+    s.side = max(8, H // 6)
+    return s
+
+class _Frames(Source):
+    var frames = []
+    fn _count(self) = len(self.frames)
+    fn _frame(self, k) = _f32(self.frames[k])
+
+fn camera(index=0, width=none, height=none, fps=none, fourcc=none):
+    raise NotImplementedError("rt.camera uses OpenCV and runs with apsi run; native programs: rt.synthetic(...) or a list of frames")
+
+# ------------------------------------------------------------------------------------------- video pipeline
+let _SCALES = [1.0, 0.75, 0.5, 0.375, 0.25]
+
+class VideoReport:
+    var d = {}
+    fn __getattr__(self, k):
+        if k in self.d:
+            return self.d[k]
+        raise AttributeError(k)
+    fn __str__(self):
+        let r = self.d
+        return (f"{r['frames']} frames in {r['seconds']:.2f} s = {r['fps']:.1f} fps (source {r['source']}, target {r['target_fps']:g} fps)\n" +
+                f"  work per frame   p50 {r['work_p50_ms']:.2f} ms  p99 {r['work_p99_ms']:.2f} ms  max {r['work_max_ms']:.2f} ms  (budget {r['budget_ms']:.2f} ms, headroom {r['headroom'] * 100:.0f} %)\n" +
+                f"  latency          p50 {r['latency_p50_ms']:.2f} ms  p99 {r['latency_p99_ms']:.2f} ms  (camera timestamp → your function finished)\n" +
+                f"  frame interval   p50 {r['interval_p50_ms']:.2f} ms  p99 {r['interval_p99_ms']:.2f} ms  jitter (p99 - p50) {r['jitter_ms']:.2f} ms\n" +
+                f"  dropped stale {r['dropped']}, late {r['late']}, errors {r['errors']}, scale {r['scale_min']:g}–{r['scale_max']:g} ({r['scale_changes']} changes)")
+    fn __repr__(self) = self.__str__()
+
+fn video(source0, process, fps=none, seconds=none, frames=none, adapt=false, min_scale=0.25, on_error="skip",
+         gray_prev=true, warmup=5):
+    # process(frame, info) on the newest frame of the source until seconds or frames is reached; returns a report
+    var source = source0
+    if isinstance(source0, list) or isinstance(source0, tuple):
+        var fs = _Frames()
+        fs.frames = list(source0)
+        fs.name = "frames"
+        fs.fps = 0.0
+        let sh = shape(_f32(fs.frames[0]))
+        fs.height = sh[0]
+        fs.width = sh[1]
+        source = fs
+    if not isinstance(source, Source):
+        raise TypeError("rt.video: the source must be rt.synthetic(...) or a list of frames")
+    let cap_fps = float(fps) if fps else 0.0
+    let budget = 1.0 / cap_fps if cap_fps else (1.0 / source.fps if source.fps else 1.0 / 60)
+    let min_period = int(1e9 / cap_fps) if cap_fps else 0
+    let max_frames = int(frames) if frames != none else none
+    var work = []
+    var lat = []
+    var inter = []
+    var errors = 0
+    var late = 0
+    var changes = 0
+    var scale_i = 0
+    var smin = 1.0
+    var smax = 1.0
+    var prev = none
+    var prev_g = none
+    source.start()
+    __rt_mode(true)
+    let t_start = _now_ns()
+    let end_ns = t_start + int(_seconds(seconds) * 1e9) if seconds != none else none
+    var last_done = none
+    var k = 0
+    var next_ok = t_start
+    try:
+        while true:
+            if max_frames != none and k >= max_frames + warmup:
+                break
+            let now = _now_ns()
+            if end_ns != none and now >= end_ns:
+                break
+            if min_period and now < next_ok:
+                __wait_until_ns(next_ok, 300000)
+            let got = source.next()
+            if got == none:
+                break
+            let frame = got[0]
+            let t_cap = got[1]
+            let t0 = _now_ns()
+            let scale = _SCALES[scale_i]
+            let f = frame if scale == 1.0 else resize(frame, scale)
+            let g = gray(f) if gray_prev else none
+            if prev != none and shape(prev) != shape(f):
+                prev = none
+                prev_g = none
+            let info = record(index=k, t=(t0 - t_start) / 1e9, latency_ms=(t0 - t_cap) / 1e6, scale=scale, prev=prev,
+                              prev_gray=prev_g if prev_g != none else g, gray=g,
+                              fps=(1e9 / inter[len(inter) - 1]) if len(inter) > 0 else 0.0)
+            try:
+                process(f, info)
+            except Exception as e:
+                if on_error == "raise":
+                    raise
+                errors = errors + 1
+                if errors == 1:
+                    write_err(f"apsi: rt.video frame {k} failed ({e}); continuing\n")
+            let t1 = _now_ns()
+            prev = f
+            prev_g = g
+            if k >= warmup:
+                work.append(t1 - t0)
+                lat.append(t1 - t_cap)
+                if last_done != none:
+                    inter.append(t1 - last_done)
+                    if (t1 - last_done) > 1.5e9 * budget:
+                        late = late + 1
+            last_done = t1
+            if min_period:
+                next_ok = max(next_ok + min_period, t1 - min_period // 4)
+            k = k + 1
+            if adapt and len(work) >= 30 and k % 10 == 0:
+                let p95 = _pct([x / 1e9 for x in work[len(work) - 30:]], 95)
+                if p95 > 0.85 * budget and scale_i < len(_SCALES) - 1 and _SCALES[scale_i + 1] >= min_scale:
+                    scale_i = scale_i + 1
+                    changes = changes + 1
+                elif scale_i > 0 and len(work) >= 120 and _pct([x / 1e9 for x in work[len(work) - 120:]], 95) < 0.45 * budget:
+                    scale_i = scale_i - 1
+                    changes = changes + 1
+                smin = min(smin, _SCALES[scale_i])
+                smax = max(smax, _SCALES[scale_i])
+    finally:
+        __rt_mode(false)
+        source.stop()
+    let t_end = _now_ns()
+    let w = [x / 1e6 for x in work]
+    let lt = [x / 1e6 for x in lat]
+    let it = [x / 1e6 for x in inter]
+    let secs = (t_end - t_start) / 1e9
+    let measured = (sum(it) / 1e3) if len(it) > 0 else secs
+    var r = VideoReport()
+    r.d = {"frames": len(w), "seconds": secs, "fps": (len(it) / measured) if len(it) > 0 and measured else 0.0,
+           "target_fps": cap_fps, "source": f"{source.width}x{source.height}" + (f" @ {source.fps:g} fps" if source.fps else ""),
+           "budget_ms": budget * 1e3, "work_p50_ms": _pct(w, 50), "work_p99_ms": _pct(w, 99),
+           "work_max_ms": max(w) if len(w) > 0 else 0.0, "headroom": max(0.0, 1 - _pct(w, 50) / (budget * 1e3)),
+           "latency_p50_ms": _pct(lt, 50), "latency_p99_ms": _pct(lt, 99), "interval_p50_ms": _pct(it, 50),
+           "interval_p99_ms": _pct(it, 99), "jitter_ms": _pct(it, 99) - _pct(it, 50), "dropped": source.dropped,
+           "late": late, "errors": errors, "scale_min": smin, "scale_max": smax, "scale_changes": changes}
+    return r
