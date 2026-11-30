@@ -881,7 +881,6 @@ fn postgres(url=none, host="localhost", port=5432, user=none, password=none, dat
     c._auth(pw)
     return c
 
-fn _net_only(name) = DatabaseError(f"db.{name}() needs a network client that native programs do not have yet; run this program with apsi run")
 # ---------------------------------------------------------------- MySQL / MariaDB (the client/server protocol)
 class MySQLError(DatabaseError):
     var kind = "DatabaseError"
@@ -1422,9 +1421,539 @@ fn mysql(url=none, host="localhost", port=3306, user=none, password=none, databa
     return c
 
 fn mariadb(url=none, **kw) = mysql(url, **kw)
-fn mongo(url=none, **kw):
-    raise _net_only("mongo")
+# ---------------------------------------------------------------- MongoDB (BSON and the OP_MSG wire protocol)
+class MongoError(DatabaseError):
+    var kind = "DatabaseError"
+
+var _oid_state = {"counter": -1, "rand": none}
+
+class ObjectId:
+    # a 12-byte MongoDB id: ObjectId() makes a new one, ObjectId("65f…") reads one
+    var binary = b""
+    fn __init__(self, value=none):
+        if value == none:
+            if _oid_state["rand"] == none:
+                _oid_state["rand"] = __random_bytes(5, "raw")
+                let r3 = __random_bytes(3, "raw")
+                _oid_state["counter"] = (r3[0] << 16) | (r3[1] << 8) | r3[2]
+            _oid_state["counter"] = (_oid_state["counter"] + 1) & 0xFFFFFF
+            let c = _oid_state["counter"]
+            let t = int(__time())
+            self.binary = bytes([(t >> 24) & 255, (t >> 16) & 255, (t >> 8) & 255, t & 255]) + _oid_state["rand"] + bytes([(c >> 16) & 255, (c >> 8) & 255, c & 255])
+        elif isinstance(value, ObjectId):
+            self.binary = value.binary
+        elif isinstance(value, bytes) and len(value) == 12:
+            self.binary = value
+        elif isinstance(value, str) and len(value) == 24 and all([ch in "0123456789abcdefABCDEF" for ch in value]):
+            self.binary = bytes.fromhex(value)
+        else:
+            raise MongoError(f"not an ObjectId: {repr(value)}")
+    fn __str__(self) = self.binary.hex()
+    fn __repr__(self) = f"ObjectId('{self.binary.hex()}')"
+    fn __eq__(self, o) = isinstance(o, ObjectId) and o.binary == self.binary
+    fn __hash__(self) = hash(self.binary)
+
+class Binary:
+    # bytes with a BSON binary subtype (0 generic, 4 UUID …)
+    var data = b""
+    var subtype = 0
+    fn __init__(self, data, subtype=0):
+        self.data = bytes(data)
+        self.subtype = int(subtype)
+    fn __repr__(self) = repr(self.data)
+    fn __len__(self) = len(self.data)
+
+fn _cstring(k):
+    let b = str(k).encode("utf-8")
+    if b.find(b"\x00") >= 0:
+        raise MongoError("BSON keys cannot contain a NUL character")
+    return b + b"\x00"
+
+fn _i32le(n) = __pk("i", true, n)
+fn _i64le(n) = __pk("q", true, n)
+
+fn bson_encode(doc):
+    # a dict (or a list of [key, value] pairs) -> BSON bytes
+    var parts = []
+    if isinstance(doc, dict):
+        for k in keys(doc):
+            parts.append(_element(str(k), doc[k]))
+    else:
+        for kv in doc:
+            parts.append(_element(str(kv[0]), kv[1]))
+    let body = b"".join(parts)
+    return _i32le(len(body) + 5) + body + b"\x00"
+
+fn _element(key, v):
+    let k = _cstring(key)
+    if v == none:
+        return b"\x0a" + k
+    if isinstance(v, bool):
+        return b"\x08" + k + (b"\x01" if v else b"\x00")
+    if isinstance(v, int):
+        if v >= -2147483648 and v < 2147483648:
+            return b"\x10" + k + _i32le(v)
+        return b"\x12" + k + _i64le(v)
+    if isinstance(v, float):
+        return b"\x01" + k + __pk("d", true, v)
+    if isinstance(v, str):
+        let b = v.encode("utf-8")
+        return b"\x02" + k + _i32le(len(b) + 1) + b + b"\x00"
+    if isinstance(v, ObjectId):
+        return b"\x07" + k + v.binary
+    if isinstance(v, Binary):
+        return b"\x05" + k + _i32le(len(v.data)) + bytes([v.subtype]) + v.data
+    if isinstance(v, bytes):
+        return b"\x05" + k + _i32le(len(v)) + b"\x00" + v
+    if isinstance(v, dict) or __is_rec(v):
+        return b"\x03" + k + bson_encode(v if isinstance(v, dict) else __rec_dict(v))
+    if isinstance(v, list) or isinstance(v, tuple):
+        return b"\x04" + k + bson_encode([[str(i), v[i]] for i in range(len(v))])
+    if str(type(v)).startswith("Tensor"):
+        return _element(key, v.tolist())
+    raise MongoError(f"cannot store a {type(v)} in MongoDB")
+
+fn _dec128_text(b):
+    # decimal128 -> its text (native programs read it as a float)
+    let lo = __upk(b, 0, "Q", true)
+    let hi = __upk(b, 8, "Q", true)
+    let sign = (hi >> 63) & 1
+    if ((hi >> 61) & 3) == 3:
+        let comb = (hi >> 58) & 0x1F
+        if comb == 0x1E:
+            return "-Infinity" if sign else "Infinity"
+        if comb == 0x1F:
+            return "NaN"
+        return ("-" if sign else "") + "0E" + str(((hi >> 47) & 0x3FFF) - 6176)
+    let ex = ((hi >> 49) & 0x3FFF) - 6176
+    let coeff = ((hi & 562949953421311) << 64) | lo
+    return ("-" if sign else "") + str(coeff) + "E" + str(ex)
+
+fn bson_decode(b, offset=0, as_list=false):
+    # BSON bytes -> dict (or a list for arrays)
+    let n = __upk(b, offset, "i", true)
+    let end = offset + n - 1
+    var i = offset + 4
+    var out = [] if as_list else {}
+    while i < end:
+        let t = b[i]
+        let j = b.find(b"\x00", i + 1)
+        let key = b[i + 1:j].decode("utf-8")
+        i = j + 1
+        var v = none
+        if t == 0x01:
+            v = __upk(b, i, "d", true)
+            i = i + 8
+        elif t == 0x02 or t == 0x0D or t == 0x0E:
+            let ln = __upk(b, i, "i", true)
+            v = b[i + 4:i + 3 + ln].decode("utf-8")
+            i = i + 4 + ln
+        elif t == 0x03 or t == 0x04:
+            let ln = __upk(b, i, "i", true)
+            v = bson_decode(b, i, t == 0x04)
+            i = i + ln
+        elif t == 0x05:
+            let ln = __upk(b, i, "i", true)
+            let sub = b[i + 4]
+            let data = b[i + 5:i + 5 + ln]
+            if sub == 4 and ln == 16:
+                let h = data.hex()
+                v = f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+            else:
+                v = data
+            i = i + 5 + ln
+        elif t == 0x07:
+            v = ObjectId(b[i:i + 12])
+            i = i + 12
+        elif t == 0x08:
+            v = b[i] == 1
+            i = i + 1
+        elif t == 0x09:
+            let ms = __upk(b, i, "q", true)
+            v = _iso_utc(ms)
+            i = i + 8
+        elif t == 0x0A or t == 0x06 or t == 0xFF or t == 0x7F:
+            v = none
+        elif t == 0x0B:
+            let j2 = b.find(b"\x00", i)
+            v = b[i:j2].decode()
+            let k2 = b.find(b"\x00", j2 + 1)
+            i = k2 + 1
+        elif t == 0x10:
+            v = __upk(b, i, "i", true)
+            i = i + 4
+        elif t == 0x11:
+            v = (__upk(b, i + 4, "I", true), __upk(b, i, "I", true))
+            i = i + 8
+        elif t == 0x12:
+            v = __upk(b, i, "q", true)
+            i = i + 8
+        elif t == 0x13:
+            v = float(_dec128_text(b[i:i + 16]))
+            i = i + 16
+        elif t == 0x0F:
+            i = i + __upk(b, i, "i", true)
+        else:
+            raise MongoError(f"unknown BSON type 0x{t:02x}")
+        if as_list:
+            out.append(v)
+        else:
+            out[key] = v
+    return out
+
+fn _iso_utc(ms):
+    # milliseconds since 1970 -> "YYYY-MM-DD HH:MM:SS.ffffff+00:00" (as str() of a UTC datetime)
+    var days = ms // 86400000
+    let rem = ms - days * 86400000
+    let secs = rem // 1000
+    let micro = (rem % 1000) * 1000
+    days = days + 719468
+    let era = (days if days >= 0 else days - 146096) // 146097
+    let doe = days - era * 146097
+    let yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    var y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    let mp = (5 * doy + 2) // 153
+    let d = doy - (153 * mp + 2) // 5 + 1
+    let m = mp + 3 if mp < 10 else mp - 9
+    if m <= 2:
+        y = y + 1
+    let frac = f".{micro:06d}" if micro else ""
+    return f"{y:04d}-{m:02d}-{d:02d} {secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}{frac}+00:00"
+
+fn _pbkdf2(mech, password, salt, iterations):
+    if mech == "SCRAM-SHA-256":
+        return __pbkdf2(password, salt, iterations, 32)
+    # PBKDF2-HMAC-SHA1, one block (20 bytes)
+    var u = __hmac(password, salt + b"\x00\x00\x00\x01", "sha1", "raw")
+    var acc = u
+    for k in range(iterations - 1):
+        u = __hmac(password, u, "sha1", "raw")
+        acc = _xorb(acc, u)
+    return acc
+
+class _Scram:
+    var mech = "SCRAM-SHA-256"
+    var algo = "sha256"
+    var user = ""
+    var password = b""
+    var nonce = ""
+    var first_bare = ""
+    var server_sig = ""
+    fn first(self) = ("n,," + self.first_bare).encode()
+    fn final(self, server_first):
+        let st = server_first.decode()
+        var f = {}
+        for part in st.split(","):
+            let e = part.find("=")
+            f[part[0:e]] = part[e + 1:]
+        if not f["r"].startswith(self.nonce):
+            raise MongoError("authentication failed: the server nonce does not extend ours")
+        let salted = _pbkdf2(self.mech, self.password, __b64dec(f["s"], "raw"), int(f["i"]))
+        let client_key = __hmac(salted, b"Client Key", self.algo, "raw")
+        let stored = __hash(client_key, self.algo, "raw")
+        let without_proof = f"c=biws,r={f['r']}"
+        let auth_msg = f"{self.first_bare},{st},{without_proof}".encode()
+        let sig = __hmac(stored, auth_msg, self.algo, "raw")
+        let proof = _xorb(client_key, sig)
+        let server_key = __hmac(salted, b"Server Key", self.algo, "raw")
+        self.server_sig = __b64enc(__hmac(server_key, auth_msg, self.algo, "raw"))
+        return f"{without_proof},p={__b64enc(proof)}".encode()
+    fn verify(self, server_final):
+        var f = {}
+        for part in server_final.decode().split(","):
+            let e = part.find("=")
+            if e > 0:
+                f[part[0:e]] = part[e + 1:]
+        if "e" in f:
+            raise MongoError(f"authentication failed: {f['e']}")
+        if not __secure_eq(f.get("v", ""), self.server_sig):
+            raise MongoError("authentication failed: the server could not prove it knows the password")
+
+fn _scram(mech, user, password):
+    var sc = _Scram()
+    sc.mech = mech
+    sc.algo = "sha256" if mech == "SCRAM-SHA-256" else "sha1"
+    sc.user = user.replace("=", "=3D").replace(",", "=2C")
+    sc.password = (__hash(f"{user}:mongo:{password}", "md5") if mech == "SCRAM-SHA-1" else password).encode()
+    sc.nonce = __b64enc(__random_bytes(24, "raw"))
+    sc.first_bare = f"n={sc.user},r={sc.nonce}"
+    return sc
+
+class Mongo:
+    var s = none
+    var host = "localhost"
+    var port = 27017
+    var database = "test"
+    var req = 0
+    var server = {}
+    fn command(self, cmd, db=none):
+        # run a database command ({"ping": 1}, {"listCollections": 1} …) and return its reply
+        var doc = dict(cmd)
+        doc["$db"] = db if db != none else self.database
+        self.req = (self.req + 1) & 0x7FFFFFFF
+        let body = _i32le(0) + b"\x00" + bson_encode(doc)
+        self.s.send(_i32le(16 + len(body)) + _i32le(self.req) + _i32le(0) + _i32le(2013) + body)
+        let head = self.s.read(16)
+        let ln = __upk(head, 0, "i", true)
+        let op = __upk(head, 12, "i", true)
+        let data = self.s.read(ln - 16)
+        if op != 2013:
+            raise MongoError(f"unexpected MongoDB reply (opcode {op})")
+        var i = 4
+        var reply = none
+        while i < len(data):
+            let kind = data[i]
+            i = i + 1
+            let n = __upk(data, i, "i", true)
+            if kind == 0:
+                reply = bson_decode(data, i)
+            i = i + n
+        if reply == none:
+            raise MongoError("empty MongoDB reply")
+        let ok = reply.get("ok")
+        if ok != 1 and ok != 1.0:
+            var e = MongoError(f"MongoDB: {reply.get('errmsg', 'command failed')}")
+            e.code = reply.get("code")
+            e.detail = reply.get("codeName")
+            raise e
+        let we = reply.get("writeErrors")
+        if we != none and len(we) > 0:
+            var e = MongoError(f"MongoDB: {we[0].get('errmsg')}")
+            e.code = we[0].get("code")
+            raise e
+        return reply
+    fn _auth(self, mech, user, password, source):
+        let sc = _scram(mech, user, password)
+        var r = self.command({"saslStart": 1, "mechanism": mech, "payload": Binary(sc.first()), "options": {"skipEmptyExchange": true}}, source)
+        let proof = sc.final(r["payload"])
+        r = self.command({"saslContinue": 1, "conversationId": r["conversationId"], "payload": Binary(proof)}, source)
+        sc.verify(r["payload"])
+        while not r.get("done"):
+            r = self.command({"saslContinue": 1, "conversationId": r["conversationId"], "payload": Binary(b"")}, source)
+    fn __getitem__(self, name) = _mdb(self, name)
+    fn collection(self, name, database=none) = _mcoll(self, database if database != none else self.database, name)
+    fn ping(self) = self.command({"ping": 1}, "admin").get("ok") == 1
+    fn list_databases(self) = [d["name"] for d in self.command({"listDatabases": 1, "nameOnly": true}, "admin")["databases"]]
+    fn close(self):
+        try:
+            self.s.close()
+        except Exception:
+            pass
+    fn __enter__(self) = self
+    fn __exit__(self, kind, value, tb):
+        self.close()
+        return false
+    fn __str__(self) = f"<mongo {self.host}:{self.port}/{self.database}>"
+    fn __repr__(self) = self.__str__()
+
+class MongoDatabase:
+    var conn = none
+    var name = ""
+    fn __getitem__(self, coll) = _mcoll(self.conn, self.name, coll)
+    fn collection(self, name) = _mcoll(self.conn, self.name, name)
+    fn command(self, cmd) = self.conn.command(cmd, self.name)
+    fn list_collections(self):
+        let r = self.command({"listCollections": 1, "nameOnly": true})
+        return [c["name"] for c in _mcursor(self.conn, self.name, r["cursor"], 0)]
+    fn drop(self) = self.command({"dropDatabase": 1})
+
+fn _mdb(conn, name):
+    var d = MongoDatabase()
+    d.conn = conn
+    d.name = name
+    return d
+
+fn _mcursor(conn, db, cur, limit):
+    # every document of a server cursor, fetching further batches (getMore) as needed
+    var out = []
+    var batch = list(cur.get("firstBatch", []))
+    var cid = cur.get("id", 0)
+    let ns = cur.get("ns", f"{db}.")
+    while true:
+        for d in batch:
+            if limit and len(out) >= limit:
+                return out
+            out.append(d)
+        if not cid or (limit and len(out) >= limit):
+            return out
+        let coll = ns[ns.find(".") + 1:]
+        let r = conn.command({"getMore": cid, "collection": coll}, db)
+        batch = list(r["cursor"].get("nextBatch", []))
+        cid = r["cursor"].get("id", 0)
+
+class MongoCollection:
+    var conn = none
+    var db = ""
+    var name = ""
+    fn _cmd(self, cmd) = self.conn.command(cmd, self.db)
+    fn insert_one(self, doc0):
+        var doc = dict(doc0)
+        if "_id" not in doc:
+            doc["_id"] = ObjectId()
+        self._cmd({"insert": self.name, "documents": [doc]})
+        return doc["_id"]
+    fn insert_many(self, docs0, ordered=true, chunk=10000):
+        var docs = [dict(d) for d in docs0]
+        for d in docs:
+            if "_id" not in d:
+                d["_id"] = ObjectId()
+        for st in range(0, len(docs), chunk):
+            self._cmd({"insert": self.name, "documents": docs[st:st + chunk], "ordered": ordered})
+        return [d["_id"] for d in docs]
+    fn find(self, filter=none, projection=none, sort=none, limit=0, skip=0, batch_size=0):
+        var cmd = {"find": self.name, "filter": filter if filter != none else {}}
+        if projection:
+            cmd["projection"] = projection
+        if sort:
+            cmd["sort"] = sort
+        if limit:
+            cmd["limit"] = int(limit)
+        if skip:
+            cmd["skip"] = int(skip)
+        if batch_size:
+            cmd["batchSize"] = int(batch_size)
+        return _mcursor(self.conn, self.db, self._cmd(cmd)["cursor"], int(limit) if limit else 0)
+    fn find_one(self, filter=none, projection=none, sort=none):
+        let r = self.find(filter, projection, sort, 1)
+        return r[0] if len(r) > 0 else none
+    fn _update(self, filter, update, multi, upsert):
+        let r = self._cmd({"update": self.name, "updates": [{"q": filter, "u": update, "multi": multi, "upsert": upsert}]})
+        let ups = r.get("upserted")
+        return {"matched": r.get("n", 0), "modified": r.get("nModified", 0),
+                "upserted": ups[0].get("_id") if ups != none and len(ups) > 0 else none}
+    fn update_one(self, filter, update, upsert=false) = self._update(filter, update, false, upsert)
+    fn update_many(self, filter, update, upsert=false) = self._update(filter, update, true, upsert)
+    fn replace_one(self, filter, doc, upsert=false) = self._update(filter, dict(doc), false, upsert)
+    fn delete_one(self, filter) = self._cmd({"delete": self.name, "deletes": [{"q": filter, "limit": 1}]}).get("n", 0)
+    fn delete_many(self, filter) = self._cmd({"delete": self.name, "deletes": [{"q": filter, "limit": 0}]}).get("n", 0)
+    fn count_documents(self, filter=none):
+        let r = self.aggregate([{"$match": filter if filter != none else {}}, {"$count": "n"}])
+        return r[0]["n"] if len(r) > 0 else 0
+    fn aggregate(self, pipeline):
+        let r = self._cmd({"aggregate": self.name, "pipeline": list(pipeline), "cursor": {}})
+        return _mcursor(self.conn, self.db, r["cursor"], 0)
+    fn distinct(self, key, filter=none) = self._cmd({"distinct": self.name, "key": key, "query": filter if filter != none else {}})["values"]
+    fn create_index(self, keys0, unique=false, name=none):
+        let ks = {keys0: 1} if isinstance(keys0, str) else dict(keys0)
+        let nm = name if name != none else "_".join([f"{k}_{ks[k]}" for k in keys(ks)])
+        self._cmd({"createIndexes": self.name, "indexes": [{"key": ks, "name": nm, "unique": bool(unique)}]})
+        return nm
+    fn drop(self):
+        try:
+            self._cmd({"drop": self.name})
+        except MongoError as e:
+            if "ns not found" not in str(e):
+                raise
+    fn __repr__(self) = f"<collection {self.db}.{self.name}>"
+    fn __str__(self) = self.__repr__()
+
+fn _mcoll(conn, db, name):
+    var c = MongoCollection()
+    c.conn = conn
+    c.db = db
+    c.name = name
+    return c
+
+fn mongo(url=none, host="localhost", port=27017, user=none, password=none, database=none, auth_source=none, tls=false,
+         timeout=10.0, mechanism=none):
+    var h = host
+    var pt = port
+    var us = user
+    var pw = _plainv(password)
+    var dbn = database
+    var src = auth_source
+    var use_tls = tls
+    var mech = mechanism
+    if url != none:
+        let u = _parse_url(_plainv(url))
+        if u.scheme != "mongodb":
+            raise MongoError("db.mongo: the URL must start with mongodb:// (mongodb+srv:// needs DNS SRV lookups: give the host instead)")
+        if u.host != none:
+            h = u.host
+        if u.port != none:
+            pt = u.port
+        if u.user != none:
+            us = u.user
+        if u.password != none:
+            pw = u.password
+        if u.path.lstrip("/") != "":
+            dbn = u.path.lstrip("/")
+        let q = u.params
+        if "authSource" in q:
+            src = q["authSource"]
+        use_tls = use_tls or q.get("tls") in ["true", "1"] or q.get("ssl") in ["true", "1"]
+        if "authMechanism" in q:
+            mech = q["authMechanism"]
+    var c = Mongo()
+    c.host = str(h)
+    c.port = int(pt)
+    c.database = dbn if dbn != none else "test"
+    c.s = _connect(c.host, c.port, timeout)
+    try:
+        if use_tls:
+            _netcall(__net("tls", c.s.h, c.host))
+        __net("timeout", c.s.h, 0.0)
+        c.server = c.command({"hello": 1, "client": {"application": {"name": "apsi"}, "driver": {"name": "apsi", "version": __apsi_version()}}}, "admin")
+        if us != none:
+            let mechs = c.server.get("saslSupportedMechs", [])
+            let m = mech if mech != none else ("SCRAM-SHA-256" if "SCRAM-SHA-256" in mechs or len(mechs) == 0 else "SCRAM-SHA-1")
+            c._auth(m, str(us), str(pw) if pw != none else "", src if src != none else (dbn if dbn != none else "admin"))
+    except Exception as e:
+        c.s.close()
+        raise
+    return c
+class _PoolUse:
+    var pool = none
+    var conn = none
+    fn __enter__(self) = self.conn
+    fn __exit__(self, kind, value, tb):
+        if kind != none and isinstance(self.conn, Postgres):
+            try:
+                self.conn.execute("rollback")
+            except Exception:
+                self.pool.made = self.pool.made - 1
+                return false
+        self.pool.free.append(self.conn)
+        return false
+
+class Pool:
+    # connections made as needed (up to size) and reused: `with pool.connection() as c: c.query(…)`, or pool.query(…)
+    var factory = none
+    var size = 8
+    var made = 0
+    var free = []
+    fn connection(self):
+        var u = _PoolUse()
+        u.pool = self
+        if len(self.free) > 0:
+            u.conn = self.free.pop()
+        else:
+            self.made = self.made + 1
+            u.conn = self.factory()
+        return u
+    fn query(self, sql, *params):
+        let u = self.connection()
+        try:
+            let r = u.conn.query(sql, *params)
+            u.__exit__(none, none, none)
+            return r
+        except Exception as e:
+            u.__exit__(true, e, none)
+            raise
+    fn execute(self, sql) = self.query(sql)
+
 fn pool(url, size=8, **kw):
-    raise _net_only("pool")
+    let u = str(_plainv(url))
+    var p = Pool()
+    p.size = int(size)
+    p.free = []
+    if u.startswith("redis://") or u.startswith("rediss://"):
+        p.factory = fn() => redis(url, **kw)
+    elif u.startswith("mysql://") or u.startswith("mariadb://"):
+        p.factory = fn() => mysql(url, **kw)
+    else:
+        p.factory = fn() => postgres(url, **kw)
+    return p
 
 fn sqlite_library() = __sqlite("library")      # the SQLite library file in use (native programs)

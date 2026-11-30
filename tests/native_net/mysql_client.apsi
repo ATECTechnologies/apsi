@@ -15,3 +15,5 @@ except db.DatabaseError as e:
     print("error:", e)
 print(my.ping())
 my.close()
+let p = db.pool("mysql://shop:s3cret@127.0.0.1:" + getenv("PORT") + "/shop", size=2)
+print(p.query("select ?", 5).scalar(), p.query("select ?", "b").scalar(), p.made)

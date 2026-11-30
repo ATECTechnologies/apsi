@@ -1,0 +1,22 @@
+use db
+let m = db.mongo("mongodb://app:pw@127.0.0.1:" + getenv("PORT") + "/shop?authSource=admin")
+print(m.ping())
+let items = m.collection("items")
+let id = items.insert_one({"_id": 1, "name": "pen", "price": 1.25, "tags": ["office", "blue"], "meta": {"n": 3, "ok": true, "x": none}})
+print(id)
+print(items.insert_many([{"_id": 2, "name": "ink", "price": 4.5}, {"_id": 3, "name": "pad", "price": 2.0}, {"_id": 4, "name": "box", "price": 12.0}]))
+for d in items.find({"price": {"$lt": 10}}, sort={"price": 1}):
+    print(d["name"], d["price"])
+print(items.find_one({"name": "pen"}))
+print(items.count_documents({"price": {"$gt": 2}}), items.distinct("name"))
+print(items.update_one({"name": "ink"}, {"$set": {"price": 5}}))
+print(items.update_one({"name": "cap"}, {"$set": {"price": 1}}, upsert=true))
+print(items.delete_many({"price": {"$gt": 10}}), items.count_documents({}))
+print(len(items.find({}, limit=3)), [d["_id"] for d in items.find({}, projection={"name": 1}, sort={"_id": -1})])
+try:
+    items.insert_one({"_id": 1})
+except db.DatabaseError as e:
+    print("error:", e)
+let oid = db.ObjectId("65f0a1b2c3d4e5f601234567")
+print(oid, repr(oid), len(str(db.ObjectId())))
+m.close()

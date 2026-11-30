@@ -877,4 +877,15 @@ def module(interp=None):
             return Pool(lambda: mysql(url, **kw), size)
         return Pool(lambda: Postgres(url, interp=interp, **kw), size)
     return {"postgres": postgres, "redis": redis, "sqlite": sqlite, "mysql": mysql, "mariadb": mysql, "mongo": mongo,
-            "pool": pool, "DatabaseError": DatabaseError, "RedisError": RedisError, "Result": Result}
+            "pool": pool, "DatabaseError": DatabaseError, "RedisError": RedisError, "Result": Result,
+            "ObjectId": _object_id, "Binary": _binary}
+
+
+def _object_id(value=None):
+    from .db_mongo import ObjectId
+    return ObjectId(value)
+
+
+def _binary(data, subtype=0):
+    from .db_mongo import Binary
+    return Binary(data, subtype)

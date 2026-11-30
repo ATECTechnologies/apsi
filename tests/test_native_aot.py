@@ -255,6 +255,39 @@ def test_mysql_native(tmp_path):
     assert want.stdout == outs[0], want.stderr
 
 
+def test_mongo_native(tmp_path):
+    """db.mongo natively against a small OP_MSG server: SCRAM-SHA-256 and SCRAM-SHA-1 logins, BSON both ways,
+    cursors with getMore, updates, upserts, deletes, aggregation, write errors; the same output as apsi run."""
+    import socket
+    sys.path.insert(0, HERE)
+    import fake_mongo
+    from apsi.aot.build import build
+    prog = os.path.join(HERE, "native_net", "mongo_client.apsi")
+    exe = build(prog, str(tmp_path / "mg"))
+
+    def port():
+        with socket.socket() as s0:
+            s0.bind(("127.0.0.1", 0))
+            return s0.getsockname()[1]
+    outs = []
+    for mech in ["SCRAM-SHA-256", "SCRAM-SHA-1"]:
+        p = port()
+        fake_mongo.serve(p, mech=mech)
+        got = subprocess.run([exe], env=dict(os.environ, PORT=str(p)), capture_output=True, text=True, timeout=60)
+        assert got.returncode == 0, got.stderr
+        outs.append(got.stdout)
+    assert outs[0] == outs[1] and "error: MongoDB: E11000" in outs[0]
+    p = port()
+    fake_mongo.serve(p, password="other")
+    bad = subprocess.run([exe], env=dict(os.environ, PORT=str(p)), capture_output=True, text=True, timeout=60)
+    assert bad.returncode != 0 and "Authentication failed" in bad.stderr
+    p = port()
+    fake_mongo.serve(p)
+    want = subprocess.run([sys.executable, "-m", "apsi", "run", "--allow-net", "--allow-env", prog], capture_output=True,
+                          text=True, timeout=120, env=dict(os.environ, PORT=str(p), PYTHONPATH=os.path.dirname(os.path.abspath(HERE))))
+    assert want.stdout == outs[0], want.stderr
+
+
 def test_runtime_version_matches():
     import re
     import apsi
