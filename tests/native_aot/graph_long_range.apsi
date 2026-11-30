@@ -1,0 +1,48 @@
+use layers
+use nn
+fn fill(p, s) = tree_map(fn(a) => reshape(tensor([sin(s * (i + 1)) * 0.3 for i in range(len(flatten(a)))]), *shape(a)), p)
+
+# a chain 0-1-2-3-4-5 and a triangle 6-7-8, two graphs in one batch
+let g = layers.graph(edges=[[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [6, 7], [7, 8], [8, 6]], n=9, undirected=true,
+                     batch=[0, 0, 0, 0, 0, 0, 1, 1, 1], node_types=[0, 1, 0, 1, 0, 1, 0, 1, 2])
+print(layers.hop_distances(g, 0))
+print(layers.eccentricity(g))
+let kh = layers.k_hop(g, 2)
+print(kh.edges, sorted(kh.hop.tolist())[-5:])
+let X = reshape(tensor([cos(0.3 * i) for i in range(36)]), 9, 4)
+
+let gt = layers.graph_transformer(4, heads=2, ff=8)
+print(gt.describe(), round(float(sum(gt(fill(gt.init(0), 0.4), X, graph=kh))), 6))
+let ga = layers.global_attention(4, heads=2)
+print(ga.describe(), round(float(sum(ga(fill(ga.init(0), 0.5), X, graph=g))), 6))
+let gk = layers.global_attention(4, heads=2, max_keys=2, learned_keys=true, bias=true)
+print(gk.describe(), round(float(sum(gk(fill(gk.init(0), 0.6), X, graph=g))), 6))
+let gs = layers.global_attention(4, heads=2, max_keys=3)
+print(round(float(sum(gs(fill(gs.init(0), 0.6), X, graph=g))), 6))
+let gt2 = layers.global_attention(4, heads=2, types=[1])
+print(round(float(sum(gt2(fill(gt2.init(0), 0.6), X, graph=g))), 6))
+let mh = layers.mix_hop(4, 3, hops=[0, 1, 2])
+print(mh.describe(), shape(mh(fill(mh.init(0), 0.7), X, graph=g)), round(float(sum(mh(fill(mh.init(0), 0.7), X, graph=g))), 6))
+let gm = layers.graph_memory(4, k=4)
+let mo = gm(fill(gm.init(0), 0.8), X, graph=g)
+print(gm.describe(), shape(mo), round(float(sum(mo)), 6))
+g.picks = {"m": [1, 4, 4]}
+let pr = layers.pick_rows("m")
+print(pr.describe(), shape(pr(none, X, graph=g)))
+let tl = layers.typed_linear(4, 3, 3)
+print(tl.describe(), round(float(sum(tl(fill(tl.init(0), 0.9), X, graph=g))), 6))
+let tn = layers.typed_norm(4, [0, 2])
+print(tn.describe(), round(float(sum(tn(fill(tn.init(0), 0.9), X, graph=g) * X)), 6))
+let gr = layers.graph(edges=[[0, 1], [1, 2], [2, 0], [3, 4]], n=5, types=[0, 1, 0, 1], undirected=true, node_types=[0, 1, 0, 1, 1])
+for ob in ["node", "type"]:
+    let hg = layers.hgt(4, heads=2, types=2, relations=2, ffn_mult=2, out_bias=ob)
+    let hp = fill(hg.init(0), 0.35)
+    print(hg.describe(), round(float(sum(hg(hp, X[0:5], graph=gr))), 6))
+    let gg = grad(fn(q) => sum(hg(q, X[0:5], graph=gr) * X[0:5]))(hp)
+    print(round(float(sum(gg.rel * gg.rel)), 8), round(float(sum(gg.q.W * gg.q.W)), 8))
+
+# a whole net, trained
+let net = layers.graph_transformer_net(4, 4, 2, layers=2, heads=2, global_every=1, task="graph")
+let Y = tensor([0, 1], "int64")
+let r = layers.fit(net, fill(net.init(0), 0.25), X, Y, loss="cross_entropy", opt=adam(0.02), epochs=30, verbose=false, graph=g)
+print(net.describe(), round(r.history[0], 5), round(r.history[29], 5))

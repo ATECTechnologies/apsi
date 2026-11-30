@@ -19,6 +19,10 @@
 - **Graph networks and mixtures of experts in native programs:** `layers.graph` / `batch_graphs`, segment
   sum / mean / max / softmax (`segment_sum` in C with its gradient), GCN, GraphSAGE, GAT, GIN, GINE, graph pooling,
   `moe` and `transformer_block(ffn="moe")`, `fit(graph=)` and `fit_batches`; same results as `apsi run`.
+- **More of `layers` in native programs:** long-range graph layers (`graph_transformer`, `global_attention`,
+  `mix_hop`, `graph_memory`, `pick_rows`, `hgt`, `typed_linear` / `typed_norm`, `k_hop`, `hop_distances`,
+  `eccentricity`, `graph_transformer_net`), `dag` with merges, `siamese`, `autoencoder`, `vae`, `scale`, `bilinear`,
+  `grad_scale`, `checkpoint`, `tied_output`, `model_state`; `describe()` and `summary` print what `apsi run` prints.
 - Worker threads leave one core to the operating system and run below normal priority.
 - **The standard library in native programs:** `linalg` (LU, Cholesky, QR, symmetric and general eigenproblems,
   SVD, least squares), `stats` (every distribution, test and model of `apsi run`, the same results), `sci` (FFT,

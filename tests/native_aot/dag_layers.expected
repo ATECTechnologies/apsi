@@ -1,0 +1,34 @@
+dag(6 nodes, inputs x) (8, 1) (8, 6) (8, 6)
+2.323112 8.06744 3.051507
+dag fit 0.1148 0.07937
+["both", "ea", "eb", "out"] 3.441215
+ae (8, 4) (8, 2) 8.323992
+vae [(8, 4), (8, 2), (8, 2)] 2.310146
+scale 4.418887
+bilinear (8, 3) 12.838469
+slice (8, 2)
+grad_scale 0.75
+checkpoint 4.330271 checkpoint(linear(4 → 2))
+state 0
+tied (1, 3, 10)
+linear(3 → 2)
+embedding(5 × 3)
+reshape(N, 2, 3)
+parallel(1 branches, concat)
+scale
+swiglu(8 -> 21 -> 8, silu)
+conv2d(1 → 4, 3×3, stride 1)
+lstm(3 → 4, last step)
+multi_head_attention(d=8, heads=2, causal)
+transformer_block(d=8, heads=2, ff=32)
+global_avg_pool
+flatten
+identity
+last_step
+residual
+add
+bilinear(2 × 3 → 4)
+moe(d=8, 4 experts, top 2, ff=21)
+gat(4 → 3 × 2 heads)
+mean_pool(axis=1)
+select(1)

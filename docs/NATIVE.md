@@ -145,7 +145,7 @@ backward pass walks its graph iteratively, so very deep graphs cannot overflow t
 | `memory` | RAM / swap / SSD / cgroup measurements, pressure, budgets, pools, `fit_batch`, the two-tier store (`.npy` files shared with `apsi run`); arrays stay in RAM |
 | `rt` | real-time loops, `ticks`, the scheduler, frame helpers (gray, resize, downsample, diff, motion, ema, box_blur, threshold, edges), synthetic and list sources, the video pipeline; frames are float32 0…255 |
 | `web` (more) | WebSocket routes (message mode), rooms and `websocket_connect` (`ws://`, `wss://`); HTTPS / `wss://` serving with `tls_cert` / `tls_key` through OpenSSL on Linux and macOS |
-| `layers` (more) | graphs (`graph`, `batch_graphs`, segment sum / mean / max / softmax), GCN, GraphSAGE, GAT, GIN, GINE, graph pooling, `gcn_net` / `gat_net` / `gin_net`, mixtures of experts (`moe`, `transformer_block(ffn="moe")`), `fit(graph=)` and `fit_batches` with accumulation, clipping and schedules; `segment_sum` in C with its gradient |
+| `layers` (more) | graphs (`graph`, `batch_graphs`, segment sum / mean / max / softmax), GCN, GraphSAGE, GAT, GIN, GINE, graph pooling, `gcn_net` / `gat_net` / `gin_net`, mixtures of experts (`moe`, `transformer_block(ffn="moe")`), `fit(graph=)` and `fit_batches` with accumulation, clipping and schedules; `segment_sum` in C with its gradient; long-range graphs (`graph_transformer`, `global_attention`, `mix_hop`, `graph_memory`, `pick_rows`, `k_hop`, `hop_distances`, `eccentricity`, `graph_transformer_net`), typed nodes (`typed_linear`, `typed_norm`, `hgt`); `dag`, `add` / `multiply` / `concatenate`, `siamese`, `autoencoder`, `vae` / `vae_loss`, `scale`, `bilinear`, `grad_scale`, `checkpoint`, `tied_output`, `model_state` |
 | `db` (more) | MySQL / MariaDB (native and caching_sha2 passwords, RSA, TLS) and MongoDB (SCRAM, BSON, cursors) written in Apsi; `db.pool` |
 
 Convolutions and max pooling run as C kernels (image columns and the packed matrix product) with their gradients,
@@ -155,7 +155,7 @@ about 1.7× faster than `apsi run` on a small CNN.
 
 These programs keep running with `apsi run`. A native build that reaches one of them stops with a message that says so.
 
-- the rest of `layers` (VAEs, Siamese pairs, merge layers such as `add` / `concatenate`, `model_state`); GGUF, ONNX and PyTorch files in `models`;
+- in `layers`: `diagnose`, `pack_model` / `load_package`, `training_params` / `training_update`, `pinn_fit` (use `pinn`) and the PyTorch bridge; GGUF, ONNX and PyTorch files in `models`;
   `text_dataset`, `train_tokenizer` and Parquet in `data`; `tokens.focus` / `fit_chat` / `outline` (they read
   Python syntax trees); PostgreSQL / Redis / MySQL over TLS and TLS serving on Windows; `layout`'s `numpy_dtype()`;
   WebSocket session mode (`handler(ws)` looping over messages: write `handler(ws, msg)`)

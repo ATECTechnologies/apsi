@@ -1,0 +1,18 @@
+[ 0,  1,  2,  3,  4,  5, -1, -1, -1]
+5
+33 [2, 2, 2, 2, 2]
+graph_transformer(d=4, heads=2) 14.111081
+global_attention(d=4, heads=2, max_keys=4096) 6.132363
+global_attention(d=4, heads=2, max_keys=2, learned keys) 7.060118
+5.903651
+1.155552
+mix_hop(4 → 3 × hops [0, 1, 2]) (9, 9) 0.513133
+graph_memory(d=4, k=4) (2, 4, 4) 3.947508
+pick_rows('m') (3, 4)
+typed_linear(4 -> 3, 3 types) 0.883869
+typed_norm(4, 2 types) 0.526786
+hgt(d=4, heads=2, 2 node types, 2 relations) 8.626974
+3.49e-05 1.291e-05
+hgt(d=4, heads=2, 2 node types, 2 relations) 8.626974
+3.49e-05 1.291e-05
+sequential(8 layers) 0.69374 0.18895

@@ -1,6 +1,6 @@
 # use layers: models made of layers, for native programs. A layer has init(seed) -> parameters and is called as
 # layer(params, x, train=false); the parameter trees have the same names as under apsi run, so a model saved by one
-# engine loads in the other. Graph networks, mixtures of experts and PyTorch interop stay with apsi run.
+# engine loads in the other. PyTorch interop stays with apsi run.
 use nn
 
 fn _sub(seed, i) = none if seed == none else int(seed) * 1009 + i
@@ -41,7 +41,7 @@ class Linear(Layer):
     fn apply(self, p, x, train=false):
         let y = x @ p.W
         return y + p.b if self.bias else y
-    fn describe(self) = f"linear({self.n_in} -> {self.n_out})"
+    fn describe(self) = f"linear({self.n_in} → {self.n_out})"
 
 fn _leaky(x) = where(x > 0, x, 0.01 * x)
 fn _elu(x) = where(x > 0, x, exp(where(x > 0, 0 * x, x)) - 1)
@@ -121,7 +121,7 @@ class Embedding(Layer):
         self.d = int(d)
     fn init(self, seed=0) = record(E=_randn(seed, self.vocab, self.d) * 0.02)
     fn apply(self, p, x, train=false) = p.E[tensor(x, i64)]
-    fn describe(self) = f"embedding({self.vocab} x {self.d})"
+    fn describe(self) = f"embedding({self.vocab} × {self.d})"
 
 class PositionalEncoding(Layer):
     fn __init__(self, max_len, d, learned=false):
@@ -151,7 +151,7 @@ class Conv2D(Layer):
         let fan = self.c_in * self.k * self.k
         return record(W=_randn(seed, self.c_out, self.c_in, self.k, self.k) * sqrt(2.0 / fan), b=zeros(self.c_out))
     fn apply(self, p, x, train=false) = conv2d(x, p.W, p.b, stride=self.stride, padding=self.padding)
-    fn describe(self) = f"conv2d({self.c_in} -> {self.c_out}, {self.k}x{self.k}, stride {self.stride})"
+    fn describe(self) = f"conv2d({self.c_in} → {self.c_out}, {self.k}×{self.k}, stride {self.stride})"
 
 class MaxPool(Layer):
     fn __init__(self, k=2):
@@ -177,7 +177,7 @@ class Reshape(Layer):
     fn __init__(self, dims):
         self.dims = list(dims)
     fn apply(self, p, x, train=false) = reshape(x, shape(x)[0], *self.dims)
-    fn describe(self) = f"reshape({self.dims})"
+    fn describe(self) = "reshape(N, " + ", ".join([str(d) for d in self.dims]) + ")"
 
 class MeanPool(Layer):
     fn __init__(self, axis=1):
@@ -214,7 +214,7 @@ class LSTMLayer(Layer):
     fn apply(self, p, x, train=false):
         let out = lstm(p, x)
         return out if self.seq else out[:, -1, :]
-    fn describe(self) = f"lstm({self.n_in} -> {self.n_hidden}{'' if self.seq else ', last step'})"
+    fn describe(self) = f"lstm({self.n_in} → {self.n_hidden}{'' if self.seq else ', last step'})"
 
 class GRULayer(Layer):
     fn __init__(self, n_in, n_hidden, return_sequences=true):
@@ -225,7 +225,7 @@ class GRULayer(Layer):
     fn apply(self, p, x, train=false):
         let out = gru(p, x)
         return out if self.seq else out[:, -1, :]
-    fn describe(self) = f"gru({self.n_in} -> {self.n_hidden}{'' if self.seq else ', last step'})"
+    fn describe(self) = f"gru({self.n_in} → {self.n_hidden}{'' if self.seq else ', last step'})"
 
 fn _rope_tables(T, hd, base, offset):
     let half = hd // 2
@@ -378,7 +378,7 @@ class Parallel(Layer):
             return s
         return concat(outs, axis=-1)
     fn children(self) = self.branches
-    fn describe(self) = f"parallel({len(self.branches)}, {self.combine})"
+    fn describe(self) = f"parallel({len(self.branches)} branches, {self.combine})"
 
 class TransformerBlock(Layer):
     fn __init__(self, d, heads=4, ff=none, causal=false, dropout=0.0, activation="gelu", kv_heads=none, rope=false, rope_base=10000.0, qk_norm=false, norm="layer", ffn="mlp", experts=8, top_k=2):
@@ -669,6 +669,10 @@ class Graph:
     var efeat = none
     var rel = none
     var relations = 1
+    var hop = none
+    var ntype = none
+    var leading = none
+    var picks = none
     fn __repr__(self) = f"graph({self.n} nodes, {self.edges} edges" + (f", {self.relations} relations" if self.relations > 1 else "") + ")"
     fn __str__(self) = self.__repr__()
     fn adjacency(self):
@@ -679,38 +683,44 @@ class Graph:
             a[d[k], s[k]] = a[d[k], s[k]] + 1.0
         return a
 
-fn _make_graph(src0, dst0, n, self_loops, undirected, rel0, efeat0):
+fn _make_graph(src0, dst0, n, self_loops, undirected, rel0, efeat0, hop0=none):
     var src = list(src0)
     var dst = list(dst0)
     var rel = list(rel0) if rel0 != none else [0] * len(src)
+    var hop = list(hop0) if hop0 != none else [1] * len(src)
     var ef = efeat0
     if undirected:
         src = src + list(dst0)
         dst = dst + list(src0)
         rel = rel + rel
+        hop = hop + hop
         if ef != none:
             ef = ef + ef
     if self_loops:
         var s2 = []
         var d2 = []
         var r2 = []
+        var h2 = []
         var e2 = []
         for k in range(len(src)):
             if src[k] != dst[k]:
                 s2.append(src[k])
                 d2.append(dst[k])
                 r2.append(rel[k])
+                h2.append(hop[k])
                 if ef != none:
                     e2.append(ef[k])
         for i in range(int(n)):
             s2.append(i)
             d2.append(i)
             r2.append(0)
+            h2.append(0)
             if ef != none:
                 e2.append([0.0] * len(ef[0]))
         src = s2
         dst = d2
         rel = r2
+        hop = h2
         ef = e2 if ef != none else none
     for k in range(len(src)):
         if src[k] >= n or dst[k] >= n or src[k] < 0 or dst[k] < 0:
@@ -721,6 +731,8 @@ fn _make_graph(src0, dst0, n, self_loops, undirected, rel0, efeat0):
     g.n = int(n)
     g.edges = len(src)
     g.rel = tensor(rel, "int64")
+    g.hop = tensor(hop, "int64")
+    g.ntype = tensor([0] * int(n), "int64")
     g.relations = max(rel) + 1 if len(rel) > 0 else 1
     g.efeat = tensor(ef) if ef != none else none
     var ind = [0.0] * int(n)
@@ -766,6 +778,12 @@ fn graph(edges=none, n=none, src=none, dst=none, self_loops=true, undirected=fal
         let b = [int(v) for v in (batch.tolist() if str(type(batch)).startswith("Tensor") else batch)]
         g.batch = tensor(b, "int64")
         g.graphs = max(b) + 1 if len(b) > 0 else 0
+    g.leading = int(leading) if leading != none else none
+    if node_types != none:
+        let nt = [int(v) for v in (node_types.tolist() if str(type(node_types)).startswith("Tensor") else node_types)]
+        if len(nt) != g.n:
+            raise ShapeError(f"graph(): node_types needs one entry per node ({g.n})")
+        g.ntype = tensor(nt, "int64")
     return g
 
 fn batch_graphs(items):
@@ -776,6 +794,8 @@ fn batch_graphs(items):
     var src = []
     var dst = []
     var rel = []
+    var hop = []
+    var nt = []
     var bt = []
     var ef = []
     var ys = []
@@ -809,6 +829,8 @@ fn batch_graphs(items):
         src.extend([v + off for v in g.src.tolist()])
         dst.extend([v + off for v in g.dst.tolist()])
         rel.extend(g.rel.tolist())
+        hop.extend(g.hop.tolist())
+        nt.extend(g.ntype.tolist())
         bt.extend([v + gcount for v in g.batch.tolist()])
         gcount = gcount + max(1, g.graphs)
         if has_ef:
@@ -816,7 +838,8 @@ fn batch_graphs(items):
         if with_y:
             ys.append(tensor(it[2]))
         off = off + g.n
-    var gb = _make_graph(src, dst, off, false, false, rel, ef if has_ef else none)
+    var gb = _make_graph(src, dst, off, false, false, rel, ef if has_ef else none, hop)
+    gb.ntype = tensor(nt, "int64")
     gb.batch = tensor(bt, "int64")
     gb.graphs = gcount
     let X = concat(xs, axis=0)
@@ -1092,3 +1115,785 @@ fn fit_batches(model, params, batches, loss="cross_entropy", opt=none, epochs=1,
         if verbose and (ep % ev == 0 or ep == last - 1 or stop):
             print(f"epoch {ep:4}  loss {history[len(history) - 1]:.5f}  ({seen} batches, step {step})")
     return record(params=p, history=history, device="processor")
+
+# =============================================================== any graph of layers (DAG), merges, shared parts
+fn _combine(outs, how):
+    if how == "list":
+        return list(outs)
+    if how == "concat":
+        return concat(outs, axis=-1)
+    var acc = outs[0]
+    for o in outs[1:]:
+        acc = acc * o if how == "mul" else acc + o
+    return acc / len(outs) if how == "mean" else acc
+
+class Combine(Layer):
+    fn __init__(self, how):
+        self.how = how
+        self.kind = how
+    fn apply(self, p, x, train=false) = _combine(list(x), self.how)
+    fn describe(self) = self.how
+
+fn add() = Combine("add")
+fn multiply() = Combine("mul")
+fn concatenate() = Combine("concat")
+
+class DAG(Layer):
+    fn __init__(self, nodes, inputs=["x"], output=none):
+        self.inputs = [inputs] if isinstance(inputs, str) else list(inputs)
+        self.nodes = []
+        var known = set(self.inputs)
+        for item in nodes:
+            if len(item) != 3:
+                raise RuntimeError("dag(): every node is [name, layer, input or [inputs]]")
+            let name = item[0]
+            let src = item[2]
+            let srcs = [src] if isinstance(src, str) else list(src)
+            for s in srcs:
+                if s not in known:
+                    raise RuntimeError(f"dag(): node '{name}' uses '{s}', which is not defined before it")
+            if name in known:
+                raise RuntimeError(f"dag(): the name '{name}' is used twice")
+            known.add(name)
+            self.nodes.append([name, item[1], srcs, isinstance(src, str)])
+        self.output = output if output != none else self.nodes[len(self.nodes) - 1][0]
+        let outs = [self.output] if isinstance(self.output, str) else list(self.output)
+        for o in outs:
+            if o not in known:
+                raise RuntimeError(f"dag(): output '{o}' is not a node")
+    fn init(self, seed=0):
+        var d = {}
+        for i in range(len(self.nodes)):
+            d[self.nodes[i][0]] = self.nodes[i][1].init(_sub(seed, i))
+        return record(**d)
+    fn apply(self, params, x, train=false):
+        var vals = {}
+        if len(self.inputs) == 1:
+            vals[self.inputs[0]] = x
+        else:
+            if len(x) != len(self.inputs):
+                raise ShapeError(f"dag(): expected {len(self.inputs)} inputs {self.inputs} as a list")
+            for i in range(len(self.inputs)):
+                vals[self.inputs[i]] = x[i]
+        let old = _CTX.get("dag")
+        _CTX["dag"] = params
+        try:
+            for nd in self.nodes:
+                let inp = vals[nd[2][0]] if nd[3] else [vals[s] for s in nd[2]]
+                vals[nd[0]] = nd[1](getattr(params, nd[0]), inp, train)
+        finally:
+            _CTX["dag"] = old
+        return vals[self.output] if isinstance(self.output, str) else [vals[o] for o in self.output]
+    fn children(self) = [nd[1] for nd in self.nodes]
+    fn describe(self) = f"dag({len(self.nodes)} nodes, inputs {', '.join(self.inputs)})"
+
+fn dag(nodes, inputs=["x"], output=none) = DAG(nodes, inputs, output)
+
+class _Shared(Layer):
+    # the parameters of another node of the same dag
+    fn __init__(self, layer, owner):
+        self.layer = layer
+        self.owner = owner
+    fn apply(self, p, x, train=false) = self.layer(getattr(_CTX["dag"], self.owner), x, train)
+    fn describe(self) = f"shared({self.owner})"
+
+class TiedOutput(Layer):
+    # logits with the table of an embedding node of the same dag: x @ E^T
+    fn __init__(self, owner):
+        self.owner = str(owner)
+    fn apply(self, p, x, train=false) = x @ transpose(getattr(_CTX["dag"], self.owner).E)
+    fn describe(self) = f"tied_output({self.owner})"
+
+fn siamese(encoder, combine="concat", head=none):
+    var nodes = [["ea", encoder, "a"], ["eb", _Shared(encoder, "ea"), "b"], ["both", Combine(combine), ["ea", "eb"]]]
+    if head != none:
+        nodes.append(["out", head, "both"])
+    return DAG(nodes, ["a", "b"])
+
+fn _rev(xs) = [xs[len(xs) - 1 - i] for i in range(len(xs))]
+
+fn autoencoder(d_in, latent, hidden=[64], act="relu"):
+    let enc = mlp([d_in] + list(hidden) + [latent], act)
+    let dec = mlp([latent] + _rev(list(hidden)) + [d_in], act)
+    return DAG([["code", enc, "x"], ["recon", dec, "code"]], ["x"], ["recon", "code"])
+
+class _Reparam(Layer):
+    fn apply(self, p, x, train=false):
+        let mu = x[0]
+        if not train:
+            return mu
+        return mu + exp(0.5 * x[1]) * randn(*shape(mu))
+    fn describe(self) = "reparameterize"
+
+fn vae(d_in, latent, hidden=[64], act="relu"):
+    let hs = list(hidden)
+    let body = mlp([d_in] + hs, act)
+    let h = int(hs[len(hs) - 1]) if len(hs) > 0 else int(d_in)
+    let nodes = [["h", Sequential([body, Activation(act)]), "x"], ["mu", Linear(h, latent), "h"],
+                 ["logvar", Linear(h, latent), "h"], ["z", _Reparam(), ["mu", "logvar"]],
+                 ["recon", mlp([latent] + _rev(hs) + [d_in], act), "z"]]
+    return DAG(nodes, ["x"], ["recon", "mu", "logvar"])
+
+fn vae_loss(outputs, x, beta=1.0):
+    let recon = outputs[0]
+    let mu = outputs[1]
+    let logvar = outputs[2]
+    let rec = mean(sum((recon - x) * (recon - x), axis=-1))
+    let kl = -0.5 * mean(sum(1 + logvar - mu * mu - exp(logvar), axis=-1))
+    return rec + beta * kl
+
+# =============================================================== small layers
+class Scale(Layer):
+    fn __init__(self, d, shift=true):
+        self.d = int(d)
+        self.shift = bool(shift)
+    fn init(self, seed=0) = record(s=ones(self.d), t=zeros(self.d)) if self.shift else record(s=ones(self.d))
+    fn apply(self, p, x, train=false) = x * p.s + p.t if self.shift else x * p.s
+    fn describe(self) = "scale"
+
+fn scale(d, shift=true) = Scale(d, shift)
+
+class Bilinear(Layer):
+    fn __init__(self, n1, n2, n_out):
+        self.n1 = int(n1)
+        self.n2 = int(n2)
+        self.n_out = int(n_out)
+    fn init(self, seed=0) = record(W=_randn(seed, self.n_out, self.n1, self.n2) / sqrt(self.n1 * self.n2), b=zeros(self.n_out))
+    fn apply(self, p, x, train=false):
+        let a = x[0]
+        let b = x[1]
+        return stack([sum((a @ p.W[k]) * b, axis=-1) for k in range(self.n_out)], axis=-1) + p.b
+    fn describe(self) = f"bilinear({self.n1} × {self.n2} → {self.n_out})"
+
+fn bilinear(n1, n2, n_out) = Bilinear(n1, n2, n_out)
+
+let Slice = SliceLayer
+
+class GradScale(Layer):
+    # identity forward; backward the gradient is multiplied by alpha
+    fn __init__(self, alpha=0.08):
+        self.alpha = float(alpha)
+    fn apply(self, p, x, train=false) = x * self.alpha + stop_gradient(x) * (1.0 - self.alpha)
+    fn describe(self) = f"grad_scale({self.alpha})"
+
+fn grad_scale(alpha=0.08) = GradScale(alpha)
+
+class Checkpoint(Layer):
+    # same results as the inner layer (native programs keep the activations)
+    fn __init__(self, inner):
+        self.inner = inner
+    fn init(self, seed=0) = self.inner.init(seed)
+    fn apply(self, params, x, train=false) = self.inner(params, x, train)
+    fn children(self) = [self.inner]
+    fn describe(self) = f"checkpoint({self.inner.describe()})"
+
+fn checkpoint(layer) = Checkpoint(layer)
+
+fn rope_tables(T, hd, base=10000.0, offset=0) = _rope_tables(T, hd, base, offset)
+
+# =============================================================== parameter trees and layer state
+let tree_leaves = __builtin("tree_leaves")
+let tree_map = __builtin("tree_map")
+
+fn _is_rec(x) = str(type(x)).lower() == "record"
+
+fn tree_map2(f, a, b) = tree_map(f, a, b)
+
+fn param_paths(params, prefix=""):
+    var out = []
+    if _is_rec(params):
+        for k in keys(params):
+            out = out + param_paths(getattr(params, k), f"{prefix}.{k}" if prefix else k)
+    elif isinstance(params, list) or isinstance(params, tuple):
+        for i in range(len(params)):
+            out = out + param_paths(params[i], f"{prefix}[{i}]")
+    elif str(type(params)).startswith("Tensor"):
+        out.append((prefix, params))
+    return out
+
+fn _path_match(path, pats):
+    if callable(pats):
+        return bool(pats(path))
+    let ps = [pats] if isinstance(pats, str) else list(pats)
+    for q0 in ps:
+        let q = str(q0)
+        if path == q or path.startswith(q + ".") or path.startswith(q + "["):
+            return true
+        if q.endswith("*") and path.startswith(q[:len(q) - 1]):
+            return true
+    return false
+
+fn frozen_paths(params, freeze=none, train_only=none):
+    var out = set()
+    if freeze == none and train_only == none:
+        return out
+    for pa in param_paths(params):
+        if (freeze != none and _path_match(pa[0], freeze)) or (train_only != none and not _path_match(pa[0], train_only)):
+            out.add(pa[0])
+    return out
+
+fn stateful_layers(model):
+    var out = []
+    var todo = [model]
+    var seen = []
+    while len(todo) > 0:
+        let l = todo.pop(0)
+        if any([s is l for s in seen]):
+            continue
+        seen.append(l)
+        if getattr(l, "stateful", false) or getattr(l, "persistent", false):
+            out.append(l)
+        todo = list(l.children()) + todo
+    return out
+
+fn model_state(model) = [record(**l.state_get()) for l in stateful_layers(model)]
+
+fn set_model_state(model, states):
+    let ls = stateful_layers(model)
+    let st = list(states)
+    if len(st) != len(ls):
+        raise RuntimeError(f"set_model_state: {len(st)} states for {len(ls)} stateful layers")
+    for i in range(len(ls)):
+        var d = {}
+        for k in keys(st[i]):
+            d[k] = st[i][k] if isinstance(st[i], dict) else getattr(st[i], k)
+        ls[i].state_set(d)
+
+fn state_arrays(model, prefix="S"):
+    var out = {}
+    let ls = stateful_layers(model)
+    for i in range(len(ls)):
+        let st = ls[i].state_get()
+        for k in keys(st):
+            out[f"{prefix}{i}:{k}"] = tensor(st[k])
+    return out
+
+fn restore_state_arrays(model, data, prefix="S"):
+    let ls = stateful_layers(model)
+    for i in range(len(ls)):
+        var st = ls[i].state_get()
+        for k in keys(st):
+            let key = f"{prefix}{i}:{k}"
+            if key in data:
+                st[k] = tensor(data[key]) if ndim(st[k]) > 0 else float(data[key])
+        ls[i].state_set(st)
+
+fn tied_output(owner) = TiedOutput(owner)
+
+# =============================================================== long-range graph learning
+fn _ints(t) = t.tolist() if str(type(t)).startswith("Tensor") else [int(v) for v in t]
+
+fn _adjacency_lists(g, undirected=false):
+    var out = [[] for _ in range(g.n)]
+    let s = g.src.tolist()
+    let d = g.dst.tolist()
+    for k in range(len(s)):
+        if s[k] != d[k]:
+            out[s[k]].append(d[k])
+            if undirected:
+                out[d[k]].append(s[k])
+    return out
+
+fn hop_distances(g, source, undirected=true):
+    # hops from `source` to every node (-1 when unreachable), breadth first
+    let adj = _adjacency_lists(g, undirected)
+    var dist = [-1] * g.n
+    let s = int(source)
+    if s < 0 or s >= g.n:
+        raise ShapeError(f"hop_distances(): node {s} is outside 0..{g.n - 1}")
+    dist[s] = 0
+    var q = [s]
+    var head = 0
+    while head < len(q):
+        let u = q[head]
+        head = head + 1
+        for v in adj[u]:
+            if dist[v] < 0:
+                dist[v] = dist[u] + 1
+                q.append(v)
+    return tensor(dist, "int64")
+
+fn eccentricity(g, undirected=true, samples=64, seed=0):
+    # the longest shortest path (in hops) seen from up to `samples` start nodes
+    if g.n == 0:
+        return 0
+    let starts = range(g.n) if g.n <= samples else permutation(g.n, seed=seed).tolist()[:int(samples)]
+    var best = 0
+    for s in starts:
+        best = max(best, max(hop_distances(g, s, undirected).tolist()))
+    return int(best)
+
+fn k_hop(g, k, undirected=false):
+    # an edge u -> v for every v within 1..k hops of u (edge hop = the distance), plus self loops
+    let K = int(k)
+    if K < 1:
+        raise RuntimeError("k_hop(): k must be at least 1")
+    let adj = _adjacency_lists(g, undirected)
+    var src = []
+    var dst = []
+    var hop = []
+    for s in range(g.n):
+        var seen = {s: 0}
+        var order = [s]
+        var frontier = [s]
+        for depth in range(1, K + 1):
+            var nxt = []
+            for u in frontier:
+                for v in adj[u]:
+                    if v not in seen:
+                        seen[v] = depth
+                        order.append(v)
+                        nxt.append(v)
+            frontier = nxt
+            if len(frontier) == 0:
+                break
+        for v in order:
+            if v != s:
+                src.append(s)
+                dst.append(v)
+                hop.append(seen[v])
+    for i in range(g.n):
+        src.append(i)
+        dst.append(i)
+        hop.append(0)
+    var out = _make_graph(src, dst, g.n, false, false, none, none, hop)
+    out.batch = g.batch
+    out.graphs = g.graphs
+    return out
+
+fn _drop(x, p, train):
+    if not train or p <= 0:
+        return x
+    return x * ((rand(*shape(x)) >= p) / (1.0 - p))
+
+fn _owned(types):
+    if isinstance(types, int):
+        if types < 1:
+            raise ShapeError("types must be >= 1 (or a list of node type ids)")
+        return [int(types), none]
+    let ids = _ints(types)
+    if len(ids) == 0 or len(set(ids)) != len(ids) or min(ids) < 0:
+        raise ShapeError(f"node types {ids}: give distinct type ids >= 0")
+    return [len(ids), ids]
+
+fn _local_types(g, n, T, ids=none):
+    let t = g.ntype.tolist() if g != none and g.ntype != none else [0] * n
+    if ids == none:
+        return [v if v < T else T for v in t]
+    var lut = {}
+    for i in range(len(ids)):
+        lut[ids[i]] = i
+    return [lut[v] if v in lut else T for v in t]
+
+fn _type_masks(g, n, T, ids=none):
+    let loc = _local_types(g, n, T, ids)
+    return [reshape(tensor([v == k for v in loc]), n, 1) for k in range(T)]
+
+fn _owned_mask(g, n, T, ids) = reshape(tensor([v < T for v in _local_types(g, n, T, ids)]), n, 1)
+
+fn _owned_edges(g, R, rel_ids=none):
+    let s0 = g.src.tolist()
+    let d0 = g.dst.tolist()
+    let r0 = g.rel.tolist()
+    var lut = {}
+    if rel_ids != none:
+        for i in range(len(rel_ids)):
+            lut[rel_ids[i]] = i
+    var src = []
+    var dst = []
+    var rel = []
+    for k in range(len(s0)):
+        if s0[k] == d0[k]:
+            continue
+        var r = r0[k]
+        if rel_ids != none:
+            if r not in lut:
+                continue
+            r = lut[r]
+        elif r >= R:
+            raise ShapeError(f"a layer with {R} relations got a graph with relation {r}")
+        src.append(s0[k])
+        dst.append(d0[k])
+        rel.append(r)
+    return [src, dst, rel]
+
+class GraphTransformer(Layer):
+    # pre-norm residual block: x + attention over neighbours (by relation and hop), then x + MLP
+    fn __init__(self, d, heads=4, relations=1, ff=none, max_hop=16, activation="gelu"):
+        self.d = int(d)
+        self.h = int(heads)
+        self.R = max(1, int(relations))
+        if self.d % self.h:
+            raise ShapeError(f"graph_transformer: d={self.d} must be divisible by heads={self.h}")
+        self.ff = int(ff) if ff else 4 * self.d
+        self.max_hop = int(max_hop)
+        self.norm1 = LayerNorm(self.d)
+        self.norm2 = LayerNorm(self.d)
+        self.mlp = Sequential([Linear(self.d, self.ff), Activation(activation), Linear(self.ff, self.d)])
+    fn init(self, seed=0):
+        let d = self.d
+        return record(n1=self.norm1.init(), n2=self.norm2.init(), Wq=_glorot(_sub(seed, 0), d, d),
+                      Wk=stack([_glorot(_sub(seed, 10 + r), d, d) for r in range(self.R)], axis=0),
+                      Wv=stack([_glorot(_sub(seed, 100 + r), d, d) for r in range(self.R)], axis=0),
+                      Wo=_glorot(_sub(seed, 2), d, d) * 0.5, bo=zeros(d),
+                      rel_bias=zeros(self.R, self.h), hop_bias=zeros(self.max_hop + 1, self.h),
+                      mlp=self.mlp.init(_sub(seed, 1)))
+    fn apply(self, p, x, train=false):
+        let g = _graph()
+        if g.relations > self.R:
+            raise RuntimeError(f"graph_transformer(relations={self.R}) got a graph with {g.relations} relations")
+        let N = g.n
+        let H = self.h
+        let hd = self.d // self.h
+        let s0 = g.src.tolist()
+        let d0 = g.dst.tolist()
+        let r0 = g.rel.tolist()
+        let h0 = g.hop.tolist()
+        var src = []
+        var dst = []
+        var rel = []
+        var hop = []
+        for k in range(len(s0)):
+            if s0[k] != d0[k]:
+                src.append(s0[k])
+                dst.append(d0[k])
+                rel.append(r0[k])
+                hop.append(min(h0[k], self.max_hop))
+        let E = len(src)
+        let h = self.norm1(p.n1, x)
+        let q = reshape(h @ p.Wq, N, H, hd)
+        var y = x
+        if E > 0:
+            let hs = h[tensor(src, "int64")]
+            var kp = []
+            var vp = []
+            var order = []
+            for r in range(self.R):
+                let idx = [e for e in range(E) if rel[e] == r]
+                if len(idx) > 0:
+                    let ti = tensor(idx, "int64")
+                    kp.append(hs[ti] @ p.Wk[r])
+                    vp.append(hs[ti] @ p.Wv[r])
+                    order.extend(idx)
+            var inv = [0] * E
+            for i in range(E):
+                inv[order[i]] = i
+            let it = tensor(inv, "int64")
+            let ke = reshape(concat(kp, axis=0)[it], E, H, hd)
+            let ve = reshape(concat(vp, axis=0)[it], E, H, hd)
+            let dt = tensor(dst, "int64")
+            let score = sum(q[dt] * ke, axis=-1) / sqrt(hd) + p.rel_bias[tensor(rel, "int64")] + p.hop_bias[tensor(hop, "int64")]
+            let alpha = segment_softmax(score, dt, N)
+            let msg = _segsum(ve * reshape(alpha, E, H, 1), dt, N)
+            y = x + reshape(msg, N, self.d) @ p.Wo + p.bo
+        return y + self.mlp(p.mlp, self.norm2(p.n2, y), train)
+    fn children(self) = [self.mlp]
+    fn describe(self) = f"graph_transformer(d={self.d}, heads={self.h}" + (f", {self.R} relations" if self.R > 1 else "") + ")"
+
+class GlobalAttention(Layer):
+    # pre-norm residual self-attention over all nodes of the same graph (graphs of a batch never see each other)
+    fn __init__(self, d, heads=4, max_keys=4096, ratio=1.0, learned_keys=false, bias=false, zero_init=false,
+                types=none, dropout=0.0):
+        self.d = int(d)
+        self.h = int(heads)
+        self.max_keys = int(max_keys)
+        self.p_drop = float(dropout)
+        if self.d % self.h:
+            raise ShapeError(f"global_attention: d={self.d} must be divisible by heads={self.h}")
+        self.hd = self.d // self.h
+        self.ratio = float(ratio)
+        self.H = max(1, int(round(self.h * self.ratio)))
+        self.inner = self.H * self.hd
+        self.learned = bool(learned_keys)
+        self.bias = bool(bias)
+        self.zero = bool(zero_init)
+        let ow = _owned(types) if types != none else [none, none]
+        self.T = ow[0]
+        self.type_ids = ow[1]
+        self.norm = LayerNorm(self.d)
+    fn init(self, seed=0):
+        let d = self.d
+        let i = self.inner
+        var f = {"n": self.norm.init(), "Wq": _glorot(_sub(seed, 0), d, i), "Wk": _glorot(_sub(seed, 1), d, i),
+                 "Wv": _glorot(_sub(seed, 2), d, i),
+                 "Wo": zeros(i, d) if self.zero else _glorot(_sub(seed, 3), i, d) * 0.5, "bo": zeros(d)}
+        if self.bias:
+            f["bq"] = zeros(i)
+            f["bk"] = zeros(i)
+            f["bv"] = zeros(i)
+        if self.learned:
+            f["ks_w"] = _randn(_sub(seed, 4), d, 1) * 0.02
+            f["ks_b"] = zeros(1)
+        return record(**f)
+    fn _keys(self, idx, score):
+        let n = len(idx)
+        let m = self.max_keys
+        if n <= m or m <= 0:
+            return idx
+        if self.learned:
+            let pos = sorted(range(n), key=fn(j) => (-score[idx[j]], j))[:m]
+            return [idx[j] for j in sorted(pos)]
+        let step = (n - 1) / (m - 1) if m > 1 else 0.0
+        return [idx[int(j * step)] if j < m - 1 else idx[n - 1] for j in range(m)]
+    fn apply(self, p, x, train=false):
+        let g = _CTX["graph"]
+        let N = shape(x)[0]
+        let batch = g.batch.tolist() if g != none else [0] * N
+        let ownl = [true] * N if self.T == none else _local_types(g, N, self.T, self.type_ids)
+        let own = [true] * N if self.T == none else [v < self.T for v in ownl]
+        let H = self.H
+        let hd = self.hd
+        let h = self.norm(p.n, x)
+        var q = h @ p.Wq
+        var k = h @ p.Wk
+        var v = h @ p.Wv
+        if self.bias:
+            q = q + p.bq
+            k = k + p.bk
+            v = v + p.bv
+        var score = none
+        if self.learned:
+            let s = h @ p.ks_w + p.ks_b
+            v = v * (2.0 * sigmoid(s))
+            score = flatten(s).tolist()
+        var outs = []
+        var rows = []
+        let bs = sorted(set([batch[i] for i in range(N) if own[i]]))
+        for b in bs:
+            let idx = [i for i in range(N) if batch[i] == b and own[i]]
+            let keys = self._keys(idx, score)
+            let n = len(idx)
+            let m = len(keys)
+            let ti = tensor(idx, "int64")
+            let tk = tensor(keys, "int64")
+            let qb = transpose(reshape(q[ti], n, H, hd), [1, 0, 2])
+            let kb = transpose(reshape(k[tk], m, H, hd), [1, 2, 0])
+            let vb = transpose(reshape(v[tk], m, H, hd), [1, 0, 2])
+            let a = softmax((qb @ kb) / sqrt(hd), axis=-1)
+            outs.append(reshape(transpose(a @ vb, [1, 0, 2]), n, self.inner))
+            rows.extend(idx)
+        if len(outs) == 0:
+            return x
+        let out = _segsum(concat(outs, axis=0) if len(outs) > 1 else outs[0], tensor(rows, "int64"), N)
+        let delta = _drop(out @ p.Wo + p.bo, self.p_drop, train)
+        if self.T != none:
+            return x + where(reshape(tensor(own), N, 1), delta, 0.0)
+        return x + delta
+    fn describe(self):
+        let extra = (f", ratio={self.ratio}" if self.H != self.h else "") + (", learned keys" if self.learned else "")
+        return f"global_attention(d={self.d}, heads={self.h}, max_keys={self.max_keys}{extra})"
+
+class MixHop(Layer):
+    # several hop distances in parallel: concat_k (Â^k x) W_k, Â the mean over incoming neighbours
+    fn __init__(self, n_in, n_out, hops=[0, 1, 2]):
+        self.n_in = int(n_in)
+        self.n_out = int(n_out)
+        self.hops = [int(k) for k in hops]
+        if len(self.hops) == 0 or min(self.hops) < 0:
+            raise RuntimeError("mix_hop(): hops must be a list of distances >= 0")
+    fn init(self, seed=0) = record(W=stack([_glorot(_sub(seed, i), self.n_in, self.n_out) for i in range(len(self.hops))], axis=0),
+                                   b=zeros(self.n_out * len(self.hops)))
+    fn apply(self, p, x, train=false):
+        let g = _graph()
+        let s0 = g.src.tolist()
+        let d0 = g.dst.tolist()
+        var src = []
+        var dst = []
+        for k in range(len(s0)):
+            if s0[k] != d0[k]:
+                src.append(s0[k])
+                dst.append(d0[k])
+        let st = tensor(src, "int64")
+        let dt = tensor(dst, "int64")
+        var powers = {0: x}
+        var cur = x
+        for k in range(1, max(self.hops) + 1):
+            cur = segment_mean(cur[st], dt, g.n) if len(src) > 0 else cur * 0.0
+            powers[k] = cur
+        return concat([powers[self.hops[i]] @ p.W[i] for i in range(len(self.hops))], axis=1) + p.b
+    fn describe(self) = f"mix_hop({self.n_in} → {self.n_out} × hops {self.hops})"
+
+class GraphMemory(Layer):
+    # the k most salient node states of every graph, weighted by sigmoid(score): [graphs, k, d]
+    fn __init__(self, d, k=16):
+        self.d = int(d)
+        self.k = int(k)
+    fn init(self, seed=0) = record(w=_glorot(seed, self.d, 1), b=zeros(1))
+    fn apply(self, p, x, train=false):
+        let g = _CTX["graph"]
+        let N = shape(x)[0]
+        let batch = g.batch.tolist() if g != none else [0] * N
+        var graphs = max(batch) + 1 if N > 0 else 0
+        if g != none and g.leading != none:
+            graphs = min(graphs, int(g.leading))
+        let score = reshape(x @ p.w + p.b, N)
+        let raw = score.tolist()
+        var sel = []
+        var valid = []
+        for b in range(graphs):
+            let idx = [i for i in range(N) if batch[i] == b]
+            let top = [idx[j] for j in sorted(range(len(idx)), key=fn(j) => (-raw[idx[j]], j))[:self.k]]
+            valid.append([1.0 if j < len(top) else 0.0 for j in range(self.k)])
+            let fillv = top[0] if len(top) > 0 else 0
+            sel.extend(top + [fillv] * (self.k - len(top)))
+        let st = tensor(sel, "int64")
+        let weight = reshape(1.0 / (1.0 + exp(-score[st])), graphs, self.k, 1) * reshape(tensor(valid), graphs, self.k, 1)
+        return reshape(x[st], graphs, self.k, self.d) * weight
+    fn describe(self) = f"graph_memory(d={self.d}, k={self.k})"
+
+class PickRows(Layer):
+    # the rows named by the batch's graph: g.picks[name]
+    fn __init__(self, name):
+        self.name = str(name)
+    fn apply(self, p, x, train=false):
+        let g = _CTX["graph"]
+        let picks = g.picks if g != none and g.picks != none else {}
+        if self.name not in picks:
+            raise ShapeError(f"pick_rows('{self.name}'): the batch's graph has no picks['{self.name}']")
+        let idx = [int(v) for v in flatten(tensor(picks[self.name])).tolist()]
+        if len(idx) == 0:
+            return reshape(x[tensor([0], "int64")], 1, -1) * 0.0
+        return x[tensor(idx, "int64")]
+    fn describe(self) = f"pick_rows('{self.name}')"
+
+class TypedLinear(Layer):
+    # a linear layer with its own weights for every node type (rows of other types give zeros)
+    fn __init__(self, n_in, n_out, types, bias=true, std=none):
+        self.n_in = int(n_in)
+        self.n_out = int(n_out)
+        self.bias = bool(bias)
+        let ow = _owned(types)
+        self.T = ow[0]
+        self.type_ids = ow[1]
+        self.std = std
+    fn init(self, seed=0):
+        let s = self.std if self.std else 1.0 / sqrt(self.n_in)
+        let W = _randn(seed, self.T, self.n_in, self.n_out) * s
+        return record(W=W, b=zeros(self.T, self.n_out)) if self.bias else record(W=W)
+    fn apply(self, p, x, train=false):
+        let masks = _type_masks(_CTX["graph"], shape(x)[0], self.T, self.type_ids)
+        var acc = none
+        for t in range(self.T):
+            var y = x @ p.W[t]
+            if self.bias:
+                y = y + p.b[t]
+            y = where(masks[t], y, 0.0)
+            acc = y if acc is none else acc + y
+        return acc
+    fn describe(self) = f"typed_linear({self.n_in} -> {self.n_out}, {self.T} types)"
+
+class TypedNorm(Layer):
+    # layer norm with its own scale and shift for every node type
+    fn __init__(self, d, types, eps=1e-5):
+        self.d = int(d)
+        self.eps = float(eps)
+        let ow = _owned(types)
+        self.T = ow[0]
+        self.type_ids = ow[1]
+    fn init(self, seed=0) = record(gamma=ones(self.T, self.d), beta=zeros(self.T, self.d))
+    fn apply(self, p, x, train=false):
+        let masks = _type_masks(_CTX["graph"], shape(x)[0], self.T, self.type_ids)
+        var acc = none
+        for t in range(self.T):
+            let y = where(masks[t], layer_norm(x, p.gamma[t], p.beta[t], self.eps), 0.0)
+            acc = y if acc is none else acc + y
+        return acc
+    fn describe(self) = f"typed_norm({self.d}, {self.T} types)"
+
+class HGT(Layer):
+    # heterogeneous graph transformer: weights per node type, a key transform per relation and head
+    fn __init__(self, d, heads=4, types=1, relations=1, ffn_mult=4, dropout=0.0, out_bias="node", act="gelu"):
+        self.d = int(d)
+        self.h = int(heads)
+        self.fm = int(ffn_mult)
+        self.p_drop = float(dropout)
+        if out_bias != "node" and out_bias != "type":
+            raise ShapeError("hgt: out_bias is \"node\" (nodes with incoming edges) or \"type\" (every node of a type that has incoming edges in the batch)")
+        self.out_bias = out_bias
+        let ow = _owned(types)
+        self.T = ow[0]
+        self.type_ids = ow[1]
+        let orl = _owned(relations)
+        self.R = orl[0]
+        self.rel_ids = orl[1]
+        if self.d % self.h:
+            raise ShapeError(f"hgt: d={self.d} must be divisible by heads={self.h}")
+        self.hd = self.d // self.h
+        self.norm = TypedNorm(d, types)
+        self.q = TypedLinear(d, d, types)
+        self.k = TypedLinear(d, d, types)
+        self.v = TypedLinear(d, d, types)
+        self.o = TypedLinear(d, d, types)
+        self.act = str(act)
+        self.ffn = Sequential([LayerNorm(d), Linear(d, d * self.fm), Activation(self.act), Linear(d * self.fm, d)]) if self.fm > 0 else none
+    fn init(self, seed=0):
+        var f = {"norm": self.norm.init(_sub(seed, 0)), "q": self.q.init(_sub(seed, 1)), "k": self.k.init(_sub(seed, 2)),
+                 "v": self.v.init(_sub(seed, 3)), "o": self.o.init(_sub(seed, 4)),
+                 "rel": _randn(_sub(seed, 6), self.R, self.h, self.hd, self.hd) * 0.02}
+        if self.ffn != none:
+            f["ffn"] = self.ffn.init(_sub(seed, 5))
+        return record(**f)
+    fn _out_mask(self, g, N, dst):
+        if self.out_bias == "node":
+            var has = [false] * N
+            for v in dst:
+                has[v] = true
+            return reshape(tensor(has), N, 1)
+        let t = g.ntype.tolist() if g != none and g.ntype != none else [0] * N
+        let recv = set([t[v] for v in dst])
+        let loc = _local_types(g, N, self.T, self.type_ids)
+        return reshape(tensor([(t[i] in recv) and loc[i] < self.T for i in range(N)]), N, 1)
+    fn apply(self, p, x, train=false):
+        let g = _graph()
+        let N = shape(x)[0]
+        let H = self.h
+        let hd = self.hd
+        let oe = _owned_edges(g, self.R, self.rel_ids)
+        let src = oe[0]
+        let dst = oe[1]
+        let rel = oe[2]
+        let xn = self.norm(p.norm, x)
+        let q = reshape(self.q(p.q, xn), N, H, hd)
+        let k = reshape(self.k(p.k, xn), N, H, hd)
+        let v = reshape(self.v(p.v, xn), N, H, hd)
+        let any_type = _owned_mask(g, N, self.T, self.type_ids)
+        var y = x
+        if len(src) > 0:
+            let E = len(src)
+            let st = tensor(src, "int64")
+            let dt = tensor(dst, "int64")
+            let kr = reshape(reshape(k[st], E, H, 1, hd) @ p.rel[tensor(rel, "int64")], E, H, hd)
+            let score = sum(q[dt] * kr, axis=-1) / sqrt(hd)
+            let a = segment_softmax(score, dt, N)
+            let msg = reshape(reshape(a, E, H, 1) * v[st], E, self.d)
+            let agg = _segsum(msg, dt, N)
+            y = x + where(self._out_mask(g, N, dst), _drop(self.o(p.o, agg), self.p_drop, train), 0.0)
+        if self.ffn == none:
+            return y
+        let f = _drop(self.ffn(p.ffn, y, train), self.p_drop, train)
+        return y + where(any_type, f, 0.0)
+    fn children(self) = [self.ffn] if self.ffn != none else []
+    fn describe(self) = f"hgt(d={self.d}, heads={self.h}, {self.T} node types, {self.R} relations)"
+
+fn graph_transformer(d, heads=4, relations=1, ff=none, max_hop=16, activation="gelu") = GraphTransformer(d, heads, relations, ff, max_hop, activation)
+fn global_attention(d, heads=4, max_keys=4096, ratio=1.0, learned_keys=false, bias=false, zero_init=false, types=none, dropout=0.0) = GlobalAttention(d, heads, max_keys, ratio, learned_keys, bias, zero_init, types, dropout)
+fn mix_hop(n_in, n_out, hops=[0, 1, 2]) = MixHop(n_in, n_out, hops)
+fn graph_memory(d, k=16) = GraphMemory(d, k)
+fn pick_rows(name) = PickRows(name)
+fn typed_linear(n_in, n_out, types, bias=true, std=none) = TypedLinear(n_in, n_out, types, bias, std)
+fn typed_norm(d, types, eps=1e-5) = TypedNorm(d, types, eps)
+fn hgt(d, heads=4, types=1, relations=1, ffn_mult=4, dropout=0.0, out_bias="node", act="gelu") = HGT(d, heads, types, relations, ffn_mult, dropout, out_bias, act)
+
+fn graph_transformer_net(n_in, d, out, layers=4, heads=4, relations=1, global_every=2, max_keys=4096, task="node", pool="mean"):
+    var L = [Linear(n_in, d)]
+    for i in range(int(layers)):
+        L.append(GraphTransformer(d, heads, relations))
+        if global_every and (i + 1) % int(global_every) == 0:
+            L.append(GlobalAttention(d, heads, max_keys))
+    L.append(LayerNorm(d))
+    if task == "graph":
+        L.append(GraphPool(pool))
+    elif task != "node":
+        raise RuntimeError("graph_transformer_net(): task must be \"node\" or \"graph\"")
+    L.append(Linear(d, out))
+    return Sequential(L)

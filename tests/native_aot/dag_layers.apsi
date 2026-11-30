@@ -1,0 +1,58 @@
+use layers
+use nn
+# a fixed fill so both engines start from the same weights
+fn fill(p, s) = tree_map(fn(a) => reshape(tensor([sin(s * (i + 1)) * 0.3 for i in range(len(flatten(a)))]), *shape(a)), p)
+
+let X = reshape(tensor([sin(0.37 * i) for i in range(32)]), 8, 4)
+let Y = reshape(tensor([cos(0.21 * i) for i in range(8)]), 8, 1)
+
+# two branches merged, then a head
+let m = layers.dag([["h1", layers.linear(4, 6), "x"], ["h2", layers.linear(4, 6), "x"],
+                    ["sum", layers.add(), ["h1", "h2"]], ["cat", layers.concatenate(), ["h1", "h2"]],
+                    ["prod", layers.multiply(), ["h1", "h2"]], ["out", layers.linear(12, 1), "cat"]],
+                   inputs=["x"], output=["out", "sum", "prod"])
+let p = fill(m.init(1), 0.7)
+let outs = m(p, X)
+print(m.describe(), shape(outs[0]), shape(outs[1]), shape(outs[2]))
+print(round(float(sum(outs[0])), 6), round(float(sum(outs[1])), 6), round(float(sum(outs[2])), 6))
+
+# trained through fit with a single output
+let m2 = layers.dag([["a", layers.linear(4, 8), "x"], ["r", layers.activation("tanh"), "a"], ["o", layers.linear(8, 1), "r"]])
+let res = layers.fit(m2, fill(m2.init(0), 0.3), X, Y, loss="mse", opt=adam(0.05), epochs=60, verbose=false)
+print("dag fit", round(res.history[0], 5), round(res.history[59], 5))
+
+# siamese: one encoder for both inputs
+let sm = layers.siamese(layers.linear(4, 3), combine="concat", head=layers.linear(6, 1))
+let sp = fill(sm.init(0), 0.5)
+print(sorted(keys(sp)), round(float(sum(sm(sp, [X, X * 0.5]))), 6))
+
+# autoencoder and VAE (eval mode: z = mu)
+let ae = layers.autoencoder(4, 2, hidden=[5])
+let ao = ae(fill(ae.init(0), 0.4), X)
+print("ae", shape(ao[0]), shape(ao[1]), round(float(sum(ao[0])), 6))
+let va = layers.vae(4, 2, hidden=[5])
+let vp = fill(va.init(0), 0.6)
+let vo = va(vp, X)
+print("vae", [shape(t) for t in vo], round(float(layers.vae_loss(vo, X, beta=0.5)), 6))
+
+# small layers
+let sc = layers.scale(4)
+print("scale", round(float(sum(sc(fill(sc.init(0), 0.9), X))), 6))
+let bl = layers.bilinear(4, 4, 3)
+print("bilinear", shape(bl(fill(bl.init(0), 0.2), [X, X])), round(float(sum(bl(fill(bl.init(0), 0.2), [X, X]))), 6))
+let sl = layers.slice_layer(1, 3)
+print("slice", shape(sl(none, X)))
+let gs = layers.grad_scale(0.25)
+let gg = grad(fn(z) => sum(gs(none, z) * 3.0))(X)
+print("grad_scale", round(float(gg[0, 0]), 6))
+let ck = layers.checkpoint(layers.linear(4, 2))
+let cp = fill(ck.init(0), 0.8)
+print("checkpoint", round(float(sum(ck(cp, X))), 6), ck.describe())
+print("state", len(layers.model_state(m)))
+
+# tied embeddings: logits with the embedding table
+let lm = layers.dag([["emb", layers.embedding(10, 4), "x"], ["out", layers.tied_output("emb"), "emb"]])
+let lp = fill(lm.init(0), 0.3)
+print("tied", shape(lm(lp, tensor([[1, 2, 3]], "int64"))))
+for l in [layers.linear(3, 2), layers.embedding(5, 3), layers.reshape_layer(2, 3), layers.parallel([layers.linear(2, 2)]), layers.scale(3), layers.swiglu(8), layers.conv2d_layer(1, 4), layers.lstm_layer(3, 4, false), layers.multi_head_attention(8, 2, true), layers.transformer_block(8, 2), layers.global_avg_pool(), layers.flatten_layer(), layers.identity(), layers.last_step(), layers.residual(layers.linear(2, 2)), layers.add(), layers.bilinear(2, 3, 4), layers.moe(8, 4, 2), layers.gat(4, 3, 2), layers.mean_pool(), layers.select(1)]:
+    print(l.describe())
