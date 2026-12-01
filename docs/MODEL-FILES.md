@@ -179,10 +179,45 @@ classifier.load(password="a long passphrase")      # or key=...
 print(classifier.predict(x))
 ```
 
-The library holds the package and three functions (`load`, `predict`, `info`); it needs only Apsi installed, never
-your training program or its folder. The key stays with whoever may run the model. `--embed-key KEY` puts the key
-inside the library so it runs without one: convenient for your own deployments, but anyone who has the library can
-then run the model.
+The library holds the package and the functions `load`, `predict`, `info` and `as_torch` (the model as a PyTorch
+module for inference, when PyTorch is installed). It needs only Apsi installed, never your training program or its
+folder. The key stays with whoever may run the model. `--embed-key KEY` puts the key inside the library so it runs
+without one: convenient for your own deployments, but anyone who has the library can then run the model.
+
+**Opening packages from others is safe.** A package can only make Apsi's own layers. A package that names anything
+else, such as a process, a function, or a class imported into an Apsi module, is refused before anything is made,
+even if it was sealed with the right key.
+
+**The publisher's signature.** The key that opens a package can also seal a changed one, so everyone you give the
+key to could make a package that opens. A signature proves who made the file:
+
+```apsi
+let me = new_signing_key()                       # record(private=…, public=…): keep private to yourself
+pack_model("model.apsipkg", model, p, key=k, sign=me.private, expires="2027-12-31")
+print(package_info("model.apsipkg").signed)      # true: checked without the key that opens it
+let m = load_package("model.apsipkg", key=k, signer=me.public)   # refused unless signed by you, unchanged
+```
+
+A library built from a signed package checks the signature every time it opens the package. After `expires=`, the
+package is refused.
+
+**A watermark per copy.** Encryption protects the file, not the weights while the model runs: whoever runs it on
+their own machine has the decrypted weights in memory. A watermark does not stop that copy, but it makes the copy
+traceable:
+
+```apsi
+let copy = watermark(p, owner_key, "customer-0042")             # weights move by 0.2 % of their spread
+pack_model("for-0042.apsipkg", model, copy, key=k, sign=me.private)
+# later, on weights found somewhere:
+let r = watermark_check(found, owner_key, customers, reference=p)
+print(r.found, r.scores[r.found])                # "customer-0042", z far above 6
+```
+
+Each copy carries a different mark. The mark survives fine-tuning and added noise, and the check never names a mark
+the weights do not carry (false matches: about one in a billion at the threshold of 6). With `reference=` (your
+unmarked weights) the check works for a model of any size. Without it, the model needs about 10 M weights at the
+default strength. Measure the effect on your model's answers before you ship. A mark does not survive retraining
+from scratch, or a change to the shape of the weights (pruning whole rows, distillation into another model).
 
 ## 5. Choosing a format
 

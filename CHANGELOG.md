@@ -29,6 +29,11 @@
   on several cards too (12 bytes per parameter without the protections that are on below 2 B).
 - **Data-center cards are not paced:** B200, H100, A100, L40 and the like run at their own limits unless
   `APSI_GPU_TEMP` is set.
+- **Sealed packages:** opening a package can only make Apsi's own layers. Before, a package sealed with the right
+  key could name any class in a module that Apsi imports, such as a process. Publisher signatures (Ed25519:
+  `new_signing_key`, `pack_model(sign=)`, `load_package(signer=)`, checked by `package_info` without the key) and
+  `expires=`. Watermarks per copy (`watermark`, `watermark_check`, with or without the unmarked weights). The library
+  built from a package checks the signature and offers `as_torch()`.
 - Worker threads leave one core to the operating system and run below normal priority.
 - **The standard library in native programs:** `linalg` (LU, Cholesky, QR, symmetric and general eigenproblems,
   SVD, least squares), `stats` (every distribution, test and model of `apsi run`, the same results), `sci` (FFT,

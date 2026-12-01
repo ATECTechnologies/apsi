@@ -6,7 +6,15 @@
       nothing in it can be read, and a changed byte is refused. The key comes from a password (scrypt, 2^15 x 8)
       or is given as 32 random bytes (new_key()).
   load_package(path, password=None, key=None) -> a Packaged model: .predict(x), .metadata, .model, .params
-  package_info(path)       what can be read without the key (format, names in the metadata you chose to show, sizes)
+  package_info(path)       what can be read without the key (format, names in the metadata you chose to show, sizes,
+                           the publisher's signature, checked)
+  new_signing_key()        a publisher's Ed25519 key pair: pack_model(..., sign=private) signs the whole file, and
+                           anyone can check who made it (package_info, load_package(..., signer=public)) without
+                           the key that opens it; the key that opens a package cannot forge this signature
+  watermark(params, key, mark) / watermark_check(params, key, marks)
+                           a mark of your own spread over every weight matrix, too small to change what the model
+                           does and different for every copy you hand out: weights taken from memory or fine-tuned
+                           still carry it, and the check says which copy they came from
   build_library(package, out_dir, name)
       a Python library folder `name/` that holds the package and a three-function API (load, predict, info): it
       needs only the Apsi runtime, never the training program or its folder. Ship the folder (or zip it); the key
@@ -20,6 +28,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import struct
 
@@ -29,6 +38,7 @@ from .errors import RuntimeErr
 from .values import Record
 
 MAGIC = b"APSIPKG1"
+SIG = 64                                              # an Ed25519 signature at the end of a signed package
 FORMAT = "apsi-package"
 SCRYPT = dict(n=2 ** 15, r=8, p=1)
 _EXTRA = ("config",)                                  # attributes set on a layer after it was made, kept as well
@@ -172,15 +182,7 @@ def _unspec(v, arrays):
     if "$r" in v:
         return Record(**{k: _unspec(x, arrays) for k, x in v["$r"].items()})
     if "$o" in v:
-        import importlib
-        mod, _, qual = v["$o"].partition(":")
-        if not (mod == "apsi" or mod.startswith("apsi.")):
-            raise PackageError(f"refused: the package names a class outside Apsi ({mod})")
-        cls = importlib.import_module(mod)
-        for part in qual.split("."):
-            cls = getattr(cls, part)
-        if not isinstance(cls, type):
-            raise PackageError(f"refused: {v['$o']} is not a class")
+        cls = _safe_class(v["$o"])
         if "a" in v:
             obj = cls(*_unspec(v["a"], arrays), **_unspec(v["k"], arrays))
             for k, x in v.get("x", {}).items():
@@ -191,6 +193,32 @@ def _unspec(v, arrays):
             setattr(obj, k, _unspec(x, arrays))
         return obj
     raise PackageError("a damaged architecture in the package")
+
+
+def _safe_class(name):
+    """The class a package names, only when it is one of Apsi's own layers (or a part of one that Apsi marks as
+    storable): a package opened from someone else never makes any other object (a process, a file, a socket)."""
+    import importlib
+    from .layers import Layer
+    mod, _, qual = str(name).partition(":")
+    if not (mod == "apsi" or mod.startswith("apsi.")) or not qual or any(p.startswith("_") and p != "__init__"
+                                                                          for p in mod.split(".")[1:]):
+        raise PackageError(f"refused: the package names a class outside Apsi's layers ({name})")
+    try:
+        obj = importlib.import_module(mod)
+    except ImportError:
+        raise PackageError(f"refused: no module {mod} in this Apsi") from None
+    for part in qual.split("."):
+        if not part.isidentifier() or part.startswith("__"):
+            raise PackageError(f"refused: {name}")
+        obj = getattr(obj, part, None)
+        if not isinstance(obj, type):                     # only classes, never a module or a function on the way
+            raise PackageError(f"refused: {name} is not one of Apsi's layers")
+    if obj.__module__ != mod or obj.__qualname__ != qual:   # (a class imported into an Apsi module from elsewhere)
+        raise PackageError(f"refused: {name} is not defined by Apsi")
+    if not (issubclass(obj, Layer) or getattr(obj, "_packable", False)):
+        raise PackageError(f"refused: {name} is not a layer (a package holds layers, numbers, text and arrays)")
+    return obj
 
 
 def _tree(params, arrays):
@@ -217,27 +245,70 @@ def _unnpz(raw):
 
 
 # ============================================================================= the file
-def pack_model(path, model, params, password=None, key=None, metadata=None, public=None):
+def new_signing_key():
+    """A publisher's key pair: record(private=hex, public=hex). Keep the private one to yourself; give the public one
+    to whoever should check that a package is yours."""
+    from . import ed25519
+    sk, pk = ed25519.keypair()
+    return Record(private=sk.hex(), public=pk.hex())
+
+
+def _key_bytes(k, what):
+    b = bytes.fromhex(k) if isinstance(k, str) else bytes(k)
+    if len(b) != 32:
+        raise PackageError(f"{what} is 32 bytes (64 hex digits)")
+    return b
+
+
+def _until(expires):
+    """An expiry as seconds since 1970 (UTC): a date "2027-01-31", a date and time, or a number."""
+    import datetime
+    if expires is None:
+        return None
+    if isinstance(expires, (int, float)):
+        return float(expires)
+    try:
+        d = datetime.datetime.fromisoformat(str(expires))
+    except ValueError:
+        raise PackageError(f"expires={expires!r}: a date such as \"2027-01-31\"") from None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=datetime.timezone.utc)
+    return d.timestamp()
+
+
+def pack_model(path, model, params, password=None, key=None, metadata=None, public=None, sign=None, expires=None):
     """Write the model and its weights as one encrypted file. metadata: anything JSON-able, sealed with the rest;
-    public: a few names / numbers anyone may read without the key (package_info). Returns the path."""
+    public: a few names / numbers anyone may read without the key (package_info); sign: the publisher's private
+    signing key (new_signing_key()); expires: a date after which load_package refuses it. Returns the path."""
     if password is None and key is None:
         raise PackageError("pack_model needs password= or key= (new_key() makes a key)")
     arch, weights = [], []
     payload = json.dumps({"format": FORMAT, "model": _spec(model, arch), "params": _tree(params, weights),
-                          "metadata": metadata if metadata is not None else {}},
+                          "metadata": metadata if metadata is not None else {}, "expires": _until(expires)},
                          separators=(",", ":"), default=str).encode()
     body = struct.pack("<Q", len(payload)) + payload + _npz(arch + weights) + struct.pack("<Q", len(arch))
     salt, nonce = os.urandom(16), os.urandom(12)
     kdf = dict(SCRYPT) if key is None else None
     k_enc, k_mac = _keys(_master(password, key, salt, kdf or SCRYPT), salt)
     sealed = chacha20(k_enc, nonce, body)
-    head = json.dumps({"format": FORMAT, "version": 1, "cipher": "chacha20+hmac-sha256", "salt": salt.hex(),
-                       "nonce": nonce.hex(), "kdf": ({"scrypt": kdf} if kdf else "key"),
-                       "public": public or {}, "bytes": len(sealed)}, separators=(",", ":")).encode()
+    signer = None
+    if sign is not None:
+        from . import ed25519
+        signer = ed25519.public_of(_key_bytes(sign, "the signing key")).hex()
+    h = {"format": FORMAT, "version": 2 if signer else 1, "cipher": "chacha20+hmac-sha256", "salt": salt.hex(),
+         "nonce": nonce.hex(), "kdf": ({"scrypt": kdf} if kdf else "key"), "public": public or {},
+         "bytes": len(sealed)}
+    if signer:
+        h["signer"] = signer
+    head = json.dumps(h, separators=(",", ":")).encode()
     mac = hmac.new(k_mac, MAGIC + struct.pack("<I", len(head)) + head + sealed, hashlib.sha256).digest()
+    out = MAGIC + struct.pack("<I", len(head)) + head + sealed + mac
+    if signer:
+        from . import ed25519
+        out += ed25519.sign(_key_bytes(sign, "the signing key"), out)
     tmp = str(path) + ".tmp"
     with open(tmp, "wb") as f:
-        f.write(MAGIC + struct.pack("<I", len(head)) + head + sealed + mac)
+        f.write(out)
     os.replace(tmp, path)
     return str(path)
 
@@ -248,15 +319,36 @@ def _read(path):
     if raw[:8] != MAGIC or len(raw) < 12 + 32:
         raise PackageError(f"{path} is not an Apsi model package")
     hl = struct.unpack("<I", raw[8:12])[0]
-    head = json.loads(raw[12:12 + hl])
+    if 12 + hl + 32 > len(raw):
+        raise PackageError(f"{path} is cut short or damaged")
+    try:
+        head = json.loads(raw[12:12 + hl])
+    except ValueError:
+        raise PackageError(f"{path}: a damaged header") from None
+    if not isinstance(head, dict) or head.get("format") != FORMAT:
+        raise PackageError(f"{path} is not an Apsi model package")
     return raw, head, hl
 
 
+def _signature_ok(raw, head):
+    """None for an unsigned package; True / False: the publisher's signature over everything before it."""
+    signer = head.get("signer")
+    if not signer:
+        return None
+    from . import ed25519
+    try:
+        return len(raw) > SIG and ed25519.verify(bytes.fromhex(signer), raw[:-SIG], raw[-SIG:])
+    except ValueError:
+        return False
+
+
 def package_info(path):
-    """What anyone can read without the key."""
+    """What anyone can read without the key; signer / signed: the publisher's public key and whether the file is
+    exactly as they signed it."""
     raw, head, _ = _read(path)
     return Record(format=head["format"], version=head["version"], cipher=head["cipher"],
-                  password=isinstance(head["kdf"], dict), public=head.get("public", {}), bytes=len(raw))
+                  password=isinstance(head["kdf"], dict), public=head.get("public", {}), bytes=len(raw),
+                  signer=head.get("signer"), signed=_signature_ok(raw, head))
 
 
 class Packaged:
@@ -276,10 +368,21 @@ class Packaged:
         return self.model.describe() if hasattr(self.model, "describe") else type(self.model).__name__
 
 
-def load_package(path, password=None, key=None):
+def load_package(path, password=None, key=None, signer=None):
     """Open a package (the same password or key it was packed with). A wrong key or a changed byte is refused
-    before anything is decoded."""
+    before anything is decoded. signer: the publisher's public key: the package must be signed by it."""
     raw, head, hl = _read(path)
+    ok = _signature_ok(raw, head)
+    if ok is False:
+        raise PackageError("the publisher's signature does not match: the package was changed")
+    if signer is not None:
+        want = _key_bytes(signer, "signer").hex()
+        if ok is None:
+            raise PackageError("the package is not signed (signer= asks for a signed one)")
+        if head["signer"] != want:
+            raise PackageError("the package is signed by someone else")
+    if ok:
+        raw = raw[:-SIG]
     salt, nonce = bytes.fromhex(head["salt"]), bytes.fromhex(head["nonce"])
     kdf = head["kdf"]["scrypt"] if isinstance(head["kdf"], dict) else SCRYPT
     if not isinstance(head["kdf"], dict) and key is None:
@@ -292,12 +395,104 @@ def load_package(path, password=None, key=None):
     body = chacha20(k_enc, nonce, sealed)
     n = struct.unpack("<Q", body[:8])[0]
     doc = json.loads(body[8:8 + n])
+    if doc.get("expires") is not None:
+        import time
+        if time.time() > float(doc["expires"]):
+            raise PackageError("this package has expired")
     narch = struct.unpack("<Q", body[-8:])[0]
     arrays = _unnpz(body[8 + n:-8])
     arch, weights = arrays[:narch], arrays[narch:]
     model = _unspec(doc["model"], arch)
     params = _unspec(doc["params"], weights)
-    return Packaged(model, params, doc.get("metadata", {}))
+    pk = Packaged(model, params, doc.get("metadata", {}))
+    pk.signer = head.get("signer")
+    return pk
+
+
+# ============================================================================= watermarks in the weights
+def _marked_leaves(params, min_size):
+    """(index in tree order, array) of every weight matrix big enough to carry the mark."""
+    from .values import tree_leaves
+    out = []
+    for i, a in enumerate(tree_leaves(params)):
+        a_ = np.asarray(a.a if hasattr(a, "a") and not isinstance(a, np.ndarray) else a)
+        if a_.dtype.kind == "f" and a_.ndim >= 2 and a_.size >= min_size:
+            out.append((i, a_))
+    return out
+
+
+def _mark_key(key):
+    if isinstance(key, (bytes, bytearray)) and len(key) == 32:
+        return bytes(key)
+    k = str(key)
+    if len(k) == 64:
+        try:
+            return bytes.fromhex(k)
+        except ValueError:
+            pass
+    if not k:
+        raise PackageError("the watermark key is empty")
+    return hashlib.sha256(k.encode()).digest()
+
+
+def _pattern(key, mark, i, shape):
+    """±1 for every weight of leaf i, from the owner's key and the mark (HMAC-SHA256 seeds the generator)."""
+    k = _mark_key(key)
+    seed = hmac.new(k, f"apsi-watermark|{mark}|{i}|{tuple(shape)}".encode(), hashlib.sha256).digest()
+    rng = np.random.default_rng(int.from_bytes(seed[:16], "little"))
+    return rng.integers(0, 2, size=shape, dtype=np.int8).astype(np.float32) * 2.0 - 1.0
+
+
+def watermark(params, key, mark, strength=0.002, min_size=256):
+    """The weights with `mark` (a text: a buyer, a download id) spread over every weight matrix: each weight moves by
+    strength x its matrix's spread, in a direction only `key` (64 hex digits, or any text) can tell. Returns the
+    new tree (the given one is not changed). The default moves weights by 0.2 % of their spread.
+
+    Checking with the unmarked weights (watermark_check(..., reference=)) finds the mark in any model; without
+    them the margin is about strength x sqrt(weights) standard deviations: enough from about 10 M weights at the
+    default (a 1 B model: 60), or raise strength for a small model."""
+    from .values import tree_leaves, tree_map
+    strength = float(strength)
+    chosen = dict(_marked_leaves(params, int(min_size)))
+    if not chosen:
+        raise PackageError(f"watermark: no weight matrix with {min_size} weights or more to carry the mark")
+    it = iter(range(len(tree_leaves(params))))
+
+    def mark_leaf(a):
+        i = next(it)
+        if i not in chosen:
+            return a
+        w = chosen[i].astype(np.float64)
+        sd = float(w.std()) or 1.0
+        return (w + strength * sd * _pattern(key, mark, i, w.shape)).astype(chosen[i].dtype)
+    return tree_map(mark_leaf, params)
+
+
+def watermark_check(params, key, marks, min_size=256, threshold=6.0, reference=None):
+    """Which of `marks` these weights carry: record(found=the mark or none, scores={mark: z}, threshold, weights).
+    z is how many standard deviations the weights lean toward that mark's pattern: about 0 (|z| < 4) for weights
+    that never carried it, large for weights that did, also after fine-tuning or added noise. A found mark has z
+    above threshold (6: one chance in a billion of a false match) and is the highest. reference: the weights before
+    any mark (kept by the owner): the check then reads only what changed, and finds a mark in a model of any size."""
+    leaves = _marked_leaves(params, int(min_size))
+    if reference is not None:
+        ref = dict(_marked_leaves(reference, int(min_size)))
+        if set(ref) != {i for i, _ in leaves} or any(ref[i].shape != a.shape for i, a in leaves):
+            raise PackageError("watermark_check: reference= is not the same model as the weights checked")
+        leaves = [(i, a.astype(np.float64) - ref[i].astype(np.float64)) for i, a in leaves]
+    marks = [marks] if isinstance(marks, (str, int)) else list(marks)
+    total = sum(a.size for _, a in leaves)
+    scores = {}
+    for m in marks:
+        num, den = 0.0, 0.0
+        for i, a in leaves:
+            x = a.astype(np.float64) - (0.0 if reference is not None else float(a.mean()))
+            num += float((x * _pattern(key, m, i, a.shape)).sum())
+            den += float((x * x).sum())
+        scores[m] = num / math.sqrt(den) if den > 0 else 0.0
+    best = max(scores, key=scores.get) if scores else None
+    found = best if best is not None and scores[best] >= float(threshold) else None
+    return Record(found=found, scores=scores, threshold=float(threshold), weights=total)
 
 
 # ============================================================================= a library around a package
@@ -307,14 +502,16 @@ import os as _os
 _HERE = _os.path.dirname(_os.path.abspath(__file__))
 _PKG = _os.path.join(_HERE, "model.apsipkg")
 _KEY = {key!r}
+_SIGNER = {signer!r}
 _model = None
 
 
 def load(password=None, key=None):
-    """Open the model (once): the password or key it was sealed with{embedded}."""
+    """Open the model (once): the password or key it was sealed with{embedded}. A package that is not exactly as its
+    publisher signed it is refused."""
     global _model
     from apsi.modelpack import load_package
-    _model = load_package(_PKG, password=password, key=key if key is not None else _KEY)
+    _model = load_package(_PKG, password=password, key=key if key is not None else _KEY, signer=_SIGNER)
     return _model
 
 
@@ -328,23 +525,43 @@ def predict(x, **kw):
 def info():
     from apsi.modelpack import package_info
     return package_info(_PKG)
+
+
+def as_torch():
+    """The model as a PyTorch module (inference): module(x) takes and gives torch tensors, on the device of x."""
+    import numpy as np
+    import torch
+
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            with torch.no_grad():
+                y = predict(x.detach().cpu().numpy())
+            return torch.from_numpy(np.ascontiguousarray(np.asarray(y, dtype=np.float32))).to(x.device)
+    if _model is None:
+        load()
+    return Model()
 '''
 
 
-def build_library(package, out_dir, name, embed_key=None):
-    """A Python library folder out_dir/name holding the package and load / predict / info. Only the Apsi runtime
-    is needed to use it (pip install apsi): never the program that trained the model. embed_key: put this key in
-    the library (anyone with the library can then run the model: use it for convenience, not for secrecy)."""
+def build_library(package, out_dir, name, embed_key=None, signer=None):
+    """A Python library folder out_dir/name holding the package and load / predict / info / as_torch (a PyTorch
+    module). Only the Apsi runtime is needed to use it (pip install apsi): never the program that trained the model.
+    embed_key: put this key in the library (anyone with the library can then run the model: use it for convenience,
+    not for secrecy). signer: the publisher's public key, checked every time the library opens the package (by
+    default the signer of a signed package)."""
     import re
     import shutil
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(name)):
         raise PackageError("the library's name: letters, digits and _ (a Python module name)")
-    package_info(package)                                                  # a package, or a clear error
+    info = package_info(package)                                           # a package, or a clear error
+    if info.signed is False:
+        raise PackageError("the package's signature does not match: it was changed after it was signed")
+    signer = _key_bytes(signer, "signer").hex() if signer is not None else info.signer
     d = os.path.join(str(out_dir), str(name))
     os.makedirs(d, exist_ok=True)
     shutil.copyfile(package, os.path.join(d, "model.apsipkg"))
     with open(os.path.join(d, "__init__.py"), "w", encoding="utf-8") as f:
-        f.write(_LIB_INIT.format(name=name, key=embed_key,
+        f.write(_LIB_INIT.format(name=name, key=embed_key, signer=signer,
                                  embedded=" (the key is inside this library)" if embed_key else ""))
     with open(os.path.join(str(out_dir), "pyproject.toml"), "w", encoding="utf-8") as f:
         f.write(f'[project]\nname = "{name}"\nversion = "1.0.0"\ndependencies = ["apsi"]\n\n'
@@ -356,7 +573,8 @@ def build_library(package, out_dir, name, embed_key=None):
 
 def names():
     return dict(pack_model=pack_model, load_package=load_package, package_info=package_info,
-                build_library=build_library, new_key=new_key)
+                build_library=build_library, new_key=new_key, new_signing_key=new_signing_key, watermark=watermark,
+                watermark_check=watermark_check)
 
 
 def cmd_package(args):
@@ -366,6 +584,9 @@ def cmd_package(args):
             i = package_info(args.file)
             print(f"{args.file}: {i.format} v{i.version}, {i.cipher}, {'password' if i.password else 'key'}, "
                   f"{i.bytes:,} bytes")
+            if i.signer:
+                print(f"  signed by {i.signer}: " + ("the file is as signed" if i.signed else
+                                                     "THE SIGNATURE DOES NOT MATCH (changed after signing)"))
             for k, v in (i.public or {}).items():
                 print(f"  {k}: {v}")
         elif args.action == "lib":
