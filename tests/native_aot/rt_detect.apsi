@@ -1,0 +1,34 @@
+# use rt: background model, blobs, tracking and 3-D helpers (same answers natively and under apsi run)
+use rt
+let bg = rt.background()
+let tr = rt.tracker()
+var found = [0]
+var last = [none]
+fn process(frame, info):
+    let r = bg.update(frame)
+    let tracks = tr.update(r.objects)
+    if len(tracks) > 0:
+        found[0] = found[0] + 1
+        last[0] = tracks[0]
+let rep = rt.video(rt.synthetic(320, 240, fps=0), process, frames=60, warmup=0)
+let t = last[0]
+print(rep.frames, found[0] > 40, t.id, round(t.vx), round(t.vy), t.box[1], t.box[3])
+var mask = zeros(48, 64)
+mask[4:12, 4:12] = 1.0
+mask[30:40, 40:60] = 1.0
+let bl = rt.blobs(mask, cell=4)
+print(len(bl), bl[0].box, bl[1].box, round(bl[0].cx, 1), round(bl[1].cy, 1), bl[0].area)
+let K = rt.intrinsics(640, 480, fov=90)
+print(round(float(K[0, 0]), 3), rt.locate(319.5, 239.5, 2.0, K))
+let px = rt.project([[1.0, 0.5, 2.0]], K)
+print(round(float(px[0, 0]), 2), round(float(px[0, 1]), 2))
+let R = rt.rotation(yaw=90)
+let q = rt.transform([[0.0, 0.0, 1.0]], R, [0.0, 1.0, 0.0])
+print(round(float(q[0, 0]), 6), round(float(q[0, 1]), 6), round(float(q[0, 2]), 6))
+var depth = zeros(4, 6) + 3.0
+depth[0, 0] = 0.0
+print(shape(rt.backproject(depth, rt.intrinsics(6, 4))), float(rt.stereo_depth([[14.0, 0.0]], 700, 0.12)[0, 0]))
+let tr2 = rt.tracker(min_hits=1)
+let a = tr2.update([[10, 10], [100, 100]])
+let b = tr2.update([[14, 12], [104, 100]])
+print([x.id for x in b], round(b[0].vx, 2), round(b[0].cx, 2))

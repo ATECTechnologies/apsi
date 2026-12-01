@@ -124,6 +124,25 @@
   memory over 200 000 iterations, 10 000 async tasks with threads and generators, hostile model / data files, JSON
   fuzzing and the sandbox.
 
+### Real time: faster, steadier, detection, tracking and 3-D
+- **Video pipelines 2–3× faster under `apsi run` and 10–40× faster natively** (2-vCPU VM, gray + motion per frame):
+  4K 62 → 161 fps (`apsi run`) and 0 → 42 fps (native); every size from 640×480 to 3840×2160 now holds its target
+  in both, and 4K jitter fell from 18.5 to 3.3 ms. How: the synthetic source repaints only what changed; an uncapped
+  source makes a frame only when the last one was taken (no wasted work, every frame of a list processed) and a
+  paced one never paints over the frame being processed; the previous frame is no longer copied when it cannot
+  change; `rt.gray(frame)` inside `process` reuses the pipeline's gray image; gray and motion split large frames over
+  the cores; native frames use C helpers for gray, masks, subsampling and cells, and native tensors got tight loops
+  for comparisons, `where`, float32 arithmetic, `abs` / `sqrt`, dtype conversions and `x[..., k]`.
+- **Loops adapt to the machine:** the spin before each deadline is twice the worst recent sleep overshoot
+  (0.1–3 ms) instead of a fixed 1.5 ms: less CPU on a quiet machine, no missed deadlines on a busy one.
+- **`rt.background()`**: a per-pixel model of the scene (mean and spread), lighting changes taken out, parked
+  objects fade in; `.update(frame)` gives `moving`, `mask`, `objects`, `light`.
+- **`rt.blobs(mask)`**: separate objects with tight boxes and true centres, a few milliseconds at 4K.
+- **`rt.tracker()`**: ids that stay with each object, velocity, prediction through short occlusions.
+- **3-D:** `rt.intrinsics`, `rotation`, `transform`, `project`, `locate`, `backproject` (depth image → point cloud),
+  `stereo_depth`.
+- Same answers natively and under `apsi run` (`tests/native_aot/rt_detect.apsi`); `examples/48_detect_and_track.apsi`.
+
 ### Licence and security policy 2.2
 - **Apsi License 2.2** replaces 2.0, with nothing that 2.0 allowed taken away: clearer definitions (affiliates,
   paid accounts and plug-ins, package registries, electronic notices); model training and analysis of the source

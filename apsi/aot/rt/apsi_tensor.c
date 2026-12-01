@@ -173,6 +173,10 @@ static AV tcopy(ATensor *a, int dt) {
     }
     ATensor *t = t_like(a, dt < 0 ? a->dt : dt);
     if (t->dt == a->dt) memcpy(t->p, a->p, (size_t)a->n * (size_t)dt_size[a->dt]);
+    else if (a->dt == DT_BOOL && t->dt == DT_F32) { const uint8_t *x = (const uint8_t *)a->p; float *r = (float *)t->p; for (int64_t i = 0; i < a->n; i++) r[i] = (float)x[i]; }
+    else if (a->dt == DT_BOOL && t->dt == DT_F64) { const uint8_t *x = (const uint8_t *)a->p; double *r = (double *)t->p; for (int64_t i = 0; i < a->n; i++) r[i] = (double)x[i]; }
+    else if (a->dt == DT_F32 && t->dt == DT_F64) { const float *x = (const float *)a->p; double *r = (double *)t->p; for (int64_t i = 0; i < a->n; i++) r[i] = (double)x[i]; }
+    else if (a->dt == DT_F64 && t->dt == DT_F32) { const double *x = (const double *)a->p; float *r = (float *)t->p; for (int64_t i = 0; i < a->n; i++) r[i] = (float)x[i]; }
     else for (int64_t i = 0; i < a->n; i++) t_set(t, i, t_get(a, i));
     return a_obj(t);
 }
@@ -434,9 +438,53 @@ static AV ewise(int op, AV av, AV bv) {
         float *r = (float *)o->p; int64_t n = o->n;
         if (a->dt == DT_F32 && b->dt == DT_F32) {
             float *x = (float *)a->p, *y = (float *)b->p; int64_t sa = a->n == 1 ? 0 : 1, sb = b->n == 1 ? 0 : 1;
-            for (int64_t i = 0; i < n; i++) r[i] = (float)eop(op, x[i * sa], y[i * sb]);
-        } else if (a->dt == DT_F32) { float *x = (float *)a->p; double y = t_get(b, 0); for (int64_t i = 0; i < n; i++) r[i] = (float)eop(op, x[i], y); }
+            if (sa == 1 && sb == 1 && op <= E_DIV) {
+                switch (op) {
+                case E_ADD: for (int64_t i = 0; i < n; i++) r[i] = x[i] + y[i]; break;
+                case E_SUB: for (int64_t i = 0; i < n; i++) r[i] = x[i] - y[i]; break;
+                case E_MUL: for (int64_t i = 0; i < n; i++) r[i] = x[i] * y[i]; break;
+                default: for (int64_t i = 0; i < n; i++) r[i] = x[i] / y[i]; break;
+                }
+            } else for (int64_t i = 0; i < n; i++) r[i] = (float)eop(op, x[i * sa], y[i * sb]);
+        } else if (a->dt == DT_F32) {
+            float *x = (float *)a->p; double y = t_get(b, 0); float yf = (float)y;
+            switch (op) {
+            case E_ADD: for (int64_t i = 0; i < n; i++) r[i] = x[i] + yf; break;
+            case E_SUB: for (int64_t i = 0; i < n; i++) r[i] = x[i] - yf; break;
+            case E_MUL: for (int64_t i = 0; i < n; i++) r[i] = x[i] * yf; break;
+            default: for (int64_t i = 0; i < n; i++) r[i] = (float)eop(op, x[i], y);
+            }
+        }
         else { double x = t_get(a, 0); float *y = (float *)b->p; for (int64_t i = 0; i < n; i++) r[i] = (float)eop(op, x, y[i]); }
+        return a_obj(o);
+    }
+    if (dt == DT_BOOL && op >= E_LT && op <= E_NE && (a->dt == DT_F32 || a->dt == DT_F64) && (b->dt == DT_F32 || b->dt == DT_F64)
+        && (same_shape(a, b) || (a->n == 1 && a->nd <= b->nd) || (b->n == 1 && b->nd <= a->nd))) {
+        /* comparisons of float tensors (masks): one tight loop instead of one generic step per element */
+        uint8_t *r = (uint8_t *)o->p; int64_t n = o->n;
+#define CMP_LOOP(TA, TB) do { const TA *x = (const TA *)a->p; const TB *y = (const TB *)b->p; \
+        int64_t sa = a->n == 1 ? 0 : 1, sb = b->n == 1 ? 0 : 1; \
+        switch (op) { \
+        case E_LT: for (int64_t i = 0; i < n; i++) r[i] = x[i * sa] < y[i * sb]; break; \
+        case E_LE: for (int64_t i = 0; i < n; i++) r[i] = x[i * sa] <= y[i * sb]; break; \
+        case E_GT: for (int64_t i = 0; i < n; i++) r[i] = x[i * sa] > y[i * sb]; break; \
+        case E_GE: for (int64_t i = 0; i < n; i++) r[i] = x[i * sa] >= y[i * sb]; break; \
+        case E_EQ: for (int64_t i = 0; i < n; i++) r[i] = x[i * sa] == y[i * sb]; break; \
+        default: for (int64_t i = 0; i < n; i++) r[i] = x[i * sa] != y[i * sb]; break; } } while (0)
+        if (a->dt == DT_F32 && b->dt == DT_F32) CMP_LOOP(float, float);
+        else if (a->dt == DT_F32 && b->n == 1 && op <= E_GE && (double)(float)t_get(b, 0) == t_get(b, 0)) {
+            float yv = (float)t_get(b, 0); const float *x = (const float *)a->p;      /* the number is exact in float32 */
+            switch (op) {
+            case E_LT: for (int64_t i = 0; i < n; i++) r[i] = x[i] < yv; break;
+            case E_LE: for (int64_t i = 0; i < n; i++) r[i] = x[i] <= yv; break;
+            case E_GT: for (int64_t i = 0; i < n; i++) r[i] = x[i] > yv; break;
+            default: for (int64_t i = 0; i < n; i++) r[i] = x[i] >= yv; break;
+            }
+        }
+        else if (a->dt == DT_F64 && b->dt == DT_F64) CMP_LOOP(double, double);
+        else if (a->dt == DT_F32) CMP_LOOP(float, double);
+        else CMP_LOOP(double, float);
+#undef CMP_LOOP
         return a_obj(o);
     }
     if ((dt == DT_F64 || dt == DT_F32) && nd >= 1 && o->n > 0 && op <= E_MIN) {
@@ -553,7 +601,16 @@ static AV unary(int op, AV v) {
     else if (dt == DT_BOOL || (dt == DT_I64 && !(op == U_NEG || op == U_ABS || op == U_RELU || op == U_SIGN || op == U_SQUARE || op == U_FLOOR || op == U_CEIL || op == U_ROUND))) dt = DT_F64;
     ATensor *o = t_like(a, dt);
     if (a->dt == DT_F64 && dt == DT_F64) vec_unary(op, (const double *)a->p, (double *)o->p, a->n);
-    else if (a->dt == DT_F32 && dt == DT_F32) { float *x = (float *)a->p, *r = (float *)o->p; for (int64_t i = 0; i < a->n; i++) r[i] = (float)uop(op, x[i]); }
+    else if (a->dt == DT_F32 && dt == DT_F32) {
+        float *x = (float *)a->p, *r = (float *)o->p; int64_t n = a->n;
+        switch (op) {                        /* the common ones as loops the compiler vectorizes */
+        case U_ABS: for (int64_t i = 0; i < n; i++) r[i] = fabsf(x[i]); break;
+        case U_NEG: for (int64_t i = 0; i < n; i++) r[i] = -x[i]; break;
+        case U_SQRT: for (int64_t i = 0; i < n; i++) r[i] = sqrtf(x[i]); break;
+        case U_RELU: for (int64_t i = 0; i < n; i++) r[i] = x[i] > 0.0f ? x[i] : 0.0f; break;
+        default: for (int64_t i = 0; i < n; i++) r[i] = (float)uop(op, x[i]);
+        }
+    }
     else for (int64_t i = 0; i < a->n; i++) t_set(o, i, uop(op, t_get(a, i)));
     return a_obj(o);
 }
@@ -986,6 +1043,20 @@ static AV t_getitem_host(AV v, AV index) {
         }
         a_ntmp = sp;
         if (ond == 0) return t_scalar(o, 0);
+        return a_obj(o);
+    }
+    if (a->nd >= 2 && sels[last].kind == 0 && sels[last - 1].kind == 1 && o->n > 0 && (es == 4 || es == 8)) {
+        /* x[..., k]: one strided run per row of the axis before it (a channel of an image) */
+        int64_t run = sels[last - 1].len, nruns = o->n / (run ? run : 1);
+        int64_t k = sel_pos(&sels[last], 0, a->sh[last]), step = sels[last - 1].step * st[last - 1];
+        for (int64_t r = 0; r < nruns; r++) {
+            int64_t src = k * st[last] + sels[last - 1].start * st[last - 1];
+            for (int d = 0; d < last - 1; d++) src += sel_pos(&sels[d], cnt[d], a->sh[d]) * st[d];
+            if (es == 4) { const uint32_t *x = (const uint32_t *)a->p + src; uint32_t *y = (uint32_t *)o->p + r * run; for (int64_t i = 0; i < run; i++) y[i] = x[i * step]; }
+            else { const uint64_t *x = (const uint64_t *)a->p + src; uint64_t *y = (uint64_t *)o->p + r * run; for (int64_t i = 0; i < run; i++) y[i] = x[i * step]; }
+            for (int d = last - 2; d >= 0; d--) { if (sels[d].kind == 0) continue; if (++cnt[d] < sels[d].len) break; cnt[d] = 0; }
+        }
+        a_ntmp = sp;
         return a_obj(o);
     }
     for (int64_t i = 0; i < o->n; i++) {
@@ -1581,6 +1652,26 @@ AV a_tensor_where(AV c, AV a, AV b) {
     if (on_dev(val_of(c)) || on_dev(a) || on_dev(b)) { AV r = d_where(val_of(c), a, b); a_ntmp = sp; return r; }
     AV tc = as_tensor(val_of(c)); A_PUSH(tc); AV ta = as_tensor(a); A_PUSH(ta); AV tb = as_tensor(b); A_PUSH(tb);
     ATensor *C = TT(tc), *A = TT(ta), *B = TT(tb);
+    {
+        int odt = (A->dt == DT_F64 || B->dt == DT_F64) ? DT_F64 : (A->dt == DT_F32 || B->dt == DT_F32) ? DT_F32 : -1;
+        int okA = (A->n == 1 && A->nd <= C->nd) ? 1 : (same_shape(C, A) && A->dt == odt) ? 2 : 0;
+        int okB = (B->n == 1 && B->nd <= C->nd) ? 1 : (same_shape(C, B) && B->dt == odt) ? 2 : 0;
+        if (C->dt == DT_BOOL && odt >= 0 && okA && okB) {     /* masks: one tight loop */
+            const uint8_t *c = (const uint8_t *)C->p; int64_t n = C->n;
+            ATensor *o = t_new(odt, C->nd, C->sh);
+            if (odt == DT_F32) {
+                const float *x = okA == 2 ? (const float *)A->p : NULL, *y = okB == 2 ? (const float *)B->p : NULL;
+                float xa = okA == 1 ? (float)t_get(A, 0) : 0.0f, yb = okB == 1 ? (float)t_get(B, 0) : 0.0f; float *r = (float *)o->p;
+                for (int64_t i = 0; i < n; i++) r[i] = c[i] ? (x ? x[i] : xa) : (y ? y[i] : yb);
+            } else {
+                const double *x = okA == 2 ? (const double *)A->p : NULL, *y = okB == 2 ? (const double *)B->p : NULL;
+                double xa = okA == 1 ? t_get(A, 0) : 0.0, yb = okB == 1 ? t_get(B, 0) : 0.0; double *r = (double *)o->p;
+                for (int64_t i = 0; i < n; i++) r[i] = c[i] ? (x ? x[i] : xa) : (y ? y[i] : yb);
+            }
+            a_ntmp = sp;
+            return a_obj(o);
+        }
+    }
     int64_t s1[MAXD], s2[MAXD]; int nd1 = bshape(C, A, s1); ATensor tmp; tmp.nd = (uint8_t)nd1; memcpy(tmp.sh, s1, sizeof s1);
     int nd = bshape(&tmp, B, s2);
     int dt = (A->dt == DT_F64 || B->dt == DT_F64) ? DT_F64 : (A->dt == DT_F32 || B->dt == DT_F32) ? DT_F32 : A->dt;
@@ -2203,6 +2294,141 @@ static AV tb_to_host1(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (vo
 BI(tb_to_gpu) { UNUSED; if (!a_gpu_available()) return a[0]; return move_tree(a[0], 1); }   /* no card: the tensor stays here, as apsi run */
 BI(tb_to_host) { UNUSED; return move_tree(a[0], 0); }
 BI(tb_gpu_available) { UNUSED; return a_bool(a_gpu_available()); }
+/* ------------------------------------------------------------------ frame helpers for use rt (float32 images) */
+typedef struct { const float *x; float *y; int64_t w, c, rows_per; int64_t h; } RtGray;
+static void rt_gray_part(void *p, int64_t q) {
+    RtGray *g = (RtGray *)p;
+    int64_t r0 = q * g->rows_per, r1 = r0 + g->rows_per < g->h ? r0 + g->rows_per : g->h;
+    for (int64_t r = r0; r < r1; r++) {
+        const float *x = g->x + r * g->w * g->c; float *y = g->y + r * g->w;
+        for (int64_t i = 0; i < g->w; i++) y[i] = x[i * g->c] * 0.299f + x[i * g->c + 1] * 0.587f + x[i * g->c + 2] * 0.114f;
+    }
+}
+BI(tb_rt_gray) {              /* __rt_gray(img): BT.601 luminance of a float32 H×W×3 (or ×4) image, on every core */
+    UNUSED;
+    AV v = as_tensor(a[0]);
+    if (on_dev(v)) v = to_host(v);
+    int sp = a_ntmp; A_PUSH(v);
+    if (TT(v)->dt != DT_F32) { v = tcopy(TT(v), DT_F32); A_PUSH(v); }
+    ATensor *t = TT(v);
+    if (t->nd != 3 || t->sh[2] < 3) a_error("ValueError", "rt.gray: an H x W x 3 image is needed");
+    int64_t sh[2] = {t->sh[0], t->sh[1]};
+    ATensor *o = t_new(DT_F32, 2, sh);
+    RtGray g = {(const float *)t->p, (float *)o->p, t->sh[1], t->sh[2], 0, t->sh[0]};
+    int64_t parts = t->n > (1 << 18) ? a_threads() * 2 : 1; if (parts < 1) parts = 1;
+    g.rows_per = (t->sh[0] + parts - 1) / parts; if (g.rows_per < 1) g.rows_per = 1;
+    parts = (t->sh[0] + g.rows_per - 1) / g.rows_per;
+    if (parts > 1) a_parallel(rt_gray_part, &g, parts); else rt_gray_part(&g, 0);
+    a_ntmp = sp;
+    return a_obj(o);
+}
+BI(tb_rt_mask) {              /* __rt_mask(a, b, threshold, step): float32 1/0 where |a - b| > threshold, every step-th pixel */
+    UNUSED;
+    int sp = a_ntmp;
+    AV va = as_tensor(a[0]); A_PUSH(va); AV vb = as_tensor(a[1]); A_PUSH(vb);
+    if (on_dev(va)) { va = to_host(va); A_PUSH(va); }
+    if (on_dev(vb)) { vb = to_host(vb); A_PUSH(vb); }
+    if (TT(va)->dt != DT_F32) { va = tcopy(TT(va), DT_F32); A_PUSH(va); }
+    if (TT(vb)->dt != DT_F32) { vb = tcopy(TT(vb), DT_F32); A_PUSH(vb); }
+    ATensor *A = TT(va), *B = TT(vb);
+    if (A->nd != 2 || !same_shape(A, B)) a_error("ValueError", "rt.diff: frame sizes differ");
+    float thr = (float)(a[2].t == T_INT ? (double)a[2].i : a[2].f);
+    int64_t st = n > 3 ? (a[3].t == T_INT ? a[3].i : (int64_t)a[3].f) : 1; if (st < 1) st = 1;
+    int64_t H = A->sh[0], W = A->sh[1], h = (H + st - 1) / st, w = (W + st - 1) / st, sh[2] = {h, w};
+    ATensor *o = t_new(DT_F32, 2, sh);
+    const float *x = (const float *)A->p, *y = (const float *)B->p; float *r = (float *)o->p;
+    for (int64_t i = 0; i < h; i++) {
+        const float *xr = x + i * st * W, *yr = y + i * st * W; float *rr = r + i * w;
+        for (int64_t j = 0; j < w; j++) rr[j] = fabsf(xr[j * st] - yr[j * st]) > thr ? 1.0f : 0.0f;
+    }
+    a_ntmp = sp;
+    return a_obj(o);
+}
+static AV rt_f32_host(AV v) {             /* a float32 tensor on the host (pushed by the caller's frame) */
+    v = as_tensor(v);
+    if (on_dev(v)) v = to_host(v);
+    if (TT(v)->dt != DT_F32) { int sp = a_ntmp; A_PUSH(v); v = tcopy(TT(v), DT_F32); a_ntmp = sp; }
+    return v;
+}
+static int64_t rt_int(AV v) { return v.t == T_INT ? v.i : (int64_t)v.f; }
+static double rt_num(AV v) { return v.t == T_INT ? (double)v.i : v.f; }
+BI(tb_rt_sub) {               /* __rt_sub(img, step): every step-th row and column of a 2-D image */
+    UNUSED;
+    int sp = a_ntmp; AV v = rt_f32_host(a[0]); A_PUSH(v);
+    ATensor *t = TT(v); int64_t st = rt_int(a[1]); if (st < 1) st = 1;
+    if (t->nd != 2) a_error("ValueError", "rt: a 2-D image is needed");
+    int64_t H = t->sh[0], W = t->sh[1], sh[2] = {(H + st - 1) / st, (W + st - 1) / st};
+    ATensor *o = t_new(DT_F32, 2, sh); const float *x = (const float *)t->p; float *r = (float *)o->p;
+    for (int64_t i = 0; i < sh[0]; i++) for (int64_t j = 0; j < sh[1]; j++) r[i * sh[1] + j] = x[i * st * W + j * st];
+    a_ntmp = sp; return a_obj(o);
+}
+BI(tb_rt_cells) {             /* __rt_cells(mask, c): the number of nonzero pixels in each c×c cell (float32 h×w) */
+    UNUSED;
+    int sp = a_ntmp; AV v = rt_f32_host(a[0]); A_PUSH(v);
+    ATensor *t = TT(v); int64_t c = rt_int(a[1]); if (c < 1) c = 1;
+    if (t->nd != 2) a_error("ValueError", "rt.blobs: a 2-D mask is needed");
+    int64_t W = t->sh[1], sh[2] = {t->sh[0] / c, t->sh[1] / c};
+    ATensor *o = t_new(DT_F32, 2, sh); float *r = (float *)o->p; const float *x = (const float *)t->p;
+    memset(r, 0, (size_t)(sh[0] * sh[1]) * sizeof(float));
+    for (int64_t i = 0; i < sh[0] * c; i++) {
+        float *rr = r + (i / c) * sh[1]; const float *xr = x + i * W;
+        for (int64_t j = 0; j < sh[1] * c; j++) rr[j / c] += xr[j] != 0.0f;
+    }
+    a_ntmp = sp; return a_obj(o);
+}
+static int rt_fcmp(const void *p, const void *q) { float a = *(const float *)p, b = *(const float *)q; return (a > b) - (a < b); }
+BI(tb_rt_bg) {   /* __rt_bg(x, mean, var, rate, slow, k2, min2, learning): background step in place -> [mask, light] */
+    UNUSED;
+    int sp = a_ntmp; AV vx = rt_f32_host(a[0]); A_PUSH(vx);
+    ATensor *X = TT(vx), *M = TT(a[1]), *V = TT(a[2]);
+    if (M->dt != DT_F32 || V->dt != DT_F32 || !same_shape(X, M) || !same_shape(X, V) || M->dev || V->dev)
+        a_error("ValueError", "rt.background: the model does not match the frame");
+    float rate = (float)rt_num(a[3]), slow = (float)rt_num(a[4]), k2 = (float)rt_num(a[5]), md2 = (float)rt_num(a[6]);
+    int learning = a[7].t == T_BOOL ? a[7].i != 0 : rt_int(a[7]) != 0;
+    const float *x = (const float *)X->p; float *m = (float *)M->p, *va = (float *)V->p;
+    int64_t nn = X->n, H = X->nd == 2 ? X->sh[0] : 1, W = X->nd == 2 ? X->sh[1] : nn, ns = 0;
+    float *smp = (float *)malloc((size_t)(((H + 3) / 4) * ((W + 3) / 4) + 1) * sizeof(float));
+    for (int64_t i = 0; i < H; i += 4) for (int64_t j = 0; j < W; j += 4) smp[ns++] = x[i * W + j] - m[i * W + j];
+    qsort(smp, (size_t)ns, sizeof(float), rt_fcmp);
+    float shift = ns ? smp[ns / 2] : 0.0f; free(smp);
+    ATensor *o = t_new(DT_F32, X->nd, X->sh); float *f = (float *)o->p;
+    for (int64_t i = 0; i < nn; i++) {
+        float d = x[i] - m[i] - shift, sq = d * d, lim = va[i] * k2; if (lim < md2) lim = md2;
+        int fg = !learning && sq > lim; float r = fg ? slow : rate;
+        f[i] = fg ? 1.0f : 0.0f;
+        m[i] += r * d + shift;
+        float nv = va[i] + r * (sq - va[i]); va[i] = nv > 4.0f ? nv : 4.0f;
+    }
+    AV items[2] = {a_obj(o), a_float(shift)}; A_PUSH(items[0]);
+    AV out = a_list(2, items);
+    a_ntmp = sp; return out;
+}
+BI(tb_rt_label) {   /* __rt_label(cells, need_px): 8-connected groups of cells with >= need_px pixels -> [[x0, y0, x1, y1, area], ...] */
+    UNUSED;
+    int sp = a_ntmp; AV v = rt_f32_host(a[0]); A_PUSH(v);
+    ATensor *t = TT(v);
+    if (t->nd != 2) a_error("ValueError", "rt.blobs: cells must be 2-D");
+    int64_t h = t->sh[0], w = t->sh[1], nc = h * w; double need = rt_num(a[1]);
+    const float *c = (const float *)t->p;
+    uint8_t *seen = (uint8_t *)calloc((size_t)(nc ? nc : 1), 1); int64_t *stack = (int64_t *)malloc((size_t)(nc ? nc : 1) * sizeof(int64_t));
+    AV out = a_list(0, NULL); A_PUSH(out);
+    for (int64_t s0 = 0; s0 < nc; s0++) {
+        if (seen[s0] || c[s0] < need) continue;
+        int64_t top = 0, x0 = w, y0 = h, x1 = -1, y1 = -1; double area = 0;
+        stack[top++] = s0; seen[s0] = 1;
+        while (top) {
+            int64_t i = stack[--top], y = i / w, x = i % w;
+            area += c[i]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+            for (int dy = -1; dy <= 1; dy++) { int64_t yy = y + dy; if (yy < 0 || yy >= h) continue;
+                for (int dx = -1; dx <= 1; dx++) { int64_t xx = x + dx; if (xx < 0 || xx >= w) continue;
+                    int64_t j = yy * w + xx; if (!seen[j] && c[j] >= need) { seen[j] = 1; stack[top++] = j; } } }
+        }
+        AV it[5] = {a_int(x0), a_int(y0), a_int(x1), a_int(y1), a_float(area)};
+        AV g = a_list(5, it); A_PUSH(g); a_list_append((AList *)out.o, g); a_ntmp--;
+    }
+    free(seen); free(stack);
+    a_ntmp = sp; return out;
+}
 BI(tb_backend) { UNUSED; return a_str("native"); }
 BI(tb_card) { UNUSED; return a_bool(a_gpu_available()); }      /* __card(): tensors can live on a card here */          /* __backend(): shared modules ask which runtime runs them */
 BI(tb_gpu_devices) {          /* __gpu_devices(): [[index, name, "major.minor", multiprocessors, memory bytes], ...] */
@@ -2324,7 +2550,7 @@ static const TEnt tensor_builtins[] = {
     {"record", tb_record}, {"item", tb_item}, {"to_float", tb_to_float}, {"tolist", tb_tolist},
     {"param_count", tb_param_count}, {"tree_map", tb_tree_map}, {"tree_leaves", tb_tree_leaves},
     {"to_gpu", tb_to_gpu}, {"gpu_tensor", tb_to_gpu}, {"to_host", tb_to_host}, {"to_cpu", tb_to_host},
-    {"gpu_available", tb_gpu_available}, {"__gpu_info", tb_gpu_info}, {"__gpu_devices", tb_gpu_devices}, {"__backend", tb_backend}, {"__card", tb_card}, {"gpu_sync", tb_gpu_sync},
+    {"gpu_available", tb_gpu_available}, {"__gpu_info", tb_gpu_info}, {"__gpu_devices", tb_gpu_devices}, {"__backend", tb_backend}, {"__rt_gray", tb_rt_gray}, {"__rt_mask", tb_rt_mask}, {"__rt_sub", tb_rt_sub}, {"__rt_cells", tb_rt_cells}, {"__rt_bg", tb_rt_bg}, {"__rt_label", tb_rt_label}, {"__card", tb_card}, {"gpu_sync", tb_gpu_sync},
     {NULL, NULL}};
 /* the maths built-ins of the core take tensors and nodes through these */
 static const TEnt tensor_overrides[] = {

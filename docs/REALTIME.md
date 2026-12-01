@@ -18,7 +18,9 @@ print(s)                                       # achieved rate, lateness p50/p99
 ```
 
 * Waiting is a coarse sleep followed by a short spin on the high-resolution clock, so each tick starts within
-  microseconds of its deadline while the CPU stays mostly idle.
+  microseconds of its deadline while the CPU stays mostly idle. The spin margin **adapts to the machine**: it is
+  twice the worst recent lateness of a sleep (0.1–3 ms), so a quiet desktop spins very little (less CPU and heat) and
+  a busy VM spins a little longer (no missed deadlines).
 * A tick that cannot start on time is **counted and skipped** (`catch_up=true` runs it late instead) — the rhythm never
   drifts, one slow tick never causes a burst of late ones.
 * `on_error="skip"` keeps the loop alive when one tick raises; the error is counted and the first one printed.
@@ -62,6 +64,57 @@ let report = rt.video(cam, process, fps=90, seconds=30, adapt=true)
 print(report)    # fps, work p50/p99, latency p50/p99, jitter, dropped, errors, scales used
 ```
 
+Inside `process`, `rt.gray(frame)` returns the gray image the pipeline already made (also `info.gray`): asking for it
+costs nothing.
+
+## Detection and tracking
+
+Frame differencing (`rt.motion`) says *that* something moved. For real scenes — a camera with noise, lights that
+change, several things moving — use a background model, blobs and a tracker:
+
+```apsi
+use rt
+
+let bg = rt.background()          # learns the empty scene as it watches
+let tr = rt.tracker()             # keeps an identity on each moving thing
+
+fn process(frame, info):
+    let r = bg.update(frame)       # r.moving, r.fraction, r.mask, r.objects, r.light
+    for t in tr.update(r.objects): # t.id, t.cx, t.cy, t.vx, t.vy (pixels per frame), t.box, t.age, t.missed
+        print(t.id, t.box, round(t.speed, 1))
+
+rt.video(rt.camera(0, "fhd", fps=60), process, fps=60, seconds=30)
+```
+
+* **`rt.background(alpha=0.03, k=3.0, min_diff=12, warmup=10, absorb=300)`** keeps the mean and the spread of every
+  pixel. A pixel is foreground only when it differs by more than `k` times *its own* usual noise (and at least
+  `min_diff`), so a flickering screen or leaves in the wind do not count as motion while a still wall reacts to small
+  changes. A brightness change over the whole frame (a lamp, the camera's auto-exposure) is measured and taken out
+  first (`r.light`). Something that stops moving fades into the background after about `absorb` frames
+  (`absorb=none`: never). Above 640×480 it works on every second pixel: the same objects, 4× less work.
+* **`rt.blobs(mask, min_area=0.0005)`** splits a mask into separate objects, largest first: `box` (tight, in pixels),
+  `cx`, `cy` (true centre), `area`, `fraction`. Parts of one object that are a few pixels apart join into one blob.
+  The cost stays a few milliseconds even at 4K.
+* **`rt.tracker(max_distance=none, max_missed=10, min_hits=2)`** matches objects to tracks by distance to each
+  track's predicted position, smooths position and velocity (alpha-beta filter), keeps a hidden object for
+  `max_missed` frames at its predicted place, and reports a track only after `min_hits` frames (no flicker from a
+  single noisy frame). It also takes plain `[x, y]` points, for example from your own detector or a model.
+
+The same code runs in native programs (`apsi build --native`) with the same answers.
+
+## 3-D
+
+Camera geometry for depth cameras, stereo pairs, robots and AR, with the camera axes x right, y down, z forward:
+
+```apsi
+let K = rt.intrinsics("fhd", fov=70)                 # or rt.intrinsics(1920, 1080, fx=..., fy=..., cx=..., cy=...)
+let p = rt.locate(t.cx, t.cy, depth_at_centre, K)     # a tracked object's [X, Y, Z]
+let cloud = rt.backproject(depth_image, K, step=2)    # depth image -> N x 3 point cloud (0 / NaN = no reading)
+let uv = rt.project(points, K, R=rt.rotation(yaw=15), t=[0, 0, 0.5])   # 3-D -> pixels (behind the camera: NaN)
+let z = rt.stereo_depth(disparity, focal_px=700, baseline=0.12)        # stereo: Z = f B / d
+let world = rt.transform(cloud, R, t)                 # move points into another frame
+```
+
 ### Frame sizes
 
 Any width × height from 16 to 16384 works. Sizes can be given as numbers, `"WIDTHxHEIGHT"`, or a name:
@@ -99,6 +152,22 @@ Every size up to 1920×1080 holds its target; 2560×1440 reaches 57 of 60 fps an
 the frame work alone takes longer than the frame time on this processor (a faster CPU or `@native` work functions
 reach the higher targets). Reproduce with `benchmarks/rt/sizes.apsi`.
 
+### Measured in 2.6.6
+
+Same pipeline and source, a 2-vCPU cloud VM, before → after the 2.6.6 changes:
+
+| size | `apsi run` uncapped fps | `apsi run` latency p50 | native uncapped fps | native capped fps (target) |
+|---|---|---|---|---|
+| vga | 970 → 1800 | 0.86 → 0.50 ms | 68 → 748 | 67.8 → 239.9 (240) |
+| hd | 595 → 1241 | 1.12 → 0.94 ms | 22 → 460 | 22.2 → 120.0 (120) |
+| fhd | 338 → 681 | 2.21 → 1.78 ms | 10 → 174 | 8.9 → 89.9 (90) |
+| qhd | 154 → 311 | 4.01 → 3.62 ms | 5 → 103 | 4.8 → 60.0 (60) |
+| 4k | 62 → 161 | 10.0 → 7.8 ms | 0 → 42 | 0 → 29.9 (30) |
+
+Every size now holds its target in both `apsi run` and native programs; 4K jitter fell from 18.5 ms to 3.3 ms. With
+the background model and tracker on every frame: 409 fps at 640×480, 235 fps at 1920×1080 and 61 fps at 3840×2160
+(`apsi run`); 424, 114 and 33 fps natively.
+
 ### Staying smooth under load
 
 * **Newest frame only.** If your function takes longer than a frame, the frames that arrived meanwhile are dropped and
@@ -108,8 +177,11 @@ reach the higher targets). Reproduce with `benchmarks/rt/sizes.apsi`.
   triggers it; a sustained overload does.
 * **Errors are isolated.** `on_error="skip"` (the default) counts an exception in your function and keeps going;
   `"raise"` stops the pipeline.
-* **No allocation per frame.** Sources fill a small ring of reused buffers; the frame helpers write into reused
-  arrays.
+* **No allocation per frame.** Sources fill a small ring of reused buffers and repaint only what changed; the frame
+  helpers write into reused arrays and split large frames over the processor's cores.
+* **No wasted work.** An uncapped source (`fps=0`, or a list of frames) makes the next frame only when the pipeline
+  took the last one, so nothing is made just to be dropped, and every frame of a list is processed. A paced source
+  never runs more than two frames ahead, so the frame you are working on is never painted over.
 
 ### Cameras
 
@@ -126,7 +198,8 @@ rt.backend("auto")   # GPU only for frames large enough to beat the copy to the 
 ```
 
 Frame helpers: `gray`, `resize`, `downsample`, `diff`, `motion`, `ema`, `box_blur`, `threshold`, `edges`,
-`fps_meter`.
+`fps_meter`; detection: `background`, `blobs`, `tracker`; 3-D: `intrinsics`, `rotation`, `transform`, `project`,
+`locate`, `backproject`, `stereo_depth`.
 
 ### Your own per-pixel kernels
 

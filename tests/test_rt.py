@@ -87,5 +87,91 @@ class Sizes(unittest.TestCase):
             self.assertEqual(src.read().shape[:2], (src.height, src.width))
 
 
+class Detection(unittest.TestCase):
+    def test_gray_bands_match_whole_frame(self):
+        rng = np.random.default_rng(1)
+        a = rng.integers(0, 256, (1080, 1920, 3), dtype=np.uint8)
+        saved, rt._cv = rt._cv, None
+        try:
+            g = rt.gray(a)                                    # banded, on several threads
+            ref = (a[..., 0].astype(np.uint32) * 77 + a[..., 1].astype(np.uint32) * 150
+                   + a[..., 2].astype(np.uint32) * 29 + 128) >> 8
+            self.assertTrue(np.array_equal(g, ref.astype(np.uint8)))
+        finally:
+            rt._cv = saved
+
+    def test_blobs_are_separate_and_tight(self):
+        m = np.zeros((480, 640), bool)
+        m[40:80, 50:90] = True
+        m[300:420, 400:600] = True
+        b = rt.blobs(m)
+        self.assertEqual(len(b), 2)
+        self.assertEqual(b[0].box, [400, 300, 599, 419])
+        self.assertEqual(b[1].box, [50, 40, 89, 79])
+        self.assertAlmostEqual(b[1].cx, 69.5)
+        self.assertEqual(rt.blobs(np.zeros((480, 640), bool)), [])
+
+    def test_background_ignores_lighting_and_finds_the_object(self):
+        rng = np.random.default_rng(2)
+        base = rng.integers(60, 120, (240, 320, 3)).astype(np.uint8)
+        bg = rt.background(warmup=5)
+        for _ in range(12):
+            r = bg.update(base)
+        self.assertFalse(r.moving)
+        brighter = np.clip(base.astype(int) + 30, 0, 255).astype(np.uint8)
+        r = bg.update(brighter)                                # a lamp switched on: not motion
+        self.assertFalse(r.moving)
+        self.assertAlmostEqual(r.light, 30, delta=2)
+        f = brighter.copy()
+        f[100:140, 150:200] = 255
+        r = bg.update(f)
+        self.assertTrue(r.moving)
+        self.assertEqual(len(r.objects), 1)
+        x0, y0, x1, y1 = r.objects[0].box
+        self.assertTrue(abs(x0 - 150) <= 2 and abs(y0 - 100) <= 2 and abs(x1 - 199) <= 2 and abs(y1 - 139) <= 2)
+
+    def test_tracker_keeps_ids_and_velocity(self):
+        tr = rt.tracker(min_hits=2)
+        out = []
+        for k in range(10):
+            out = tr.update([[10 + 5 * k, 50], [300 - 4 * k, 200]])
+        self.assertEqual(sorted(t.id for t in out), [1, 2])
+        a = [t for t in out if t.id == 1][0]
+        self.assertAlmostEqual(a.vx, 5, delta=0.3)
+        out = tr.update([[300 - 40, 200]])                     # one hidden for a frame: it is predicted, kept
+        self.assertEqual(sorted(t.id for t in out), [1, 2])
+        self.assertEqual([t.missed for t in out if t.id == 1], [1])
+
+    def test_video_tracks_the_synthetic_square(self):
+        bg, tr, seen = rt.background(), rt.tracker(), []
+
+        def proc(frame, info):
+            tracks = tr.update(bg.update(frame).objects)
+            if tracks:
+                seen.append(tracks[0])
+        rep = rt.video(rt.synthetic("hd", fps=0), proc, frames=60)
+        self.assertEqual(rep.dropped, 0)                       # uncapped: every frame made is processed
+        self.assertGreater(len(seen), 40)
+        self.assertAlmostEqual(abs(seen[-1].vx), 7, delta=0.5)
+
+    def test_3d(self):
+        K = rt.intrinsics(640, 480, fov=90)
+        self.assertAlmostEqual(K[0, 0], 320.0)
+        p = rt.locate(400, 300, 2.0, K)
+        uv = rt.project([p], K)
+        self.assertAlmostEqual(uv[0, 0], 400)
+        self.assertAlmostEqual(uv[0, 1], 300)
+        self.assertTrue(np.isnan(rt.project([[0, 0, -1.0]], K)).all())
+        d = np.full((48, 64), 2.5, np.float32)
+        d[0, :] = 0
+        pts = rt.backproject(d, rt.intrinsics(64, 48))
+        self.assertEqual(pts.shape, (47 * 64, 3))
+        back = rt.project(pts, rt.intrinsics(64, 48))
+        self.assertLess(np.abs(back[:, 1] - np.repeat(np.arange(1, 48), 64)).max(), 1e-3)
+        R = rt.rotation(yaw=30, pitch=-10, roll=5)
+        self.assertTrue(np.allclose(R @ R.T, np.eye(3)))
+        self.assertAlmostEqual(float(rt.stereo_depth([[7.0]], 700, 0.1)[0, 0]), 10.0, places=5)
+
+
 if __name__ == "__main__":
     unittest.main()

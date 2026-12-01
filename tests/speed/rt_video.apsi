@@ -1,0 +1,11 @@
+# real time: 300 frames of 1920x1080 video, a background model and a tracker on every frame
+use rt
+let bg = rt.background()
+let tr = rt.tracker()
+var ids = [0]
+fn process(frame, info):
+    let tracks = tr.update(bg.update(frame).objects)
+    if len(tracks) > 0:
+        ids[0] = tracks[0].id
+let r = rt.video(rt.synthetic("fhd", fps=0), process, frames=300, warmup=0)
+print(r.frames, r.dropped, ids[0])

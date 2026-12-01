@@ -1,6 +1,8 @@
 # use rt in native programs: real-time loops (1–2 kHz and beyond) and frame pipelines, timed on the steady clock.
 #   loop(hz, step, seconds, steps, catch_up, on_error)   ticks(hz, seconds, steps)   scheduler(): every / hz / run
 #   frames: gray resize downsample diff motion ema box_blur threshold edges fps_meter
+#   detection: blobs(mask) background() -> .update(frame) tracker() -> .update(objects)
+#   3-D: intrinsics rotation transform project locate backproject stereo_depth
 #   sources: synthetic(width, height, fps, noise), a list of frames; video(source, process, …) -> report
 # Native frames are float32 tensors with values 0…255. rt.camera needs OpenCV and runs with apsi run.
 
@@ -184,12 +186,16 @@ let has_opencv = false
 # ------------------------------------------------------------------------------------------- frames
 fn _f32(x) = tensor(x, "float32") if str(type(x)) != "Tensor[float32]" and not str(type(x)).endswith("float32]") else x
 
+let _MEMO = [none, none]      # rt.video: the frame being processed and its gray image
+
 fn gray(rgb):
-    # luminance of an RGB(A) image (BT.601)
+    # luminance of an RGB(A) image (BT.601); inside rt.video, gray(frame) reuses the pipeline's
+    if _MEMO[0] != none and rgb is _MEMO[0]:
+        return _MEMO[1]
     let a = _f32(rgb)
     if ndim(a) == 2:
         return a
-    return a[:, :, 0] * 0.299 + a[:, :, 1] * 0.587 + a[:, :, 2] * 0.114
+    return __rt_gray(a)
 
 fn _pick(n, m):
     # m source indices for m outputs out of n (nearest, as apsi run without OpenCV)
@@ -250,14 +256,7 @@ fn motion(prev, cur, threshold=25.0, step=none):
     let sh = shape(p)
     var st = step if step != none else (2 if sh[0] * sh[1] > 640 * 480 else 1)
     st = max(1, int(st))
-    if st > 1:
-        let ri = tensor(list(range(0, sh[0], st)), "int64")
-        p = p[ri]
-        c = c[ri]
-        let ci = tensor(list(range(0, sh[1], st)), "int64")
-        p = swapaxes(swapaxes(p, 0, 1)[ci], 0, 1)
-        c = swapaxes(swapaxes(c, 0, 1)[ci], 0, 1)
-    let m = tensor(abs(p - c) > float(threshold), "float64")
+    let m = __rt_mask(p, c, float(threshold), st)
     let n = int(sum(m))
     if n == 0:
         return record(moved=false, fraction=0.0, cx=-1.0, cy=-1.0, box=[-1, -1, -1, -1])
@@ -417,16 +416,28 @@ class Synthetic(Source):
     # a test source: a textured background with a moving square, at an exact frame rate (fps=0: as fast as asked)
     var bg = none
     var side = 8
+    var bufs = []
+    var drawn = []
     fn _frame(self, k):
-        var buf = self.bg + 0.0
-        let span = max(1, self.width - self.side)
+        # a ring of 3 buffers; only the square's old and new places are repainted, not the whole frame
+        if len(self.bufs) == 0:
+            self.bufs = [self.bg + 0.0, self.bg + 0.0, self.bg + 0.0]
+            self.drawn = [none, none, none]
+        let i = k % 3
+        var buf = self.bufs[i]
+        let old = self.drawn[i]
+        let sd = self.side
+        if old != none:
+            buf[old[0]:old[0] + sd, old[1]:old[1] + sd] = self.bg[old[0]:old[0] + sd, old[1]:old[1] + sd]
+        let span = max(1, self.width - sd)
         var x = (k * 7) % (2 * span)
         x = x if x < span else 2 * span - x
-        let y = (self.height - self.side) // 2
-        buf[y:y + self.side, x:x + self.side] = 255.0
+        let y = (self.height - sd) // 2
+        buf[y:y + sd, x:x + sd] = 255.0
+        self.drawn[i] = [y, x]
         return buf
     fn read(self):
-        let f = self._frame(self.k)
+        let f = self._frame(self.k) + 0.0
         self.k = self.k + 1
         return f
 
@@ -462,6 +473,282 @@ class _Frames(Source):
 
 fn camera(index=0, width=none, height=none, fps=none, fourcc=none):
     raise NotImplementedError("rt.camera uses OpenCV and runs with apsi run; native programs: rt.synthetic(...) or a list of frames")
+
+# ------------------------------------------------------------------------------------------- detection
+fn _sub(a, st):
+    # every st-th row and column
+    if st <= 1:
+        return a
+    return __rt_sub(a, st)
+
+fn blobs(mask, min_area=0.0005, cell=none, max_blobs=32, scale=1):
+    # the separate moving things in a mask: record(box, cx, cy, area, fraction), largest first
+    var m = _f32(mask)
+    if ndim(m) == 3:
+        m = max(m, axis=2)
+    let sh = shape(m)
+    let H = sh[0]
+    let W = sh[1]
+    var c = int(cell) if cell != none else (4 if H * W <= 320 * 240 else (8 if H * W <= 1280 * 1024 else 16))
+    var cells = none
+    var need_px = 1
+    var n_act = 0
+    while true:
+        let h = H // c
+        let w = W // c
+        if h == 0 or w == 0:
+            return []
+        cells = __rt_cells(m, c)
+        need_px = max(1, (c * c) // 8)
+        n_act = int(sum(cells >= float(need_px)))
+        if n_act <= 6000 or c >= 64:
+            break
+        c = c * 2
+    let total = float(H * W)
+    let need = float(min_area) if float(min_area) >= 1 else float(min_area) * total
+    let s = float(scale)
+    var out = []
+    for grp in __rt_label(cells, float(need_px)):
+        let area = grp[4]
+        if area < need:
+            continue
+        let x0 = grp[0]
+        let y0 = grp[1]
+        let x1 = grp[2]
+        let y1 = grp[3]
+        # exact pixels inside the group's cells: a tight box and the true centre
+        let py0 = y0 * c
+        let px0 = x0 * c
+        let sub = tensor(m[py0:(y1 + 1) * c, px0:(x1 + 1) * c] != 0.0, "float32")
+        let rows = sum(sub, axis=1).tolist()
+        let cols = sum(sub, axis=0).tolist()
+        var tot = 0.0
+        var sy = 0.0
+        var ry0 = -1
+        var ry1 = -1
+        for i in range(len(rows)):
+            tot = tot + rows[i]
+            sy = sy + rows[i] * i
+            if rows[i] > 0:
+                ry1 = i
+                if ry0 < 0:
+                    ry0 = i
+        var sx = 0.0
+        var rx0 = -1
+        var rx1 = -1
+        for i in range(len(cols)):
+            sx = sx + cols[i] * i
+            if cols[i] > 0:
+                rx1 = i
+                if rx0 < 0:
+                    rx0 = i
+        out.append(record(box=[int((px0 + rx0) * s), int((py0 + ry0) * s), int((px0 + rx1 + 1) * s) - 1, int((py0 + ry1 + 1) * s) - 1],
+                          cx=(px0 + sx / tot) * s, cy=(py0 + sy / tot) * s, area=area * s * s, fraction=area / total))
+    let ordered = sorted(out, key=lambda b: -b.area)
+    return ordered[0:min(len(ordered), int(max_blobs))]
+
+class Background:
+    # a per-pixel model of the empty scene (mean and spread), lighting changes taken out, learns as it watches
+    var alpha = 0.03
+    var k = 3.0
+    var min_diff = 12.0
+    var warmup = 10
+    var absorb = 300
+    var step = none
+    var mean = none
+    var var_ = none
+    var n = 0
+    var light = 0.0
+    fn reset(self):
+        self.mean = none
+        self.var_ = none
+        self.n = 0
+    fn update(self, frame, min_area=0.0005):
+        let g = gray(frame)
+        let sh = shape(g)
+        var st = self.step if self.step != none else (2 if sh[0] * sh[1] > 640 * 480 else 1)
+        st = max(1, int(st))
+        let x = _f32(_sub(g, st))
+        if self.mean == none or shape(self.mean) != shape(x):
+            self.mean = x + 0.0
+            self.var_ = x * 0.0 + 25.0
+            self.n = 1
+            return record(moving=false, fraction=0.0, mask=x * 0.0, objects=[], light=0.0)
+        let a = 1.0 / (self.n + 1) if self.n < self.warmup else self.alpha
+        let slow = (1.0 / float(self.absorb)) if self.absorb else 0.0
+        let r = __rt_bg(x, self.mean, self.var_, a, slow, self.k * self.k, self.min_diff * self.min_diff, self.n < self.warmup)
+        let fg = r[0]
+        let shift = r[1]
+        self.light = shift
+        self.n = self.n + 1
+        let objs = blobs(fg, min_area=min_area, scale=st)
+        let frac = float(sum(fg)) / (shape(fg)[0] * shape(fg)[1])
+        return record(moving=len(objs) > 0, fraction=frac, mask=fg, objects=objs, light=shift)
+
+fn background(alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=300, step=none):
+    var b = Background()
+    b.alpha = float(alpha)
+    b.k = float(k)
+    b.min_diff = float(min_diff)
+    b.warmup = int(warmup)
+    b.absorb = absorb
+    b.step = step
+    return b
+
+fn _median(xs):
+    if len(xs) == 0:
+        return 40.0
+    let a = sorted(xs)
+    return float(a[len(a) // 2])
+
+class Tracker:
+    # an identity per moving thing from frame to frame, its velocity (pixels per frame), alpha-beta smoothed
+    var max_distance = none
+    var max_missed = 10
+    var min_hits = 2
+    var alpha = 0.6
+    var beta = 0.3
+    var tracks = []
+    var next_id = 1
+    fn update(self, objects):
+        var pts = []
+        for o in (objects if objects != none else []):
+            if isinstance(o, list) or isinstance(o, tuple):
+                pts.append([float(o[0]), float(o[1]), none])
+            else:
+                pts.append([float(o.cx), float(o.cy), list(o.box)])
+        for t in self.tracks:
+            t["px"] = t["x"] + t["vx"]
+            t["py"] = t["y"] + t["vy"]
+        var gate = self.max_distance
+        if gate == none:
+            var spans = []
+            for p in pts:
+                if p[2] != none:
+                    spans.append(max(p[2][2] - p[2][0], p[2][3] - p[2][1]))
+            gate = max(40.0, 2.0 * _median(spans))
+        var pairs = []
+        for i in range(len(self.tracks)):
+            let t = self.tracks[i]
+            for j in range(len(pts)):
+                let dd = sqrt((t["px"] - pts[j][0]) ** 2 + (t["py"] - pts[j][1]) ** 2)
+                if dd <= gate:
+                    pairs.append([dd, i, j])
+        pairs = sorted(pairs, key=lambda q: q[0])
+        var ti = set()
+        var pj = set()
+        for q in pairs:
+            let i = q[1]
+            let j = q[2]
+            if i in ti or j in pj:
+                continue
+            ti.add(i)
+            pj.add(j)
+            var t = self.tracks[i]
+            let rx = pts[j][0] - t["px"]
+            let ry = pts[j][1] - t["py"]
+            t["x"] = t["px"] + self.alpha * rx
+            t["y"] = t["py"] + self.alpha * ry
+            t["vx"] = t["vx"] + self.beta * rx
+            t["vy"] = t["vy"] + self.beta * ry
+            t["box"] = pts[j][2]
+            t["hits"] = t["hits"] + 1
+            t["missed"] = 0
+            t["age"] = t["age"] + 1
+        for i in range(len(self.tracks)):
+            if not (i in ti):
+                var t = self.tracks[i]
+                t["x"] = t["px"]
+                t["y"] = t["py"]
+                t["missed"] = t["missed"] + 1
+                t["age"] = t["age"] + 1
+        self.tracks = [t for t in self.tracks if t["missed"] <= self.max_missed]
+        for j in range(len(pts)):
+            if not (j in pj):
+                self.tracks.append({"id": self.next_id, "x": pts[j][0], "y": pts[j][1], "vx": 0.0, "vy": 0.0,
+                                    "px": pts[j][0], "py": pts[j][1], "box": pts[j][2], "hits": 1, "missed": 0, "age": 1})
+                self.next_id = self.next_id + 1
+        var out = []
+        for t in self.tracks:
+            if t["hits"] >= self.min_hits:
+                out.append(record(id=t["id"], cx=t["x"], cy=t["y"], vx=t["vx"], vy=t["vy"], box=t["box"], age=t["age"],
+                                  missed=t["missed"], speed=sqrt(t["vx"] ** 2 + t["vy"] ** 2)))
+        return out
+
+fn tracker(max_distance=none, max_missed=10, min_hits=2, alpha=0.6, beta=0.3):
+    var t = Tracker()
+    t.max_distance = max_distance
+    t.max_missed = int(max_missed)
+    t.min_hits = int(min_hits)
+    t.alpha = float(alpha)
+    t.beta = float(beta)
+    t.tracks = []
+    return t
+
+# ------------------------------------------------------------------------------------------- 3-D
+fn intrinsics(width=640, height=none, fov=60.0, fx=none, fy=none, cx=none, cy=none):
+    # the 3 × 3 camera matrix K from a horizontal field of view in degrees, or calibrated fx, fy, cx, cy
+    let wh = size(width, height) if (height == none or isinstance(width, str)) else [int(width), int(height)]
+    let w = wh[0]
+    let h = wh[1]
+    let f = fx if fx != none else (w / 2.0) / tan(float(fov) * pi / 360.0)
+    let g = fy if fy != none else f
+    let ccx = cx if cx != none else (w - 1) / 2.0
+    let ccy = cy if cy != none else (h - 1) / 2.0
+    return tensor([[float(f), 0.0, float(ccx)], [0.0, float(g), float(ccy)], [0.0, 0.0, 1.0]])
+
+fn rotation(yaw=0.0, pitch=0.0, roll=0.0):
+    let y = float(yaw) * pi / 180.0
+    let p = float(pitch) * pi / 180.0
+    let r = float(roll) * pi / 180.0
+    let Ry = tensor([[cos(y), 0.0, sin(y)], [0.0, 1.0, 0.0], [-sin(y), 0.0, cos(y)]])
+    let Rx = tensor([[1.0, 0.0, 0.0], [0.0, cos(p), -sin(p)], [0.0, sin(p), cos(p)]])
+    let Rz = tensor([[cos(r), -sin(r), 0.0], [sin(r), cos(r), 0.0], [0.0, 0.0, 1.0]])
+    return Ry @ Rx @ Rz
+
+fn transform(points, R=none, t=none):
+    var p = reshape(tensor(points, "float64"), -1, 3)
+    if R != none:
+        p = p @ transpose(tensor(R, "float64"))
+    if t != none:
+        p = p + reshape(tensor(t, "float64"), 1, 3)
+    return p
+
+fn project(points, K, R=none, t=none):
+    let p = transform(points, R, t).tolist()
+    let k = tensor(K, "float64").tolist()
+    var out = []
+    for q in p:
+        if q[2] > 1e-9:
+            out.append([k[0][0] * q[0] / q[2] + k[0][2], k[1][1] * q[1] / q[2] + k[1][2]])
+        else:
+            out.append([nan, nan])
+    return tensor(out)
+
+fn locate(x, y, depth, K):
+    let k = tensor(K, "float64").tolist()
+    let z = float(depth)
+    return [(float(x) - k[0][2]) * z / k[0][0], (float(y) - k[1][2]) * z / k[1][1], z]
+
+fn backproject(depth, K, step=1, max_depth=none):
+    let st = max(1, int(step))
+    let d = _sub(tensor(depth, "float32"), st).tolist()
+    let k = tensor(K, "float64").tolist()
+    var out = []
+    for yi in range(len(d)):
+        let row = d[yi]
+        for xi in range(len(row)):
+            let z = float(row[xi])
+            if isfinite(z) and z > 0 and (max_depth == none or z <= float(max_depth)):
+                out.append([(xi * st - k[0][2]) * z / k[0][0], (yi * st - k[1][2]) * z / k[1][1], z])
+    if len(out) == 0:
+        return zeros(0, 3, dtype="float32")
+    return tensor(out, "float32")
+
+fn stereo_depth(disparity, focal_px, baseline):
+    let d = tensor(disparity, "float64")
+    let safe = where(d > 0.0, d, 1.0)
+    return tensor(where(d > 0.0, float(focal_px) * float(baseline) / safe, 0.0), "float32")
 
 # ------------------------------------------------------------------------------------------- video pipeline
 let _SCALES = [1.0, 0.75, 0.5, 0.375, 0.25]
@@ -542,6 +829,9 @@ fn video(source0, process, fps=none, seconds=none, frames=none, adapt=false, min
             let info = record(index=k, t=(t0 - t_start) / 1e9, latency_ms=(t0 - t_cap) / 1e6, scale=scale, prev=prev,
                               prev_gray=prev_g if prev_g != none else g, gray=g,
                               fps=(1e9 / inter[len(inter) - 1]) if len(inter) > 0 else 0.0)
+            if g != none:
+                _MEMO[0] = f
+                _MEMO[1] = g
             try:
                 process(f, info)
             except Exception as e:
@@ -550,6 +840,8 @@ fn video(source0, process, fps=none, seconds=none, frames=none, adapt=false, min
                 errors = errors + 1
                 if errors == 1:
                     write_err(f"apsi: rt.video frame {k} failed ({e}); continuing\n")
+            _MEMO[0] = none
+            _MEMO[1] = none
             let t1 = _now_ns()
             prev = f
             prev_g = g

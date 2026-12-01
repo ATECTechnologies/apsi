@@ -1,4 +1,4 @@
-"""`use rt` — real-time loops at 1000–2000 Hz and video pipelines from 640×480 to 1920×1080.
+"""`use rt` — real-time loops at 1000–2000 Hz and video pipelines from 640×480 to 3840×2160.
 
 One scheduler instead of a flood of commands: you describe *what* runs and *how often*, and one precise loop
 calls it on time. Waiting is a coarse sleep followed by a short spin on the high-resolution clock, so ticks land
@@ -33,6 +33,9 @@ Frame helpers (OpenCV when installed — SIMD and multithreaded — otherwise Nu
 frame helpers to CUDA through PyTorch or CuPy when present):
     rt.gray  rt.resize  rt.downsample  rt.diff  rt.motion  rt.ema  rt.box_blur  rt.edges  rt.threshold
     rt.fps_meter
+Detection: rt.background() (.update(frame) -> moving, mask, objects, light), rt.blobs(mask), rt.tracker()
+(.update(objects) -> id, cx, cy, vx, vy, box). 3-D: rt.intrinsics, rt.rotation, rt.transform, rt.project,
+rt.locate, rt.backproject, rt.stereo_depth.
 """
 import gc
 import os
@@ -44,7 +47,31 @@ import numpy as np
 
 from .units import Quantity
 
-_SPIN_NS = 1_500_000            # last 1.5 ms of each wait: busy-wait on the clock for microsecond accuracy
+# the last part of each wait busy-waits on the clock for microsecond accuracy; the rest sleeps. Linux sleeps wake
+# within ~60 µs once the timer slack is 1 ns (set while a loop runs); Windows' high-resolution timer (Python 3.11+)
+# within ~0.5 ms; elsewhere keep a wider margin. A shorter spin is less CPU for the same accuracy.
+_SPIN_NS = 200_000 if sys.platform.startswith("linux") else (
+    600_000 if sys.platform.startswith("win") and sys.version_info >= (3, 11) else 1_500_000)
+_THREADS = max(1, min(8, (os.cpu_count() or 1) - 1))     # frame helpers split large frames over these
+_POOL = None
+_MEMO = [None, None]           # rt.video: the frame being processed and its gray image (rt.gray(frame) reuses it)
+
+
+def _par_rows(h, fn, min_rows=64):
+    """fn(r0, r1) over horizontal bands of a frame, on worker threads (NumPy releases the GIL in its loops)."""
+    global _POOL
+    n = min(_THREADS, max(1, h // min_rows))
+    if n <= 1:
+        fn(0, h)
+        return
+    if _POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _POOL = ThreadPoolExecutor(max_workers=_THREADS, thread_name_prefix="apsi-rt")
+    step = (h + n - 1) // n
+    futs = [_POOL.submit(fn, r, min(h, r + step)) for r in range(step, h, step)]
+    fn(0, min(h, step))
+    for f in futs:
+        f.result()
 
 class _LazyCV:
     """OpenCV, imported on first use (it takes ~20 ms to load); falsy when it is not installed."""
@@ -137,11 +164,21 @@ class _Realtime:
         return False
 
 
-def _wait_until(deadline_ns, spin_ns=_SPIN_NS):
+_LATE = [_SPIN_NS / 2]          # how late a sleep wakes on this machine (a slowly decaying maximum)
+
+
+def _wait_until(deadline_ns, spin_ns=None):
+    """Sleep most of the way, then spin to the deadline. The spin margin adapts to how late sleeps actually wake
+    here (twice the worst recent overshoot, 0.1–3 ms): tight on a quiet machine (less CPU), wider under load or in a
+    VM (no missed deadlines)."""
     now = time.perf_counter_ns()
     remaining = deadline_ns - now
-    if remaining > spin_ns:
-        time.sleep((remaining - spin_ns) / 1e9)
+    spin = spin_ns if spin_ns is not None else min(3_000_000, max(100_000, int(2 * _LATE[0]) + 50_000))
+    if remaining > spin:
+        want = deadline_ns - spin
+        time.sleep((want - now) / 1e9)
+        over = time.perf_counter_ns() - want
+        _LATE[0] = max(float(over), _LATE[0] * 0.995)
     while time.perf_counter_ns() < deadline_ns:
         pass
 
@@ -358,23 +395,30 @@ def _u8(a):
 def gray(rgb):
     """Luminance of an RGB(A) image (BT.601). uint8 in → uint8 out (fast path); other types → float32."""
     a = _a(rgb)
+    if a is _MEMO[0] and _MEMO[1] is not None:        # inside rt.video: the pipeline already made it
+        return _MEMO[1]
     if a.ndim == 2:
         return a if _u8(a) else a.astype(np.float32)
     if _u8(a):
         if _cv:
             return _cv.cvtColor(a, _cv.COLOR_RGBA2GRAY if a.shape[2] == 4 else _cv.COLOR_RGB2GRAY)
-        # integer weights 77/150/29 (= .299/.587/.114 × 256) in uint16: exact to ±1 and 5× faster than floats
-        r = a[..., 0].astype(np.uint16)
-        r *= 77
-        g = a[..., 1].astype(np.uint16)
-        g *= 150
-        r += g
-        g = a[..., 2].astype(np.uint16)
-        g *= 29
-        r += g
-        r += 128
-        r >>= 8
-        return r.astype(np.uint8)
+        # integer weights 77/150/29 (= .299/.587/.114 × 256) in uint16: exact to ±1 and 5× faster than floats;
+        # bands of rows stay in the cache and run on several cores
+        h, w = a.shape[:2]
+        out = np.empty((h, w), np.uint8)
+
+        def band(r0, r1):
+            x = a[r0:r1]
+            r = np.multiply(x[..., 0], 77, dtype=np.uint16)
+            t = np.multiply(x[..., 1], 150, dtype=np.uint16)
+            r += t
+            np.multiply(x[..., 2], 29, out=t, dtype=np.uint16)
+            r += t
+            r += 128
+            r >>= 8
+            np.copyto(out[r0:r1], r, casting="unsafe")
+        _par_rows(h, band, min_rows=max(16, 65536 // max(1, w)))
+        return out
     if _BACKEND["name"] != "cpu" and _use_gpu(a):
         x = _to_gpu(a.astype(np.float32))
         return _to_cpu(x[..., 0] * 0.299 + x[..., 1] * 0.587 + x[..., 2] * 0.114)
@@ -444,8 +488,14 @@ def motion(prev, cur, threshold=25.0, step=None):
     step = max(1, int(step))
     if step > 1:
         p, c = p[::step, ::step], c[::step, ::step]
-    d = _absdiff(p, c)
-    m = d > float(threshold)
+    if p.shape != c.shape:
+        raise ValueError(f"rt.diff: frame sizes differ ({p.shape} vs {c.shape})")
+    m = np.empty(p.shape, bool)
+    thr = float(threshold)
+
+    def band(r0, r1):
+        np.greater(_absdiff(p[r0:r1], c[r0:r1]), thr, out=m[r0:r1])
+    _par_rows(p.shape[0], band, min_rows=max(16, 65536 // max(1, p.shape[1])))
     n = int(np.count_nonzero(m))
     if n == 0:
         return _record(moved=False, fraction=0.0, cx=-1.0, cy=-1.0, box=[-1, -1, -1, -1])
@@ -553,7 +603,15 @@ class _Latest:
                 self.dropped += 1
             self.frame, self.t = frame, t_ns
             self.seq += 1
-            self.cv.notify()
+            self.cv.notify_all()
+
+    def wait_room(self, ahead, stop):
+        """Producer side: wait until fewer than `ahead` frames are waiting beyond the one the consumer holds. With
+        ahead=1 nothing is made that nobody takes (no wasted work); ahead=2 keeps real-time dropping while never
+        touching the buffer the consumer is working on."""
+        with self.cv:
+            while self.seq - self.taken >= ahead and not self.closed and not stop.is_set():
+                self.cv.wait(0.05)
 
     def get(self, timeout):
         with self.cv:
@@ -564,6 +622,7 @@ class _Latest:
             if self.seq == self.taken:
                 return None, 0, self.seq
             self.taken = self.seq
+            self.cv.notify_all()                            # room for the producer
             return self.frame, self.t, self.seq
 
     def close(self, error=None):
@@ -575,6 +634,8 @@ class _Latest:
 
 class Source:
     """Base for frame sources. A source runs its own capture thread once started."""
+
+    reuses_buffers = False         # true when a later frame may be painted into an earlier frame's buffer
 
     width = height = 0
     fps = 0.0
@@ -617,6 +678,8 @@ class Synthetic(Source):
     """A test source: a textured background with a moving square, at an exact frame rate (or as fast as possible
     with fps=0). Use it to measure a pipeline without a camera."""
 
+    reuses_buffers = True
+
     def __init__(self, width=640, height=480, fps=120.0, channels=3, noise=False):
         self.width, self.height, self.fps = int(width), int(height), float(fps)
         self.name = "synthetic"
@@ -628,20 +691,25 @@ class Synthetic(Source):
             self.bg = (self.bg.astype(np.int16) + rng.integers(-6, 7, self.bg.shape)).clip(0, 255).astype(np.uint8)
         self.side = max(8, self.height // 6)
         self.bufs = [self.bg.copy() for _ in range(3)]       # a small ring: no allocation per frame
+        self.drawn = [None] * 3                              # where each buffer has its square
         self.k = 0
 
     def _frame(self, k):
-        buf = self.bufs[k % 3]
-        np.copyto(buf, self.bg)
+        i = k % 3
+        buf = self.bufs[i]
+        if self.drawn[i] is not None:                        # repaint only what changed, not the whole frame
+            y0, x0 = self.drawn[i]
+            buf[y0:y0 + self.side, x0:x0 + self.side] = self.bg[y0:y0 + self.side, x0:x0 + self.side]
         span = max(1, self.width - self.side)
         x = (k * 7) % (2 * span)
         x = x if x < span else 2 * span - x
         y = (self.height - self.side) // 2
         buf[y:y + self.side, x:x + self.side] = 255
+        self.drawn[i] = (y, x)
         return buf
 
     def read(self):
-        f = self._frame(self.k)
+        f = self._frame(self.k).copy()                     # yours to keep: the ring is reused
         self.k += 1
         return f
 
@@ -650,6 +718,11 @@ class Synthetic(Source):
         t0 = time.perf_counter_ns()
         k = 0
         while not self._stop.is_set():
+            # the ring has 3 buffers: never more than 2 frames ahead of the consumer, so the frame being processed is
+            # never repainted; uncapped (fps=0) a frame is made only when the previous one was taken
+            self.slot.wait_room(2 if period else 1, self._stop)
+            if self._stop.is_set():
+                break
             if period:                                  # plain sleep: a spinning producer would steal the GIL
                 d = t0 + k * period - time.perf_counter_ns()
                 if d > 0:
@@ -775,6 +848,10 @@ class _ArraySource(Source):
                 d = t0 + k * period - time.perf_counter_ns()
                 if d > 0:
                     time.sleep(d / 1e9)
+            else:                                       # uncapped replay: every frame is processed, none dropped
+                self.slot.wait_room(1, self._stop)
+                if self._stop.is_set():
+                    break
             self.slot.put(_a(f), time.perf_counter_ns())
 
 
@@ -878,6 +955,7 @@ def video(source, process, fps=None, seconds=None, frames=None, adapt=False, min
                 info = Record(index=k, t=(t0 - t_start) / 1e9, latency_ms=(t0 - t_cap) / 1e6, scale=scale,
                               prev=prev, prev_gray=prev_g if prev_g is not None else g, gray=g,
                               fps=(1e9 / inter[-1]) if inter else 0.0)
+                _MEMO[0], _MEMO[1] = (f, g) if g is not None else (None, None)
                 try:
                     process(f, info)
                 except Exception as e:                      # noqa: BLE001
@@ -887,8 +965,12 @@ def video(source, process, fps=None, seconds=None, frames=None, adapt=False, min
                     if errors == 1:
                         print(f"apsi: rt.video frame {k} failed ({type(e).__name__}: {e}); continuing",
                               file=sys.stderr)
+                _MEMO[0] = _MEMO[1] = None
                 t1 = time.perf_counter_ns()
-                prev, prev_g = (f.copy() if f is frame else f), (g.copy() if g is not None and g is f else g)
+                # keep the previous frame; copy it only when the source may paint over its buffer (a paced synthetic
+                # source can run 2 frames ahead; uncapped it never overwrites the previous frame)
+                keep = f is frame and source.reuses_buffers and source.fps > 0
+                prev, prev_g = (f.copy() if keep else f), (g.copy() if g is not None and g is f and keep else g)
                 if k >= warmup:
                     work.append(t1 - t0)
                     lat.append(t1 - t_cap)
@@ -936,11 +1018,321 @@ def video(source, process, fps=None, seconds=None, frames=None, adapt=False, min
         late=late, errors=errors, scale_min=smin, scale_max=smax, scale_changes=changes)
 
 
+
+# ------------------------------------------------------------------------------------------- detection
+def _label_cells(active):
+    """Connected groups (8-neighbour) of True cells in a small 2-D grid: a list of index arrays."""
+    h, w = active.shape
+    flat = active.ravel()
+    seen = np.zeros(flat.size, bool)
+    groups = []
+    for start in np.flatnonzero(flat):
+        if seen[start]:
+            continue
+        seen[start] = True
+        stack, members = [int(start)], []
+        while stack:
+            i = stack.pop()
+            members.append(i)
+            y, x = divmod(i, w)
+            for dy in (-1, 0, 1):
+                yy = y + dy
+                if yy < 0 or yy >= h:
+                    continue
+                for dx in (-1, 0, 1):
+                    xx = x + dx
+                    if 0 <= xx < w:
+                        j = yy * w + xx
+                        if flat[j] and not seen[j]:
+                            seen[j] = True
+                            stack.append(j)
+        groups.append(np.asarray(members, np.intp))
+    return groups
+
+
+def blobs(mask, min_area=0.0005, cell=None, max_blobs=32, scale=1):
+    """The separate moving things in a mask: a list of record(box, cx, cy, area, fraction), largest first.
+    box = [x0, y0, x1, y1] in pixels; min_area is a share of the frame (0.0005 = 0.05 %) or a pixel count (≥ 1).
+    Pixels are grouped in cells of `cell` pixels (auto: 4 up to 640×480, 8 up to 1920×1080, 16 above), so the cost
+    stays a few milliseconds even at 4K; nearby parts of one object (an arm and a body) join into one blob."""
+    m = _a(mask)
+    if m.ndim == 3:
+        m = m.max(axis=2)
+    if m.dtype != bool:
+        m = m > 0
+    H, W = m.shape
+    c = int(cell) if cell else (4 if H * W <= 320 * 240 else (8 if H * W <= 1280 * 1024 else 16))
+    mv = m.view(np.uint8)
+    while True:
+        h, w = H // c, W // c
+        if h == 0 or w == 0:
+            return []
+        # two short sums (along rows of a cell, then down the cell) instead of one 4-D reduction: ~5× faster
+        rows = mv[:h * c, :w * c].reshape(h * c, w, c).sum(axis=2, dtype=np.uint16)
+        counts = rows.reshape(h, c, w).sum(axis=1, dtype=np.int32)
+        active = counts >= max(1, (c * c) // 8)
+        if np.count_nonzero(active) <= 6000 or c >= 64:   # a frame that changed everywhere: coarser cells
+            break
+        c *= 2
+    total = float(H * W)
+    need = float(min_area) if float(min_area) >= 1 else float(min_area) * total
+    out = []
+    ww = counts.shape[1]
+    for g in _label_cells(active):
+        cnt = counts.ravel()[g].astype(np.float64)
+        area = float(cnt.sum())
+        if area < need:
+            continue
+        ys, xs = np.divmod(g, ww)
+        # exact pixels inside the group's cells: a tight box and the true centre, not cell-sized steps
+        y0, y1, x0, x1 = int(ys.min()) * c, (int(ys.max()) + 1) * c, int(xs.min()) * c, (int(xs.max()) + 1) * c
+        sub = m[y0:y1, x0:x1]
+        rows = np.count_nonzero(sub, axis=1)
+        cols = np.count_nonzero(sub, axis=0)
+        ry, rx = np.flatnonzero(rows), np.flatnonzero(cols)
+        px = float(rows.sum())
+        cx = x0 + float(cols @ np.arange(cols.size)) / px
+        cy = y0 + float(rows @ np.arange(rows.size)) / px
+        s = float(scale)
+        out.append(_record(box=[int((x0 + rx[0]) * s), int((y0 + ry[0]) * s), int(((x0 + rx[-1] + 1) * s) - 1),
+                                int(((y0 + ry[-1] + 1) * s) - 1)],
+                           cx=cx * s, cy=cy * s, area=area * s * s, fraction=area / total))
+    out.sort(key=lambda b: -b.fields["area"])
+    return out[:int(max_blobs)]
+
+
+class Background:
+    """A per-pixel model of the empty scene that learns as it watches: mean and spread of every pixel, so a pixel
+    counts as foreground only when it differs by more than `k` × its own usual noise (and at least `min_diff`).
+    A change of lighting over the whole frame is taken out first, so switching on a lamp or a camera's
+    auto-exposure does not light up the whole mask. Things that stop moving fade into the background after about
+    `absorb` seconds' worth of frames (none = never)."""
+
+    def __init__(self, alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=300, step=None):
+        self.alpha, self.k, self.min_diff = float(alpha), float(k), float(min_diff)
+        self.warmup, self.absorb, self.step = int(warmup), absorb, step
+        self.mean = self.var = None
+        self.n = 0
+        self.light = 0.0
+
+    def reset(self):
+        self.mean = self.var = None
+        self.n = 0
+
+    def update(self, frame, min_area=0.0005):
+        """Learn from one frame; returns record(moving, fraction, mask, objects, light). objects = rt.blobs of the
+        mask in full-frame pixels; light = the brightness change that was compensated."""
+        g = gray(frame)
+        H, W = g.shape[:2]
+        st = self.step if self.step is not None else (2 if H * W > 640 * 480 else 1)
+        st = max(1, int(st))
+        x = (g[::st, ::st] if st > 1 else g).astype(np.float32)
+        if self.mean is None or self.mean.shape != x.shape:
+            self.mean, self.var = x.copy(), np.full(x.shape, 25.0, np.float32)
+            self.n = 1
+            return _record(moving=False, fraction=0.0, mask=np.zeros(x.shape, bool), objects=[], light=0.0)
+        d = x - self.mean
+        shift = float(np.median(d[::4, ::4]))               # whole-frame brightness change (most pixels are scene)
+        self.light = shift
+        a = 1.0 / (self.n + 1) if self.n < self.warmup else self.alpha
+        slow = (1.0 / float(self.absorb)) if self.absorb else 0.0
+        k2, md2 = self.k * self.k, self.min_diff * self.min_diff
+        fg = np.empty(x.shape, bool)
+        learning = self.n < self.warmup
+        mean, var = self.mean, self.var
+
+        def band(r0, r1):                                  # all in place, one band of rows per core
+            dd = d[r0:r1]
+            dd -= shift
+            sq = dd * dd
+            v = var[r0:r1]
+            f = fg[r0:r1]
+            if learning:
+                f[:] = False
+            else:
+                lim = v * k2
+                np.maximum(lim, md2, out=lim)
+                np.greater(sq, lim, out=f)
+            # learn the scene where it is background; foreground very slowly (parked objects fade in)
+            rate = np.where(f, np.float32(slow), np.float32(a))
+            mean[r0:r1] += rate * dd + shift
+            sq -= v
+            sq *= rate
+            v += sq
+            np.maximum(v, 4.0, out=v)
+        _par_rows(x.shape[0], band, min_rows=max(16, 65536 // max(1, x.shape[1])))
+        self.n += 1
+        objs = blobs(fg, min_area=min_area, scale=st)
+        frac = float(np.count_nonzero(fg)) / fg.size
+        return _record(moving=bool(objs), fraction=frac, mask=fg, objects=objs, light=shift)
+
+
+def background(alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=300, step=None):
+    return Background(alpha, k, min_diff, warmup, absorb, step)
+
+
+class Tracker:
+    """Keeps an identity on each moving thing from frame to frame: the same id while it moves, its velocity in
+    pixels per frame, and a predicted position when it is hidden for a few frames. Matching is by distance to each
+    track's predicted position (closest pairs first), smoothed with an alpha-beta filter."""
+
+    def __init__(self, max_distance=None, max_missed=10, min_hits=2, alpha=0.6, beta=0.3):
+        self.max_distance = max_distance
+        self.max_missed, self.min_hits = int(max_missed), int(min_hits)
+        self.alpha, self.beta = float(alpha), float(beta)
+        self.tracks = []
+        self.next_id = 1
+
+    def update(self, objects):
+        """objects: rt.blobs / background.update(...).objects (records with cx, cy, box), or [x, y] points.
+        Returns the confirmed tracks: record(id, cx, cy, vx, vy, box, age, missed, speed)."""
+        pts = []
+        for o in objects or []:
+            if isinstance(o, (list, tuple)):
+                pts.append((float(o[0]), float(o[1]), None))
+            else:
+                f = o.fields if hasattr(o, "fields") else o
+                pts.append((float(f["cx"]), float(f["cy"]), list(f["box"]) if "box" in f else None))
+        for t in self.tracks:                                # predict
+            t["px"], t["py"] = t["x"] + t["vx"], t["y"] + t["vy"]
+        gate = self.max_distance
+        if gate is None:
+            spans = [max(b[2] - b[0], b[3] - b[1]) for _, _, b in pts if b] or [40.0]
+            gate = max(40.0, 2.0 * float(np.median(spans)))
+        pairs = []
+        for i, t in enumerate(self.tracks):
+            for j, (x, y, _b) in enumerate(pts):
+                dd = ((t["px"] - x) ** 2 + (t["py"] - y) ** 2) ** 0.5
+                if dd <= gate:
+                    pairs.append((dd, i, j))
+        pairs.sort()
+        ti, pj = set(), set()
+        for dd, i, j in pairs:
+            if i in ti or j in pj:
+                continue
+            ti.add(i)
+            pj.add(j)
+            t = self.tracks[i]
+            x, y, b = pts[j]
+            rx, ry = x - t["px"], y - t["py"]
+            t["x"], t["y"] = t["px"] + self.alpha * rx, t["py"] + self.alpha * ry
+            t["vx"] += self.beta * rx
+            t["vy"] += self.beta * ry
+            t["box"], t["hits"], t["missed"] = b, t["hits"] + 1, 0
+            t["age"] += 1
+        for i, t in enumerate(self.tracks):
+            if i not in ti:
+                t["x"], t["y"] = t["px"], t["py"]
+                t["missed"] += 1
+                t["age"] += 1
+        self.tracks = [t for t in self.tracks if t["missed"] <= self.max_missed]
+        for j, (x, y, b) in enumerate(pts):
+            if j not in pj:
+                self.tracks.append({"id": self.next_id, "x": x, "y": y, "vx": 0.0, "vy": 0.0, "box": b, "hits": 1,
+                                    "missed": 0, "age": 1})
+                self.next_id += 1
+        out = []
+        for t in self.tracks:
+            if t["hits"] >= self.min_hits:
+                out.append(_record(id=t["id"], cx=t["x"], cy=t["y"], vx=t["vx"], vy=t["vy"], box=t["box"],
+                                   age=t["age"], missed=t["missed"], speed=(t["vx"] ** 2 + t["vy"] ** 2) ** 0.5))
+        return out
+
+
+def tracker(max_distance=None, max_missed=10, min_hits=2, alpha=0.6, beta=0.3):
+    return Tracker(max_distance, max_missed, min_hits, alpha, beta)
+
+
+# ------------------------------------------------------------------------------------------- 3-D
+def intrinsics(width=640, height=None, fov=60.0, fx=None, fy=None, cx=None, cy=None):
+    """The 3×3 camera matrix K. From a horizontal field of view in degrees (fov=) or from calibrated fx, fy, cx,
+    cy in pixels. width may be a size name ("fhd")."""
+    w, h = size(width, height) if (height is None or isinstance(width, str)) else (int(width), int(height))
+    if fx is None:
+        fx = (w / 2.0) / np.tan(np.radians(float(fov)) / 2.0)
+    fy = fx if fy is None else fy
+    cx = (w - 1) / 2.0 if cx is None else cx
+    cy = (h - 1) / 2.0 if cy is None else cy
+    return np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]])
+
+
+def rotation(yaw=0.0, pitch=0.0, roll=0.0):
+    """A 3×3 rotation from angles in degrees: yaw about the vertical axis, pitch about the sideways axis, roll
+    about the viewing axis (camera axes: x right, y down, z forward); applied roll, then pitch, then yaw."""
+    y, p, r = (np.radians(float(v)) for v in (yaw, pitch, roll))
+    Ry = np.array([[np.cos(y), 0, np.sin(y)], [0, 1, 0], [-np.sin(y), 0, np.cos(y)]])
+    Rx = np.array([[1, 0, 0], [0, np.cos(p), -np.sin(p)], [0, np.sin(p), np.cos(p)]])
+    Rz = np.array([[np.cos(r), -np.sin(r), 0], [np.sin(r), np.cos(r), 0], [0, 0, 1]])
+    return Ry @ Rx @ Rz
+
+
+def transform(points, R=None, t=None):
+    """R · p + t for every point (N×3)."""
+    p = np.asarray(_a(points), np.float64).reshape(-1, 3)
+    if R is not None:
+        p = p @ np.asarray(_a(R), np.float64).T
+    if t is not None:
+        p = p + np.asarray(_a(t), np.float64).reshape(1, 3)
+    return p
+
+
+def project(points, K, R=None, t=None):
+    """3-D points (N×3, camera axes after R, t) → N×2 pixel coordinates; points behind the camera give NaN."""
+    p = transform(points, R, t)
+    K = np.asarray(_a(K), np.float64)
+    z = p[:, 2]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        u = K[0, 0] * p[:, 0] / z + K[0, 2]
+        v = K[1, 1] * p[:, 1] / z + K[1, 2]
+    bad = ~(z > 1e-9)
+    u[bad] = np.nan
+    v[bad] = np.nan
+    return np.stack([u, v], axis=1)
+
+
+def locate(x, y, depth, K):
+    """The 3-D point [X, Y, Z] seen at pixel (x, y) at distance `depth` along the optical axis (Z), in the unit of
+    depth. Use it with a tracked object's cx, cy and a depth camera or a known distance."""
+    K = np.asarray(_a(K), np.float64)
+    z = float(depth.v if isinstance(depth, Quantity) else depth)
+    return [(float(x) - K[0, 2]) * z / K[0, 0], (float(y) - K[1, 2]) * z / K[1, 1], z]
+
+
+def backproject(depth, K, step=1, max_depth=None):
+    """A depth image (H×W, distance along Z per pixel; 0 or NaN = no reading) → the N×3 point cloud in camera axes.
+    step=2 takes every second pixel (4× fewer points)."""
+    d = np.asarray(_a(depth), np.float32)
+    st = max(1, int(step))
+    if st > 1:
+        d = d[::st, ::st]
+    K = np.asarray(_a(K), np.float64)
+    h, w = d.shape
+    ys, xs = np.mgrid[0:h, 0:w]
+    ok = np.isfinite(d) & (d > 0)
+    if max_depth is not None:
+        ok &= d <= float(max_depth)
+    z = d[ok].astype(np.float64)
+    X = (xs[ok] * st - K[0, 2]) * z / K[0, 0]
+    Y = (ys[ok] * st - K[1, 2]) * z / K[1, 1]
+    return np.stack([X, Y, z], axis=1).astype(np.float32)
+
+
+def stereo_depth(disparity, focal_px, baseline):
+    """Depth from a stereo pair's disparity (pixels): Z = f · B / d; 0 where the disparity is not positive."""
+    d = np.asarray(_a(disparity), np.float64)
+    with np.errstate(divide="ignore"):
+        z = np.where(d > 0, float(focal_px) * float(baseline.v if isinstance(baseline, Quantity) else baseline) / d, 0.0)
+    return z.astype(np.float32)
+
+
 def module(interp=None):
     m = {"loop": loop, "ticks": ticks, "scheduler": scheduler, "gray": gray, "resize": resize,
          "downsample": downsample, "diff": diff, "motion": motion, "ema": ema, "box_blur": box_blur,
          "threshold": threshold, "edges": edges, "fps_meter": fps_meter, "synthetic": synthetic, "video": video,
-         "backend": backend, "has_opencv": _cv, "size": size, "sizes": dict(SIZES)}
+         "backend": backend, "has_opencv": _cv, "size": size, "sizes": dict(SIZES),
+         "blobs": blobs, "background": background, "tracker": tracker, "intrinsics": intrinsics,
+         "rotation": rotation, "transform": transform, "project": project, "locate": locate,
+         "backproject": backproject, "stereo_depth": stereo_depth}
     if interp is not None:
         def camera(index=0, width=None, height=None, fps=None, fourcc=None):
             """A camera through OpenCV (pip install opencv-python); needs --allow-python. `width` may be a size

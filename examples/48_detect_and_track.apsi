@@ -1,0 +1,21 @@
+# 48_detect_and_track.apsi — find moving things in video, follow each one, and place it in 3-D
+# (a synthetic camera here; a real one: rt.camera(0, "fhd", fps=60) with --allow-python)
+use rt
+
+let bg = rt.background()            # learns the empty scene; lighting changes are taken out
+let tr = rt.tracker()               # the same id for the same thing, frame after frame
+let K = rt.intrinsics("hd", fov=70) # the camera's geometry
+var last = [none]
+
+fn process(frame, info):
+    let r = bg.update(frame)
+    let tracks = tr.update(r.objects)
+    if len(tracks) > 0:
+        last[0] = tracks[0]
+
+let report = rt.video(rt.synthetic("hd", fps=0), process, frames=90, warmup=0)
+let t = last[0]
+print("frames:", report.frames)
+print("object", t.id, "box", t.box, "moving", round(abs(t.vx)), "pixels per frame")
+let p = rt.locate(t.cx, t.cy, 3.0, K)          # if it is 3 m away
+print("in 3-D (m):", [round(v, 2) for v in p])
