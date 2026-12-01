@@ -1455,6 +1455,8 @@ def core_builtins():
         "native": _native, "native_threads": _native_threads, "native_info": _native_info,
         "gpu": _gpu, "gpu_info": _gpu_info, "to_gpu": _to_gpu, "to_host": _to_host,
         "gpu_tensor": _gpu_tensor, "gpu_device": _gpu_device,
+        "__backend": lambda: "apsi run",          # shared modules: which runtime they are in ("native" there)
+        "__card": lambda: False,                  # shared modules: whether their tensors can live on a card (native)
         "list": _list, "pmap": _pmap, "unique": _unique, "chars": _chars, "join": _join, "map": _map, "filter": _filter, "enumerate": _enumerate, "zip": _zip,
         "sorted": _sorted, "reversed": _reversed, "keys": _keys, "record": _record,
         **_python_compat(),

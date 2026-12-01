@@ -692,13 +692,15 @@ fn _pinn_jets(model, p, X, graph):
     let m = shape(u)[1]
     var dus = []
     var d2us = []
+    let card = X.device == "gpu"
+    fn onx(t) = to_gpu(tensor(t, "float32")) if card else t          # the unit vectors live with the points
     for k in range(m):
-        let ek = eye(m)[:, k]
+        let ek = onx(eye(m)[:, k])
         let g = grad(fn(Z) => sum(run(p, Z) @ ek))
         dus.append(reshape(g(X), N, d, 1))
         var cols = []
         for i in range(d):
-            let ei = eye(d)[:, i]
+            let ei = onx(eye(d)[:, i])
             cols.append(reshape(grad(fn(Z) => sum(g(Z) @ ei))(X) @ ei, N, 1, 1))
         d2us.append(concat(cols, 1))
     return [u, concat(dus, 2), concat(d2us, 2)]
@@ -713,11 +715,18 @@ fn pinn_derivatives(model, params, points, graph=none):
 
 fn pinn_fit(model, params, points, loss, epochs=2000, opt=none, backend="auto", device="cuda", verbose=true, schedule=none,
             clip=none, every=none, compensated=true, graph=none):
-    # Taylor mode on a card is apsi run's; a native program trains on the processor, as apsi run does without a card
-    if str(backend).lower() == "gpu":
-        raise RuntimeError("pinn_fit(backend=\"gpu\") runs under apsi run; a native program trains on the processor")
+    # backend "gpu" (or "auto" with a card): the weights, the points and every derivative stay on the card, in float32;
+    # "numpy" / "cpu": the processor in float64, as apsi run without a card
+    let b = str(backend).lower()
+    if b not in ["auto", "gpu", "cuda", "numpy", "cpu"]:
+        raise ValueError(f"pinn_fit: backend must be \"auto\", \"gpu\" or \"numpy\" (not {backend})")
+    let card = gpu_available() and b != "numpy" and b != "cpu"
+    if (b == "gpu" or b == "cuda") and not card:
+        raise RuntimeError(f"pinn_fit(backend=\"gpu\"): no card can be used ({gpu_info().reason})")
     let t0 = __time()
-    let X = _pinn_points(points)
+    let X = to_gpu(tensor(_pinn_points(points), "float32")) if card else _pinn_points(points)
+    if card:
+        params = tree_map(fn(t) => to_gpu(tensor(t, "float32")) if str(type(t)).startswith("Tensor") else t, params)
     var o = opt if opt != none else adam(1e-3)
     let E = int(epochs)
     let ev = int(every) if every else max(1, E // 10)
@@ -741,8 +750,10 @@ fn pinn_fit(model, params, points, loss, epochs=2000, opt=none, backend="auto", 
                 g = tree_map(fn(a) => a * (clip / norm), g)
         p = o.step(p, g)
         if verbose and (ep % ev == 0 or ep == E - 1):
-            print(f"step {ep:5}  loss {lv:.4e}  (processor)")
-    return record(params=p, history=history, backend="numpy", seconds=round(__time() - t0, 3))
+            print(f"step {ep:5}  loss {lv:.4e}  ({'card' if card else 'processor'})")
+    if card:                                       # the trained weights come back as ordinary tensors
+        p = tree_map(fn(t) => to_host(t) if str(type(t)).startswith("Tensor") else t, p)
+    return record(params=p, history=history, backend="gpu" if card else "numpy", seconds=round(__time() - t0, 3))
 
 fn predict(model, params, X, backend="numpy", graph=none, **ctx) = model(params, X, false, graph=graph) if graph != none else model(params, X, false)
 

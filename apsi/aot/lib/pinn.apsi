@@ -73,6 +73,13 @@ fn grid(lo, hi, n):
 
 fn _as_points(x, dtype) = tensor(x, dtype) if isinstance(x, list) else x
 
+# on the card (device "gpu"): every tensor the network meets lives there, in float32
+fn _on(net, t) = to_gpu(t) if net.device == "gpu" else t
+fn _pts(net, x):
+    if net.device != "gpu":
+        return _as_points(x, net.dtype)
+    return to_gpu(tensor(x, "float32"))
+
 # =============================================================================== activations with derivatives
 fn act3(name, z):
     # an activation and its first and second derivatives at z
@@ -136,9 +143,9 @@ fn taylor(net, params, x, hessian=false):
     let d = shape(x)[1]
     let dirs = _directions(d, hessian)
     let D = len(dirs)
-    var h = _as_points(x, net.dtype)
-    var dh = reshape(tensor(dirs, net.dtype), D, 1, d) * tensor(ones(1, N, 1), net.dtype)
-    var d2h = tensor(zeros(D, N, d), net.dtype)
+    var h = _pts(net, x)
+    var dh = _on(net, reshape(tensor(dirs, net.dtype), D, 1, d) * tensor(ones(1, N, 1), net.dtype))
+    var d2h = _on(net, tensor(zeros(D, N, d), net.dtype))
     if net.fourier is not none:
         # features sin(2π x B), cos(2π x B): their derivatives along each direction come along
         let r = _lin_stack(h, dh, d2h, net.fourier, 0.0)
@@ -186,7 +193,7 @@ fn taylor(net, params, x, hessian=false):
 
 fn values(net, params, x):
     # the network alone (no derivatives)
-    var h = _as_points(x, net.dtype)
+    var h = _pts(net, x)
     if net.fourier is not none:
         let z = h @ net.fourier
         h = concat([sin(z), cos(z)], axis=-1)
@@ -212,6 +219,7 @@ class Net:
     var sizes = []
     var act = "tanh"
     var dtype = "float64"
+    var device = "cpu"
     var fourier = none
     var params = none
     var unknowns = none
@@ -233,8 +241,14 @@ class Net:
                 k = k * v
             n = n + k
         return n
-    fn u(self, x) = values(self, self.params, x)
-    fn derivatives(self, x, hessian=false) = taylor(self, self.params, x, hessian)
+    fn u(self, x) = _back(self, values(self, self.params, x))
+    fn derivatives(self, x, hessian=false):
+        let r = taylor(self, self.params, x, hessian)
+        if self.device != "gpu":
+            return r
+        if hessian:
+            return record(u=to_host(r.u), du=to_host(r.du), d2u=to_host(r.d2u), hess=to_host(r.hess))
+        return record(u=to_host(r.u), du=to_host(r.du), d2u=to_host(r.d2u))
     fn k(self):
         # the learned unknowns as numbers
         var d = {}
@@ -267,7 +281,7 @@ class Net:
         _set_seed(int(seed))
         self.k_scale = float(k_lr)
         let pts_fn = points if callable(points) else none
-        var x = points(0) if pts_fn is not none else _as_points(points, self.dtype)
+        var x = _pts(self, points(0) if pts_fn is not none else points)
         var kq = {}
         if self.unknowns is not none:
             for name in keys(self.unknowns):
@@ -283,7 +297,7 @@ class Net:
         var terms_last = []
         for st in range(int(epochs)):
             if pts_fn is not none and st > 0 and st % int(resample_every) == 0:
-                x = pts_fn(st)
+                x = _pts(self, pts_fn(st))
             let xs = x
             if w is none:
                 w = [1.0] * len(self._terms(q, xs, loss, hessian))
@@ -347,22 +361,52 @@ fn _schedule(step, total, lr, warmup, floor):
     let p = min(1.0, (step - warmup) / max(1, total - warmup))
     return floor + (lr - floor) * 0.5 * (1.0 + cos(pi * p))
 
-fn mlp(sizes, act="tanh", seed=0, fourier=0, sigma=1.0, unknowns=none, dtype="float64"):
-    # a network sizes[0] inputs -> sizes[-1] outputs; fourier=F maps the inputs to 2F features first
+fn _back(net, t) = to_host(t) if net.device == "gpu" else t
+
+fn _device(device):
+    let d = str(device).lower()
+    if d == "cpu" or d == "processor":
+        return "cpu"
+    if d != "gpu" and d != "cuda" and d != "auto":
+        raise ValueError(f"device must be \"cpu\", \"gpu\" or \"auto\" (not {device})")
+    let card = __card()
+    if d == "auto":
+        return "gpu" if card else "cpu"
+    if __backend() != "native":
+        raise RuntimeError("pinn.mlp(device=\"gpu\") runs in native programs (apsi build --native); under apsi run, "
+                           + "layers.pinn_fit(..., backend=\"gpu\") trains on the card")
+    if not card:
+        raise RuntimeError(f"pinn.mlp(device=\"gpu\"): no card can be used ({gpu_info().reason})")
+    return "gpu"
+
+fn mlp(sizes, act="tanh", seed=0, fourier=0, sigma=1.0, unknowns=none, dtype="float64", device="cpu"):
+    # a network sizes[0] inputs -> sizes[-1] outputs; fourier=F maps the inputs to 2F features first.
+    # device "gpu" (native programs): the weights, the points and every step of training stay on the card, in float32
     var n = Net()
+    n.device = _device(device)
+    let dt = "float32" if n.device == "gpu" else dtype
     n.sizes = list(sizes)
     n.act = str(act)
-    n.dtype = str(dtype)
+    n.dtype = str(dt)
     var first = int(sizes[0])
     if fourier:
-        n.fourier = tensor(randn(int(sizes[0]), int(fourier), seed=int(seed) * 31 + 7) * (2.0 * pi * float(sigma)), dtype)
+        n.fourier = tensor(randn(int(sizes[0]), int(fourier), seed=int(seed) * 31 + 7) * (2.0 * pi * float(sigma)), dt)
         first = 2 * int(fourier)
-    n.params = init_layers([first] + list(sizes)[1:], act, seed, dtype)
+    n.params = init_layers([first] + list(sizes)[1:], act, seed, dt)
     if unknowns is not none:
         var k = {}
         for name in keys(unknowns):
-            k[name] = tensor(float(unknowns[name]), dtype)
+            k[name] = tensor(float(unknowns[name]), dt)
         n.unknowns = k
+    if n.device == "gpu":
+        n.params = tree_map(fn(t) => to_gpu(t), n.params)
+        if n.fourier is not none:
+            n.fourier = to_gpu(n.fourier)
+        if n.unknowns is not none:
+            var k2 = {}
+            for name in keys(n.unknowns):
+                k2[name] = to_gpu(n.unknowns[name])
+            n.unknowns = k2
     n.history = []
     return n
 
