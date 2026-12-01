@@ -251,6 +251,8 @@ these ways:
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | [Security](docs/SECURITY.md) | [Tables](docs/DATAFRAME.md) · [Databases](docs/DATABASES.md) · [Servers](docs/SERVER.md) |
 | [Versions compared](docs/VERSIONS.md) | [Editors](docs/EDITORS.md) | [Science](docs/SCIENCE.md) · [Debugging](docs/DEBUGGING.md) · [Configuration](docs/ENV.md) |
 
+| [Every page, grouped](docs/README.md) | [Licensing](docs/LICENSING.md) | [LLM](docs/LLM.md) · [PINN](docs/PINN.md) · [Model files](docs/MODEL-FILES.md) · [Backends](docs/BACKENDS.md) · [Scale](docs/SCALE.md) · [Libraries](docs/LIBRARIES.md) · [Logging](docs/LOG.md) · [Performance](docs/PERFORMANCE.md) · [Best performance](docs/BEST-PERFORMANCE.md) · [Playground](docs/PLAYGROUND.md) · [Website](docs/WEBSITE.md) · [Roadmap](docs/ROADMAP.md) |
+
 The same documentation, searchable, is at [apsi.dev/docs](https://apsi.dev/docs).
 
 ## Repository layout

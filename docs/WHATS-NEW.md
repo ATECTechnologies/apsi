@@ -224,6 +224,55 @@ combine units, and comparing quantities with different units is an error.
 - `apsi gpu test` checks everything Apsi does on the card in one report, and `apsi gpu bench max` finds the largest
   model that trains on it.
 
+## Real time: detection, tracking, cameras and 3-D
+
+`use rt` became a complete video toolkit, the same in `apsi run` and in native programs:
+
+```apsi
+use rt
+let bg = rt.background()                       # learns the empty scene; lighting changes are taken out
+let tr = rt.tracker()                          # one id per object, velocity, prediction when hidden
+let K = rt.intrinsics("fhd", fov=70)          # camera geometry
+
+fn process(frame, info):
+    for t in tr.update(bg.update(frame).objects):
+        print(t.id, t.box, rt.locate(t.cx, t.cy, 3.0, K))   # where it is, in metres, if it is 3 m away
+
+rt.video(rt.camera(0, "fhd", fps=60), process, fps=60, seconds=30)
+```
+
+* **Faster:** 2–3× under `apsi run` and 10–40× in native programs; every size from 640×480 to 3840×2160 holds its
+  target frame rate.
+* **Background model** that never learns moving things, takes lighting changes out and clears "ghosts" (where
+  something stood while it was learning). **Blobs** with boxes exact to the pixel. A **Kalman tracker** that measures
+  speed to ±0.05 pixel per frame on the test pattern.
+* **Cameras, video files and network streams** (RTSP IP cameras, HTTP / HLS, UDP, SRT) through ffmpeg, natively and
+  under `apsi run` without OpenCV: `rt.camera(0, "fhd")`, `rt.stream("rtsp://…")`.
+* **3-D:** `intrinsics`, `rotation`, `transform`, `project`, `locate`, `backproject` (depth image → point cloud),
+  `stereo_depth`.
+* Control loops adapt their timing to the machine: less CPU on a quiet one, no missed deadlines on a busy one.
+
+Details: [Real time](REALTIME.md).
+
+## Physics-informed networks on the card
+
+`pinn.mlp(device="gpu")` and `pinn_fit(backend="gpu")` train physics-informed networks on the GPU in native programs:
+weights, collocation points and every derivative stay on the card. On an RTX 3060 a 1 → 32 → 32 → 1 network solves
+`u'' + 4u = 0` to within 0.0001 of `cos(2t)` in about 8 seconds. Details: [Physics-informed networks](PINN.md).
+
+## Faster on Windows
+
+Native programs built for Windows now pass values in registers (the System V convention inside the program, the
+Windows one for calls into Windows) and copy values without partial moves. On an RTX 3060 desktop (Ryzen 5 5500) the
+integer loop of the speed suite went from 0.45 s to 0.12 s and function calls became faster too.
+
+## Licence and security policy 2.2
+
+The [Apsi License 2.2](../LICENSE) keeps everything 2.0 allowed and spells out more: AI training on the source,
+your data and duties, export control, and the liability that law does not let anyone exclude. The
+[security policy](SECURITY.md) now says how to report a vulnerability, how fast it is handled, and how good-faith
+research is protected. Plain-language guide: [Licensing](LICENSING.md).
+
 ## Upgrading
 
 Install 2.6.6 in place of (or next to) 2.6.2 and run `apsi test`. Nothing needs changing. To try native programs:

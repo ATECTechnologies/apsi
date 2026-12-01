@@ -30,11 +30,12 @@ echo "built dist/apsi-$V-py3-none-any.whl"
 P="$BUILD/deb/apsi_${V}_all"
 mkdir -p "$P/DEBIAN" "$P/usr/bin" "$P/usr/lib/python3/dist-packages/apsi" "$P/usr/share/doc/apsi" "$P/usr/share/apsi"
 cp apsi/*.py apsi/MANIFEST.json "$P/usr/lib/python3/dist-packages/apsi/"
-for sub in apsi/*/; do                                   # subpackages (apsi/native), without caches
-  case "$sub" in *__pycache__*) continue ;; esac
-  mkdir -p "$P/usr/lib/python3/dist-packages/$sub"
-  find "$sub" -maxdepth 1 -type f \( -name '*.py' -o -name '*.c' -o -name '*.h' -o -name '*.json' -o -name '*.ptx.gz' \) -exec cp {} "$P/usr/lib/python3/dist-packages/$sub" \;
-done
+# every subpackage at any depth (apsi/native, apsi/aot, its C runtime and the native standard library), no caches
+(cd apsi && find . -type f \( -name '*.py' -o -name '*.c' -o -name '*.h' -o -name '*.json' -o -name '*.ptx.gz' -o -name '*.apsi' \) \
+   ! -path '*__pycache__*' | while read -r f; do
+     mkdir -p "$P/usr/lib/python3/dist-packages/apsi/$(dirname "$f")"
+     cp "$f" "$P/usr/lib/python3/dist-packages/apsi/$f"
+   done)
 cp README.md CHANGELOG.md "$P/usr/share/doc/apsi/"
 cp -r examples docs "$P/usr/share/apsi/"          # /usr/share/doc may be stripped on minimal systems
 rm -f "$P"/usr/share/apsi/examples/native/*.so

@@ -68,6 +68,11 @@ print(net.u(t))
   `points=fn(step) => …` draws new collocation points every `resample_every` steps.
 - **Training.** Adam with warm-up and a cosine schedule down to `min_lr`, `clip=` for the gradient norm, `every=`
   prints the loss. Helpers for equations: `pinn.laplacian(d2u)`, `pinn.divergence(du, outs)`, `pinn.mse(r)`.
+- **On the GPU in native programs.** `pinn.mlp(..., device="gpu")` (or `"auto"`: the card when there is one) keeps
+  the weights, the points and every derivative on the card in float32 and gives results back as ordinary tensors;
+  `pinn_fit(..., backend="gpu")` does the same for `layers` models. Under `apsi run`, `pinn.mlp(device="gpu")` points
+  to `pinn_fit(backend="gpu")`. On an RTX 3060 the network above (1 → 32 → 32 → 1, 64 points, 1500 steps) reaches
+  0.0001 of `cos(2t)` in about 8 seconds (`tests/native_win/pinn_gpu_check.apsi`).
 - **Your own parts.** `pinn.taylor(net, params, x, hessian)` and `pinn.act3(name, z)` are plain functions: copy
   one, change it (another activation, another layer), and the rest keeps working.
 

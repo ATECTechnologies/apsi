@@ -1,4 +1,4 @@
-# Apsi 2.6.2 — project overview
+# Apsi 2.6.6 — project overview
 
 **Apsi** is a programming language for **AI**, **physics** and **servers**. Physical units, tensor-shape
 checking, automatic differentiation, number formats from FP64 down to FP4, data pipelines and a hardened
@@ -29,10 +29,10 @@ Download from [apsi.dev/download](https://apsi.dev/download) (built yourself: th
 
 | System | File |
 |---|---|
-| Windows 10/11 (x64) | `ApsiSetup-2.6.2-x64.exe` — setup wizard with its own Python; no administrator rights needed |
-| Any Linux (also WSL) | `sh ApsiSetup-2.6.2-linux.sh` — one-file installer, no root; commands, `.apsi` file type with icon, editor support |
-| Ubuntu / Debian | `sudo apt install ./apsi_2.6.2_all.deb` |
-| Any system with Python 3.12+ | `pip install apsi-2.6.2-py3-none-any.whl` |
+| Windows 10/11 (x64) | `ApsiSetup-2.6.6-x64.exe` — setup wizard with its own Python; no administrator rights needed |
+| Any Linux (also WSL) | `sh ApsiSetup-2.6.6-linux.sh` — one-file installer, no root; commands, `.apsi` file type with icon, editor support |
+| Ubuntu / Debian | `sudo apt install ./apsi_2.6.6_all.deb` |
+| Any system with Python 3.12+ | `pip install apsi-2.6.6-py3-none-any.whl` |
 | Code editors | the setup wizard adds Apsi to VS Code, Cursor, Windsurf, VSCodium, Sublime Text, Vim/Neovim and Notepad++ it finds (`apsi editors install` does the same later) |
 
 The installer adds `apsi` to your PATH, registers `.apsi` files (icon, *Run with Apsi*, *Edit*, and
@@ -69,6 +69,7 @@ apsi                    # interactive REPL
 
 | Area | What Apsi gives you |
 |---|---|
+| **Native programs (2.6.6)** | `apsi build --native app.apsi` → one executable with Apsi's own runtime and standard library, **no Python inside**; the same output and error reports as `apsi run`, several times faster, millisecond start; C and C++ files with `cload`; the C toolchain comes with Apsi on Windows — [`NATIVE.md`](NATIVE.md) |
 | **Physical units** | `9.81[m/s^2]`, `2kg`, `5[km]` are checked before the program runs; convert with `as [km]`; every SI unit and prefix plus CODATA constants |
 | **Tensor shapes** | `fn f[B, T, D](x: Tensor[B, T, D])` — a mismatch names the exact dimension that is wrong |
 | **Autodiff** | `grad(f)`, `value_and_grad(f)` on tensors, structs and records, unit-aware (`grad(energy)` has the unit of a force); any order: `hessian`, `jacobian`, `laplace`, `grad(grad(f))` — enough for physics-informed neural networks |
@@ -182,6 +183,14 @@ Every command and flag is described in the *Command line* chapter of [`LANGUAGE.
 | `37_medical` | pharmacokinetics and NCA, Kaplan–Meier, log-rank, Cox regression, diagnostic accuracy, eGFR |
 | `38_reinforcement_learning` | PPO learns CartPole; Monte Carlo tree search finds the winning move |
 | `39_pytorch_converted` | a PyTorch script with BatchNorm, AdamW, cosine schedule, label smoothing and clipping after `apsi convert` |
+| `40_errors_variadics` | `try` / `except` / `else` / `finally`, `raise`, and functions with `*args` / `**kwargs` |
+| `41_generators` | `yield`: lazy and endless sequences |
+| `42_long_range_graphs` | graph models that reach far: global attention, k hops at once, many hops deep |
+| `43_gpu_video` | your own per-pixel kernel on every video frame: the GPU when there is one, all CPU cores otherwise |
+| `44_physics_networks` | physics-informed networks with `pinn_fit` |
+| `46_focus_and_tokenizer` | send a model only what it needs (`use tokens`), and train your own tokenizer |
+| `47_train_your_llm` | your own language model from plain text: tokenizer, a modern decoder, training, chatting |
+| `48_detect_and_track` | find moving things in video, follow each one with a Kalman tracker, and place it in 3-D |
 
 ## Tests
 

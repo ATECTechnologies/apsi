@@ -40,6 +40,10 @@ program's build compiles only the program.
 - **Compiled for this machine.** Programs are built for the processor of the computer that builds them. To build one
   that runs on any x86-64 computer, set `APSI_PORTABLE=1`.
 - **Cross-building.** `--target x86_64-pc-windows-msvc` (or another clang target triple) builds for another system.
+- **Fast calls on Windows too.** The Windows x64 convention passes Apsi's 16-byte values through memory; built with
+  clang for Windows, every runtime function, builtin and compiled function uses the System V convention instead
+  (values travel in two registers), while calls into Windows and the C library keep the Windows one. Values are
+  copied as two 8-byte words, never with overlapping partial moves.
 
 ### How values live
 
@@ -143,7 +147,7 @@ backward pass walks its graph iteratively, so very deep graphs cannot overflow t
 | `pinn` | physics-informed networks (one Apsi file shared with `apsi run`): first, second and mixed derivatives in one pass, Fourier features, balanced loss terms, learned constants — see [PINN.md](PINN.md) |
 | `hub` | Hugging Face tokenizers (`tokenizer.json`: byte-level BPE, BPE with byte fallback, WordPiece, Unigram), encoders (BERT family) and decoders (GPT-2, Llama, Mistral, Qwen, Gemma) run in float32, Hub downloads into the cache `apsi run` uses |
 | `memory` | RAM / swap / SSD / cgroup measurements, pressure, budgets, pools, `fit_batch`, the two-tier store (`.npy` files shared with `apsi run`); arrays stay in RAM |
-| `rt` | real-time loops, `ticks`, the scheduler, frame helpers (gray, resize, downsample, diff, motion, ema, box_blur, threshold, edges), synthetic and list sources, the video pipeline; frames are float32 0…255 |
+| `rt` | real-time loops, `ticks`, the scheduler, frame helpers (gray, resize, downsample, diff, motion, ema, box_blur, threshold, edges), detection (`background`, `blobs`, `tracker`), 3-D (`intrinsics`, `rotation`, `transform`, `project`, `locate`, `backproject`, `stereo_depth`), synthetic and list sources, cameras, files and network streams through ffmpeg (`camera`, `stream`, `--allow-ffi`), the video pipeline; frames are float32 0…255; the heavy frame work (gray, masks, the background step, labelling) is C on every core |
 | `web` (more) | WebSocket routes (message mode), rooms and `websocket_connect` (`ws://`, `wss://`); HTTPS / `wss://` serving with `tls_cert` / `tls_key` through OpenSSL on Linux and macOS |
 | `layers` (more) | graphs (`graph`, `batch_graphs`, segment sum / mean / max / softmax), GCN, GraphSAGE, GAT, GIN, GINE, graph pooling, `gcn_net` / `gat_net` / `gin_net`, mixtures of experts (`moe`, `transformer_block(ffn="moe")`), `fit(graph=)` and `fit_batches` with accumulation, clipping and schedules; `segment_sum` in C with its gradient; long-range graphs (`graph_transformer`, `global_attention`, `mix_hop`, `graph_memory`, `pick_rows`, `k_hop`, `hop_distances`, `eccentricity`, `graph_transformer_net`), typed nodes (`typed_linear`, `typed_norm`, `hgt`); `dag`, `add` / `multiply` / `concatenate`, `siamese`, `autoencoder`, `vae` / `vae_loss`, `scale`, `bilinear`, `grad_scale`, `checkpoint`, `tied_output`, `model_state` |
 | `db` (more) | MySQL / MariaDB (native and caching_sha2 passwords, RSA, TLS) and MongoDB (SCRAM, BSON, cursors) written in Apsi; `db.pool` |
@@ -160,7 +164,7 @@ These programs keep running with `apsi run`. A native build that reaches one of 
   is native); Parquet and `train_tokenizer(engine="rust")` in `data`; PostgreSQL / Redis / MySQL over TLS and TLS
   serving on Windows; `layout`'s `numpy_dtype()`; WebSocket session mode (`handler(ws)` looping over messages: write
   `handler(ws, msg)`)
-- `rt.camera` (OpenCV) and the module `python`; in programs converted from Python, Python modules other than the
+- the module `python`; in programs converted from Python, Python modules other than the
   stand-ins listed under "Programs converted from Python"
 - Python modules (`pyimport`, `import numpy`), except `asyncio`
 

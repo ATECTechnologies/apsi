@@ -124,6 +124,16 @@
   memory over 200 000 iterations, 10 000 async tasks with threads and generators, hostile model / data files, JSON
   fuzzing and the sandbox.
 
+### Release files
+- **The wheel, the `.deb` and the installers' payload now carry everything native programs need:** the standard
+  library written in Apsi (`apsi/aot/lib`, 65 files) and the prelude were missing from the wheel that the Windows and
+  Linux payloads install, and the `.deb` had no `apsi/aot` at all, so `apsi build --native` worked from a source
+  checkout but not from an installed Apsi. `tools/check_release.py` now fails a release file that lacks any of them.
+- `packaging/windows/BUILD_APSI_WINDOWS_RELEASE.bat`: the Windows release in one double-click, with a smoke test
+  (`apsi run` and a native program built with the bundled toolchain must print the same).
+- Documentation: an index of every page (`docs/README.md`), the language reference and the one-page reference for
+  2.6.6 (Python habits, native programs), install and build pages for 2.6.6, the newer examples in the overview.
+
 ### Faster native programs on Windows
 - **Runtime calls in registers on Windows:** the Windows x64 convention passes Apsi's 16-byte values through memory
   and returns them through a hidden pointer; native programs built with clang for Windows now use the System V

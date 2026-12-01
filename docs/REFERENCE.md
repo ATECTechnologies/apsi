@@ -1,8 +1,9 @@
-# Apsi 2.4.4 — everything on one page
+# Apsi 2.6.6 — everything on one page
 
 This page is the whole language in one place: every piece of syntax with a short example, then **every built-in
-function, every standard module and every member, and every command** of Apsi 2.4.4, generated from the runtime
-itself so nothing is missing. Read it top to bottom once, then use it with your browser's search (Ctrl+F).
+function, every standard module and every member, and every command** of Apsi, generated from the runtime itself
+(the lists were generated for 2.4.4; what 2.6.6 adds is under [Added in 2.6.6](#added-in-266) at the end and in
+[What's new](WHATS-NEW.md)). Read it top to bottom once, then use it with your browser's search (Ctrl+F).
 The long-form explanations live in the [language reference](/docs/2.4.4/language).
 
 ## How a program looks
@@ -1998,3 +1999,17 @@ Every command takes `--help` (`apsi help run` works too).
 | `apsi help` | show help for a command (apsi help run) |
 | `apsi build` | make an executable from a program (app.exe on Windows) |
 | `apsi compile` | parse, check and compile programs now so later runs start from the cache |
+
+
+## Added in 2.6.6
+
+| Area | What | Where |
+|---|---|---|
+| Native programs | `apsi build --native app.apsi`: Apsi → C → one executable, no Python inside; `apsi toolchain` shows the compiler | [NATIVE.md](NATIVE.md#native-programs) |
+| C and C++ | `cload("file.c")`, `cload("file.cpp")`, `use ffi` | [INTEROP.md](INTEROP.md) |
+| Python habits | `def`, `lambda`, `'…'` strings, Python type names, plain assignment declares, `import json` | [LANGUAGE.md §28](LANGUAGE.md#28-python-habits-that-work-in-apsi) |
+| Real time | `rt.background`, `rt.blobs`, `rt.tracker` (Kalman), `rt.stream`, `rt.camera` through ffmpeg; 3-D: `rt.intrinsics`, `rotation`, `transform`, `project`, `locate`, `backproject`, `stereo_depth` | [REALTIME.md](REALTIME.md) |
+| Physics networks | `pinn.mlp(device="gpu")`, `pinn_fit(backend="gpu")` on the card in native programs | [PINN.md](PINN.md) |
+| Tokens | `use tokens`: focus and the Python parser | [TOKENS.md](TOKENS.md) |
+| Shared modules | `__backend()` (`"native"` / `"apsi run"`), `__card()` | [NATIVE.md](NATIVE.md) |
+| Licence and security | Apsi License 2.2, Security Policy 2.2 | [LICENSING.md](LICENSING.md), [SECURITY.md](SECURITY.md) |

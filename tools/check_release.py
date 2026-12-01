@@ -69,9 +69,24 @@ def _members(path):
         raise RuntimeError(f"{path}: not a wheel, .deb, .tar.gz, .zip or folder")
 
 
+def _native_files():
+    """Every file native programs need from the package: the C runtime, the prelude, the standard library."""
+    base = os.path.join(ROOT, "apsi", "aot")
+    out = ["prelude.apsi"]
+    for sub in ("rt", "lib"):
+        for root, _, files in os.walk(os.path.join(base, sub)):
+            for f in files:
+                if f.endswith((".c", ".h", ".apsi")):
+                    out.append(os.path.relpath(os.path.join(root, f), base).replace(os.sep, "/"))
+    return sorted(out)
+
+
 def check(path, src16, names, version):
-    problems, apsi_dirs, ptx, init_version = [], set(), {}, {}
+    problems, apsi_dirs, ptx, init_version, aot = [], set(), {}, {}, {}
     for name, read in _members(path):
+        m = re.search(r"(.*?)(?:^|/)apsi/aot/(.+)$", name)
+        if m:
+            aot.setdefault(m.group(1), set()).add(m.group(2))
         if FORBIDDEN.search(name):
             problems.append(f"{name}: must not ship")
         m = re.search(r"(.*?)(?:^|/)apsi/ptx/([^/]+\.ptx\.gz)$", name)
@@ -94,6 +109,10 @@ def check(path, src16, names, version):
         stale = [n for n in have if src16 not in n]
         if stale:
             problems.append(f"{d or '.'}/apsi/ptx: {len(stale)} files of another source")
+        missing = [f for f in _native_files() if f not in aot.get(d, set())]
+        if missing:
+            problems.append(f"{d or '.'}/apsi/aot: {len(missing)} files native programs need are missing "
+                            f"(e.g. {', '.join(missing[:3])})")
         if init_version.get(d) not in (None, version):
             problems.append(f"{d or '.'}/apsi: version {init_version[d]}, the source is {version}")
     if not apsi_dirs and not path.endswith(".vsix"):

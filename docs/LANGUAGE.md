@@ -1,6 +1,6 @@
 # The Apsi Language Reference
 
-Apsi 2.4.4 · source files use the extension `.apsi` and the UTF-8 encoding.
+Apsi 2.6.6 · source files use the extension `.apsi` and the UTF-8 encoding.
 
 This document is the complete reference for Apsi: how programs are written, what every construct means, every
 built-in function and module, the interactive REPL and the `apsi` command line. Read it from the top to learn the
@@ -35,6 +35,7 @@ language, or jump to a chapter.
 25. [Projects and `apsi.toml`](#25-projects-and-apsitoml)
 26. [Style guide](#26-style-guide)
 27. [Grammar](#27-grammar)
+28. [Python habits that work in Apsi](#28-python-habits-that-work-in-apsi)
 
 ---
 
@@ -1089,6 +1090,7 @@ Full details: [`SECURITY.md`](SECURITY.md).
 |---|---|---|
 | **native** (`@native`, `@gpu`, `apsi run --native`) | each function is specialised on its argument types and units, compiled through LLVM to machine code for the exact CPU (AVX2/AVX-512), cached on disk; `parallel for` uses all cores, `@gpu` the GPUs | numeric code: loops, tensors, physics, simulation — typically 100–3,500× faster than bytecode, on par with C/C++/Rust ([`NATIVE.md`](NATIVE.md)) |
 | `compile` (default for everything else) | the checked program is compiled to Python bytecode: scopes resolved at compile time, specialized type checks, and an **erased twin** of every function used in hot loops | everything; code the native compiler does not handle (strings, lists, records, I/O) |
+| **native program** (`apsi build --native app.apsi`) | the whole program is translated to C and compiled into one executable with Apsi's own runtime (values, collector, exceptions, generators, units, tensors, gradients, GPU) and the standard library written in Apsi; **no Python inside**; the checker runs first and output and error reports match `apsi run` | programs you ship or run often: several times faster than `apsi run`, millisecond start ([`NATIVE.md`](NATIVE.md#native-programs)) |
 | `interp` | the tree-walking reference interpreter that defines the language's meaning (everything but `async`/`await`, which run on `compile`) | cross-checking the engines; the REPL |
 
 The engines work together in one program: native functions and bytecode functions call each other freely, and
@@ -1724,3 +1726,27 @@ primary     = NUMBER [ unit ] | STRING | FSTRING | NAME | "true" | "false" | "no
 args        = [ arg { "," arg } ] ;
 arg         = expr | NAME "=" expr ;
 ```
+
+---
+
+## 28. Python habits that work in Apsi
+
+Since 2.6.6 most things a Python programmer types by habit simply work, in `apsi run` and in native programs.
+Programs written the Apsi way are not affected.
+
+| You write | It means |
+|---|---|
+| `'text'`, `'''…'''`, `f'…'`, `b'…'`, `r"\d+"`, `rb"…"` | strings as in Python (after a name or `)`, `'` stays the derivative mark of `evolve`: `y' = -y / tau`) |
+| `f"{'-'.join(xs)}"`, `f"{"x"!r}"` | quotes inside f-string fields, including the f-string's own quote |
+| `def name(x, y=1):` | the same as `fn name(x, y=1):` |
+| `lambda x, y=1: x + y` | the same as `fn(x, y=1) => x + y` |
+| `x: int`, `-> float`, `List[int]`, `Optional[str]` | Python's type names and `typing` names are accepted as annotations |
+| `x = 1` (with no `let` / `var` anywhere) | declares `x` in the enclosing function, module or class body, visible after the `if` / `for` / `try` it was assigned in (Python's rule); reading a name that was never assigned is still an error before the program runs |
+| `import json`, `import numpy as np`, `from collections import Counter` | the program's own files first, then Apsi libraries, then Python modules through `pyimport` (pure modules such as `json`, `math`, `re`, `itertools`, `functools`, `dataclasses`, `typing` need no permission; others need `--allow-python`) |
+| `None`, `True`, `False`, `...` | `none`, `true`, `false` and the ellipsis |
+| `a, *rest = xs`, `x: int = 5`, `K.count += 1` | starred unpacking, annotated assignment, class attributes |
+| `type(x).__name__`, `type(x) == int`, `@dataclass` | as in Python, in both engines |
+| `filter(None, xs)` | keeps the truthy items |
+| `match p:` / `case Point(x, y):` | structural pattern matching, also with class patterns (see 7.8) |
+
+To translate a whole Python file or project with Python's exact semantics, use `apsi convert` ([`PYTHON.md`](PYTHON.md)).
