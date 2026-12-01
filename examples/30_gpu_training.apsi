@@ -3,6 +3,9 @@
 #   apsi examples\30_gpu_training.apsi                     (same program on NumPy)
 # parity: ignore ^device:
 # parity: ignore ^trained on
+# parity: ignore ^accuracy:
+# (apsi run trains in float32 on the processor, native programs in float64: the last digits differ, so one point
+# of 600 can fall on the other side; the "above" line checks both)
 use layers
 use nn
 
@@ -27,6 +30,7 @@ print(f"trained on {r.device} in {clock() - t0:.2f} · loss {r.history[0]:.3f} -
 # the trained parameters are ordinary Apsi values: evaluate them on NumPy, save them with
 # save_params("model.npz", r.params), serve them with `use web`, or hand them to PyTorch with torch_module(model, r.params)
 print("accuracy:", accuracy(predict(model, r.params, X), y))
+print("accuracy above 0.95:", accuracy(predict(model, r.params, X), y) > 0.95)
 
 test "the gpu-trained model works everywhere":
     # well above chance (1/3) on every platform; float32 sums differ between BLAS libraries (Apple's Accelerate
