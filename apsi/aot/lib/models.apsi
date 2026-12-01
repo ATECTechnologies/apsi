@@ -1,5 +1,6 @@
 # use models: model files for native programs: safetensors (read and write, BF16/F16 decoded on load) and Apsi
 # checkpoints (.apsim: safetensors with a SHA-256 of the table and the data, as apsi run writes and checks them).
+use precision as _prec
 
 fn _flatten(tree, prefix, out):
     if isinstance(tree, dict):
@@ -32,6 +33,8 @@ fn _nest(flat):
 
 fn _build(d):
     if not isinstance(d, dict):
+        if isinstance(d, _prec.QTensor):
+            return d
         return float(d[()]) if ndim(d) == 0 and str(d.dtype).startswith("f") else d
     var all_digits = len(d) > 0
     for k in d:
@@ -61,7 +64,7 @@ fn load_safetensors(path, dtype=none, names=none, nested=true):
     if dtype != none:
         var conv = {}
         for k in out:
-            conv[k] = tensor(out[k], dtype)
+            conv[k] = _convert(out[k], str(dtype))
         out = conv
     if nested == none:
         return out
@@ -78,70 +81,377 @@ fn _header(path):
 
 fn safetensors_metadata(path) = __st_load(path, [], false)[1]
 
+fn _st_header(path) = json_parse(__st_header(path))
+
 fn safetensors_info(path):
-    let full = __st_load(path, none, false)[0]
+    # {name: (dtype, shape)} as apsi run gives it (a record: dots in names become _)
+    let h = _st_header(path)
     var out = {}
-    for k in full:
-        out[k] = (str(full[k].dtype) if hasattr(full[k], "dtype") else "?", shape(full[k]))
-    return out
+    for k in h:
+        if k != "__metadata__":
+            out[k.replace(".", "_")] = (h[k]["dtype"], tuple(h[k]["shape"]))
+    return record(**out)
+
+fn _convert(x, want):
+    # dtype= on load: f64 / f32 as they are; bf16, fp8, int8, int4 ... keep matrices as compact quantized tensors
+    # (per output channel), biases and norms in f32 (as apsi run)
+    if want == "f64" or want == "fp64" or want == "float64":
+        return tensor(x, "float64")
+    if want == "f32" or want == "fp32" or want == "float32":
+        return tensor(x, "float32")
+    if want == "f16" or want == "fp16":
+        return _prec.quantize(x, "f16")
+    if not ("float" in str(type(x))) or ndim(x) < 2:
+        return tensor(x, "float32")
+    return _prec.quantize(tensor(x, "float32"), want, axis=0 if ndim(x) == 2 else none)
 
 fn model_size(params):
-    var total = 0
-    for leaf in tree_leaves(params):
-        if ndim(leaf) > 0:
-            total = total + nbytes(leaf)
-    return total
+    # bytes of every tensor in the tree (compact formats at their real size)
+    if isinstance(params, _prec.QTensor):
+        return params.nbytes
+    if str(type(params)).startswith("Tensor"):
+        return nbytes(params)
+    if isinstance(params, list) or isinstance(params, tuple):
+        return sum([model_size(x) for x in params])
+    if isinstance(params, dict):
+        return sum([model_size(x) for x in params.values()])
+    if __is_rec(params):
+        return sum([model_size(x) for x in __rec_dict(params).values()])
+    return 0
 
 fn _apsim(path) = path if path.endswith(".apsim") or path.endswith(".index.json") else path + ".apsim"
 
+# ---- signatures (HMAC-SHA256 over the data's SHA-256 and the header), the same bytes apsi run signs and checks
+fn _pyjson(v, sort=false):
+    # JSON as Python's json.dumps writes it (", " and ": ", ASCII only): what apsi run signs
+    if v == none:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return repr(v)
+    if isinstance(v, str):
+        var out = ["\""]
+        for ch in v:
+            let c = ord(ch)
+            if ch == "\"":
+                out.append("\\\"")
+            elif ch == "\\":
+                out.append("\\\\")
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            elif c < 32 or c > 126:
+                if c > 65535:
+                    let u = c - 65536
+                    out.append(f"\\u{55296 + (u >> 10):04x}\\u{56320 + (u & 1023):04x}")
+                else:
+                    out.append(f"\\u{c:04x}")
+            else:
+                out.append(ch)
+        out.append("\"")
+        return "".join(out)
+    if isinstance(v, list) or isinstance(v, tuple):
+        return "[" + ", ".join([_pyjson(x, sort) for x in v]) + "]"
+    if isinstance(v, dict):
+        let ks = sorted([str(k) for k in v.keys()]) if sort else [str(k) for k in v.keys()]
+        return "{" + ", ".join([_pyjson(k) + ": " + _pyjson(v[k], sort) for k in ks]) + "}"
+    return _pyjson(str(v))
+
+fn _sign_key(sign) = __user_key() if sign == true else str(sign).encode()
+
+fn _signature(digests, base, sign) = __hmac(_sign_key(sign), _pyjson({"digests": digests, "meta": base}, true), "sha256")
+
+fn _base_name(p) = p.replace("\\", "/").rsplit("/", 1)[1] if "/" in p.replace("\\", "/") else p
 fn save_model(path, params, metadata=none, shard="4GB", sign=false):
-    if sign:
-        raise NotImplementedError("signed checkpoints are not in native programs yet; run with apsi run")
+    # an Apsi checkpoint (.apsim) exactly as apsi run writes it: units, compressed tensors and the tree layout kept,
+    # a SHA-256 of every shard; bigger than `shard` bytes -> NAME-0000i-of-0000n.apsim + NAME.apsim.index.json.
+    # sign=true: signed with your per-user key, sign="secret": with a shared key (load_model(..., key=) checks it)
     let p = _apsim(path)
     var user = {}
     if metadata != none:
         let m = __rec_dict(metadata) if __is_rec(metadata) else metadata
         for k in m:
             user[str(k)] = m[k]
-    let base = {"format": "apsi-model", "version": "1", "apsi": "2.6.6", "units": "{}", "qtensors": "{}", "metadata": json_str(user)}
+    let ent = _entries(params)
+    let tensors = ent[0]
+    let base = {"format": "apsi-model", "version": "1", "apsi": "2.6.6", "units": _pyjson(ent[1]),
+                "qtensors": _pyjson(ent[2]), "metadata": _pyjson(user)}
     let dir = p.rsplit("/", 1)[0] if "/" in p else ""
     if dir != "":
         __fs("mkdir", dir, none)
-    __st_save(p, _flatten(params, "", {}), base, true)
-    return p
+    let limit = _shard_bytes(shard)
+    var shards = []
+    var cur = {}
+    var size = 0
+    for name in tensors:
+        let nb = _entry_bytes(tensors[name])
+        if len(cur) > 0 and size + nb > limit:
+            shards.append(cur)
+            cur = {}
+            size = 0
+        cur[name] = tensors[name]
+        size = size + nb
+    shards.append(cur)
+    if len(shards) == 1:
+        __st_save(p, shards[0], base, true)
+        if sign:
+            var d = {}
+            d[_base_name(p)] = _st_header(p)["__metadata__"]["sha256"]
+            write_text(p + ".sig", _pyjson({"signature": _signature(d, base, sign)}))
+        return p
+    let stem = p[:len(p) - len(".apsim")]
+    let folder = dir + "/" if dir != "" else ""
+    let n = len(shards)
+    var digests = {}
+    var weight_map = {}
+    var total = 0
+    for i in range(n):
+        let fname = f"{_base_name(stem)}-{i + 1:05d}-of-{n:05d}.apsim"
+        var b2 = {}
+        for k in base:
+            b2[k] = base[k]
+        b2["shard"] = f"{i + 1}/{n}"
+        __st_save(folder + fname, shards[i], b2, true)
+        digests[fname] = _st_header(folder + fname)["__metadata__"]["sha256"]
+        for name in shards[i]:
+            weight_map[name] = fname
+            total = total + _entry_bytes(shards[i][name])
+    var meta = {}
+    for k in base:
+        meta[k] = base[k]
+    meta["total_size"] = total
+    meta["shards"] = digests
+    if sign:
+        meta["signature"] = _signature(digests, base, sign)
+    let idx = p + ".index.json"
+    write_text(idx + ".tmp", json_str({"metadata": meta, "weight_map": weight_map}))
+    __fs("rename", idx + ".tmp", idx)
+    return idx
+
+fn _shard_bytes(x):
+    if isinstance(x, int) or isinstance(x, float):
+        return int(x)
+    let t = str(x).strip().upper().rstrip("B")
+    let mult = {"K": 1000, "M": 1000000, "G": 1000000000, "T": 1000000000000}
+    if len(t) > 0 and t[len(t) - 1] in mult:
+        return int(float(t[:len(t) - 1]) * mult[t[len(t) - 1]])
+    return int(float(t))
+
+fn _entry_bytes(v):
+    if isinstance(v, tuple):
+        return len(flatten(v[0])) * (2 if v[1] == "U16" or v[1] == "F16" else (4 if v[1] == "F32" else 1))
+    return nbytes(v)
+
+fn _bytes_of_codes(q):
+    # a compact tensor's codes as the bytes apsi run stores (int formats in two's complement, 4 / 6 bits packed)
+    let info = _prec.format_spec(q.fmt)
+    var c = reshape(tensor(q.codes, "float64"), -1)
+    if info[1] == "int":
+        let m = 2.0 ** info[0]
+        c = where(c < 0, c + m, c)
+    let bits = info[0]
+    if bits == 4:
+        if len(c) % 2 == 1:
+            c = concat([c, zeros(1)])
+        return (c[0::2] + 16.0 * c[1::2], true)
+    if bits == 6:
+        let pad = (4 - len(c) % 4) % 4
+        if pad > 0:
+            c = concat([c, zeros(pad)])
+        let g = reshape(c, -1, 4)
+        let w = g[:, 0] + g[:, 1] * 64.0 + g[:, 2] * 4096.0 + g[:, 3] * 262144.0
+        let b0 = w - floor(w / 256.0) * 256.0
+        let w1 = floor(w / 256.0)
+        let b1 = w1 - floor(w1 / 256.0) * 256.0
+        let b2 = floor(w1 / 256.0)
+        return (reshape(stack([b0, b1, b2], axis=1), -1), true)
+    return (c, false)
+
+fn _codes_of_bytes(raw, fmt, count):
+    let info = _prec.format_spec(fmt)
+    var b = reshape(tensor(raw, "float64"), -1)
+    var c = b
+    if info[0] == 4:
+        let lo = b - floor(b / 16.0) * 16.0
+        let hi = floor(b / 16.0)
+        c = reshape(stack([lo, hi], axis=1), -1)[0:count]
+    elif info[0] == 6:
+        let g = reshape(b, -1, 3)
+        let w = g[:, 0] + g[:, 1] * 256.0 + g[:, 2] * 65536.0
+        var parts = []
+        var rest = w
+        for k in range(4):
+            parts.append(rest - floor(rest / 64.0) * 64.0)
+            rest = floor(rest / 64.0)
+        c = reshape(stack(parts, axis=1), -1)[0:count]
+    if info[1] == "int":
+        let m = 2.0 ** info[0]
+        c = where(c >= m / 2, c - m, c)
+    return c
+
+fn _entries(params):
+    # name -> what is stored, the units and the compact tensors, as apsi run lays them out
+    let flat = _flatten_any(params, "", {})
+    var out = {}
+    var units = {}
+    var qts = {}
+    for name in flat:
+        let v = flat[name]
+        if isinstance(v, _prec.QTensor):
+            let info = _prec.format_spec(v.fmt)
+            if v.fmt == "f16":
+                out[name] = (v.codes, "F16")
+                continue
+            let packed = _bytes_of_codes(v)
+            out[name] = (packed[0], "U16" if info[0] == 16 else "U8")
+            let sc = tensor(v.scale, "float32") if not isinstance(v.scale, float) else tensor([v.scale], "float32")
+            out[name + "__qscale"] = (reshape(sc, -1), "F32")
+            let axis = ["zero", v.zero] if v.axis == "zero" else v.axis
+            qts[name] = {"fmt": v.fmt, "shape": list(v.shape), "axis": axis, "packed": packed[1],
+                         "scale_shape": [] if isinstance(v.scale, float) or v.axis == "zero" else list(shape(v.scale)),
+                         "dim": __dim_strs(v.unit) if v.unit != none else none}
+            continue
+        if __unit_str(v) != none:
+            units[name] = __dim_strs(v)
+            out[name] = v.value if str(type(v.value)).startswith("Tensor") else tensor(v.value)
+            continue
+        out[name] = v if str(type(v)).startswith("Tensor") else tensor(v)
+    return (out, units, qts)
+
+fn _flatten_any(tree, prefix, out):
+    if isinstance(tree, _prec.QTensor) or __unit_str(tree) != none:
+        out[prefix.rstrip(".")] = tree
+        return out
+    if isinstance(tree, dict):
+        for k in tree:
+            _flatten_any(tree[k], prefix + str(k) + ".", out)
+        return out
+    if isinstance(tree, list) or isinstance(tree, tuple):
+        for i in range(len(tree)):
+            _flatten_any(tree[i], prefix + str(i) + ".", out)
+        return out
+    if __is_rec(tree):
+        let d = __rec_dict(tree)
+        for k in d:
+            _flatten_any(d[k], prefix + str(k) + ".", out)
+        return out
+    out[prefix.rstrip(".")] = tree
+    return out
+
+fn _restore(flat, meta):
+    # units and compact tensors back, as saved
+    let units = json_parse(meta.get("units", "{}"))
+    let qts = json_parse(meta.get("qtensors", "{}"))
+    var out = {}
+    for name in qts:
+        let info = qts[name]
+        var q = _prec.QTensor()
+        q.fmt = info["fmt"]
+        q.shape = list(info["shape"])
+        q.ndim = len(q.shape)
+        var count = 1
+        for d in q.shape:
+            count = count * d
+        let codes = _codes_of_bytes(flat[name], q.fmt, count)
+        q.codes = reshape(codes, *q.shape) if len(q.shape) > 0 else codes
+        let sc = flat[name + "__qscale"]
+        let ss = list(info["scale_shape"])
+        let ax = info["axis"]
+        if isinstance(ax, list):
+            q.axis = "zero"
+            q.zero = float(ax[1])
+            q.scale = float(reshape(sc, -1)[0])
+        else:
+            q.axis = ax
+            q.scale = float(reshape(sc, -1)[0]) if len(ss) == 0 else reshape(tensor(sc, "float32"), *ss)
+        q.unit = __with_dims(1.0, info["dim"]) if info.get("dim") != none else none
+        q.nbytes = q._size()
+        out[name] = q
+    for name in flat:
+        if name in qts or (name.endswith("__qscale") and name[:len(name) - 8] in qts):
+            continue
+        out[name] = __with_dims(flat[name], units[name]) if name in units else flat[name]
+    return out
 
 fn load_model(path, verify=true, key=none):
-    let p = _apsim(path)
+    # an Apsi checkpoint (.apsim, or its .index.json): every SHA-256 checked; key=true / "secret": the signature too
+    var p = _apsim(path)
+    if not __fs("isfile", p, none) and __fs("isfile", p + ".index.json", none):
+        p = p + ".index.json"
+    let signed = key != none and key != false
+    let check = verify or signed
     if p.endswith(".index.json"):
         let idx = json_parse(read_text(p))
-        let base = p.rsplit("/", 1)[0] + "/" if "/" in p else ""
+        let folder = p.rsplit("/", 1)[0] + "/" if "/" in p else ""
         var flat = {}
+        var meta = none
         for fn_ in sorted(set([idx["weight_map"][k] for k in idx["weight_map"]])):
-            let part = __st_load(base + fn_, none, verify)
-            _check_plain(part[1], base + fn_)
+            if "/" in fn_ or "\\" in fn_:
+                raise RuntimeError(f"the index names a shard outside its folder: {fn_}")
+            let part = __st_load(folder + fn_, none, check)
+            let sh = idx["metadata"].get("shards", {})
+            if check and fn_ in sh and sh[fn_] != part[1].get("sha256"):
+                raise RuntimeError(f"{fn_} does not belong to this checkpoint (its SHA-256 differs from the index)")
             for k in part[0]:
                 flat[k] = part[0][k]
-        return _nest(flat)
-    let r = __st_load(p, none, verify)
-    _check_plain(r[1], p)
-    return _nest(r[0])
-
-fn _check_plain(meta, p):
-    let q = meta.get("qtensors", "{}")
-    if q != "{}" and q != "":
-        raise NotImplementedError(f"{p} holds compressed tensors; load it with apsi run (or save it uncompressed)")
+            if meta == none:
+                meta = part[1]
+        var base = {}
+        for k in idx["metadata"]:
+            if k != "total_size" and k != "shards" and k != "signature":
+                base[k] = idx["metadata"][k]
+        if signed:
+            let sig = idx["metadata"].get("signature")
+            if not sig:
+                raise RuntimeError(f"{_base_name(p)} is not signed")
+            if sig != _signature(idx["metadata"].get("shards", {}), base, key):
+                raise RuntimeError(f"the signature of {_base_name(p)} does not match: the file was not written with this key, or it was changed")
+        return _nest(_restore(flat, base))
+    let r = __st_load(p, none, check)
+    let meta = r[1]
+    if signed:
+        var base = {}
+        for k in meta:
+            if k != "sha256":
+                base[k] = meta[k]
+        var d = {}
+        d[_base_name(p)] = meta.get("sha256")
+        if not __fs("isfile", p + ".sig", none):
+            raise RuntimeError(f"{_base_name(p)} is not signed")
+        let sig = json_parse(read_text(p + ".sig")).get("signature", "")
+        if sig != _signature(d, base, key):
+            raise RuntimeError(f"the signature of {_base_name(p)} does not match: the file was not written with this key, or it was changed")
+    return _nest(_restore(r[0], meta))
 
 fn model_info(path):
-    let p = _apsim(path)
-    let r = __st_load(p, none, false)
-    var tensors = {}
+    # what a checkpoint holds, from its headers only
+    let p = path
+    var files = [p]
+    if p.endswith(".index.json"):
+        let idx = json_parse(read_text(p))
+        let folder = p.rsplit("/", 1)[0] + "/" if "/" in p else ""
+        files = [folder + f for f in sorted(set([idx["weight_map"][k] for k in idx["weight_map"]]))]
+    var meta = {}
+    var tensors = 0
     var total = 0
-    for k in r[0]:
-        tensors[k] = shape(r[0][k])
-        total = total + nbytes(r[0][k])
-    let meta = r[1]
-    return record(tensors=tensors, bytes=total, shards=1, format=meta.get("format", "safetensors"),
-                  metadata=_rec(json_parse(meta["metadata"])) if "metadata" in meta else meta)
+    for f in files:
+        let h = _st_header(f)
+        if "__metadata__" in h:
+            meta = h["__metadata__"]
+        for k in h:
+            if k != "__metadata__":
+                if not k.endswith("__qscale"):
+                    tensors = tensors + 1
+                total = total + h[k]["data_offsets"][1] - h[k]["data_offsets"][0]
+    return record(format=meta.get("format"), apsi=meta.get("apsi"), files=len(files), tensors=tensors, bytes=total,
+                  units=len(json_parse(meta.get("units", "{}"))), compressed=len(json_parse(meta.get("qtensors", "{}"))),
+                  metadata=record(**json_parse(meta.get("metadata", "{}"))))
 
 fn _rec(d) = record(**d) if isinstance(d, dict) else d
 
@@ -168,12 +478,113 @@ fn load_checkpoint(path, verify=true, key=none):
 fn _not_native(what):
     raise NotImplementedError(f"models.{what} is not in native programs yet; run this program with apsi run")
 
-fn load_gguf(path, nested=true) = _not_native("load_gguf")
-fn save_gguf(path, params, metadata=none, dtype="f16", name=none, architecture="apsi") = _not_native("save_gguf")
-fn gguf_info(path) = _not_native("gguf_info")
+fn save_gguf(path, params, metadata=none, dtype="f16", name=none, architecture="apsi"):
+    # a GGUF file (version 3) for llama.cpp / Ollama / LM Studio, the same bytes apsi run writes: dtype "f32", "f16",
+    # "bf16", "q8_0" or "q4_0" for weight matrices (1-D tensors and rows not a multiple of 32 stay f32 / f16)
+    let codes = {"f32": 0, "fp32": 0, "f16": 1, "fp16": 1, "bf16": 30, "q8_0": 8, "q4_0": 2}
+    let d = str(dtype).lower()
+    if d not in codes:
+        raise RuntimeError("save_gguf dtype must be f32, f16, bf16, q8_0 or q4_0")
+    let want = codes[d]
+    let flat = _flatten_any(params, "", {})
+    var names = []
+    var tensors = []
+    var keys = ["general.architecture", "general.name", "general.alignment", "general.file_type", "apsi.version"]
+    let base = _base_name(str(path))
+    let stem = base[:base.rfind(".")] if "." in base else base
+    var vals = [architecture, name if name != none else stem, 32, {0: 0, 1: 1, 2: 2, 8: 7, 30: 32}[want], "2.6.6"]
+    for k in flat:
+        var v = flat[k]
+        if isinstance(v, _prec.QTensor):
+            v = _prec.dequantize(v)
+        if __unit_str(v) != none:
+            keys.append(f"apsi.units.{k}")
+            vals.append(__unit_str(v))
+            v = v.value
+        names.append(k)
+        tensors.append(v if str(type(v)).startswith("Tensor") else tensor(v))
+    if metadata != none:
+        let m = __rec_dict(metadata) if __is_rec(metadata) else metadata
+        for k in m:
+            keys.append(str(k))
+            vals.append(m[k])
+    let dir = str(path).rsplit("/", 1)[0] if "/" in str(path) else ""
+    if dir != "":
+        __fs("mkdir", dir, none)
+    __gguf_save(str(path), names, tensors, keys, vals, want)
+    return str(path)
+
+let _GG_NAME = {0: "F32", 1: "F16", 2: "Q4_0", 8: "Q8_0", 30: "BF16", 28: "F64", 24: "I8", 25: "I16", 26: "I32", 27: "I64"}
+
+fn gguf_info(path):
+    # metadata and the tensor list of a GGUF file (nothing is loaded)
+    let r = __gguf_read(str(path))
+    var meta = {}
+    for k in r[1]:
+        let v = r[1][k]
+        if not isinstance(v, list) or len(v) < 64:
+            meta[k.replace(".", "_")] = v
+    var ts = {}
+    for row in r[2]:
+        ts[row[0].replace(".", "_")] = record(shape=row[1], type=_GG_NAME.get(row[2], str(row[2])))
+    return record(version=r[0], metadata=record(**meta), keys=list(r[1].keys()), tensors=record(**ts), count=len(r[2]))
+
+fn load_gguf(path, nested=true):
+    # a GGUF file's tensors (Q8_0 / Q4_0 / BF16 decoded to f32) and metadata: record(params=..., metadata=...)
+    let r = __gguf_read(str(path))
+    var flat = {}
+    for row in r[2]:
+        var t = __gguf_tensor(str(path), r[3] + row[3], row[2], row[1])
+        let uk = f"apsi.units.{row[0]}"
+        if uk in r[1]:
+            let one = __unit_from_text(r[1][uk])
+            if one != none:
+                t = t * one
+        flat[row[0]] = t
+    return record(params=_nest(flat) if nested else flat, metadata=r[1])
 fn torch_load(path, map_location="cpu") = _not_native("torch_load")
 fn onnx_model(path, providers=none) = _not_native("onnx_model")
 fn hf_pipeline(task, model=none, device=none) = _not_native("hf_pipeline")
-fn quantize_model(params, dtype=none, min_size=1024) = _not_native("quantize_model")
-fn dequantize_model(params) = params
-fn qlinear(x, W, b=none) = x @ W + b if b != none else x @ W
+fn quantize_model(params, dtype=none, min_size=1024):
+    # every weight matrix (>= min_size numbers) in a compact format (per output channel); the rest as it is
+    let fmt = "int8" if dtype == none else str(dtype)
+    if isinstance(params, list) or isinstance(params, tuple):
+        let xs = [quantize_model(x, dtype, min_size) for x in params]
+        return tuple(xs) if isinstance(params, tuple) else xs
+    if isinstance(params, dict):
+        var d = {}
+        for k in params:
+            d[k] = quantize_model(params[k], dtype, min_size)
+        return d
+    if __is_rec(params):
+        var d = {}
+        let src = __rec_dict(params)
+        for k in src:
+            d[k] = quantize_model(src[k], dtype, min_size)
+        return record(**d)
+    if str(type(params)).startswith("Tensor") and "float" in str(type(params)) and ndim(params) >= 2 and len(flatten(params)) >= min_size:
+        return _prec.quantize(params, fmt, axis=0 if ndim(params) == 2 else none)
+    return params
+
+fn dequantize_model(params):
+    if isinstance(params, _prec.QTensor):
+        return _prec.dequantize(params)
+    if isinstance(params, list):
+        return [dequantize_model(x) for x in params]
+    if isinstance(params, dict):
+        var d = {}
+        for k in params:
+            d[k] = dequantize_model(params[k])
+        return d
+    if __is_rec(params):
+        var d = {}
+        let src = __rec_dict(params)
+        for k in src:
+            d[k] = dequantize_model(src[k])
+        return record(**d)
+    return params
+fn qlinear(x, W, b=none):
+    # x @ W (+ b), W may be a quantized tensor: decoded, multiplied and summed in float32
+    let Wv = _prec.dequantize(W) if isinstance(W, _prec.QTensor) else W
+    let y = x @ Wv
+    return y + b if b != none else y

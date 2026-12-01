@@ -1,0 +1,10 @@
+f32 record(layers_0_W=record(shape=[64, 64], type="F32"), layers_0_b=record(shape=[64], type="F32"), layers_1_W=record(shape=[64, 10], type="F32"), layers_1_b=record(shape=[10], type="F32"), mass=record(shape=[2], type="F32")) hi 3 5
+0.0001 [1., 2.] kg
+f16 record(layers_0_W=record(shape=[64, 64], type="F16"), layers_0_b=record(shape=[64], type="F16"), layers_1_W=record(shape=[64, 10], type="F16"), layers_1_b=record(shape=[10], type="F16"), mass=record(shape=[2], type="F16")) hi 3 5
+0.5873 [1., 2.] kg
+bf16 record(layers_0_W=record(shape=[64, 64], type="BF16"), layers_0_b=record(shape=[64], type="BF16"), layers_1_W=record(shape=[64, 10], type="BF16"), layers_1_b=record(shape=[10], type="BF16"), mass=record(shape=[2], type="BF16")) hi 3 5
+4.5217 [1., 2.] kg
+q8_0 record(layers_0_W=record(shape=[64, 64], type="Q8_0"), layers_0_b=record(shape=[64], type="F32"), layers_1_W=record(shape=[64, 10], type="F16"), layers_1_b=record(shape=[10], type="F32"), mass=record(shape=[2], type="F32")) hi 3 5
+18.7757 [1., 2.] kg
+q4_0 record(layers_0_W=record(shape=[64, 64], type="Q4_0"), layers_0_b=record(shape=[64], type="F32"), layers_1_W=record(shape=[64, 10], type="F16"), layers_1_b=record(shape=[10], type="F32"), mass=record(shape=[2], type="F32")) hi 3 5
+298.1863 [1., 2.] kg

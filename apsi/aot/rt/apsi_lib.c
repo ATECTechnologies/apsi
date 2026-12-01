@@ -189,6 +189,7 @@ static void put_tensor_bytes(ATensor *t, const unsigned char *src, const char *c
         else if (!strcmp(code, "I32")) { int32_t x; memcpy(&x, src + 4 * i, 4); v = x; }
         else if (!strcmp(code, "I16")) { int16_t x; memcpy(&x, src + 2 * i, 2); v = x; }
         else if (!strcmp(code, "I8")) v = (int8_t)src[i];
+        else if (!strcmp(code, "U16")) { uint16_t x; memcpy(&x, src + 2 * i, 2); v = x; }
         else if (!strcmp(code, "U8") || !strcmp(code, "BOOL")) v = src[i];
         else a_error("ValueError", "safetensors: the type %s is not supported natively", code);
         t_set(t, i, v);
@@ -196,7 +197,7 @@ static void put_tensor_bytes(ATensor *t, const unsigned char *src, const char *c
 }
 static int st_dtype(const char *code, int *size) {
     static const struct { const char *c; int dt, sz; } m[] = {{"F64", DT_F64, 8}, {"F32", DT_F32, 4}, {"F16", DT_F32, 2}, {"BF16", DT_F32, 2},
-        {"I64", DT_I64, 8}, {"I32", DT_I64, 4}, {"I16", DT_I64, 2}, {"I8", DT_I64, 1}, {"U8", DT_I64, 1}, {"BOOL", DT_BOOL, 1}};
+        {"I64", DT_I64, 8}, {"I32", DT_I64, 4}, {"I16", DT_I64, 2}, {"I8", DT_I64, 1}, {"U8", DT_I64, 1}, {"U16", DT_I64, 2}, {"BOOL", DT_BOOL, 1}};
     for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) if (!strcmp(m[i].c, code)) { *size = m[i].sz; return m[i].dt; }
     return -1;
 }
@@ -297,13 +298,32 @@ BI(lb_st_save) {
     ADict *D = (ADict *)a[1].o; int sp = a_ntmp;
     int64_t cnt = 0; for (int64_t i = 0; i < D->nent; i++) if (D->e[i].used) cnt++;
     ATensor **ts = (ATensor **)malloc(sizeof(ATensor *) * (size_t)(cnt + 1)); const char **nm = (const char **)malloc(sizeof(char *) * (size_t)(cnt + 1)); int64_t k = 0;
+    ATensor **lg = (ATensor **)malloc(sizeof(ATensor *) * (size_t)(cnt + 1)); const char **cd = (const char **)malloc(sizeof(char *) * (size_t)(cnt + 1));
+    static const char *codes[] = {"F64", "F32", "I64", "BOOL"};
     for (int64_t i = 0; i < D->nent; i++) if (D->e[i].used) {
-        if (!a_is(D->e[i].k, O_STR)) { free(ts); free(nm); a_error("TypeError", "save_safetensors: the names are text"); }
-        AV t = deepval(D->e[i].v); if (!is_t(t)) t = as_tensor(t); if (TT(t)->dev) t = to_host(t); A_PUSH(t);
-        ts[k] = TT(t); nm[k++] = STR(D->e[i].k)->s;
+        if (!a_is(D->e[i].k, O_STR)) { free(ts); free(nm); free(lg); free(cd); a_error("TypeError", "save_safetensors: the names are text"); }
+        AV v0 = D->e[i].v; const char *tag = NULL;
+        if (a_is(v0, O_TUPLE) && ((AList *)v0.o)->len == 2 && a_is(((AList *)v0.o)->v[1], O_STR)) {   /* (tensor, "U8" | "I8" | "U16" | "F32"): stored in that type */
+            tag = STR(((AList *)v0.o)->v[1])->s; v0 = ((AList *)v0.o)->v[0];
+        }
+        AV t = deepval(v0); if (!is_t(t)) t = as_tensor(t); if (TT(t)->dev) t = to_host(t); A_PUSH(t);
+        lg[k] = TT(t); ts[k] = TT(t); cd[k] = codes[TT(t)->dt];
+        if (tag && (!strcmp(tag, "U8") || !strcmp(tag, "I8") || !strcmp(tag, "U16") || !strcmp(tag, "F16"))) {
+            int w = !strcmp(tag, "U16") || !strcmp(tag, "F16") ? 2 : 1; int64_t nb = TT(t)->n * w;
+            ATensor *b = t_new(DT_BOOL, 1, &nb); A_PUSH(a_obj(b));
+            for (int64_t q = 0; q < TT(t)->n; q++) {
+                long long v = (long long)llround(t_get(TT(t), q));
+                if (w == 1) ((uint8_t *)b->p)[q] = (uint8_t)(v & 0xFF);
+                else { ((uint8_t *)b->p)[2 * q] = (uint8_t)(v & 0xFF); ((uint8_t *)b->p)[2 * q + 1] = (uint8_t)((v >> 8) & 0xFF); }
+            }
+            ts[k] = b; cd[k] = tag;
+        } else if (tag && !strcmp(tag, "F32") && TT(t)->dt != DT_F32) {
+            AV c = tcopy(TT(t), DT_F32); A_PUSH(c); lg[k] = TT(c); ts[k] = TT(c); cd[k] = "F32";
+        }
+        nm[k++] = STR(D->e[i].k)->s;
     }
     char tmp[4200]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *f = a_fopen_w(tmp, "wb"); if (!f) { free(ts); free(nm); a_error("IOError", "cannot write '%s': %s", path, strerror(errno)); }
+    FILE *f = a_fopen_w(tmp, "wb"); if (!f) { free(ts); free(nm); free(lg); free(cd); a_error("IOError", "cannot write '%s': %s", path, strerror(errno)); }
     /* the header first in a memory buffer, so its length is known */
     char *hb = NULL; size_t hl = 0;
 #ifdef _WIN32
@@ -312,12 +332,11 @@ BI(lb_st_save) {
     FILE *h = open_memstream(&hb, &hl);
 #endif
     fputc('{', h); int first = 1;
-    static const char *codes[] = {"F64", "F32", "I64", "BOOL"};
     char digest_hex[65] = "";
     if (n > 3 && a_truthy(a[3])) {                       /* an Apsi checkpoint: the SHA-256 of the table and the data */
         LayRow *rows = (LayRow *)malloc(sizeof(LayRow) * (size_t)(k + 1)); uint64_t o2 = 0;
         for (int64_t i = 0; i < k; i++) { uint64_t by = (uint64_t)ts[i]->n * (uint64_t)dt_size[ts[i]->dt];
-            rows[i] = (LayRow){nm[i], codes[ts[i]->dt], ts[i]->nd, ts[i]->sh, o2, o2 + by}; o2 += by; }
+            rows[i] = (LayRow){nm[i], cd[i], lg[i]->nd, lg[i]->sh, o2, o2 + by}; o2 += by; }
         HCtx hc; h_init(&hc, H_SHA256); layout_hash(&hc, rows, k); free(rows);
         for (int64_t i = 0; i < k; i++) h_update(&hc, ts[i]->p, (size_t)ts[i]->n * (size_t)dt_size[ts[i]->dt]);
         uint8_t d[32]; h_final(&hc, d); static const char *hx = "0123456789abcdef";
@@ -334,8 +353,8 @@ BI(lb_st_save) {
     for (int64_t i = 0; i < k; i++) {
         if (!first) fputc(',', h); first = 0;
         uint64_t bytes = (uint64_t)ts[i]->n * (uint64_t)dt_size[ts[i]->dt];
-        json_esc(h, nm[i]); fprintf(h, ":{\"dtype\":\"%s\",\"shape\":[", codes[ts[i]->dt]);
-        for (int d = 0; d < ts[i]->nd; d++) fprintf(h, d ? ",%lld" : "%lld", (long long)ts[i]->sh[d]);
+        json_esc(h, nm[i]); fprintf(h, ":{\"dtype\":\"%s\",\"shape\":[", cd[i]);
+        for (int d = 0; d < lg[i]->nd; d++) fprintf(h, d ? ",%lld" : "%lld", (long long)lg[i]->sh[d]);
         fprintf(h, "],\"data_offsets\":[%llu,%llu]}", (unsigned long long)off, (unsigned long long)(off + bytes)); off += bytes;
     }
     fputc('}', h);
@@ -348,7 +367,7 @@ BI(lb_st_save) {
     int ok = fwrite(lenb, 1, 8, f) == 8 && fwrite(hb, 1, hl, f) == hl;
     for (size_t i = hl; i < padded; i++) ok = ok && fputc(' ', f) != EOF;
     for (int64_t i = 0; i < k && ok; i++) ok = fwrite(ts[i]->p, (size_t)dt_size[ts[i]->dt], (size_t)ts[i]->n, f) == (size_t)ts[i]->n;
-    ok = fclose(f) == 0 && ok; free(hb); free(ts); free(nm); a_ntmp = sp;
+    ok = fclose(f) == 0 && ok; free(hb); free(ts); free(nm); free(lg); free(cd); a_ntmp = sp;
     if (!ok) { remove(tmp); a_error("IOError", "writing '%s' failed (disk full?)", path); }
     remove(path);
     if (rename(tmp, path)) a_error("IOError", "cannot replace '%s': %s", path, strerror(errno));   /* a crash never leaves half a file */
@@ -374,6 +393,311 @@ BI(lb_npy_load) {
     if ((uint64_t)t->n * (uint64_t)esz > len - ho - hl) { free(b); a_error("ValueError", "'%s': the file is shorter than its shape says", path); }
     put_tensor_bytes(t, b + ho + hl, code, t->n); free(b);
     return a_obj(t);
+}
+/* ---- a .npy file mapped into memory: a tensor bigger than RAM, read and written in place (open_tensor) */
+#ifdef _WIN32
+void a_unmap(void *p, size_t bytes) { (void)bytes; UnmapViewOfFile(p); }
+static void *map_file(const char *path, size_t bytes, int write) {
+    HANDLE f = CreateFileA(path, GENERIC_READ | (write ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    HANDLE m = CreateFileMappingA(f, NULL, write ? PAGE_READWRITE : PAGE_READONLY, 0, 0, NULL); CloseHandle(f);
+    if (!m) return NULL;
+    void *p = MapViewOfFile(m, write ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, bytes); CloseHandle(m);
+    return p;
+}
+static int map_flush(void *p, size_t bytes) { return FlushViewOfFile(p, bytes) ? 0 : -1; }
+#else
+#include <sys/mman.h>
+void a_unmap(void *p, size_t bytes) { munmap(p, bytes); }
+static void *map_file(const char *path, size_t bytes, int write) {
+    int fd = open(path, write ? O_RDWR : O_RDONLY); if (fd < 0) return NULL;
+    void *p = mmap(NULL, bytes, PROT_READ | (write ? PROT_WRITE : 0), MAP_SHARED, fd, 0); close(fd);
+    return p == MAP_FAILED ? NULL : p;
+}
+static int map_flush(void *p, size_t bytes) { return msync(p, bytes, MS_SYNC); }
+#endif
+BI(lb_npy_map) {      /* __npy_map(path, shape | none, dtype, mode): mode "w+" makes the file; "r" / "r+" open it */
+    (void)self; (void)kw; const char *path = lib_str(a[0], "open_tensor")->s; const char *mode = n > 3 ? lib_str(a[3], "open_tensor")->s : "w+";
+    int write = strcmp(mode, "r") != 0;
+    if (!strcmp(mode, "w+") || (!strcmp(mode, "r+") && access(path, 0) != 0)) {     /* a new file of zeros */
+        int64_t shp[MAXD]; int nd = 0;
+        if (a_is(a[1], O_LIST) || a_is(a[1], O_TUPLE)) { AList *L = (AList *)a[1].o; for (int64_t i = 0; i < L->len && nd < MAXD; i++) shp[nd++] = L->v[i].i; }
+        else shp[nd++] = a[1].i;
+        const char *dn = lib_str(a[2], "open_tensor")->s;
+        int dt = !strcmp(dn, "f64") || !strcmp(dn, "float64") ? DT_F64 : !strcmp(dn, "f32") || !strcmp(dn, "float32") ? DT_F32
+               : !strcmp(dn, "i64") || !strcmp(dn, "int64") ? DT_I64 : !strcmp(dn, "bool") ? DT_BOOL : -1;
+        if (dt < 0) a_error("ValueError", "open_tensor: a native program maps f64, f32, i64 or bool tensors (not %s)", dn);
+        static const char *descr[] = {"<f8", "<f4", "<i8", "|b1"};
+        char head[512]; int k = snprintf(head, sizeof head, "{'descr': '%s', 'fortran_order': False, 'shape': (", descr[dt]);
+        for (int i = 0; i < nd; i++) k += snprintf(head + k, sizeof head - (size_t)k, "%lld,%s", (long long)shp[i], nd > 1 && i < nd - 1 ? " " : "");
+        if (nd > 1) k--;
+        k += snprintf(head + k, sizeof head - (size_t)k, "), }");
+        int total = 10 + k + 1, pad = (64 - total % 64) % 64, hl = k + pad + 1;
+        FILE *f = a_fopen_w(path, "wb"); if (!f) a_error("IOError", "cannot write '%s': %s", path, strerror(errno));
+        unsigned char pre[10] = {0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0, (unsigned char)hl, (unsigned char)(hl >> 8)};
+        int64_t cnt = 1; for (int i = 0; i < nd; i++) cnt *= shp[i];
+        int ok = fwrite(pre, 1, 10, f) == 10 && fwrite(head, 1, (size_t)k, f) == (size_t)k;
+        for (int i = 0; i < pad; i++) ok = ok && fputc(' ', f) != EOF;
+        ok = ok && fputc('\n', f) != EOF;
+        long long body = (long long)cnt * dt_size[dt];
+        if (ok && body > 0) ok = fseek(f, (long)(body - 1), SEEK_CUR) == 0 && fputc(0, f) != EOF;   /* sparse: no RAM, no write */
+        ok = fclose(f) == 0 && ok; if (!ok) a_error("IOError", "writing '%s' failed (disk full?)", path);
+    }
+    FILE *f = fopen(path, "rb"); if (!f) a_error("IOError", "no file '%s'", path);
+    unsigned char hb[4200]; size_t got = fread(hb, 1, sizeof hb - 1, f); fseek(f, 0, SEEK_END); long long flen = ftell(f); fclose(f);
+    if (got < 12 || memcmp(hb, "\x93NUMPY", 6)) a_error("ValueError", "'%s' is not a .npy file", path);
+    size_t hl, ho; if (hb[6] == 1) { hl = (size_t)hb[8] | (size_t)hb[9] << 8; ho = 10; } else { hl = le32(hb + 8); ho = 12; }
+    if (ho + hl > got) a_error("ValueError", "'%s': a broken .npy header", path);
+    char head[4096]; memcpy(head, hb + ho, hl < 4095 ? hl : 4095); head[hl < 4095 ? hl : 4095] = 0;
+    char *d = strstr(head, "descr"), *fo = strstr(head, "fortran_order"), *sh = strstr(head, "shape");
+    if (!d || !fo || !sh || strstr(fo, "True")) a_error("ValueError", "'%s': not a C-ordered .npy file", path);
+    char descr[16] = ""; { char *q = strchr(d + 6, '\''); if (q) { char *e = strchr(q + 1, '\''); if (e && e - q - 1 < 15) { memcpy(descr, q + 1, (size_t)(e - q - 1)); descr[e - q - 1] = 0; } } }
+    int dt = !strcmp(descr, "<f8") ? DT_F64 : !strcmp(descr, "<f4") ? DT_F32 : !strcmp(descr, "<i8") ? DT_I64 : !strcmp(descr, "|b1") ? DT_BOOL : -1;
+    if (dt < 0) a_error("ValueError", "'%s': %s tensors are not mapped natively (float64, float32, int64, bool are); load_tensor() reads them", path, descr);
+    int64_t shp[MAXD]; int nd = 0; char *q = strchr(sh, '(');
+    for (q = q ? q + 1 : sh; *q && *q != ')'; ) { while (*q == ' ' || *q == ',') q++; if (*q == ')' || !*q) break; if (nd == MAXD) a_error("ValueError", "too many dimensions"); shp[nd++] = strtoll(q, &q, 10); }
+    int64_t cnt = 1; for (int i = 0; i < nd; i++) cnt *= shp[i];
+    if ((long long)(ho + hl) + cnt * dt_size[dt] > flen) a_error("ValueError", "'%s': the file is shorter than its shape says", path);
+    void *base = map_file(path, (size_t)flen, write);
+    if (!base) a_error("IOError", "cannot map '%s' into memory", path);
+    ATensor *own = (ATensor *)a_alloc(sizeof(ATensor), O_TENSOR);
+    own->dt = DT_BOOL; own->nd = 1; own->sh[0] = flen; own->n = flen; own->p = base; own->pad = 2; own->base = NULL;
+    int sp = a_ntmp; A_PUSH(a_obj(own));
+    ATensor *t = (ATensor *)a_alloc(sizeof(ATensor), O_TENSOR);
+    t->dt = (uint8_t)dt; t->nd = (uint8_t)nd; t->n = cnt; for (int i = 0; i < nd; i++) t->sh[i] = shp[i];
+    t->p = (char *)base + ho + hl; t->base = (AObj *)own; t->pad = write ? 3 : 4;   /* 4: read only */
+    a_ntmp = sp; return a_obj(t);
+}
+BI(lb_npy_flush) {                     /* the pages written so far, onto the disk */
+    (void)self; (void)kw; (void)n; AV v = a[0];
+    if (!is_t(v) || !TT(v)->base || ((ATensor *)TT(v)->base)->pad != 2) return A_NONE;
+    ATensor *own = (ATensor *)TT(v)->base;
+    if (map_flush(own->p, (size_t)own->n)) a_error("IOError", "flush: writing the mapped file failed");
+    return A_NONE;
+}
+BI(lb_st_header) {             /* __st_header(path): the JSON header text of a .safetensors file (the tensors unread) */
+    (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "safetensors_info")->s;
+    FILE *f = fopen(path, "rb"); if (!f) a_error("IOError", "no file '%s'", path);
+    unsigned char lb[8]; if (fread(lb, 1, 8, f) != 8) { fclose(f); a_error("ValueError", "'%s' is not a .safetensors file", path); }
+    uint64_t hl = 0; for (int i = 7; i >= 0; i--) hl = hl << 8 | lb[i];
+    if (hl > 100000000ull) { fclose(f); a_error("ValueError", "'%s' is not a .safetensors file", path); }
+    char *h = (char *)malloc((size_t)hl + 1); size_t got = fread(h, 1, (size_t)hl, f); fclose(f);
+    if (got != hl) { free(h); a_error("ValueError", "'%s' is cut short", path); }
+    AV r = a_strn(h, (int64_t)hl); free(h); return r;
+}
+BI(lb_user_key) {      /* __user_key(): this user's 32-byte signing key (~/.apsi/cache.key, made once, readable by them only) */
+    (void)self; (void)kw; (void)n; (void)a;
+    char path[4096]; const char *home = getenv("APSI_HOME");
+    if (home && *home) snprintf(path, sizeof path, "%s/cache.key", home);
+    else {
+#ifdef _WIN32
+        const char *up = getenv("USERPROFILE");
+#else
+        const char *up = getenv("HOME");
+#endif
+        snprintf(path, sizeof path, "%s/.apsi/cache.key", up ? up : ".");
+    }
+    unsigned char k[33]; FILE *f = fopen(path, "rb");
+    if (f) { size_t got = fread(k, 1, 33, f); fclose(f); if (got == 32) return a_bytes((const char *)k, 32); }
+    os_random(k, 32);
+    char dir[4096]; snprintf(dir, sizeof dir, "%s", path); char *cut = strrchr(dir, '/'); if (cut) { *cut = 0; mkdirs(dir); }
+#ifdef _WIN32
+    f = fopen(path, "wb");
+#else
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600); f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+#endif
+    if (!f || fwrite(k, 1, 32, f) != 32) { if (f) fclose(f); a_error("IOError", "cannot write the key '%s'", path); }
+    fclose(f); return a_bytes((const char *)k, 32);
+}
+/* ------------------------------------------------------------------ GGUF (llama.cpp / Ollama), as apsi run writes and reads it */
+enum { GG_U8, GG_I8, GG_U16, GG_I16, GG_U32, GG_I32, GG_F32, GG_BOOL, GG_STR, GG_ARR, GG_U64, GG_I64, GG_F64 };
+enum { GT_F32 = 0, GT_F16 = 1, GT_Q4_0 = 2, GT_Q8_0 = 8, GT_I8 = 24, GT_I16 = 25, GT_I32 = 26, GT_I64 = 27, GT_F64 = 28, GT_BF16 = 30 };
+typedef struct { unsigned char *p; size_t n, cap; } GBuf;
+static void gb_put(GBuf *b, const void *d, size_t n) {
+    if (b->n + n > b->cap) { b->cap = (b->n + n) * 2 + 256; b->p = (unsigned char *)realloc(b->p, b->cap); if (!b->p) a_error("MemoryError", "out of memory"); }
+    memcpy(b->p + b->n, d, n); b->n += n;
+}
+static void gb_u32(GBuf *b, uint32_t v) { unsigned char t[4]; for (int i = 0; i < 4; i++) t[i] = (unsigned char)(v >> (8 * i)); gb_put(b, t, 4); }
+static void gb_u64(GBuf *b, uint64_t v) { unsigned char t[8]; for (int i = 0; i < 8; i++) t[i] = (unsigned char)(v >> (8 * i)); gb_put(b, t, 8); }
+static void gb_str(GBuf *b, const char *s, size_t n) { gb_u64(b, n); gb_put(b, s, n); }
+static void gb_pad(GBuf *b, size_t align) { static const unsigned char z[64] = {0}; size_t k = (align - b->n % align) % align; gb_put(b, z, k); }
+static uint16_t d2h(double x);
+static int gg_type_of(AV v) {
+    if (v.t == T_BOOL) return GG_BOOL;
+    if (v.t == T_INT) return v.i >= -2147483648LL && v.i < 2147483648LL ? GG_I32 : GG_I64;
+    if (v.t == T_FLOAT) return GG_F32;
+    if (a_is(v, O_STR)) return GG_STR;
+    if (a_is(v, O_LIST) || a_is(v, O_TUPLE)) return GG_ARR;
+    a_error("TypeError", "GGUF metadata holds numbers, text, bools and lists");
+}
+static void gg_value(GBuf *b, AV v, int t) {
+    switch (t) {
+    case GG_BOOL: { unsigned char c = (unsigned char)(v.i != 0); gb_put(b, &c, 1); return; }
+    case GG_I32: gb_u32(b, (uint32_t)(int32_t)v.i); return;
+    case GG_I64: gb_u64(b, (uint64_t)v.i); return;
+    case GG_F32: { float f = (float)(v.t == T_INT ? (double)v.i : v.f); uint32_t u; memcpy(&u, &f, 4); gb_u32(b, u); return; }
+    case GG_STR: gb_str(b, STR(v)->s, (size_t)STR(v)->len); return;
+    case GG_ARR: {
+        AList *L = (AList *)v.o;
+        if (!L->len) { gb_u32(b, GG_I32); gb_u64(b, 0); return; }
+        int t0 = gg_type_of(L->v[0]); gb_u32(b, (uint32_t)t0); gb_u64(b, (uint64_t)L->len);
+        for (int64_t i = 0; i < L->len; i++) { if (gg_type_of(L->v[i]) != t0) a_error("TypeError", "GGUF metadata arrays must hold values of one type"); gg_value(b, L->v[i], t0); }
+        return; }
+    }
+}
+static uint16_t f_bf16(float f) {
+    uint32_t u; memcpy(&u, &f, 4);
+    if (f != f) return (uint16_t)((u >> 16) | 0x40);
+    return (uint16_t)((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
+}
+static void gg_q8_0(GBuf *b, const float *x, int64_t n) {        /* ggml Q8_0: f16 scale (amax/127) + 32 int8 */
+    for (int64_t k = 0; k < n; k += 32) {
+        float amax = 0; for (int j = 0; j < 32; j++) { float v = fabsf(x[k + j]); if (v > amax) amax = v; }
+        float d = amax / 127.0f, inv = d != 0 ? 1.0f / d : 0.0f;
+        uint16_t h = d2h((double)d); unsigned char hb[2] = {(unsigned char)h, (unsigned char)(h >> 8)}; gb_put(b, hb, 2);
+        unsigned char q[32];
+        for (int j = 0; j < 32; j++) { float y = x[k + j] * inv; float r = floorf(fabsf(y) + 0.5f); q[j] = (unsigned char)(int8_t)(y < 0 ? -r : y > 0 ? r : 0.0f); }
+        gb_put(b, q, 32);
+    }
+}
+static void gg_q4_0(GBuf *b, const float *x, int64_t n) {        /* ggml Q4_0: f16 scale (max/-8) + 16 bytes of 4-bit codes */
+    for (int64_t k = 0; k < n; k += 32) {
+        int idx = 0; float best = -1; for (int j = 0; j < 32; j++) { float v = fabsf(x[k + j]); if (v > best) { best = v; idx = j; } }
+        float mx = x[k + idx], d = mx / -8.0f, inv = d != 0 ? 1.0f / d : 0.0f;
+        uint16_t h = d2h((double)d); unsigned char hb[2] = {(unsigned char)h, (unsigned char)(h >> 8)}; gb_put(b, hb, 2);
+        unsigned char q[32], o[16];
+        for (int j = 0; j < 32; j++) { int v = (int)(int8_t)(int)(x[k + j] * inv + 8.5f); q[j] = (unsigned char)(v > 15 ? 15 : v); }
+        for (int j = 0; j < 16; j++) o[j] = (unsigned char)(q[j] | (q[j + 16] << 4));
+        gb_put(b, o, 16);
+    }
+}
+/* __gguf_save(path, names, tensors, keys, values, want): want 0 f32, 1 f16, 2 q4_0, 8 q8_0, 30 bf16 */
+BI(lb_gguf_save) {
+    (void)self; (void)kw; (void)n;
+    const char *path = lib_str(a[0], "save_gguf")->s; AList *names = (AList *)a[1].o, *ts = (AList *)a[2].o, *ks = (AList *)a[3].o, *vs = (AList *)a[4].o;
+    int want = (int)a[5].i; int sp = a_ntmp;
+    GBuf head = {0}, data = {0}, infos = {0};
+    gb_put(&head, "GGUF", 4); gb_u32(&head, 3); gb_u64(&head, (uint64_t)names->len); gb_u64(&head, (uint64_t)ks->len);
+    for (int64_t i = 0; i < ks->len; i++) {
+        AStr *k = STR(ks->v[i]); gb_str(&head, k->s, (size_t)k->len);
+        if (!strcmp(k->s, "general.alignment") || !strcmp(k->s, "general.file_type")) { gb_u32(&head, GG_U32); gb_u32(&head, (uint32_t)vs->v[i].i); continue; }
+        int t = gg_type_of(vs->v[i]); gb_u32(&head, (uint32_t)t); gg_value(&head, vs->v[i], t);
+    }
+    uint64_t off = 0;
+    for (int64_t i = 0; i < names->len; i++) {
+        AV tv = deepval(ts->v[i]); if (!is_t(tv)) tv = as_tensor(tv); if (TT(tv)->dev) tv = to_host(tv); A_PUSH(tv);
+        ATensor *t = TT(tv); int type; size_t before = data.n;
+        if (t->dt == DT_I64) { type = GT_I64; gb_put(&data, t->p, (size_t)t->n * 8); }
+        else {
+            type = (t->nd >= 2 || want == GT_F16 || want == GT_BF16) ? want : GT_F32;
+            if ((type == GT_Q8_0 || type == GT_Q4_0) && (t->nd == 0 || t->sh[t->nd - 1] % 32)) type = want != GT_F32 ? GT_F16 : GT_F32;
+            float *f = (float *)malloc(sizeof(float) * (size_t)(t->n ? t->n : 1));
+            for (int64_t q = 0; q < t->n; q++) f[q] = (float)t_get(t, q);
+            if (type == GT_F32) gb_put(&data, f, (size_t)t->n * 4);
+            else if (type == GT_F16) for (int64_t q = 0; q < t->n; q++) { uint16_t h = d2h((double)f[q]); unsigned char hb[2] = {(unsigned char)h, (unsigned char)(h >> 8)}; gb_put(&data, hb, 2); }
+            else if (type == GT_BF16) for (int64_t q = 0; q < t->n; q++) { uint16_t h = f_bf16(f[q]); unsigned char hb[2] = {(unsigned char)h, (unsigned char)(h >> 8)}; gb_put(&data, hb, 2); }
+            else if (type == GT_Q8_0) gg_q8_0(&data, f, t->n);
+            else gg_q4_0(&data, f, t->n);
+            free(f);
+        }
+        AStr *nm = STR(names->v[i]); gb_str(&infos, nm->s, (size_t)nm->len);
+        int nd = t->nd ? t->nd : 1; gb_u32(&infos, (uint32_t)nd);
+        if (!t->nd) gb_u64(&infos, 1); else for (int d = t->nd - 1; d >= 0; d--) gb_u64(&infos, (uint64_t)t->sh[d]);
+        gb_u32(&infos, (uint32_t)type); gb_u64(&infos, off);
+        size_t len = data.n - before; gb_pad(&data, 32); off += (uint64_t)(len + ((32 - len % 32) % 32));
+    }
+    gb_put(&head, infos.p ? infos.p : (unsigned char *)"", infos.n); gb_pad(&head, 32);
+    char tmp[4200]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = a_fopen_w(tmp, "wb");
+    int ok = f && fwrite(head.p, 1, head.n, f) == head.n && (data.n == 0 || fwrite(data.p, 1, data.n, f) == data.n);
+    if (f) ok = fclose(f) == 0 && ok;
+    free(head.p); free(data.p); free(infos.p); a_ntmp = sp;
+    if (!ok) { remove(tmp); a_error("IOError", "writing '%s' failed", path); }
+    remove(path); if (rename(tmp, path)) a_error("IOError", "cannot replace '%s'", path);
+    return A_NONE;
+}
+typedef struct { const unsigned char *b; size_t n, p; } GRd;
+static uint64_t gr_take(GRd *r, int bytes) { if (r->p + (size_t)bytes > r->n) a_error("ValueError", "GGUF file is truncated or damaged"); uint64_t v = 0; for (int i = bytes - 1; i >= 0; i--) v = v << 8 | r->b[r->p + (size_t)i]; r->p += (size_t)bytes; return v; }
+static AV gr_str(GRd *r) { uint64_t k = gr_take(r, 8); if (k > r->n - r->p) a_error("ValueError", "GGUF file is truncated or damaged"); AV s = a_strn((const char *)r->b + r->p, (int64_t)k); r->p += k; return s; }
+static AV gr_value(GRd *r, int t, int depth) {
+    switch (t) {
+    case GG_U8: return a_int((int64_t)gr_take(r, 1)); case GG_I8: return a_int((int8_t)gr_take(r, 1));
+    case GG_U16: return a_int((int64_t)gr_take(r, 2)); case GG_I16: return a_int((int16_t)gr_take(r, 2));
+    case GG_U32: return a_int((int64_t)gr_take(r, 4)); case GG_I32: return a_int((int32_t)gr_take(r, 4));
+    case GG_U64: return a_int((int64_t)gr_take(r, 8)); case GG_I64: return a_int((int64_t)gr_take(r, 8));
+    case GG_F32: { uint32_t u = (uint32_t)gr_take(r, 4); float f; memcpy(&f, &u, 4); return a_float(f); }
+    case GG_F64: { uint64_t u = gr_take(r, 8); double d; memcpy(&d, &u, 8); return a_float(d); }
+    case GG_BOOL: return a_bool(gr_take(r, 1) != 0);
+    case GG_STR: return gr_str(r);
+    case GG_ARR: {
+        if (depth > 8) a_error("ValueError", "GGUF metadata nested too deep");
+        int et = (int)gr_take(r, 4); uint64_t k = gr_take(r, 8); if (k > r->n - r->p) a_error("ValueError", "GGUF file is truncated or damaged");
+        AV l = a_list(0, NULL); int sp = a_ntmp; A_PUSH(l);
+        for (uint64_t i = 0; i < k; i++) { AV v = gr_value(r, et, depth + 1); a_list_append((AList *)l.o, v); }
+        a_ntmp = sp; return l; }
+    }
+    a_error("ValueError", "GGUF: unknown metadata type %d", t);
+}
+/* __gguf_read(path): [version, {key: value}, [[name, shape, type, offset], ...], data start] */
+BI(lb_gguf_read) {
+    (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "gguf_info")->s;
+    FILE *f = fopen(path, "rb"); if (!f) a_error("IOError", "no file '%s'", path);
+    fseek(f, 0, SEEK_END); long long flen = ftell(f); fseek(f, 0, SEEK_SET);
+    size_t cap = (size_t)(flen < (64LL << 20) ? flen : (64LL << 20));     /* the header is at the start: 64 MB is plenty */
+    unsigned char *b = (unsigned char *)malloc(cap + 1); size_t got = fread(b, 1, cap, f); fclose(f);
+    if (got < 24 || memcmp(b, "GGUF", 4)) { free(b); a_error("ValueError", "%s is not a GGUF file", path); }
+    GRd r = {b, got, 4}; int sp = a_ntmp;
+    int version = (int)gr_take(&r, 4); if (version != 2 && version != 3) { free(b); a_error("ValueError", "GGUF version %d is not supported (2 and 3 are)", version); }
+    uint64_t nt = gr_take(&r, 8), nkv = gr_take(&r, 8);
+    AV kvd = a_dict(); A_PUSH(kvd); int64_t align = 32;
+    for (uint64_t i = 0; i < nkv; i++) { AV k = gr_str(&r); A_PUSH(k); AV v = gr_value(&r, (int)gr_take(&r, 4), 0); a_dict_set((ADict *)kvd.o, k, v);
+        if (!strcmp(STR(k)->s, "general.alignment")) { if (v.t != T_INT || v.i < 1 || v.i > (1 << 20)) { free(b); a_error("ValueError", "GGUF file has an invalid general.alignment"); } align = v.i; } }
+    AV infos = a_list(0, NULL); A_PUSH(infos);
+    for (uint64_t i = 0; i < nt; i++) {
+        AV nm = gr_str(&r); A_PUSH(nm); uint32_t nd = (uint32_t)gr_take(&r, 4);
+        if (nd > 8) { free(b); a_error("ValueError", "GGUF tensor '%s' has %u dimensions (ggml allows at most 4)", STR(nm)->s, nd); }
+        int64_t dims[8]; for (uint32_t d = 0; d < nd; d++) dims[d] = (int64_t)gr_take(&r, 8);
+        AV shp = a_list(0, NULL); A_PUSH(shp); for (int d = (int)nd - 1; d >= 0; d--) a_list_append((AList *)shp.o, a_int(dims[d]));
+        int64_t t = (int64_t)gr_take(&r, 4), off = (int64_t)gr_take(&r, 8);
+        AV row = a_list(0, NULL); A_PUSH(row); a_list_append((AList *)row.o, nm); a_list_append((AList *)row.o, shp); a_list_append((AList *)row.o, a_int(t)); a_list_append((AList *)row.o, a_int(off));
+        a_list_append((AList *)infos.o, row);
+    }
+    int64_t start = (int64_t)r.p + (int64_t)((align - (int64_t)r.p % align) % align); free(b);
+    AV out = a_list(0, NULL); A_PUSH(out);
+    a_list_append((AList *)out.o, a_int(version)); a_list_append((AList *)out.o, kvd); a_list_append((AList *)out.o, infos); a_list_append((AList *)out.o, a_int(start));
+    a_ntmp = sp; return out;
+}
+/* __gguf_tensor(path, absolute offset, type, shape): one tensor decoded (F32 / F16 / BF16 / F64 / ints / Q8_0 / Q4_0) */
+BI(lb_gguf_tensor) {
+    (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "load_gguf")->s; int64_t off = a[1].i; int t = (int)a[2].i;
+    AList *S = (AList *)a[3].o; int64_t sh[MAXD]; int nd = 0, cnt = 1; int64_t total = 1;
+    for (int64_t i = 0; i < S->len && nd < MAXD; i++) { sh[nd++] = S->v[i].i; total *= S->v[i].i; } (void)cnt;
+    size_t bytes = t == GT_F32 || t == GT_I32 ? 4 * (size_t)total : t == GT_F16 || t == GT_BF16 || t == GT_I16 ? 2 * (size_t)total : t == GT_I8 ? (size_t)total
+                 : t == GT_F64 || t == GT_I64 ? 8 * (size_t)total : t == GT_Q8_0 ? (size_t)((total + 31) / 32) * 34 : t == GT_Q4_0 ? (size_t)((total + 31) / 32) * 18 : 0;
+    if (!bytes && total) a_error("ValueError", "GGUF tensor type %d is not read natively (F32, F16, BF16, F64, ints, Q8_0, Q4_0 are)", t);
+    FILE *f = fopen(path, "rb"); if (!f) a_error("IOError", "no file '%s'", path);
+    unsigned char *b = (unsigned char *)malloc(bytes + 1);
+    if (fseek(f, (long)off, SEEK_SET) || fread(b, 1, bytes, f) != bytes) { fclose(f); free(b); a_error("ValueError", "GGUF tensor points outside the file (corrupt or malicious)"); }
+    fclose(f);
+    ATensor *o = t_new(t == GT_F64 ? DT_F64 : (t == GT_I8 || t == GT_I16 || t == GT_I32 || t == GT_I64) ? DT_I64 : DT_F32, nd, sh);
+    for (int64_t i = 0; i < total; i++) {
+        double v;
+        switch (t) {
+        case GT_F32: { float x; memcpy(&x, b + 4 * i, 4); v = x; break; }
+        case GT_F16: { uint16_t x = (uint16_t)(b[2 * i] | b[2 * i + 1] << 8); v = half_to_f(x); break; }
+        case GT_BF16: { uint32_t u = (uint32_t)(b[2 * i] | b[2 * i + 1] << 8) << 16; float x; memcpy(&x, &u, 4); v = x; break; }
+        case GT_F64: { double x; memcpy(&x, b + 8 * i, 8); v = x; break; }
+        case GT_I8: v = (int8_t)b[i]; break;
+        case GT_I16: { int16_t x; memcpy(&x, b + 2 * i, 2); v = x; break; }
+        case GT_I32: { int32_t x; memcpy(&x, b + 4 * i, 4); v = x; break; }
+        case GT_I64: { int64_t x; memcpy(&x, b + 8 * i, 8); ((int64_t *)o->p)[i] = x; continue; }
+        case GT_Q8_0: { const unsigned char *blk = b + (i / 32) * 34; float d = half_to_f((uint16_t)(blk[0] | blk[1] << 8)); v = (float)((int8_t)blk[2 + i % 32]) * d; break; }
+        default: { const unsigned char *blk = b + (i / 32) * 18; float d = half_to_f((uint16_t)(blk[0] | blk[1] << 8)); int j = (int)(i % 32);
+                   int q = j < 16 ? (blk[2 + j] & 0x0F) : (blk[2 + j - 16] >> 4); v = (float)(q - 8) * d; break; }
+        }
+        t_set(o, i, v);
+    }
+    free(b); return a_obj(o);
 }
 BI(lb_npy_save) {
     (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "save_tensor")->s; AV v = deepval(a[1]); if (!is_t(v)) v = as_tensor(v); if (TT(v)->dev) v = to_host(v);
@@ -633,6 +957,7 @@ static void set_nonblock(sock_t fd) {
 }
 /* __http_serve(host, port, handler, options): runs until Ctrl+C (or SIGTERM); returns the number of requests served */
 BI(lb_http_serve) {
+    a_need(A_PERM_NET, "serving HTTP");
     (void)self; (void)kw; const char *host = lib_str(a[0], "serve")->s; int64_t port = a[1].i; AV opt = n > 3 ? a[3] : A_NONE;
     Srv S = {a[2], 1 << 20, 10, 30, 15, 1, 0, A_NONE, 20.0, 16 << 20}; int64_t maxc = 10000; const char *tls_cert = NULL, *tls_key = NULL; int tls_on = 0;
     if (a_is(opt, O_DICT)) {
@@ -1159,5 +1484,5 @@ static const TEnt lib_builtins[] = {
     {"__password_hash", lb_password_hash}, {"__password_verify", lb_password_verify},
     {"__la", lb_la}, {"__fft", lb_fft}, {"__special", lb_special}, {"__conv2d", lb_conv2d}, {"__maxpool2d", lb_maxpool2d},
     {"__time", lb_time}, {"__sleep", lb_sleep}, {"__fs", lb_fs}, {"__st_load", lb_st_load}, {"__st_save", lb_st_save},
-    {"__npy_load", lb_npy_load}, {"__npy_save", lb_npy_save}, {"__http_serve", lb_http_serve}, {"__is_dev", lb_is_dev}, {"__frombuffer", lb_frombuffer}, {"__pk", lb_pk}, {"__dec", lb_dec}, {"__re", lb_re}, {"__mt", lb_mt}, {"__pymode", lb_pymode}, {"__subclass", lb_subclass}, {"__task", lb_task}, {"__in_task", lb_in_task}, {"__suspend", lb_suspend}, {"__cpu_count", lb_cpu_count}, {"__set_threads", lb_set_threads}, {"__setraw", lb_setraw}, {"__upk", lb_upk}, {"__frame", lb_frame}, {"__sqlite", lb_sqlite}, {"__net", lb_net}, {"__ct", lb_ct}, {"__is_cplx", lb_is_cplx}, {"__ckron", lb_ckron}, {"__is_traced", lb_is_traced}, {"__qfmt", lb_qfmt}, {"__apsi_version", lb_apsi_version}, {"__arity", lb_arity}, {"__localtime", lb_localtime}, {"__isatty", lb_isatty}, {"__rec_dict", lb_rec_dict}, {"__is_rec", lb_is_rec}, {"__argv", lb_argv}, {"__environ_names", lb_environ_names}, {"__builtin", lb_builtin}, {"__setenv", lb_setenv}, {"__gen_step", lb_gen_step}, {"__is_coro", lb_is_coro}, {"__meminfo", lb_meminfo}, {"__mono_ns", lb_mono_ns}, {"__wait_until_ns", lb_wait_until_ns}, {"__rt_mode", lb_rt_mode}, {"__ws_send", lb_ws_send}, {"__ws_close", lb_ws_close}, {"__disk_free", lb_disk_free},
+    {"__npy_load", lb_npy_load}, {"__gguf_save", lb_gguf_save}, {"__gguf_read", lb_gguf_read}, {"__gguf_tensor", lb_gguf_tensor}, {"__user_key", lb_user_key}, {"__st_header", lb_st_header}, {"__npy_map", lb_npy_map}, {"__npy_flush", lb_npy_flush}, {"__npy_save", lb_npy_save}, {"__http_serve", lb_http_serve}, {"__is_dev", lb_is_dev}, {"__frombuffer", lb_frombuffer}, {"__pk", lb_pk}, {"__dec", lb_dec}, {"__re", lb_re}, {"__mt", lb_mt}, {"__pymode", lb_pymode}, {"__subclass", lb_subclass}, {"__task", lb_task}, {"__in_task", lb_in_task}, {"__suspend", lb_suspend}, {"__cpu_count", lb_cpu_count}, {"__set_threads", lb_set_threads}, {"__setraw", lb_setraw}, {"__upk", lb_upk}, {"__frame", lb_frame}, {"__sqlite", lb_sqlite}, {"__net", lb_net}, {"__ct", lb_ct}, {"__is_cplx", lb_is_cplx}, {"__ckron", lb_ckron}, {"__is_traced", lb_is_traced}, {"__qfmt", lb_qfmt}, {"__apsi_version", lb_apsi_version}, {"__arity", lb_arity}, {"__localtime", lb_localtime}, {"__isatty", lb_isatty}, {"__rec_dict", lb_rec_dict}, {"__is_rec", lb_is_rec}, {"__argv", lb_argv}, {"__environ_names", lb_environ_names}, {"__builtin", lb_builtin}, {"__setenv", lb_setenv}, {"__gen_step", lb_gen_step}, {"__is_coro", lb_is_coro}, {"__meminfo", lb_meminfo}, {"__mono_ns", lb_mono_ns}, {"__wait_until_ns", lb_wait_until_ns}, {"__rt_mode", lb_rt_mode}, {"__ws_send", lb_ws_send}, {"__ws_close", lb_ws_close}, {"__disk_free", lb_disk_free},
     {NULL, NULL}};

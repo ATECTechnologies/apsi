@@ -1,0 +1,4 @@
+caught: maximum recursion depth exceeded
+20000
+caught again: maximum recursion depth exceeded
+in a generator: maximum recursion depth exceeded

@@ -275,7 +275,8 @@ def cmd_build_native(args):
     target = getattr(args, "target", None)
     exe = os.path.join(out_dir, name + (".exe" if os.name == "nt" or (target or "").endswith("windows-msvc") else ""))
     try:
-        build(entry, exe, keep_c=getattr(args, "emit_c", False), target=target)
+        from .aot.build import perms_of_args
+        build(entry, exe, keep_c=getattr(args, "emit_c", False), target=target, perms=perms_of_args(args))
     except CheckError as e:
         from .cli import _report
         _report(e.err, e.src, e.path)

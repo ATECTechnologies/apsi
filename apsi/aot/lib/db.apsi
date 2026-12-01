@@ -852,9 +852,9 @@ fn postgres(url=none, host="localhost", port=5432, user=none, password=none, dat
         if "sslmode" in u.params:
             mode = u.params["sslmode"]
     if not us:
-        us = getenv("PGUSER") or "postgres"
+        us = __getenv("PGUSER") or "postgres"
     if pw == none:
-        pw = getenv("PGPASSWORD")
+        pw = __getenv("PGPASSWORD")
     if not dbn:
         dbn = us
     var c = Postgres()

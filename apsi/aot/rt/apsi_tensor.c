@@ -62,9 +62,11 @@ static void pool_put(void *p, size_t bytes) {
     }
     pool[pool_count].p = p; pool[pool_count++].bytes = bytes; pool_bytes += bytes;
 }
+void a_unmap(void *p, size_t bytes);
 static void tfree(AObj *o) {
     ATensor *t = (ATensor *)o;
     if (t->base) return;                       /* a view: the buffer is its base's */
+    if (t->pad == 2) { a_unmap(t->p, (size_t)t->n); return; }   /* a file mapped into memory (open_tensor) */
     if (t->dev) a_gpu_free(t->p); else pool_put(t->p, (size_t)t->n * (size_t)dt_size[t->dt]);
 }
 static void tmark(AObj *o) { (void)o; }
@@ -147,7 +149,8 @@ static void fill_from(ATensor *t, AV v, int64_t *pos) {
 }
 static int dt_from_name(AV d) {
     if (d.t == T_NONE) return -1;
-    const char *s = a_is(d, O_STR) ? ((AStr *)d.o)->s : "";
+    const char *s = a_is(d, O_STR) ? ((AStr *)d.o)->s : a_is(d, O_BUILTIN) ? ((ABuiltin *)d.o)->name : "";   /* dtype=bool / int / float */
+    if (!strcmp(s, "float")) return DT_F64;
     if (!strcmp(s, "float64") || !strcmp(s, "f64") || !strcmp(s, "fp64")) return DT_F64;
     if (!strcmp(s, "float32") || !strcmp(s, "f32") || !strcmp(s, "fp32") || !strcmp(s, "f16") || !strcmp(s, "fp16") || !strcmp(s, "bf16")) return DT_F32;
     if (!strcmp(s, "int64") || !strcmp(s, "i64") || !strcmp(s, "int") || !strcmp(s, "int8") || !strcmp(s, "uint8") || !strcmp(s, "int4") || !strcmp(s, "i32")) return DT_I64;
@@ -997,6 +1000,7 @@ static AV t_getitem_host(AV v, AV index) {
 }
 static void t_setitem_host(AV v, AV index, AV val, int add);
 static void t_setitem(AV v, AV index, AV val, int add) {
+    if (is_t(v) && TT(v)->pad == 4) a_error("ValueError", "this tensor is a file opened read-only (open_tensor(..., mode=\"r\"))");
     AV ndi = nd_index(index);
     if (ndi.t != T_NONE) {
         int sp = a_ntmp; A_PUSH(ndi);
@@ -1795,12 +1799,20 @@ BI(tb_tensor) { (void)self; if (!n) a_error("TypeError", "tensor() needs a value
 static AV filled(int n, AV *a, ADict *kw, double v) { int64_t sh[MAXD]; int nd = shape_args(n, a, sh); int dt = dt_from_name(kwget(kw, "dtype")); ATensor *t = t_zeros(dt < 0 ? DT_F64 : dt, nd, sh); if (v != 0) for (int64_t i = 0; i < t->n; i++) t_set(t, i, v); return a_obj(t); }
 BI(tb_zeros) { (void)self; return filled(n, a, kw, 0.0); }
 BI(tb_ones) { (void)self; return filled(n, a, kw, 1.0); }
-BI(tb_full) { UNUSED; int64_t sh[MAXD]; int nd = shape_args(1, a, sh); if (!(a_is(a[0], O_LIST) || a_is(a[0], O_TUPLE))) { nd = 1; sh[0] = a[0].i; } ATensor *t = t_new(a[1].t == T_INT ? DT_I64 : a[1].t == T_BOOL ? DT_BOOL : DT_F64, nd, sh); double v = a[1].t == T_FLOAT ? a[1].f : (double)a[1].i; for (int64_t i = 0; i < t->n; i++) t_set(t, i, v); return a_obj(t); }
+BI(tb_full) { UNUSED; if (n > 1 && a_is(a[1], O_QTY)) { AV b2[2] = {a[0], a_float(((AQty *)a[1].o)->v)}; AV r = tb_full(2, b2, kw, self); int sp = a_ntmp; A_PUSH(r); r = a_qty_make(r, ((AQty *)a[1].o)->dim); a_ntmp = sp; return r; }
+    int64_t sh[MAXD]; int nd = shape_args(1, a, sh); if (!(a_is(a[0], O_LIST) || a_is(a[0], O_TUPLE))) { nd = 1; sh[0] = a[0].i; } ATensor *t = t_new(a[1].t == T_INT ? DT_I64 : a[1].t == T_BOOL ? DT_BOOL : DT_F64, nd, sh); double v = a[1].t == T_FLOAT ? a[1].f : (double)a[1].i; for (int64_t i = 0; i < t->n; i++) t_set(t, i, v); return a_obj(t); }
 BI(tb_zeros_like) { UNUSED; AV x = as_tensor(val_of(a[0])); return a_obj(t_like(TT(x), TT(x)->dt)); }
 BI(tb_ones_like) { UNUSED; AV x = as_tensor(val_of(a[0])); ATensor *t = t_like(TT(x), TT(x)->dt); for (int64_t i = 0; i < t->n; i++) t_set(t, i, 1); return a_obj(t); }
 BI(tb_eye) { UNUSED; int64_t sh[2] = {a[0].i, n > 1 ? a[1].i : a[0].i}; ATensor *t = t_zeros(DT_F64, 2, sh); for (int64_t i = 0; i < sh[0] && i < sh[1]; i++) t_set(t, i * sh[1] + i, 1); return a_obj(t); }
+static AV with_dim_of(AV v, AV like) { return a_is(like, O_QTY) ? a_qty_make(v, ((AQty *)(like).o)->dim) : v; }
+static AV plain_num(AV v) { return a_is(v, O_QTY) ? a_float(((AQty *)(v).o)->v) : v; }
 BI(tb_arange) {
     UNUSED;
+    for (int i = 0; i < n && i < 3; i++) if (a_is(a[i], O_QTY)) {   /* quantities: the unit of the ends */
+        AV b[3]; AV unit = a[i];
+        for (int j = 0; j < n && j < 3; j++) b[j] = plain_num(a[j]);
+        return with_dim_of(tb_arange(n < 3 ? n : 3, b, kw, self), unit);
+    }
     AV start = n > 1 ? a[0] : a_int(0), stop = n > 1 ? a[1] : a[0], step = n > 2 ? a[2] : a_int(1);
     int isint = start.t == T_INT && stop.t == T_INT && step.t == T_INT;
     double s0 = start.t == T_FLOAT ? start.f : (double)start.i, s1 = stop.t == T_FLOAT ? stop.f : (double)stop.i, st = step.t == T_FLOAT ? step.f : (double)step.i;
@@ -1812,6 +1824,13 @@ BI(tb_arange) {
 }
 BI(tb_linspace) {
     UNUSED;
+    if (a_is(a[0], O_QTY) || a_is(a[1], O_QTY)) {           /* quantities: the same unit at both ends */
+        AV unit = a_is(a[0], O_QTY) ? a[0] : a[1];
+        AV b[3] = {plain_num(a[0]), plain_num(a[1]), n > 2 ? a[2] : A_NONE};
+        if (a_is(a[0], O_QTY) && a_is(a[1], O_QTY) && memcmp(((AQty *)(a[0]).o)->dim, ((AQty *)(a[1]).o)->dim, sizeof(((AQty *)(a[0]).o)->dim)))
+            a_error("UnitError", "linspace(): both ends need the same unit");
+        return with_dim_of(tb_linspace(n > 2 ? 3 : 2, b, kw, self), unit);
+    }
     double s0 = a_tensor_float(a[0]), s1 = a_tensor_float(a[1]); int64_t cnt = n > 2 ? a[2].i : kwget(kw, "n").t == T_INT ? kwget(kw, "n").i : 50;
     ATensor *t = t_new(DT_F64, 1, &cnt);
     for (int64_t i = 0; i < cnt; i++) t_set(t, i, cnt == 1 ? s0 : s0 + (s1 - s0) * (double)i / (double)(cnt - 1));
@@ -1959,7 +1978,7 @@ static AV seg_sum_any(AV data, AV ids, int64_t n) {
     AV d = as_tensor(data); ATensor *D = TT(d);
     if (D->nd < 1) a_error("ValueError", "segment_sum: the data needs at least one axis");
     int64_t sh[MAXD]; sh[0] = n; for (int i = 1; i < D->nd; i++) sh[i] = D->sh[i];
-    AV z = a_obj(t_new(D->dt == DT_F32 ? DT_F32 : DT_F64, D->nd, sh)); int sp = a_ntmp; A_PUSH(z);
+    AV z = a_obj(t_zeros(D->dt == DT_F32 ? DT_F32 : DT_F64, D->nd, sh)); int sp = a_ntmp; A_PUSH(z);
     if (D->sh[0]) t_setitem(z, ids, d, 1);
     a_ntmp = sp; return z;
 }
@@ -2178,7 +2197,7 @@ static AV move_tree(AV v, int dev) {
 }
 static AV tb_to_gpu1(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return is_t(a[0]) ? to_dev(a[0]) : a[0]; }
 static AV tb_to_host1(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return is_t(a[0]) ? to_host(a[0]) : a[0]; }
-BI(tb_to_gpu) { UNUSED; if (!a_gpu_available()) a_error("RuntimeError", "no GPU: %s", a_gpu_name()); return move_tree(a[0], 1); }
+BI(tb_to_gpu) { UNUSED; if (!a_gpu_available()) return a[0]; return move_tree(a[0], 1); }   /* no card: the tensor stays here, as apsi run */
 BI(tb_to_host) { UNUSED; return move_tree(a[0], 0); }
 BI(tb_gpu_available) { UNUSED; return a_bool(a_gpu_available()); }
 BI(tb_gpu_info) {
@@ -2202,7 +2221,9 @@ BI(tb_record) {
     return r;
 }
 BI(tb_item) { UNUSED; return a_float(a_tensor_float(a[0])); }
-BI(tb_to_float) { UNUSED; AV x = val_of(a[0]); if (is_t(x)) return tcopy(TT(x), DT_F64); return a_float(a_tensor_float(x)); }
+BI(tb_to_float) { UNUSED; AV x = val_of(a[0]); if (is_t(x)) return tcopy(TT(x), DT_F64);
+    if (a_is(x, O_INST)) { AV f = a_getattr(x, "__float__"); if (f.t != 255) return a_call(f, 0, NULL, NULL); }
+    return a_float(a_tensor_float(x)); }
 static AV tb_tolist_h(int n, AV *a, ADict *kw, AV self);
 BI(tb_tolist) {
     int any = 0; for (int i = 0; i < n && i < 3; i++) if (on_dev(val_of(a[i]))) any = 1;
@@ -2283,7 +2304,7 @@ static const TEnt tensor_builtins[] = {
     {"record", tb_record}, {"item", tb_item}, {"to_float", tb_to_float}, {"tolist", tb_tolist},
     {"param_count", tb_param_count}, {"tree_map", tb_tree_map}, {"tree_leaves", tb_tree_leaves},
     {"to_gpu", tb_to_gpu}, {"gpu_tensor", tb_to_gpu}, {"to_host", tb_to_host}, {"to_cpu", tb_to_host},
-    {"gpu_available", tb_gpu_available}, {"gpu_info", tb_gpu_info}, {"gpu_sync", tb_gpu_sync},
+    {"gpu_available", tb_gpu_available}, {"__gpu_info", tb_gpu_info}, {"gpu_sync", tb_gpu_sync},
     {NULL, NULL}};
 /* the maths built-ins of the core take tensors and nodes through these */
 static const TEnt tensor_overrides[] = {

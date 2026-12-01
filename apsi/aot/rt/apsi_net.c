@@ -408,6 +408,7 @@ static AV net_posix_http(const char *method, const char *url, AV headers, AV bod
 
 BI(lb_net) {
     (void)self; (void)kw; const char *op = lib_str(a[0], "net")->s;
+    if (!strcmp(op, "connect") || !strcmp(op, "request")) a_need(A_PERM_NET, "network access");
     if (!strcmp(op, "connect")) return net_connect(lib_str(a[1], "net")->s, a[2].i, n > 3 ? a_c_f64(a[3]) : 0);
     if (!strcmp(op, "tls")) return net_tls(net_get(a[1]), lib_str(a[2], "net")->s, n > 3 ? a_truthy(a[3]) : 1);
     if (!strcmp(op, "send")) {

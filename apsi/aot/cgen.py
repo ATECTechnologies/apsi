@@ -43,6 +43,56 @@ FFI_NAMES = {"cload", "ptr_f64", "ptr_f32", "ptr_i64", "ptr_i32", "ptr_u8", "ptr
              "i8", "i16", "i32", "i64", "f32", "f64"}
 
 
+def _is_exact_deco(d):
+    return (isinstance(d, A.Call) and isinstance(d.func, A.Name) and d.func.id == "precision" and len(d.args) == 1
+            and ((isinstance(d.args[0], A.Name) and d.args[0].id == "exact")
+                 or (isinstance(d.args[0], A.Str) and d.args[0].value == "exact")))
+
+
+def exact_rewrite(prog):
+    """@precision(exact): every number written in the function is an exact fraction (as apsi run has it), so
+    1 / 3 stays 1/3 and 0.1 + 0.2 is 3/10. Range bounds and indexes stay plain integers."""
+    def lit(n):
+        c = A.Call(A.Name("exact"), [A.Str(str(n.text or n.value).replace("_", ""))], [])
+        for x in (c, c.func, c.args[0]):
+            x.line, x.col = n.line, n.col
+        return c
+
+    def fix(n, keep=False):
+        if isinstance(n, A.Num):
+            return n if keep or n.unit is not None else lit(n)
+        if isinstance(n, (A.Range, A.Index)):
+            for f in n._fields:
+                setattr(n, f, fix(getattr(n, f), True))
+            return n
+        if isinstance(n, A.FnDef):
+            return n
+        if isinstance(n, A.AST):
+            for f in n._fields:
+                setattr(n, f, fix(getattr(n, f), keep))
+        elif isinstance(n, list):
+            return [fix(x, keep) for x in n]
+        elif isinstance(n, tuple):
+            return tuple(fix(x, keep) for x in n)
+        return n
+
+    def find(n):
+        if isinstance(n, A.FnDef) and any(_is_exact_deco(d) for d in n.decorators or []):
+            body = n.body
+            if isinstance(body, list):
+                n.body = [fix(x) for x in body]
+            else:
+                n.body = fix(body)
+        if isinstance(n, A.AST):
+            for f in n._fields:
+                find(getattr(n, f))
+        elif isinstance(n, list):
+            for x in n:
+                find(x)
+    find(prog)
+    return prog
+
+
 def ffi_rewrite(prog):
     """`use ffi`: ffi.cload / ffi.f64 / ... are the built-in cload and C type names (cload("x.c") is compiled in)."""
     aliases = set()
@@ -113,6 +163,7 @@ NATIVE_MODULES = {
 AUTO_LIB = {n: "precision" for n in ("quantize", "dequantize", "round_to", "qmatmul", "quant_error", "format_info",
                                       "fp8_e4m3", "fp8_e5m2", "fp6_e3m2", "fp6_e2m3", "fp4_e2m1", "fp8", "bf8", "e4m3", "e5m2", "fp6", "fp4")}
 AUTO_LIB.update({"http_get": "net", "http_post_json": "net"})
+AUTO_LIB.update({n: "uncertain" for n in ("plusminus", "measure", "nominal", "sigma", "relative_uncertainty", "Uncertain")})
 
 # Python modules a native program gets as Apsi library modules (`import asyncio`, pyimport("asyncio"))
 PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/collections", "functools": "_py/functools",
@@ -811,7 +862,7 @@ class CGen:
         from ..parser import parse, static_public
         with open(path, encoding="utf-8-sig") as fh:
             text = fh.read()
-            prog = ffi_rewrite(parse(text))
+            prog = exact_rewrite(ffi_rewrite(parse(text)))
         self.n_mods += 1
         mid = self.n_mods
         cname = f"mod{mid}_body"
@@ -936,7 +987,7 @@ class CGen:
 
     # ---- program
     def program(self, prog):
-        prog = ffi_rewrite(prog)
+        prog = exact_rewrite(ffi_rewrite(prog))
         self.analyzer = Analyzer(self.use_names)
         self.mod_scope = self.analyzer.run(prog)
         main = self.function_body("apsi_main", self.mod_scope, "<module>", None, prog.body, None)
@@ -1021,7 +1072,7 @@ class CGen:
                 f"    AV S[{nslots}]; enum {{ T = {fn.nlocal} }};",
                 f"    for (int i = 0; i < {nslots}; i++) S[i] = A_NONE;",
                 "    if (self) S[0] = a_obj(self);",
-                f"    AFrame fr = {{a_frame, {nslots}, S, {cstr(name)}, 0, {fn.mod}}}; a_frame = &fr;",
+                f"    AFrame fr = {{a_frame, {nslots}, S, {cstr(name)}, 0, {fn.mod}}}; a_frame = &fr; A_STACK_CHECK(&fr);",
                 "    (void)n; (void)args; (void)kw;"]
         fn.text = head + fn.lines + ["}"]
         self.fn = outer
@@ -1865,6 +1916,11 @@ finally:
             return self.hold(f"a_cmpv({CMPOPS[e.op]}, {a}, {b})")
         if e.op in CMPOPS:
             return self.hold(f"a_bool({self.cmp_code(e.op, a, b)})")
+        if e.op in ("~=", "±"):           # a ~= b: equal within 1e-6 (relative); a ± b: a measurement (use uncertain)
+            c = A.Call(A.Name("op_approx" if e.op == "~=" else "plusminus"), [e.left, e.right], [])
+            c.line, c.col = e.line, e.col
+            c.func.line, c.func.col = e.line, e.col
+            return self.expr(c)
         if e.op not in BINOPS:
             raise NativeError(f"operator {e.op} is not supported natively", e)
         return self.hold(f"a_binop({BINOPS[e.op]}, {a}, {b})")

@@ -1,0 +1,18 @@
+fn f(n) = f(n + 1) + 1
+try:
+    print(f(0))
+except RuntimeError as e:
+    print("caught:", e)
+fn depth(n) = 0 if n == 0 else 1 + depth(n - 1)
+print(depth(20000))
+try:
+    print(f(0))
+except RuntimeError as e:
+    print("caught again:", e)
+fn gen():
+    yield f(0)
+try:
+    for x in gen():
+        print(x)
+except RuntimeError as e:
+    print("in a generator:", e)

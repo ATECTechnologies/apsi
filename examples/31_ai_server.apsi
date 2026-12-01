@@ -1,6 +1,7 @@
 # 31_ai_server.apsi — an AI server written in Apsi: a language model behind the OpenAI API, plus your own routes
 #   apsi run examples/31_ai_server.apsi --allow-net --allow-read           (downloads Qwen2.5-0.5B the first time)
 #   apsi run examples/31_ai_server.apsi --allow-net --allow-read -- Qwen/Qwen2.5-3B-Instruct 8000
+# parity: skip downloads a language model and serves until stopped
 #
 # Any OpenAI client then works as is, e.g.  curl http://127.0.0.1:8000/v1/chat/completions \
 #   -H "Content-Type: application/json" -d '{"messages": [{"role": "user", "content": "Hello"}], "stream": true}'

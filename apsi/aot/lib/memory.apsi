@@ -15,7 +15,7 @@ var _shrinkable = []
 var _watchers = []
 
 fn _env(name):
-    let v = getenv(name)
+    let v = __getenv(name)
     return none if v is none or v == "" else v
 
 fn _join(a, b) = a + "/" + b if not (a.endswith("/") or a.endswith("\\")) else a + b
@@ -152,7 +152,7 @@ fn _status(d, text=none):
 fn _gpus():
     var out = []
     if __builtin("gpu_available")():
-        let i = __builtin("gpu_info")()
+        let i = __builtin("__gpu_info")()
         if isinstance(i, dict):
             let free = float(i["free_bytes"]) / _GB if "free_bytes" in i else 0.0
             let total = float(i["total_bytes"]) / _GB if "total_bytes" in i else 0.0

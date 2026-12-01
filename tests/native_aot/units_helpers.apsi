@@ -1,0 +1,6 @@
+let x = 3[ms]
+print(dim(x), unit(x), magnitude(x))
+print(dim(2.0), unit(2.0))
+print(dim(3[N] * 2[m]), unit(5[km/h]), magnitude(5[km/h]))
+let v = linspace(0[m], 2[m], 3)
+print(dim(v), unit(v))

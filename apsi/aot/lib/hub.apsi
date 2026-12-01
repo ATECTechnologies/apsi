@@ -13,7 +13,7 @@ class HubError(RuntimeError):
 var _state = {"token": none, "offline": false}
 
 fn _env(name):
-    let v = getenv(name)
+    let v = __getenv(name)
     return none if v is none or v == "" else v
 
 let ENDPOINT = (_env("HF_ENDPOINT") if _env("HF_ENDPOINT") is not none else "https://huggingface.co").rstrip("/")

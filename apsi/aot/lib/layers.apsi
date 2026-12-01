@@ -7,7 +7,20 @@ fn _sub(seed, i) = none if seed == none else int(seed) * 1009 + i
 
 fn _randn(seed, *dims) = randn(*dims, seed=seed)
 
-fn _glorot(seed, n_in, n_out) = _randn(seed, n_in, n_out) * sqrt(2.0 / (n_in + n_out))
+# Glorot-uniform, drawn exactly as apsi run draws it (NumPy's Generator: low + (high - low) * u)
+fn _glorot_u(n_in, n_out):
+    let s = sqrt(6.0 / (n_in + n_out))
+    return -s + (2.0 * s) * rand(n_in, n_out)
+
+fn _glorot(seed, n_in, n_out):
+    seed_push(seed)
+    let w = _glorot_u(n_in, n_out)
+    seed_pop()
+    return w
+
+# one generator for a layer's weights, drawn in apsi run's order: _rng_on(seed) ... draws ... _rng_off()
+fn _rng_on(seed) = seed_push(seed)
+fn _rng_off() = seed_pop()
 
 var _CTX = {"graph": none}
 
@@ -271,8 +284,13 @@ class MultiHeadAttention(Layer):
         self.eps = float(eps)
     fn init(self, seed=0):
         let dkv = self.kvh * self.hd
-        var f = {"Wq": _glorot(_sub(seed, 0), self.d, self.d), "Wk": _glorot(_sub(seed, 1), self.d, dkv),
-                 "Wv": _glorot(_sub(seed, 2), self.d, dkv), "Wo": _glorot(_sub(seed, 3), self.d, self.d)}
+        _rng_on(seed)
+        let wq = _glorot_u(self.d, self.d)
+        let wk = _glorot_u(self.d, dkv)
+        let wv = _glorot_u(self.d, dkv)
+        let wo = _glorot_u(self.d, self.d)
+        _rng_off()
+        var f = {"Wq": wq, "Wk": wk, "Wv": wv, "Wo": wo}
         if self.bias:
             f["bo"] = zeros(self.d)
         if self.qk_norm:
@@ -321,7 +339,13 @@ class SwiGLU(Layer):
         self.ff = int(ff if ff else (8 * int(d)) // 3)
         self.d_out = int(d_out if d_out else d)
         self.act = str(act).lower()
-    fn init(self, seed=0) = record(Wg=_glorot(_sub(seed, 0), self.d, self.ff), Wu=_glorot(_sub(seed, 1), self.d, self.ff), Wd=_glorot(_sub(seed, 2), self.ff, self.d_out))
+    fn init(self, seed=0):
+        _rng_on(seed)
+        let wg = _glorot_u(self.d, self.ff)
+        let wu = _glorot_u(self.d, self.ff)
+        let wd = _glorot_u(self.ff, self.d_out)
+        _rng_off()
+        return record(Wg=wg, Wu=wu, Wd=wd)
     fn apply(self, p, x, train=false):
         let g = x @ p.Wg
         var a = g
@@ -533,19 +557,43 @@ fn count_params(params):
             n = n + 1
     return n
 
-fn _walk(layer, depth, out):
-    out.append("  " * depth + layer.describe())
-    for c in layer.children():
-        _walk(c, depth + 1, out)
+fn _subs(layer, p, kids):
+    # the parameters of each child, as apsi run's summary pairs them
+    if isinstance(layer, Sequential) or isinstance(layer, Parallel):
+        return p if isinstance(p, list) else [none] * len(kids)
+    if isinstance(layer, DAG):
+        return [getattr(p, nd[0]) if p != none else none for nd in layer.nodes]
+    if isinstance(layer, Residual):
+        return [p.inner if p != none else none] + ([p.norm if p != none else none] if layer.norm != none else [])
+    if isinstance(layer, TransformerBlock):
+        return [p.attn, p.mlp] if p != none else [none, none]
+    return [none] * len(kids)
+
+fn _walk(layer, p, depth, rows):
+    rows.append(["  " * depth + layer.describe(), count_params(p) if p != none else 0])
+    let kids = layer.children()
+    if len(kids) == 0:
+        return
+    let subs = _subs(layer, p, kids)
+    for i in range(len(kids)):
+        _walk(kids[i], subs[i], depth + 1, rows)
 
 fn summary(model, params=none):
-    var lines = []
-    _walk(model, 0, lines)
-    if params != none:
-        lines.append(f"parameters: {count_params(params)}")
-    let s = "\n".join(lines)
-    print(s)
-    return s
+    # a table of the model's layers and parameter counts (printed, and returned as a string)
+    let p = params if params != none else model.init(0)
+    var rows = []
+    _walk(model, p, 0, rows)
+    var w = 0
+    for r in rows:
+        w = max(w, len(r[0]))
+    var lines = [f"{'layer'.ljust(w)}  parameters", "-" * (w + 12)]
+    for r in rows:
+        lines.append(f"{r[0].ljust(w)}  {r[1]:>10,}")
+    lines.append("-" * (w + 12))
+    lines.append(f"{'total'.ljust(w)}  {count_params(p):>10,}")
+    let text = "\n".join(lines)
+    print(text)
+    return text
 
 fn _mae(p, y) = mean(abs(p - y))
 fn _bce(p, y) = -mean(y * log(sigmoid(p) + 1e-12) + (1 - y) * log(1 - sigmoid(p) + 1e-12))
@@ -614,7 +662,7 @@ fn fit(model, params, X, y=none, loss="mse", opt=none, epochs=10, batch_size=non
     seed_pop()
     return record(params=p, history=history, val_history=val_hist, device="native")
 
-fn predict(model, params, X, backend="numpy") = model(params, X, false)
+fn predict(model, params, X, backend="numpy", graph=none, **ctx) = model(params, X, false, graph=graph) if graph != none else model(params, X, false)
 
 fn _not_native(what):
     raise NotImplementedError(f"layers.{what} is not in native programs yet; run this program with apsi run")
@@ -877,7 +925,12 @@ class SAGE(Layer):
         if aggregate not in ["mean", "sum", "max"]:
             raise RuntimeError("sage(): aggregate must be mean, sum or max")
         self.agg = aggregate
-    fn init(self, seed=0) = record(Ws=_glorot(_sub(seed, 0), self.n_in, self.n_out), Wn=_glorot(_sub(seed, 1), self.n_in, self.n_out), b=zeros(self.n_out))
+    fn init(self, seed=0):
+        _rng_on(seed)
+        let ws = _glorot_u(self.n_in, self.n_out)
+        let wn = _glorot_u(self.n_in, self.n_out)
+        _rng_off()
+        return record(Ws=ws, Wn=wn, b=zeros(self.n_out))
     fn apply(self, p, x, train=false):
         let g = _graph()
         let msg = x[g.src]
@@ -899,9 +952,13 @@ class GAT(Layer):
         self.h = int(heads)
         self.cat = concat
         self.slope = float(slope)
-    fn init(self, seed=0) = record(W=_glorot(_sub(seed, 0), self.n_in, self.n_out * self.h),
-                                   a_src=_randn(_sub(seed, 1), self.h, self.n_out) * 0.1,
-                                   a_dst=_randn(_sub(seed, 2), self.h, self.n_out) * 0.1,
+    fn init(self, seed=0):
+        _rng_on(seed)
+        let w = _glorot_u(self.n_in, self.n_out * self.h)
+        let a_s = randn(self.h, self.n_out) * 0.1
+        let a_d = randn(self.h, self.n_out) * 0.1
+        _rng_off()
+        return record(W=w, a_src=a_s, a_dst=a_d,
                                    b=zeros(self.n_out * self.h if self.cat else self.n_out))
     fn apply(self, p, x, train=false):
         let g = _graph()
@@ -1009,10 +1066,13 @@ class MoE(Layer):
     fn init(self, seed=0):
         let d = self.d
         let f = self.ff
-        return record(Wr=_glorot(_sub(seed, 0), d, self.E) * 0.1,
-                      Wg=stack([_glorot(_sub(seed, 10 + e), d, f) for e in range(self.E)], axis=0),
-                      Wu=stack([_glorot(_sub(seed, 100 + e), d, f) for e in range(self.E)], axis=0),
-                      Wd=stack([_glorot(_sub(seed, 1000 + e), f, d) for e in range(self.E)], axis=0))
+        _rng_on(seed)
+        let wr = _glorot_u(d, self.E) * 0.1
+        let wg = stack([_glorot_u(d, f) for e in range(self.E)], axis=0)
+        let wu = stack([_glorot_u(d, f) for e in range(self.E)], axis=0)
+        let wd = stack([_glorot_u(f, d) for e in range(self.E)], axis=0)
+        _rng_off()
+        return record(Wr=wr, Wg=wg, Wu=wu, Wd=wd)
     fn _act(self, t):
         if self.act == "gelu":
             return gelu(t)
@@ -1417,7 +1477,7 @@ fn eccentricity(g, undirected=true, samples=64, seed=0):
     # the longest shortest path (in hops) seen from up to `samples` start nodes
     if g.n == 0:
         return 0
-    let starts = range(g.n) if g.n <= samples else permutation(g.n, seed=seed).tolist()[:int(samples)]
+    let starts = range(g.n) if g.n <= samples else list(tolist(permutation(g.n, seed=seed)))[:int(samples)]
     var best = 0
     for s in starts:
         best = max(best, max(hop_distances(g, s, undirected).tolist()))
@@ -1532,10 +1592,13 @@ class GraphTransformer(Layer):
         self.mlp = Sequential([Linear(self.d, self.ff), Activation(activation), Linear(self.ff, self.d)])
     fn init(self, seed=0):
         let d = self.d
-        return record(n1=self.norm1.init(), n2=self.norm2.init(), Wq=_glorot(_sub(seed, 0), d, d),
-                      Wk=stack([_glorot(_sub(seed, 10 + r), d, d) for r in range(self.R)], axis=0),
-                      Wv=stack([_glorot(_sub(seed, 100 + r), d, d) for r in range(self.R)], axis=0),
-                      Wo=_glorot(_sub(seed, 2), d, d) * 0.5, bo=zeros(d),
+        _rng_on(seed)
+        let wq = _glorot_u(d, d)
+        let wk = stack([_glorot_u(d, d) for r in range(self.R)], axis=0)
+        let wv = stack([_glorot_u(d, d) for r in range(self.R)], axis=0)
+        let wo = _glorot_u(d, d) * 0.5
+        _rng_off()
+        return record(n1=self.norm1.init(), n2=self.norm2.init(), Wq=wq, Wk=wk, Wv=wv, Wo=wo, bo=zeros(d),
                       rel_bias=zeros(self.R, self.h), hop_bias=zeros(self.max_hop + 1, self.h),
                       mlp=self.mlp.init(_sub(seed, 1)))
     fn apply(self, p, x, train=false):
@@ -1614,15 +1677,20 @@ class GlobalAttention(Layer):
     fn init(self, seed=0):
         let d = self.d
         let i = self.inner
-        var f = {"n": self.norm.init(), "Wq": _glorot(_sub(seed, 0), d, i), "Wk": _glorot(_sub(seed, 1), d, i),
-                 "Wv": _glorot(_sub(seed, 2), d, i),
-                 "Wo": zeros(i, d) if self.zero else _glorot(_sub(seed, 3), i, d) * 0.5, "bo": zeros(d)}
+        _rng_on(seed)
+        let wq = _glorot_u(d, i)
+        let wk = _glorot_u(d, i)
+        let wv = _glorot_u(d, i)
+        let wo = zeros(i, d) if self.zero else _glorot_u(i, d) * 0.5
+        let ks = randn(d, 1) * 0.02 if self.learned else none
+        _rng_off()
+        var f = {"n": self.norm.init(), "Wq": wq, "Wk": wk, "Wv": wv, "Wo": wo, "bo": zeros(d)}
         if self.bias:
             f["bq"] = zeros(i)
             f["bk"] = zeros(i)
             f["bv"] = zeros(i)
         if self.learned:
-            f["ks_w"] = _randn(_sub(seed, 4), d, 1) * 0.02
+            f["ks_w"] = ks
             f["ks_b"] = zeros(1)
         return record(**f)
     fn _keys(self, idx, score):
@@ -1684,6 +1752,11 @@ class GlobalAttention(Layer):
         return f"global_attention(d={self.d}, heads={self.h}, max_keys={self.max_keys}{extra})"
 
 class MixHop(Layer):
+    fn _ws(self, seed):
+        _rng_on(seed)
+        let w = stack([_glorot_u(self.n_in, self.n_out) for i in range(len(self.hops))], axis=0)
+        _rng_off()
+        return w
     # several hop distances in parallel: concat_k (Â^k x) W_k, Â the mean over incoming neighbours
     fn __init__(self, n_in, n_out, hops=[0, 1, 2]):
         self.n_in = int(n_in)
@@ -1691,7 +1764,7 @@ class MixHop(Layer):
         self.hops = [int(k) for k in hops]
         if len(self.hops) == 0 or min(self.hops) < 0:
             raise RuntimeError("mix_hop(): hops must be a list of distances >= 0")
-    fn init(self, seed=0) = record(W=stack([_glorot(_sub(seed, i), self.n_in, self.n_out) for i in range(len(self.hops))], axis=0),
+    fn init(self, seed=0) = record(W=self._ws(seed),
                                    b=zeros(self.n_out * len(self.hops)))
     fn apply(self, p, x, train=false):
         let g = _graph()
@@ -1829,7 +1902,7 @@ class HGT(Layer):
     fn init(self, seed=0):
         var f = {"norm": self.norm.init(_sub(seed, 0)), "q": self.q.init(_sub(seed, 1)), "k": self.k.init(_sub(seed, 2)),
                  "v": self.v.init(_sub(seed, 3)), "o": self.o.init(_sub(seed, 4)),
-                 "rel": _randn(_sub(seed, 6), self.R, self.h, self.hd, self.hd) * 0.02}
+                 "rel": _randn(seed, self.R, self.h, self.hd, self.hd) * 0.02}
         if self.ffn != none:
             f["ffn"] = self.ffn.init(_sub(seed, 5))
         return record(**f)
@@ -1897,3 +1970,10 @@ fn graph_transformer_net(n_in, d, out, layers=4, heads=4, relations=1, global_ev
         raise RuntimeError("graph_transformer_net(): task must be \"node\" or \"graph\"")
     L.append(Linear(d, out))
     return Sequential(L)
+
+fn devices(torch=true):
+    # the compute devices this native program can use: the CPU (all cores), and the GPU when there is one
+    var out = [record(name="native", kind="cpu", detail=f"compiled C, float64, {cpu_threads()} threads")]
+    if gpu_available():
+        out.append(record(name="cuda", kind="gpu", detail=__gpu_info()))
+    return out

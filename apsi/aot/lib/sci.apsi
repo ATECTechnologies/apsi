@@ -1,6 +1,7 @@
 # use sci: FFT, integration, interpolation, roots, optimisation, curve fitting, ODE solvers and einsum, for native
 # programs. The FFT and the linear algebra run in the native runtime; the rest is Apsi over tensors.
 use _complex
+use uncertain as _unc
 
 # ---- FFT
 fn _last(x, axis):
@@ -60,9 +61,12 @@ fn fftfreq(n, d=1.0):
 fn rfftfreq(n, d=1.0) = arange(n // 2 + 1) * 1.0 / (n * d)
 
 fn power_spectrum(x, d=1.0):
-    let s = rfft(x)
+    # one-sided |rfft|² with its frequencies; a signal with a unit gives power in that unit squared
+    let xu = __unit_one(x) if __unit_str(x) != none else 1.0
+    let s = rfft(x / xu if __unit_str(x) != none else x)
     let n = shape(x)[ndim(x) - 1]
-    return (rfftfreq(n, d), s.re * s.re + s.im * s.im)
+    let p = s.re * s.re + s.im * s.im
+    return (rfftfreq(n, d), p * (xu * xu) if __unit_str(x) != none else p)
 
 # ---- integrals
 fn trapz(y, x=none, dx=none):
@@ -136,6 +140,10 @@ fn interp(x, xp, fp):
 
 # ---- roots
 fn find_root(f, x0, tol=1e-12, max_iter=100):
+    if __unit_str(x0) != none:                        # quantities: solved on SI numbers, x keeps its unit
+        let ux = __unit_one(x0)
+        let fu = _one(f(x0))
+        return __with_unit_of(find_root(fn(z) => f(z * ux) / fu, float(x0 / ux), tol, max_iter) * ux, x0)
     let vg = value_and_grad(f)
     var x = x0
     for i in range(max_iter):
@@ -149,6 +157,10 @@ fn find_root(f, x0, tol=1e-12, max_iter=100):
     raise RuntimeError("find_root did not converge")
 
 fn bisect(f, a, b, tol=1e-12, max_iter=200):
+    if __unit_str(a) != none or __unit_str(b) != none:
+        let ux = __unit_one(a) if __unit_str(a) != none else __unit_one(b)
+        let fu = _one(f(a))
+        return __with_unit_of(bisect(fn(z) => f(z * ux) / fu, float(a / ux), float(b / ux), tol, max_iter) * ux, a)
     var lo = a
     var hi = b
     var flo = f(lo)
@@ -274,11 +286,21 @@ fn minimize(f, x0, method="lbfgs", steps=500, tol=1e-10, lr=0.01, history=10, ve
     return record(x=_unflat(x0, vec, true), value=val, steps=steps, converged=false)
 
 # ---- curve fitting (Levenberg-Marquardt; the Jacobian by central differences)
+fn _one(v) = __unit_one(v) if __unit_str(v) != none else 1.0
+
 fn curve_fit(model, x, y, p0, sigma=none, max_iter=200, tol=1e-12):
+    # Levenberg-Marquardt; params come back as measurements (x ± s, correlated as the covariance says), with units
     let n = len(p0)
-    let yv = tensor(y, f64)
-    let w = ones_like(yv) if sigma == none else 1.0 / tensor(sigma, f64)
-    fn resid(pv) = (tensor(model(x, [float(v) for v in tolist(pv)]), f64) - yv) * w
+    let ones_p = [_one(v) for v in p0]
+    let yone = _one(y)
+    let yv = tensor(y / yone, f64)
+    let w = ones_like(yv) if sigma == none else 1.0 / tensor(sigma / _one(sigma), f64)
+    fn resid(pv):
+        let vals = tolist(pv)
+        let pred = model(x, [vals[i] * ones_p[i] for i in range(n)])
+        if __unit_str(pred) != __unit_str(y):
+            raise UnitError(f"curve_fit: model returns [{__unit_str(pred)}] but y is [{__unit_str(y)}]")
+        return (tensor(pred / yone, f64) - yv) * w
     fn jac(pv):
         var cols = []
         for j in range(n):
@@ -287,7 +309,7 @@ fn curve_fit(model, x, y, p0, sigma=none, max_iter=200, tol=1e-12):
             e[j] = hj
             cols.append((resid(pv + e) - resid(pv - e)) / (2.0 * hj))
         return stack(cols, axis=1)
-    var pv = tensor([float(v) for v in p0])
+    var pv = tensor([float(p0[i] / ones_p[i]) for i in range(n)])
     var r = resid(pv)
     var cost = _dot(r, r)
     var lam = 1e-3
@@ -327,12 +349,35 @@ fn curve_fit(model, x, y, p0, sigma=none, max_iter=200, tol=1e-12):
         cov = __la("pinv", transpose(J) @ J, none)
     if sigma == none:
         cov = cov * cost / dof
-    let params = [float(v) for v in tolist(pv)]
+    # correlated measurements: p = mu + L z with independent unit sources z
+    let eg = __la("eigh", (cov + transpose(cov)) / 2)
+    let vals = [max(float(v), 0.0) for v in tolist(eg[0])]
+    let L = eg[1] * tensor([sqrt(v) for v in vals])
+    let src = [_unc.new_source() for i in range(n)]
+    let mu = tolist(pv)
+    var params = []
+    for i in range(n):
+        var d = {}
+        for j in range(n):
+            if float(L[i, j]) != 0.0:
+                d[src[j]] = [float(L[i, j]), 1.0]
+        let u = _unc.Uncertain(float(mu[i]), d)
+        params.append(__with_unit_of(u * ones_p[i], p0[i]) if __unit_str(p0[i]) != none else u)
     let errors = [sqrt(max(float(cov[i, i]), 0.0)) for i in range(n)]
     return record(params=params, errors=errors, cov=cov, chi2=cost, dof=dof)
 
 # ---- initial value problems: "bdf" (TR-BDF2, implicit, for stiff systems) and "rk45" (Dormand-Prince)
 fn solve_ivp(f, t_span, y0, method="bdf", rtol=1e-6, atol=1e-9, t_eval=none, first_step=none, max_steps=200000):
+    if __unit_str(t_span[0]) != none or __unit_str(t_span[1]) != none or __unit_str(y0) != none:
+        # quantities: solved on SI numbers, the units put back on t and y
+        let ut = __unit_one(t_span[1]) if __unit_str(t_span[1]) != none else (__unit_one(t_span[0]) if __unit_str(t_span[0]) != none else 1.0)
+        let uy = __unit_one(y0) if __unit_str(y0) != none else 1.0
+        let te = none if t_eval == none else [float(x / ut) for x in t_eval]
+        let fs = none if first_step == none else float(first_step / ut)
+        let r = solve_ivp(fn(t, u) => f(t * ut, u * uy) / (uy / ut), [float(t_span[0] / ut), float(t_span[1] / ut)],
+                          y0 / uy, method, rtol, atol, te, fs, max_steps)
+        return record(t=r.t * ut, y=r.y * uy, steps=r.steps, rejected=r.rejected, evaluations=r.evaluations,
+                      success=r.success)
     let scalar = ndim(y0) == 0 and not isinstance(y0, list)
     let shp = shape(tensor(y0, f64))
     var nfev = 0

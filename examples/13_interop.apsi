@@ -1,5 +1,7 @@
 # 13_interop.apsi — working with Python / PyTorch / C
 # run: apsi run examples/13_interop.apsi --allow-python --allow-ffi
+# parity: run-only calls Python modules (pyimport), which native programs do not have
+# parity: flags --allow-python --allow-ffi
 
 # --- Python: call any module
 let pymath = pyimport("math")

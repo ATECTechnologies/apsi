@@ -8,7 +8,7 @@ let RESET = "\u001b[0m"
 class LogError(Exception):
     pass
 
-var _level = LEVELS.get(str(getenv("APSI_LOG_LEVEL", "info")).lower(), 20)
+var _level = LEVELS.get(str(__getenv("APSI_LOG_LEVEL", "info")).lower(), 20)
 var _console = true
 var _color = none
 var _files = []

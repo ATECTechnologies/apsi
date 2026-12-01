@@ -1,0 +1,25 @@
+linear(5 → 4) 12.2334318579
+linear(5 → 4) 3.3799291566
+multi_head_attention(d=8, heads=2) 27.484952913
+swiglu(8 -> 12 -> 8, silu) 25.636818522
+moe(d=8, 4 experts, top 2, ff=21) 142.7917689811
+gcn(5 → 4) 3.3799291566
+sage(5 → 4, mean) 8.107885894
+gat(5 → 4 × 2 heads) 5.7146036138
+gin(5 → 4) 10.8164090495
+transformer_block(d=8, heads=2, ff=32) 114.2539902234
+embedding(10 × 4) 0.0215694905
+conv2d(2 → 3, 3×3, stride 1) 6.8042740774
+lstm(3 → 4) 12.2931492557
+gru(3 → 4) 6.6855205755
+bilinear(3 × 4 → 2) 2.7938438651
+graph_transformer(d=8, heads=2) 117.9671032527
+global_attention(d=8, heads=2, max_keys=4096, learned keys) 30.8243281354
+mix_hop(5 → 3 × hops [0, 1, 2]) 9.9453076087
+graph_memory(d=8, k=16) 1.6637126538
+typed_linear(5 -> 3, 2 types) 7.7465876193
+hgt(d=8, heads=2, 2 node types, 2 relations) 175.2543159531
+sequential(5 layers) 7.8410117074
+sequential(5 layers) 10.022829292
+sequential(6 layers) 1157.9265229664
+sequential(4 layers) 172.568155143

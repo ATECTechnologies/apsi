@@ -54,6 +54,15 @@ typedef struct AUnitName { int16_t dim[7]; const char *name; } AUnitName;
 void a_unit_names(const AUnitName *names, int n);
 void a_dim_names(const AUnitName *names, int n);
 AV a_qty(double v, const int16_t *dim, const char *text, double scale);   /* a dimensionless one is a plain float */
+AV a_qty_make(AV val, const int16_t *dim);
+#define A_PERM_FS 1
+#define A_PERM_NET 2
+#define A_PERM_ENV 4
+#define A_PERM_FFI 8
+#define A_PERM_ALL 15
+extern char *a_stack_lo; void a_stack_overflow(void); void a_stack_rearm(char *p);
+#define A_STACK_CHECK(p) do { if ((char *)(p) < a_stack_lo) a_stack_overflow(); else if (!a_stack_lo) a_stack_rearm((char *)(p)); } while (0)
+extern int a_perm; void a_need(int bit, const char *what); AV a_permissions(void);
 AV a_as_unit(AV v, const int16_t *dim, const char *text, double scale);
 typedef struct AIter { AObj h; int kind; AV src; int64_t pos, end, step; AV aux; } AIter;
 

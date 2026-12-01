@@ -11,7 +11,7 @@ fn set_seed(s):
 fn provenance():
     let i = _native_info()
     return record(apsi=__apsi_version(), python=none, numpy=none, os=platform(), machine=i["arch"],
-                  cpu=i["arch"], cores=i["threads"], gpus=[gpu_info()] if gpu_available() else [],
+                  cpu=i["arch"], cores=i["threads"], gpus=[__gpu_info()] if gpu_available() else [],
                   seed=_SEED[0], time_utc=__localtime("utc"))
 
 fn _plain(v):

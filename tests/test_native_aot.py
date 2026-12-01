@@ -58,7 +58,7 @@ def test_c_and_cpp_sources(tmp_path):
     """cload("x.c") / cload("y.cpp"): built into a native program, and built once for apsi run."""
     from apsi.aot.build import build
     prog = os.path.join(HERE, "native_ffi", "app.apsi")
-    exe = build(prog, str(tmp_path / "app"))
+    exe = build(prog, str(tmp_path / "app"), perms=15)
     want = subprocess.run([sys.executable, "-m", "apsi", "run", prog, "--allow-ffi"], capture_output=True, text=True,
                           cwd=os.path.dirname(HERE))
     got = subprocess.run([exe], capture_output=True, text=True)
@@ -70,7 +70,7 @@ def test_ffi_module(tmp_path):
     """use ffi: ffi.cload and ffi.f64 / ffi.ptr_f64 / ... are the built-in C interface."""
     from apsi.aot.build import build
     prog = os.path.join(HERE, "native_ffi", "app_module.apsi")
-    exe = build(prog, str(tmp_path / "app_module"))
+    exe = build(prog, str(tmp_path / "app_module"), perms=15)
     want = subprocess.run([sys.executable, "-m", "apsi", "run", prog, "--allow-ffi"], capture_output=True, text=True,
                           cwd=os.path.dirname(HERE))
     got = subprocess.run([exe], capture_output=True, text=True)
@@ -98,7 +98,7 @@ def test_http_server_native(tmp_path):
                    'app.get("/hi/{n}", fn(req) => {"hi": req.params["n"], "q": req.query})\n'
                    'app.post("/sum", fn(req) => {"sum": sum(req.json()["xs"])})\n'
                    'app.run(port=int(getenv("PORT")))\n')
-    exe = build(str(src), str(tmp_path / "srv"))
+    exe = build(str(src), str(tmp_path / "srv"), perms=15)
     with socket.socket() as s0:
         s0.bind(("127.0.0.1", 0))
         port = s0.getsockname()[1]
@@ -156,8 +156,8 @@ def test_websocket_native(tmp_path):
                    'let a = web.websocket_connect(u + "/chat/ann")\nlet b = web.websocket_connect(u + "/chat/bob")\n'
                    'b.send("hi from bob")\nprint(b.receive())\na.send("hi from ann")\n'
                    'print(a.receive_json()["from"], b.receive_json()["text"])\nc.close()\na.close()\nb.close()\n')
-    exe = build(str(srv), str(tmp_path / "wsrv"))
-    cexe = build(str(cli), str(tmp_path / "wcli"))
+    exe = build(str(srv), str(tmp_path / "wsrv"), perms=15)
+    cexe = build(str(cli), str(tmp_path / "wcli"), perms=15)
     with socket.socket() as s0:
         s0.bind(("127.0.0.1", 0))
         port = s0.getsockname()[1]
@@ -207,8 +207,8 @@ def test_tls_server_native(tmp_path):
     cli.write_text('use web\nuse net\nlet c = web.websocket_connect("wss://localhost:" + getenv("PORT") + "/echo")\n'
                    'c.send("over tls")\nprint(c.receive())\nc.close()\n'
                    'print(net.get("https://localhost:" + getenv("PORT") + "/").json())\n')
-    exe = build(str(srv), str(tmp_path / "tsrv"))
-    cexe = build(str(cli), str(tmp_path / "tcli"))
+    exe = build(str(srv), str(tmp_path / "tsrv"), perms=15)
+    cexe = build(str(cli), str(tmp_path / "tcli"), perms=15)
     with socket.socket() as s0:
         s0.bind(("127.0.0.1", 0))
         port = s0.getsockname()[1]
@@ -238,7 +238,7 @@ def test_mysql_native(tmp_path):
     import fake_mysql
     from apsi.aot.build import build
     prog = os.path.join(HERE, "native_net", "mysql_client.apsi")
-    exe = build(prog, str(tmp_path / "my"))
+    exe = build(prog, str(tmp_path / "my"), perms=15)
     outs = []
     for mode in ["native", "sha2", "switch"]:
         with socket.socket() as s0:
@@ -263,7 +263,7 @@ def test_mongo_native(tmp_path):
     import fake_mongo
     from apsi.aot.build import build
     prog = os.path.join(HERE, "native_net", "mongo_client.apsi")
-    exe = build(prog, str(tmp_path / "mg"))
+    exe = build(prog, str(tmp_path / "mg"), perms=15)
 
     def port():
         with socket.socket() as s0:
@@ -339,7 +339,7 @@ except Exception as e:
     print("error:", e)
 ''', encoding="utf-8")
     from apsi.aot.build import build
-    exe = build(str(src), str(tmp_path / "client"))
+    exe = build(str(src), str(tmp_path / "client"), perms=15)
     got = subprocess.run([exe], capture_output=True, text=True, encoding="utf-8", timeout=60)
     srv.shutdown()
     assert got.returncode == 0, got.stderr
@@ -354,7 +354,7 @@ def _native_matches_host(tmp_path, src_text, name):
     env = dict(os.environ, PYTHONPATH=os.path.dirname(HERE) + os.pathsep + os.environ.get("PYTHONPATH", ""))
     want = subprocess.run([sys.executable, "-m", "apsi", "run", "--allow-net", "--allow-env", str(src)], capture_output=True,
                           text=True, cwd=str(tmp_path), env=env, timeout=120)
-    exe = build(str(src), str(tmp_path / name))
+    exe = build(str(src), str(tmp_path / name), perms=15)
     got = subprocess.run([exe], capture_output=True, text=True, cwd=str(tmp_path), timeout=120)
     assert got.stdout == want.stdout, (got.stdout, got.stderr, want.stderr)
 
@@ -443,5 +443,30 @@ def test_converted_python_native(tmp_path, name):
     assert conv.returncode == 0, conv.stderr
     want = subprocess.run([sys.executable, src], capture_output=True, text=True, cwd=tmp_path)
     exe = build(str(tmp_path / (name + ".apsi")), str(tmp_path / name))
-    got = subprocess.run([exe], capture_output=True, text=True, cwd=tmp_path)
+    got = subprocess.run([exe, "--allow-env"], capture_output=True, text=True, cwd=tmp_path)   # (Python reads it freely)
     assert got.stdout == want.stdout, got.stderr
+
+
+@pytest.mark.skipif(CC is None, reason="no C compiler")
+def test_native_permissions(tmp_path):
+    """A native program has apsi run's permissions: files by default; the network, the environment and C libraries
+    only with --allow-* (given to apsi build --native, or on its own command line, which args() never sees)."""
+    from apsi.aot.build import build
+    prog = tmp_path / "perm.apsi"
+    prog.write_text('print(permissions(), args())\n'
+                    'try:\n    print(getenv("HOME") != none)\nexcept PermissionError as e:\n    print("refused:", e)\n'
+                    'try:\n    http_get("http://127.0.0.1:9/")\nexcept PermissionError as e:\n    print("refused:", e)\n'
+                    'except Exception as e:\n    print("network tried")\n')
+    exe = build(str(prog), str(tmp_path / "perm"))
+    out = subprocess.run([exe, "x"], capture_output=True, text=True, cwd=tmp_path).stdout.splitlines()
+    assert out[0] == '["fs"] ["x"]'
+    assert out[1].startswith("refused: reading environment variable 'HOME' needs --allow-env")
+    assert out[2].startswith("refused:") and "net" in out[2]
+    out = subprocess.run([exe, "--allow-env", "--allow-net", "y"], capture_output=True, text=True,
+                         cwd=tmp_path).stdout.splitlines()
+    assert out[0] == '["fs", "net", "env"] ["y"]' and out[1] == "true" and out[2] == "network tried"
+    out = subprocess.run([exe, "--sandbox"], capture_output=True, text=True, cwd=tmp_path).stdout.splitlines()
+    assert out[0] == "[] []"
+    exe2 = build(str(prog), str(tmp_path / "perm2"), perms=15)           # apsi build --native --allow-all
+    out = subprocess.run([exe2], capture_output=True, text=True, cwd=tmp_path).stdout.splitlines()
+    assert out[0] == '["fs", "net", "env", "ffi"] []'

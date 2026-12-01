@@ -89,11 +89,29 @@ def runtime_objects(cc, flags, names, target):
     return objs
 
 
-def build(path, out=None, opt="-O3", keep_c=False, target=None):
+PERM_BITS = {"fs": 1, "net": 2, "env": 4, "ffi": 8}
+
+
+def perms_of_args(args):
+    """The permissions an `apsi build --native` command line gives the program by default (as apsi run would):
+    files unless --sandbox; --allow-net / --allow-env / --allow-ffi / --allow-all add theirs. Whoever runs the program
+    can add more with the same flags."""
+    bits = 0 if getattr(args, "sandbox", False) else 1
+    if getattr(args, "allow_all", False) or getattr(args, "profile", None) == "developer":
+        return 15
+    for name, bit in (("allow_net", 2), ("allow_env", 4), ("allow_ffi", 8)):
+        if getattr(args, name, None):
+            bits |= bit
+    return bits
+
+
+def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     src = open(path, encoding="utf-8").read()
     check(src, path)
     extra = []
     c = compile_c(src, path, extra)
+    if perms is not None:                       # the permissions the program starts with
+        c = c.replace("    a_init(argc, argv);", f"    a_perm = {int(perms)};\n    a_init(argc, argv);", 1)
     if out is None:
         out = os.path.splitext(path)[0] + (".exe" if os.name == "nt" or (target or "").endswith("windows-msvc")
                                            else "")
@@ -124,7 +142,7 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None):
     if not windows:
         cmd += ["-lm", "-lpthread", "-ldl"]
     elif "msvc" not in (target or "") and not cc.lower().endswith("cl.exe"):
-        cmd += ["-static", "-lm", "-lws2_32", "-lbcrypt", "-lwinhttp"]               # MinGW: one file with nothing to install beside it
+        cmd += ["-static", "-lm", "-lws2_32", "-lbcrypt", "-lwinhttp", "-Wl,--stack,268435456"]   # 256 MB for deep recursion               # MinGW: one file with nothing to install beside it
     if extra:                                   # C / C++ files the program cload()s: built into it, symbols exported
         from .csource import CXX_SUFFIXES, cxx_of, cxx_include_flags
         objs, any_cxx = [], False

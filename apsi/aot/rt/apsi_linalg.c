@@ -376,8 +376,35 @@ static AV la_lstsq(AV av, AV bv) {
     AV r[4] = {a_obj(X), a_obj(R), a_int(rank), a_obj(S)}; return a_tuple(4, r);
 }
 /* __la(op, a, b): the linalg module's machinery */
+/* matrices with a unit: the maths on the plain numbers (SI), the unit of the result as apsi run gives it */
+static AV la_units(const char *op, AV x, AV y) {
+    int16_t dx[7] = {0}, dy[7] = {0}, d[7];
+    int ux = a_is(x, O_QTY), uy = a_is(y, O_QTY);
+    if (ux) memcpy(dx, ((AQty *)(x).o)->dim, sizeof dx);
+    if (uy) memcpy(dy, ((AQty *)(y).o)->dim, sizeof dy);
+    AV px = ux ? (((AQty *)(x).o)->tv.t == T_OBJ ? ((AQty *)(x).o)->tv : a_float(((AQty *)(x).o)->v)) : x;
+    AV py = uy ? (((AQty *)(y).o)->tv.t == T_OBJ ? ((AQty *)(y).o)->tv : a_float(((AQty *)(y).o)->v)) : y;
+    int sp = a_ntmp; A_PUSH(px); A_PUSH(py);
+    AV r;
+    if (!strcmp(op, "solve")) { r = la_solve(px, py); for (int i = 0; i < 7; i++) d[i] = (int16_t)(dy[i] - dx[i]); r = a_qty_make(r, d); }
+    else if (!strcmp(op, "inv")) { r = la_inv(px); for (int i = 0; i < 7; i++) d[i] = (int16_t)-dx[i]; r = a_qty_make(r, d); }
+    else if (!strcmp(op, "det")) { r = la_det(px); int64_t k = TT(as_tensor(px))->sh[0]; for (int i = 0; i < 7; i++) d[i] = (int16_t)(dx[i] * k); r = a_qty_make(r, d); }
+    else if (!strcmp(op, "eigh") || !strcmp(op, "eig") || !strcmp(op, "svd")) {
+        r = !strcmp(op, "eigh") ? la_eigh(px) : !strcmp(op, "eig") ? la_eig(px) : la_svd(px);
+        A_PUSH(r);
+        int at = !strcmp(op, "svd") ? 1 : 0;
+        AV *items = ((AList *)r.o)->v;
+        items[at] = a_qty_make(items[at], dx);
+    }
+    else if (!strcmp(op, "lstsq")) { r = la_lstsq(px, py); for (int i = 0; i < 7; i++) d[i] = (int16_t)(dy[i] - dx[i]); r = a_qty_make(r, d); }
+    else if (!strcmp(op, "pinv")) { r = la_pinv(px, py); for (int i = 0; i < 7; i++) d[i] = (int16_t)-dx[i]; r = a_qty_make(r, d); }
+    else if (!strcmp(op, "rank")) r = la_rank(px, py);
+    else { a_ntmp = sp; a_error("UnitError", "%s() takes plain numbers; strip the unit with x / unit first", op); }
+    a_ntmp = sp; return r;
+}
 BI(lb_la) {
     (void)self; (void)kw; const char *op = lib_str(a[0], "linalg")->s; AV x = n > 1 ? a[1] : A_NONE, y = n > 2 ? a[2] : A_NONE;
+    if (a_is(x, O_QTY) || a_is(y, O_QTY)) return la_units(op, x, y);
     if (!strcmp(op, "solve")) return la_solve(x, y);
     if (!strcmp(op, "inv")) return la_inv(x);
     if (!strcmp(op, "det")) return la_det(x);

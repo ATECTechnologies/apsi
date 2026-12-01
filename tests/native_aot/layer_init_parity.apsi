@@ -1,0 +1,14 @@
+use layers
+fn flat_leaves(p):
+    var out = []
+    tree_map(fn(l) => out.append(l), p)
+    return out
+fn total(p) = round(sum([float(sum(l * l)) for l in flat_leaves(p)]), 10)
+let models = [layers.linear(5, 4), layers.linear(5, 4, init="glorot"), layers.multi_head_attention(8, 2), layers.swiglu(8, 12),
+              layers.moe(8, 4, 2), layers.gcn(5, 4), layers.sage(5, 4), layers.gat(5, 4, 2), layers.gin(5, 4),
+              layers.transformer_block(8, 2), layers.embedding(10, 4), layers.conv2d_layer(2, 3), layers.lstm_layer(3, 4),
+              layers.gru_layer(3, 4), layers.bilinear(3, 4, 2), layers.graph_transformer(8, 2), layers.global_attention(8, 2, learned_keys=true),
+              layers.mix_hop(5, 3), layers.graph_memory(8), layers.typed_linear(5, 3, 2), layers.hgt(8, 2, types=2, relations=2),
+              layers.gcn_net(5, 8, 2), layers.gat_net(5, 4, 2), layers.resnet_mlp(2, 3), layers.transformer_lm(20, d=8, heads=2, layers=1, context=8)]
+for m in models:
+    print(m.describe(), total(m.init(3)))

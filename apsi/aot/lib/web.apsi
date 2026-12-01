@@ -316,7 +316,7 @@ class App:
         return hook
 
     fn rate_limit(self, rate, per=1.0, burst=none):
-        self.limiter = RateLimiter(rate, per, burst)
+        self.limiter = RateLimiter(rate, per.value if __unit_str(per) != none else float(per), burst)
         return self
 
     fn allowed_hosts(self, *hosts):

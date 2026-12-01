@@ -9,6 +9,6 @@ fn hardware():
     return record(os=i["os"], arch=i["arch"], threads=i["threads"], simd=i["simd"], engine=i["engine"],
                   gpu_available=gpu_available(), gpu=gpu_info() if gpu_available() else "none")
 let gpu_available = __builtin("gpu_available")
-let gpu_info = __builtin("gpu_info")
+let gpu_info = __builtin("__gpu_info")
 let to_gpu = __builtin("to_gpu")
 let to_cpu = __builtin("to_cpu")

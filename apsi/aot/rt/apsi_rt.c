@@ -7,6 +7,9 @@
 #include <stdarg.h>
 #include <math.h>
 #include <stdbool.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 
 /* =================================================================== memory: mark and sweep at safe points */
 AFrame *a_frame = NULL;
@@ -804,6 +807,10 @@ static void repr_into(SB *b, AV v, int repr) {
     case O_COMPLEX: case O_CTENSOR: { char *s = a_cplx_text(v, !repr); sb_puts(b, s); free(s); return; }
     case O_GEN: sb_puts(b, "<generator "); sb_puts(b, gen_name(v.o)); sb_puts(b, ">"); return;
     case O_QTY: qty_text(b, (AQty *)v.o, NULL); return;
+    case O_SLICE: { ASlice *s = (ASlice *)v.o; sb_puts(b, "slice(");
+        AV parts[3] = {s->lo, s->hi, s->step};
+        for (int i = 0; i < 3; i++) { if (i) sb_puts(b, ", "); if (parts[i].t == T_NONE) sb_puts(b, "None"); else repr_into(b, parts[i], 1); }
+        sb_puts(b, ")"); return; }
     default: sb_puts(b, "<object>"); return;
     }
 }
@@ -928,6 +935,36 @@ static void unit_string(SB *b, const int16_t *d) {
         if (nden > 1) sb_puts(b, ")");
     }
 }
+static AV b_unit_from_text(int n, AV *a, ADict *kw, AV self) {   /* "kg", "m/s^2" ...: 1 in that SI unit (none if unknown) */
+    (void)kw; (void)self; if (!n || !a_is(a[0], O_STR)) return A_NONE;
+    const char *t = STR(a[0])->s;
+    for (int i = 0; i < n_unit_names; i++) if (!strcmp(unit_names[i].name, t)) return a_qty_make(a_float(1.0), unit_names[i].dim);
+    static const char *base[7] = {"m", "kg", "s", "A", "K", "mol", "cd"};
+    for (int i = 0; i < 7; i++) if (!strcmp(base[i], t)) { int16_t d[7] = {0}; d[i] = 60; return a_qty_make(a_float(1.0), d); }
+    return A_NONE;
+}
+static AV b_dim_strs(int n, AV *a, ADict *kw, AV self) {     /* __dim_strs(q): the 7 exponents as apsi run writes them ("1", "-1/2") */
+    (void)kw; (void)self; if (!n || !a_is(a[0], O_QTY)) return A_NONE;
+    AV l = a_list(0, NULL); int sp = a_ntmp; A_PUSH(l);
+    for (int i = 0; i < 7; i++) {
+        int e = ((AQty *)a[0].o)->dim[i]; char t[32];
+        if (e % 60 == 0) snprintf(t, sizeof t, "%d", e / 60);
+        else { int g = 60, x = e < 0 ? -e : e; while (x) { int r = g % x; g = x; x = r; } snprintf(t, sizeof t, "%d/%d", e / g, 60 / g); }
+        a_list_append((AList *)l.o, a_str(t));
+    }
+    a_ntmp = sp; return l;
+}
+static AV b_with_dims(int n, AV *a, ADict *kw, AV self) {   /* __with_dims(value, ["1", "0", ...]): a quantity of those exponents */
+    (void)kw; (void)self; if (n < 2 || !(a_is(a[1], O_LIST) || a_is(a[1], O_TUPLE))) return a[0];
+    AList *L = (AList *)a[1].o; int16_t d[7] = {0};
+    for (int64_t i = 0; i < L->len && i < 7; i++) {
+        const char *t = a_is(L->v[i], O_STR) ? STR(L->v[i])->s : "0"; long num = strtol(t, (char **)&t, 10), den = 1;
+        if (*t == '/') den = strtol(t + 1, NULL, 10);
+        if (den <= 0 || 60 % den) a_error("ValueError", "a unit exponent %ld/%ld is not supported natively", num, den);
+        d[i] = (int16_t)(num * (60 / den));
+    }
+    return a_qty_make(a[0], d);
+}
 static AV b_unit_str(int n, AV *a, ADict *kw, AV self) {      /* __unit_str(q): the SI unit of a quantity, as apsi run's unit_string */
     (void)kw; (void)self; if (!n || !a_is(a[0], O_QTY)) return A_NONE;          /* none: not a quantity */
     SB b = {0}; unit_string(&b, ((AQty *)a[0].o)->dim); AV r = a_str(b.p ? b.p : ""); free(b.p); return r;
@@ -937,6 +974,13 @@ static const char *dim_desc(const int16_t *d, char *buf, size_t n) {
     SB b = {0}; unit_string(&b, d); snprintf(buf, n, "[%s]", b.p); free(b.p); return buf;
 }
 static void qty_text(SB *b, AQty *q, const char *spec) {
+    if (a_is(q->tv, O_INST)) {                          /* a measurement with its uncertainty: (x ± s) unit */
+        AV shown = q->dtext ? a_binop(OP_DIV, q->tv, a_float(q->dscale)) : q->tv;
+        int sp = a_ntmp; A_PUSH(shown); AV t = a_to_str(shown); a_ntmp = sp;
+        sb_puts(b, "("); sb_put(b, STR(t)->s, STR(t)->len); sb_puts(b, ") ");
+        if (q->dtext) sb_put(b, q->dtext->s, q->dtext->len); else unit_string(b, q->dim);
+        return;
+    }
     if (q->tv.t == T_OBJ) {
         AV shown = q->dtext ? a_binop(OP_DIV, q->tv, a_float(q->dscale)) : q->tv;
         char *s = a_tensor_text(shown, 1); sb_puts(b, s); free(s); sb_puts(b, " ");
@@ -961,7 +1005,7 @@ static double qty_same(AV a, AV b, const char *verb, int *ok) {   /* b's value w
 }
 static AV qty_binop_gen(int op, AV a, AV b);
 static AV qty_binop(int op, AV a, AV b) {
-    if (qt(a) || qt(b) || a_is_tn(a) || a_is_tn(b)) return qty_binop_gen(op, a, b);
+    if (qt(a) || qt(b) || a_is_tn(a) || a_is_tn(b) || a_is(a, O_INST) || a_is(b, O_INST)) return qty_binop_gen(op, a, b);
     int16_t d[7]; int ok;
     int qa = a_is(a, O_QTY), qb = a_is(b, O_QTY);
     double x = qa ? QTY(a)->v : (a.t == T_FLOAT ? a.f : (a.t == T_INT || a.t == T_BOOL) ? (double)a.i : NAN);
@@ -1643,6 +1687,7 @@ typedef struct AGen {
 #else
     ucontext_t ctx, caller; char *stack;
 #endif
+    char *stack_lo, *caller_lo;
 } AGen;
 static AGen *a_cur_gen = NULL;
 static const char *gen_name(AObj *o) { return ((AGen *)o)->fn ? ((AGen *)o)->fn->name : "task"; }
@@ -1669,6 +1714,8 @@ static void gen_switch_out(AGen *g) {         /* from the generator back to its 
 static void gen_run(AGen *g) {
     AHandler h;
     g->base = NULL;
+    g->stack_lo = (char *)&h - (GEN_STACK - 96 * 1024);       /* this generator's own stack */
+    a_stack_lo = g->stack_lo;
     if (!A_TRY(h)) {
         AV r = g->body(g->fn, (int)LIST(g->args)->len, LIST(g->args)->v, g->kw.t == T_NONE ? NULL : DICT(g->kw));
         g->ret = r;
@@ -1696,6 +1743,7 @@ static int gen_resume(AGen *g, AV send, AV *out) {
     if (g->state == 3) return 0;
     if (g->state == 2) a_error("RuntimeError", "generator already running");
     g->caller_frame = a_frame; g->caller_handler = a_handler; g->caller_ntmp = a_ntmp;
+    g->caller_lo = a_stack_lo; if (g->state != 0) a_stack_lo = g->stack_lo;
     g->outer = a_cur_gen; a_cur_gen = g;
     g->value = send;
     if (g->state == 0) {
@@ -1725,6 +1773,7 @@ static int gen_resume(AGen *g, AV send, AV *out) {
 #endif
     }
     a_cur_gen = g->outer;
+    a_stack_lo = g->caller_lo;
     a_frame = g->caller_frame; a_handler = g->caller_handler; a_ntmp = g->caller_ntmp;
     if (g->state == 3) {
         gen_free(g);
@@ -2020,7 +2069,19 @@ static const char *attr_hint(AV o, const char *name) {
     if (tab) for (int i = 0; tab[i]; i++) consider(name, tab[i], &best, &bd);
     return best;
 }
+static AV qty_attr(AV o, const char *name) {      /* x.value (SI), x.magnitude (in the unit it shows), x.unit */
+    AQty *q = (AQty *)o.o;
+    AV si = q->tv.t == T_OBJ ? q->tv : a_float(q->v);
+    if (!strcmp(name, "value")) return si;
+    if (!strcmp(name, "magnitude")) return q->dtext ? a_binop(OP_DIV, si, a_float(q->dscale)) : si;
+    if (!strcmp(name, "unit")) {
+        if (q->dtext) return a_obj(q->dtext);
+        SB b = {0}; unit_string(&b, q->dim); AV r = a_str(b.p ? b.p : ""); free(b.p); return r;
+    }
+    return (AV){.t = 255};
+}
 AV a_attr(AV o, const char *name) {
+    if (a_is(o, O_QTY)) { AV r = qty_attr(o, name); if (r.t != 255) return r; }
     AV v = a_getattr(o, name);
     if (v.t == 255 && a_is(o, O_INST) && strcmp(name, "__getattr__")) {   /* the class's __getattr__, for names it lacks */
         AV f = inst_method(o, "__getattr__");
@@ -2809,6 +2870,7 @@ static AV b_float(int n, AV *a, ADict *kw, AV self) {
         return a_float(d);
     }
     if (a_is_tn(v)) return a_float(a_tensor_float(v));
+    if (a_is(v, O_INST)) { AV f = a_getattr(v, "__float__"); if (f.t != 255) return b_float(1, (AV[]){a_call(f, 0, NULL, NULL)}, NULL, A_NONE); }
     a_error("TypeError", "float() of %s", tname(v));
 }
 static AV b_bool(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; return a_bool(n && a_truthy(a[0])); }
@@ -2917,7 +2979,8 @@ static AV b_type(int n, AV *a, ADict *kw, AV self) {      /* the type's name, as
     switch (v.o->kind) {
     case O_STR: return a_str("Str"); case O_BYTES: return a_str("bytes"); case O_BYTEARRAY: return a_str("bytearray"); case O_DEC: return a_str("Decimal"); case O_BIG: return a_str("Int"); case O_COMPLEX: case O_CTENSOR: return a_str(a_cplx_type(v)); case O_LIST: return a_str("List"); case O_TUPLE: return a_str("Tuple"); case O_DICT: return a_str("Dict");
     case O_SET: return a_str("set"); case O_RANGE: return a_str("range"); case O_FUNC: case O_BUILTIN: case O_BOUND: case O_CLASS: return a_str("Fn");
-    case O_INST: return a_obj(((AInst *)v.o)->cls->name);
+    case O_INST: if (!strcmp(((AInst *)v.o)->cls->name->s, "record")) return a_str("Record");   /* as apsi run */
+        return a_obj(((AInst *)v.o)->cls->name);
     case O_QTY: {
         const int16_t *d = QTY(v)->dim; const char *dn = NULL;
         for (int i = 0; i < n_dim_names; i++) if (same_dim(dim_names[i].dim, d)) dn = dim_names[i].name;
@@ -2975,8 +3038,14 @@ static AV b_pow(int n, AV *a, ADict *kw, AV self) {
     }
     return a_binop(OP_POW, a[0], a[1]);
 }
-#define MATH1(nm, fn) static AV b_##nm(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; if (a_is_tn(a[0])) return a_tensor_builtin(#nm, 1)(n, a, kw, self); if (a_is(a[0], O_QTY)) a_error("UnitError", #nm "() needs a dimensionless number"); if (!num(a[0])) a_error("TypeError", #nm "() needs a number"); return a_float(fn(fval(a[0]))); }
-static AV b_sqrt(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("sqrt", 1)(n, a, kw, self);
+static AV inst_math(AV x, const char *nm) {          /* sin(x) of an object that has __sin__ (a measurement ...) */
+    char m[32]; snprintf(m, sizeof m, "__%s__", nm);
+    AV f = a_getattr(x, m);
+    if (f.t == 255) a_error("TypeError", "%s() needs a number", nm);
+    return a_call(f, 0, NULL, NULL);
+}
+#define MATH1(nm, fn) static AV b_##nm(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; if (a_is(a[0], O_INST)) return inst_math(a[0], #nm); if (a_is_tn(a[0])) return a_tensor_builtin(#nm, 1)(n, a, kw, self); if (a_is(a[0], O_QTY)) a_error("UnitError", #nm "() needs a dimensionless number"); if (!num(a[0])) a_error("TypeError", #nm "() needs a number"); return a_float(fn(fval(a[0]))); }
+static AV b_sqrt(int n, AV *a, ADict *kw, AV self) { if (n && a_is(a[0], O_INST)) return inst_math(a[0], "sqrt"); if (n && a_is_tn(a[0])) return a_tensor_builtin("sqrt", 1)(n, a, kw, self);
     (void)n; (void)kw; (void)self;
     if (a_is(a[0], O_QTY)) return qty_binop(OP_POW, a[0], a_float(0.5));
     if (!num(a[0])) a_error("TypeError", "sqrt() needs a number");
@@ -3335,7 +3404,37 @@ static AV b_clock(int n, AV *a, ADict *kw, AV self) {
     struct timespec ts; timespec_get(&ts, TIME_UTC); static const int16_t sec[7] = {0, 0, 60, 0, 0, 0, 0};
     return a_qty((double)ts.tv_sec + ts.tv_nsec * 1e-9, sec, NULL, 1.0);       /* seconds, as in apsi run */
 }
-static AV b_getenv(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; const char *v = getenv(STR(a_to_str(a[0]))->s); return v ? a_str(v) : (n > 1 ? a[1] : A_NONE); }
+static AV b_getenv(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; const char *v = getenv(STR(a_to_str(a[0]))->s);
+    if (!(a_perm & A_PERM_ENV) && strncmp(STR(a_to_str(a[0]))->s, "APSI_", 5)) a_error("PermissionError", "reading environment variable '%s' needs --allow-env", STR(a_to_str(a[0]))->s);
+    return v ? a_str(v) : (n > 1 ? a[1] : A_NONE); }
+static AV b_getenv_lib(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; const char *v = getenv(STR(a_to_str(a[0]))->s); return v ? a_str(v) : (n > 1 ? a[1] : A_NONE); }
+static AV b_program_dir(int n, AV *a, ADict *kw, AV self) {      /* the folder of the program's source file */
+    (void)n; (void)a; (void)kw; (void)self;
+    const char *f = a_file; const char *cut = NULL;
+    for (const char *p = f; *p; p++) if (*p == '/' || *p == '\\') cut = p;
+    if (!cut) return a_str(".");
+    return a_strn(f, (int64_t)(cut - f));
+}
+static AV b_with_unit_of(int n, AV *a, ADict *kw, AV self) {      /* val with q's unit (the unit it shows, too) */
+    (void)n; (void)kw; (void)self; if (n < 2 || !a_is(a[1], O_QTY)) return a[0];
+    AQty *q = (AQty *)a[1].o; AV r = a_qty_make(qval(a[0]), q->dim);
+    if (a_is(r, O_QTY)) { ((AQty *)r.o)->dtext = q->dtext; ((AQty *)r.o)->dscale = q->dscale; }
+    return r;
+}
+static AV b_qty_dim(int n, AV *a, ADict *kw, AV self) {          /* val with the dimension of like (SI display) */
+    (void)kw; (void)self; if (n < 2 || !a_is(a[1], O_QTY)) return a[0];
+    return a_qty_make(qval(a[0]), ((AQty *)a[1].o)->dim);
+}
+static AV b_unit_one(int n, AV *a, ADict *kw, AV self) {          /* 1 in the SI unit of a quantity */
+    (void)kw; (void)self; if (!n || !a_is(a[0], O_QTY)) return a_float(1.0);
+    return a_qty_make(a_float(1.0), ((AQty *)a[0].o)->dim);
+}
+static AV b_slice_new(int n, AV *a, ADict *kw, AV self) {       /* slice(stop) / slice(start, stop[, step]) */
+    (void)kw; (void)self;
+    if (n == 1) return a_slice(A_NONE, a[0], A_NONE);
+    return a_slice(n > 0 ? a[0] : A_NONE, n > 1 ? a[1] : A_NONE, n > 2 ? a[2] : A_NONE);
+}
+static AV b_permissions(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; return a_permissions(); }
 static AV b_write_out(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; for (int i = 0; i < n; i++) { AV s = a_to_str(a[i]); fwrite(STR(s)->s, 1, (size_t)STR(s)->len, stdout); } return A_NONE; }
 static AV b_write_err(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; fflush(stdout); for (int i = 0; i < n; i++) { AV s = a_to_str(a[i]); fwrite(STR(s)->s, 1, (size_t)STR(s)->len, stderr); } return A_NONE; }
 static AV b_flush_out(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; fflush(stdout); return A_NONE; }
@@ -3412,13 +3511,13 @@ static const BEnt a_builtins[] = {
     {"rand", b_rand}, {"randn", b_randn}, {"randint", b_randint}, {"permutation", b_permutation}, {"seed_push", b_seed_push}, {"seed_pop", b_seed_pop},
     {"exists", b_exists}, {"read_text", b_read_text}, {"write_text", b_write_text}, {"json_str", b_json_str},
     {"json_parse", b_json_parse}, {"__unit_str", b_unit_str}, {"load_json", b_load_json}, {"save_json", b_save_json},
-    {"cpu_threads", b_cpu_threads}, {"clock", b_clock}, {"getenv", b_getenv}, {"write_out", b_write_out},
+    {"cpu_threads", b_cpu_threads}, {"clock", b_clock}, {"getenv", b_getenv}, {"__getenv", b_getenv_lib}, {"__program_dir", b_program_dir}, {"__unit_one", b_unit_one}, {"__dim_strs", b_dim_strs}, {"__unit_from_text", b_unit_from_text}, {"__with_dims", b_with_dims}, {"__with_unit_of", b_with_unit_of}, {"__qty_dim", b_qty_dim}, {"permissions", b_permissions}, {"slice", b_slice_new}, {"write_out", b_write_out},
     {"write_err", b_write_err}, {"flush_out", b_flush_out}, {"isnan", b_isnan}, {"isfinite", b_isfinite},
     {"hex", b_hex}, {"oct", b_oct}, {"bin", b_bin}, {"callable", b_callable}, {"getattr", b_getattr},
     {"hasattr", b_hasattr}, {"setattr", b_setattr}, {"iter", b_iter}, {"next", b_next},
     {"set_recursion_limit", b_set_recursion_limit}, {"error", b_error},
     {"si_magnitude", b_si_magnitude}, {"to_plain", b_to_plain}, {"max_abs", b_max_abs},
-    {"native", b_identity}, {"gpu", b_identity}, {"memo", b_identity},
+    {"native", b_identity}, {"gpu", b_identity},
     {NULL, NULL}};
 
 /* `...` in an index: one static slice object, outside the collected heap */
@@ -3436,8 +3535,8 @@ AV a_global_builtin(const char *name) {
     if (!strcmp(name, "tau")) return a_float(6.283185307179586);
     /* the storage formats are named as in apsi run (use precision reads the name); a tensor stores them as
        float32 / int64 */
-    static const char *dtypes[][2] = {{"f64", "float64"}, {"fp64", "fp64"}, {"f32", "float32"}, {"fp32", "fp32"},
-        {"f16", "f16"}, {"fp16", "fp16"}, {"bf16", "bf16"}, {"i64", "int64"}, {"i32", "int64"}, {"int8", "int8"},
+    static const char *dtypes[][2] = {{"f64", "f64"}, {"fp64", "fp64"}, {"f32", "f32"}, {"fp32", "fp32"},
+        {"f16", "f16"}, {"fp16", "fp16"}, {"bf16", "bf16"}, {"i64", "i64"}, {"i32", "i32"}, {"int8", "int8"},
         {"uint8", "uint8"}, {"int4", "int4"}};
     for (size_t i = 0; i < sizeof dtypes / sizeof *dtypes; i++) if (!strcmp(name, dtypes[i][0])) return a_str(dtypes[i][1]);
     static const char *ctypes_[] = {"ptr_f64", "ptr_f32", "ptr_i64", "ptr_i32", "ptr_u8", "ptr_void", "void", "cstr", "u8", "u16", "u32", "u64", "i8", "i16"};
@@ -3464,7 +3563,70 @@ static AV exc_init_code(AFunc *f, int n, AV *args, ADict *kw) {
     return A_NONE;
 }
 int a_argc = 0; char **a_argv = NULL;
+/* ---- permissions, as apsi run grants them: files by default; --allow-net / --allow-env / --allow-ffi / --allow-all
+   on the command line (or given to apsi build --native) for the rest. The flags are not passed on to args(). */
+int a_perm = A_PERM_FS;
+static const char *perm_names[] = {"fs", "net", "env", "ffi", "python"};
+static int perm_flag(const char *f) {
+    static const struct { const char *name; int bits; } m[] = {
+        {"--allow-read", A_PERM_FS}, {"--allow-write", A_PERM_FS}, {"--allow-net", A_PERM_NET}, {"--allow-env", A_PERM_ENV},
+        {"--allow-ffi", A_PERM_FFI}, {"--allow-python", 0}, {"--allow-all", A_PERM_ALL}, {"--trust", 0}};
+    for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) {
+        size_t k = strlen(m[i].name);
+        if (!strncmp(f, m[i].name, k) && (f[k] == 0 || f[k] == '=')) return m[i].bits | 0x100;
+    }
+    if (!strcmp(f, "--sandbox")) return 0x200;
+    return 0;
+}
+void a_need(int bit, const char *what) {
+    if (a_perm & bit) return;
+    const char *name = "fs"; for (int i = 0; i < 5; i++) if (bit == (1 << i)) name = perm_names[i];
+    a_error("PermissionError", "%s needs permission '%s'; run with --allow-%s or --allow-all", what, name, name);
+}
+AV a_permissions(void) {
+    AV l = a_list(0, NULL); int sp = a_ntmp; A_PUSH(l);
+    for (int i = 0; i < 5; i++) if (a_perm & (1 << i)) a_list_append((AList *)l.o, a_str(perm_names[i]));
+    a_ntmp = sp; return l;
+}
+/* ---- deep recursion: a RuntimeError, as apsi run gives, instead of a crash when the stack runs out */
+char *a_stack_lo = NULL;
+static char *overflow_lo = NULL;
+void a_stack_overflow(void) {
+    overflow_lo = a_stack_lo; a_stack_lo = NULL;     /* the last MB is room to build and report the error */
+    a_error("RuntimeError", "maximum recursion depth exceeded");
+}
+void a_stack_rearm(char *p) {             /* the error was caught and the stack unwound: watch again */
+    if (overflow_lo && p > overflow_lo + ((size_t)4 << 20)) { a_stack_lo = overflow_lo; overflow_lo = NULL; }
+}
+static void stack_init(void) {
+    char here; size_t room = (size_t)256 << 20;               /* the main thread: 256 MB (the linker reserves it on Windows) */
+#ifndef _WIN32
+    struct rlimit rl;
+    if (!getrlimit(RLIMIT_STACK, &rl)) {
+        rlim_t want = (rlim_t)1 << 30;
+        if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want) {
+            rlim_t to = rl.rlim_max == RLIM_INFINITY || rl.rlim_max > want ? want : rl.rlim_max;
+            if (to > rl.rlim_cur) { rl.rlim_cur = to; setrlimit(RLIMIT_STACK, &rl); getrlimit(RLIMIT_STACK, &rl); }
+        }
+        room = rl.rlim_cur == RLIM_INFINITY ? ((size_t)1 << 30) : (size_t)rl.rlim_cur;
+    }
+#endif
+#ifdef _WIN32
+    ULONG_PTR lo = 0, hi = 0; GetCurrentThreadStackLimits(&lo, &hi);
+    if (lo && hi > lo) { a_stack_lo = (char *)lo + ((size_t)1 << 20); (void)here; (void)room; return; }
+#endif
+    a_stack_lo = &here - (room - ((size_t)1 << 20));
+}
 void a_init(int argc, char **argv) {
+    stack_init();
+    int keep = 1;
+    for (int i = 1; i < argc; i++) {
+        int f = strcmp(argv[i], "--") ? perm_flag(argv[i]) : 0;
+        if (f & 0x200) { a_perm = 0; continue; }
+        if (f & 0x100) { a_perm |= f & 0xff; continue; }
+        argv[keep++] = argv[i];
+    }
+    argc = keep;
     a_argc = argc; a_argv = argv;
     a_exc = A_NONE;
     for (int i = 0; i < A_NEXC; i++) {
@@ -3573,6 +3735,7 @@ AV a_list_of(AV v) { if (a_is(v, O_LIST)) return v; AV l = a_list(0, NULL); int 
 #endif
 AV a_cload(const char *path) {          /* NULL: the C sources built into this program */
     void *h;
+    if (path) a_need(A_PERM_FFI, "cload()");
 #ifdef _WIN32
     h = path ? (void *)LoadLibraryA(path) : (void *)GetModuleHandleA(NULL);
 #else

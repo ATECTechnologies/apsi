@@ -37,6 +37,26 @@
 - **Model server keys per client:** `api_key=` takes a list of keys or `{key: requests per minute}`; each client has
   its own limit (429 with Retry-After), `/metrics` counts requests per client. A failure inside the model is logged
   on the server and no longer sends its details to the client.
+- **Native programs match `apsi run` on the examples:** every program in `examples/` is built natively and its output
+  compared with `apsi run` (`tests/example_parity.py`). Fixed on the way:
+  - `segment_sum` read uninitialised memory, so graph models (GCN, GAT …) gave random results after a long run;
+  - deep recursion crashed the program: it is now `RuntimeError: maximum recursion depth exceeded`, which can be
+    caught (in generators too); the main stack is 256 MB;
+  - `@memo` remembered nothing natively;
+  - layer weights start from the same numbers as `apsi run` (25 layer kinds, bit for bit), so training matches;
+  - units in `linspace`, `arange`, `full`, linalg, `solve_ivp`, `find_root`, `bisect`, `curve_fit`,
+    `power_spectrum`; `.value` / `.magnitude` / `.unit`, `dim()`, `unit()`, `magnitude()`;
+  - `x ± s` measurements, `a ~= b`, `@precision(exact)` fractions, `@precision(f32)`, `exact()`, `to_float()`;
+  - Apsi checkpoints with units, compressed tensors (int8 / int4 / fp8 / fp6 / fp4 / bf16 / uint8), shards and
+    signatures, readable by either engine; `quantize_model`, `load_safetensors(dtype=int8)`; GGUF files byte for
+    byte as `apsi run` writes them (`save_gguf`, `gguf_info`, `load_gguf`);
+  - `open_tensor` (a .npy file mapped into memory), `load_tensor(mmap=true)`, `flush`, `@disk_cache`;
+  - `args()`, `einsum`, `slice`, `vars`, `dir`, `issubclass`, `security_policy`, `gpu_info()` as a record,
+    `devices()`, `to_gpu` without a GPU, `summary()` as a table, `predict(graph=)`, `dtype=bool`.
+- **Permissions in native programs:** a native program has the permissions `apsi run` gives: files by default; the
+  network, environment variables and C libraries only with `--allow-net`, `--allow-env`, `--allow-ffi` or
+  `--allow-all`, given to `apsi build --native` or on the program's own command line (`args()` does not see them);
+  `--sandbox` takes all away; `permissions()` lists them.
 - Worker threads leave one core to the operating system and run below normal priority.
 - **The standard library in native programs:** `linalg` (LU, Cholesky, QR, symmetric and general eigenproblems,
   SVD, least squares), `stats` (every distribution, test and model of `apsi run`, the same results), `sci` (FFT,

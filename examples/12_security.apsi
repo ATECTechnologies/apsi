@@ -1,4 +1,5 @@
 # 12_security.apsi — security: hashing, HMAC, passwords, tokens, sandbox
+# parity: ignore ^(store passwords like this|HMAC):
 use crypto
 
 let stored = password_hash("correct horse battery staple")

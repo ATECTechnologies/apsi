@@ -611,3 +611,318 @@ class File:
         return false
 
 fn open(path, mode="r", encoding="utf-8") = File(path, mode)
+
+fn op_approx(a, b):
+    # a ~= b: the same within a relative 1e-6 (and 1e-12 absolute); quantities must share their unit
+    let d = a - b
+    let x = d.value if __unit_str(d) != none else d
+    let y = b.value if __unit_str(b) != none else b
+    let ok = abs(x) <= 1e-12 + 1e-6 * abs(y)
+    return bool(all(ok)) if str(type(ok)).startswith("Tensor") else bool(ok)
+
+fn testing() = false
+
+fn library_path(path):
+    # the file cload() would load: vecmath -> libvecmath.so (Linux), vecmath.dll (Windows), libvecmath.dylib (macOS)
+    let p = str(path).replace("\\", "/")
+    let cut = p.rfind("/")
+    let d = p[:cut + 1] if cut >= 0 else ""
+    let base = p[cut + 1:]
+    let low = base.lower()
+    var names = []
+    if low.endswith(".dll") or low.endswith(".so") or low.endswith(".dylib") or ".so." in low:
+        names = [base]
+    elif platform() == "windows":
+        names = [base + ".dll", "lib" + base + ".dll"]
+    elif platform() == "macos":
+        names = ["lib" + base + ".dylib", base + ".dylib", "lib" + base + ".so"]
+    else:
+        names = ["lib" + base + ".so", base + ".so"]
+    let here = __program_dir()
+    for nm in names:
+        let full = d + nm if d.startswith("/") or (len(d) > 1 and d[1] == ":") else here + "/" + d + nm
+        if exists(full):
+            return full
+    let first = d + names[0]
+    return first if first.startswith("/") or (len(first) > 1 and first[1] == ":") else here + "/" + first
+
+# ---- exact fractions: exact("0.1"), @precision(exact) (apsi run's Fraction: type Exact, printed 7381/2520)
+class Exact:
+    fn __init__(self, n, d=1):
+        if d == 0:
+            raise ZeroDivisionError("division by zero")
+        var a = int(n)
+        var b = int(d)
+        if b < 0:
+            a = -a
+            b = -b
+        var x = abs(a)
+        var y = b
+        while y != 0:
+            let t = x % y
+            x = y
+            y = t
+        if x > 1:
+            a = a // x
+            b = b // x
+        self.n = a
+        self.d = b
+    fn _o(self, o) = o if isinstance(o, Exact) else (Exact(o, 1) if isinstance(o, int) else none)
+    fn __add__(self, o):
+        let e = self._o(o)
+        return Exact(self.n * e.d + e.n * self.d, self.d * e.d) if e != none else float(self) + o
+    fn __radd__(self, o) = self.__add__(o)
+    fn __sub__(self, o):
+        let e = self._o(o)
+        return Exact(self.n * e.d - e.n * self.d, self.d * e.d) if e != none else float(self) - o
+    fn __rsub__(self, o):
+        let e = self._o(o)
+        return Exact(e.n * self.d - self.n * e.d, self.d * e.d) if e != none else o - float(self)
+    fn __mul__(self, o):
+        let e = self._o(o)
+        return Exact(self.n * e.n, self.d * e.d) if e != none else float(self) * o
+    fn __rmul__(self, o) = self.__mul__(o)
+    fn __truediv__(self, o):
+        let e = self._o(o)
+        return Exact(self.n * e.d, self.d * e.n) if e != none else float(self) / o
+    fn __rtruediv__(self, o):
+        let e = self._o(o)
+        return Exact(e.n * self.d, e.d * self.n) if e != none else o / float(self)
+    fn __pow__(self, o):
+        if isinstance(o, int) or (isinstance(o, Exact) and o.d == 1):
+            let k = int(o) if isinstance(o, int) else o.n
+            return Exact(self.n ** k, self.d ** k) if k >= 0 else Exact(self.d ** (-k), self.n ** (-k))
+        return float(self) ** float(o)
+    fn __neg__(self) = Exact(-self.n, self.d)
+    fn __pos__(self) = self
+    fn __abs__(self) = Exact(abs(self.n), self.d)
+    fn _cmp(self, o):
+        let e = self._o(o)
+        if e == none:
+            let f = float(self)
+            return -1 if f < o else (1 if f > o else 0)
+        let l = self.n * e.d
+        let r = e.n * self.d
+        return -1 if l < r else (1 if l > r else 0)
+    fn __eq__(self, o) = (isinstance(o, Exact) or isinstance(o, int) or isinstance(o, float)) and self._cmp(o) == 0
+    fn __lt__(self, o) = self._cmp(o) < 0
+    fn __le__(self, o) = self._cmp(o) <= 0
+    fn __gt__(self, o) = self._cmp(o) > 0
+    fn __ge__(self, o) = self._cmp(o) >= 0
+    fn __float__(self) = self.n / self.d
+    fn __int__(self) = self.n // self.d if self.n >= 0 else -((-self.n) // self.d)
+    fn __str__(self) = str(self.n) if self.d == 1 else f"{self.n}/{self.d}"
+    fn __repr__(self) = self.__str__()
+
+fn _exact_text(t):
+    let s = t.strip().lower().replace("_", "")
+    if "/" in s:
+        let k = s.find("/")
+        return Exact(int(s[:k]), int(s[k + 1:]))
+    var mant = s
+    var ex = 0
+    let e = s.find("e")
+    if e >= 0:
+        mant = s[:e]
+        ex = int(s[e + 1:])
+    var neg = false
+    if mant.startswith("-"):
+        neg = true
+        mant = mant[1:]
+    elif mant.startswith("+"):
+        mant = mant[1:]
+    let dot = mant.find(".")
+    if dot >= 0:
+        ex = ex - (len(mant) - dot - 1)
+        mant = mant[:dot] + mant[dot + 1:]
+    let v = int(mant) if mant else 0
+    let r = Exact(v * 10 ** ex, 1) if ex >= 0 else Exact(v, 10 ** (-ex))
+    return -r if neg else r
+
+fn _limit_denominator(x, max_d):
+    # the closest fraction with a denominator up to max_d (Python's Fraction.limit_denominator)
+    let f = _exact_float(x)
+    if f.d <= max_d:
+        return f
+    var p0 = 0
+    var q0 = 1
+    var p1 = 1
+    var q1 = 0
+    var n = f.n
+    var d = f.d
+    while true:
+        let a = n // d
+        let q2 = q0 + a * q1
+        if q2 > max_d:
+            break
+        let np1 = p0 + a * p1
+        p0 = p1
+        q0 = q1
+        p1 = np1
+        q1 = q2
+        let t = n - a * d
+        n = d
+        d = t
+    let k = (max_d - q0) // q1
+    let b1 = Exact(p0 + k * p1, q0 + k * q1)
+    let b2 = Exact(p1, q1)
+    return b2 if abs(b2 - f) <= abs(b1 - f) else b1
+
+fn _exact_float(x):
+    # the exact value of a float (a dyadic fraction)
+    var m = float(x)
+    var den = 1
+    var k = 0
+    while m != floor(m) and k < 1100:
+        m = m * 2.0
+        den = den * 2
+        k = k + 1
+    return Exact(int(m), den)
+
+fn exact(x):
+    if isinstance(x, Exact):
+        return x
+    if isinstance(x, str):
+        return _exact_text(x)
+    if isinstance(x, float):
+        return _limit_denominator(x, 10 ** 12)
+    return Exact(int(x), 1)
+
+fn to_float(x):
+    if isinstance(x, Exact):
+        return float(x)
+    return __builtin("to_float")(x)
+
+fn precision(dtype):
+    # @precision(exact): the function's numbers are exact fractions (done when the program is compiled);
+    # @precision(f32 / f16 / bf16 / f64): float tensors going in and coming out are kept in that format
+    let d = "exact" if dtype == exact else str(dtype)
+    if d == "exact":
+        return fn(f) => f
+    let name = {"f64": "float64", "f32": "float32", "f16": "float32", "bf16": "float32", "float64": "float64",
+                "float32": "float32"}.get(d, d)
+    fn cast(v) = tensor(v, name) if str(type(v)).startswith("Tensor") and "float" in str(type(v)) else v
+    fn deco(f):
+        fn wrapped(*args, **kw) = cast(f(*[cast(a) for a in args], **kw))
+        return wrapped
+    return deco
+
+fn memo(f):
+    # @memo: remember every result by its arguments (arguments must be hashable)
+    let cache = {}
+    fn wrapped(*args):
+        let key = tuple(args)
+        if key in cache:
+            return cache[key]
+        let v = f(*args)
+        cache[key] = v
+        return v
+    return wrapped
+
+fn gpu_info():
+    # record(available, devices, reason): the GPUs this program can use (apsi run gives the same fields)
+    let s = __gpu_info()
+    if not gpu_available():
+        return record(available=false, reason=s, devices=[])
+    return record(available=true, devices=[record(name=s.split(",")[0], detail=s)], reason="")
+
+fn magnitude(x) = x.magnitude if __unit_str(x) != none else x
+
+fn dim(x):
+    # the physical dimension's name: Length, Time, Energy ... (Dimensionless for plain numbers)
+    if __unit_str(x) == none:
+        return "Dimensionless"
+    let t = str(type(x))
+    return t[t.rfind(", ") + 2:len(t) - 1] if t.startswith("Tensor[") else t
+
+fn unit(x) = x.unit if __unit_str(x) != none else ""
+
+fn args() = __argv()
+
+fn vars(o) = __rec_dict(o) if not isinstance(o, dict) else o
+
+fn dir(o):
+    let d = __rec_dict(o)
+    return sorted([str(k) for k in d.keys()]) if isinstance(d, dict) else []
+
+fn issubclass(c, b) = __subclass(c, b)
+
+fn security_policy():
+    # what this program may do (the same fields as apsi run's)
+    let p = permissions()
+    return record(read="anywhere" if "fs" in p else "denied", write="anywhere" if "fs" in p else "denied",
+                  net="anywhere" if "net" in p else "denied", env="all" if "env" in p else "denied",
+                  python=false, ffi="ffi" in p)
+
+fn gpu_device(index=0):
+    if not gpu_available():
+        raise RuntimeError(f"no NVIDIA GPU is available ({__gpu_info()})")
+    return record(index=index, name=__gpu_info().split(",")[0], detail=__gpu_info())
+
+fn einsum(spec, *ops):
+    # Einstein summation: "ij,jk->ik", "bij,bjk->bik", "ii" (trace), "ij->ji", "i,i->" ...
+    let s = spec.replace(" ", "")
+    var lhs = s
+    var out = none
+    if "->" in s:
+        let k = s.find("->")
+        lhs = s[:k]
+        out = s[k + 2:]
+    let terms = lhs.split(",")
+    if len(terms) != len(ops):
+        raise ValueError(f"einsum: {len(terms)} operands in '{spec}', {len(ops)} given")
+    var count = {}
+    var order = []
+    for t in terms:
+        for ch in t:
+            if ch not in count:
+                count[ch] = 0
+                order.append(ch)
+            count[ch] = count[ch] + 1
+    if out == none:
+        out = "".join(sorted([ch for ch in order if count[ch] == 1]))
+    var size = {}
+    var full = []
+    for i in range(len(terms)):
+        var x = tensor(ops[i])
+        var t = terms[i]
+        if len(t) != ndim(x):
+            raise ValueError(f"einsum: '{t}' needs {len(t)} axes, the operand has {ndim(x)}")
+        # a letter twice in one operand: its diagonal
+        var j = 0
+        while j < len(t):
+            let k = t.find(t[j], j + 1)
+            if k > 0:
+                if ndim(x) != 2:
+                    raise ValueError("einsum: a repeated index is supported on a matrix (as 'ii')")
+                x = stack([x[q, q] for q in range(min(shape(x)[0], shape(x)[1]))])
+                t = t[:k] + t[k + 1:]
+            j = j + 1
+        for ax in range(len(t)):
+            let ch = t[ax]
+            let n = shape(x)[ax]
+            if ch in size and size[ch] != n and size[ch] != 1 and n != 1:
+                raise ValueError(f"einsum: index {ch} is {size[ch]} and {n}")
+            if ch not in size or size[ch] == 1:
+                size[ch] = n
+        # axes in the common order, size 1 where this operand does not have the letter
+        let present = [ch for ch in order if ch in t]
+        if len(present) > 1:
+            x = transpose(x, [t.find(ch) for ch in present])
+        full.append(reshape(x, *[shape(x)[present.index(ch)] if ch in present else 1 for ch in order]) if len(order) > 0 else x)
+    var prod = full[0]
+    for f in full[1:]:
+        prod = prod * f
+    var axes = order
+    var res = prod
+    var ax = len(axes) - 1
+    while ax >= 0:
+        if axes[ax] not in out:
+            res = sum(res, axis=ax)
+        ax = ax - 1
+    let kept = [ch for ch in order if ch in out]
+    if len(out) == 0:
+        return float(res) if ndim(res) == 0 else float(sum(res))
+    if kept != list(out):
+        res = transpose(res, [kept.index(ch) for ch in out])
+    return res

@@ -1,0 +1,10 @@
+use models
+use precision
+let params = record(layers=[record(W=randn(64, 64, seed=1), b=randn(64, seed=2)), record(W=randn(64, 10, seed=3), b=zeros(10))],
+                    mass=tensor([1.0, 2.0]) * 1kg)
+for d in ["f32", "f16", "bf16", "q8_0", "q4_0"]:
+    save_gguf(f"out/m-{d}.gguf", params, dtype=d, metadata=record(note="hi", n=3, xs=[1, 2]))
+    let i = gguf_info(f"out/m-{d}.gguf")
+    print(d, i.tensors, i.metadata.note, i.metadata.n, i.count)
+    let back = load_gguf(f"out/m-{d}.gguf")
+    print(round(float(sum(abs(back.params.layers[0].W - params.layers[0].W))), 4), back.params.mass)

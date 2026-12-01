@@ -486,7 +486,7 @@ fn _expand(data, root):
                         if j > 0:
                             let name = cur[i + 2:j]
                             if name.startswith("ENV:"):
-                                out.append(getenv(name[4:], ""))
+                                out.append(__getenv(name[4:], ""))
                             else:
                                 let got = _getd(root, name)
                                 if got == none:
@@ -533,7 +533,7 @@ fn load(*files, env=none, args=false, defaults=none, required=none):
         var over = {}
         for name in sorted(__environ_names()):
             if name.upper().startswith(pre) and len(name) > len(pre):
-                _set(over, name[len(pre):].lower().replace("__", "."), _guess(getenv(name)))
+                _set(over, name[len(pre):].lower().replace("__", "."), _guess(__getenv(name)))
         for k in over:
             merge(data, {k: over[k]}, "environment", sources)
     if args:

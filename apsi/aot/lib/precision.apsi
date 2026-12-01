@@ -65,6 +65,21 @@ class QTensor:
             b = b + 4 * _count(shape(self.scale))
         return b
     fn dequantize(self) = dequantize(self)
+    # arithmetic on the values it stands for (decoded first): it works where a tensor does
+    fn _v(self) = dequantize(self)
+    fn __add__(self, o) = self._v() + (o._v() if isinstance(o, QTensor) else o)
+    fn __radd__(self, o) = o + self._v()
+    fn __sub__(self, o) = self._v() - (o._v() if isinstance(o, QTensor) else o)
+    fn __rsub__(self, o) = o - self._v()
+    fn __mul__(self, o) = self._v() * (o._v() if isinstance(o, QTensor) else o)
+    fn __rmul__(self, o) = o * self._v()
+    fn __truediv__(self, o) = self._v() / (o._v() if isinstance(o, QTensor) else o)
+    fn __matmul__(self, o) = self._v() @ (o._v() if isinstance(o, QTensor) else o)
+    fn __rmatmul__(self, o) = o @ self._v()
+    fn __neg__(self) = -self._v()
+    fn __getitem__(self, i) = self._v()[i]
+    fn __len__(self) = self.shape[0] if len(self.shape) > 0 else 0
+    fn __float__(self) = float(self._v())
     fn __str__(self) = f"QTensor[{'x'.join([str(d) for d in self.shape])}, {self.fmt}, {self.nbytes} bytes]"
 
 fn _scale_for(x, mx, axis):
@@ -101,7 +116,18 @@ fn quantize(x, fmt, scale="auto", axis=none):
             return xv
         if name == "f32":
             return tensor(xv, f32) if ndim(xv) > 0 else float(__qfmt(xv, "f32", "enc"))
-        return __qfmt(__qfmt(xv, "f16", "enc"), "f16", "dec")
+        if ndim(xv) == 0:
+            return float(__qfmt(__qfmt(xv, "f16", "enc"), "f16", "dec"))
+        # half precision: kept as 16-bit codes (2 bytes a number), decoded when used
+        var h = QTensor()
+        h.fmt = "f16"
+        h.shape = list(shape(xv))
+        h.ndim = len(h.shape)
+        h.unit = _unit_of(x)
+        h.codes = __qfmt(xv, "f16", "enc")
+        h.scale = 1.0
+        h.nbytes = h._size()
+        return h
     let shp = list(shape(xv)) if ndim(xv) > 0 else []
     var q = QTensor()
     q.fmt = name
@@ -215,3 +241,5 @@ fn format_info(fmt):
                  "fp6_e2m3": [3, 0.125, 63], "fp4_e2m1": [1, 0.5, 15]}[name]
         return record(name=name, bits=info[0], max=info[2], eps=2.0 ** -m[0], tiny=m[1], values=m[2])
     return record(name=name, bits=info[0], max=info[2], eps=1.0, tiny=1.0)
+
+fn format_spec(fmt) = _FORMATS[_name(fmt)]

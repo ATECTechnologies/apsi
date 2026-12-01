@@ -1,0 +1,147 @@
+# Measurement uncertainty for native programs, as apsi run has it: x ± s makes an independent measurement, every result
+# keeps its partial derivatives with respect to each measurement (exact first-order propagation, correlations
+# included: x - x is 0 ± 0). A quantity with a unit holds the Uncertain value and its unit.
+
+var _next_id = [0]
+
+fn _new_id():
+    _next_id[0] = _next_id[0] + 1
+    return _next_id[0]
+
+fn _fmt(x, s):
+    if s == 0.0 or not isfinite(s):
+        return f"{x:.12g} ± {s:.2g}"
+    let digits = max(0, 1 - int(floor(log10(abs(s)))))
+    if digits > 12:
+        return f"{x:.6e} ± {s:.2e}"
+    return f"{x:.{digits}f} ± {s:.{digits}f}"
+
+fn _is_u(o) = isinstance(o, Uncertain)
+fn _is_q(o) = __unit_str(o) != none
+
+class Uncertain:
+    fn __init__(self, x, d):
+        self.x = float(x)
+        self.d = d                               # {source id: [partial, sigma]}
+
+    fn _lin(self, value, da, other=none, db=0.0):
+        var d = {}
+        for k in self.d:
+            d[k] = [self.d[k][0] * da, self.d[k][1]]
+        if other != none:
+            for k in other.d:
+                if k in d:
+                    d[k] = [d[k][0] + other.d[k][0] * db, d[k][1]]
+                else:
+                    d[k] = [other.d[k][0] * db, other.d[k][1]]
+        return Uncertain(value, d)
+
+    fn sigma(self):
+        var t = 0.0
+        for k in self.d:
+            t = t + (self.d[k][0] * self.d[k][1]) ** 2
+        return sqrt(t)
+
+    fn __add__(self, o):
+        if _is_q(o):
+            raise UnitError(f"cannot add a dimensionless number and [{__unit_str(o)}]")
+        if _is_u(o):
+            return self._lin(self.x + o.x, 1.0, o, 1.0)
+        return self._lin(self.x + float(o), 1.0)
+    fn __radd__(self, o) = self.__add__(o)
+    fn __sub__(self, o):
+        if _is_q(o):
+            raise UnitError(f"cannot subtract a dimensionless number and [{__unit_str(o)}]")
+        if _is_u(o):
+            return self._lin(self.x - o.x, 1.0, o, -1.0)
+        return self._lin(self.x - float(o), 1.0)
+    fn __rsub__(self, o):
+        if _is_q(o):
+            raise UnitError(f"cannot subtract a dimensionless number and [{__unit_str(o)}]")
+        return self._lin(float(o) - self.x, -1.0)
+    fn __mul__(self, o):
+        if _is_q(o):
+            return __qty_dim(self * (o / __unit_one(o)), o)
+        if _is_u(o):
+            return self._lin(self.x * o.x, o.x, o, self.x)
+        return self._lin(self.x * float(o), float(o))
+    fn __rmul__(self, o) = self.__mul__(o)
+    fn __truediv__(self, o):
+        if _is_q(o):
+            return __qty_dim(self / (o / __unit_one(o)), 1.0 / __unit_one(o))
+        if _is_u(o):
+            return self._lin(self.x / o.x, 1.0 / o.x, o, -self.x / (o.x * o.x))
+        return self._lin(self.x / float(o), 1.0 / float(o))
+    fn __rtruediv__(self, o):
+        if _is_q(o):
+            return __qty_dim((o / __unit_one(o)) / self, o)
+        let c = float(o)
+        return self._lin(c / self.x, -c / (self.x * self.x))
+    fn __pow__(self, o):
+        if _is_u(o):
+            let v = self.x ** o.x
+            return self._lin(v, o.x * self.x ** (o.x - 1), o, v * log(self.x) if self.x > 0 else 0.0)
+        let p = float(o)
+        return self._lin(self.x ** p, p * self.x ** (p - 1) if p != 0 else 0.0)
+    fn __rpow__(self, o):
+        let v = float(o) ** self.x
+        return self._lin(v, v * log(float(o)))
+    fn __neg__(self) = self._lin(-self.x, -1.0)
+    fn __pos__(self) = self
+    fn __abs__(self) = self._lin(abs(self.x), 1.0 if self.x >= 0 else -1.0)
+    fn _v(self, o) = o.x if _is_u(o) else float(o)
+    fn __lt__(self, o) = self.x < self._v(o)
+    fn __le__(self, o) = self.x <= self._v(o)
+    fn __gt__(self, o) = self.x > self._v(o)
+    fn __ge__(self, o) = self.x >= self._v(o)
+    fn __eq__(self, o) = _is_u(o) and self.x == o.x and abs(self.sigma() - o.sigma()) <= 1e-9 * max(abs(self.sigma()), abs(o.sigma()))
+    fn __float__(self) = self.x
+    fn __str__(self) = _fmt(self.x, self.sigma())
+    fn __repr__(self) = _fmt(self.x, self.sigma())
+    fn __exp__(self) = self._lin(exp(self.x), exp(self.x))
+    fn __log__(self) = self._lin(log(self.x), 1.0 / self.x)
+    fn __log10__(self) = self._lin(log10(self.x), 1.0 / (self.x * log(10.0)))
+    fn __sin__(self) = self._lin(sin(self.x), cos(self.x))
+    fn __cos__(self) = self._lin(cos(self.x), -sin(self.x))
+    fn __tan__(self) = self._lin(tan(self.x), 1.0 / cos(self.x) ** 2)
+    fn __asin__(self) = self._lin(asin(self.x), 1.0 / sqrt(1 - self.x * self.x))
+    fn __acos__(self) = self._lin(acos(self.x), -1.0 / sqrt(1 - self.x * self.x))
+    fn __atan__(self) = self._lin(atan(self.x), 1.0 / (1 + self.x * self.x))
+    fn __sinh__(self) = self._lin(sinh(self.x), cosh(self.x))
+    fn __cosh__(self) = self._lin(cosh(self.x), sinh(self.x))
+    fn __tanh__(self) = self._lin(tanh(self.x), 1.0 - tanh(self.x) ** 2)
+    fn __sqrt__(self) = self._lin(sqrt(self.x), 0.5 / sqrt(self.x))
+
+fn plusminus(value, s):
+    # value ± s: an independent measurement with standard uncertainty s (the same unit as value)
+    if _is_q(value) or _is_q(s):
+        if __unit_str(value) != __unit_str(s) and not (s == 0):
+            raise UnitError("value and uncertainty must have the same units")
+        let one = __unit_one(value) if _is_q(value) else __unit_one(s)
+        return __with_unit_of(plusminus(value / one, s / one), value)
+    let sg = float(s)
+    if sg < 0:
+        raise ValueError("uncertainty must be non-negative")
+    var d = {}
+    d[_new_id()] = [1.0, sg]
+    return Uncertain(float(value), d)
+
+fn measure(value, s) = plusminus(value, s)
+
+fn nominal(x):
+    if _is_q(x):
+        let one = __unit_one(x)
+        return __with_unit_of(nominal(x / one), x)
+    return x.x if _is_u(x) else x
+
+fn sigma(x):
+    if _is_q(x):
+        let one = __unit_one(x)
+        return __with_unit_of(sigma(x / one), x)
+    return x.sigma() if _is_u(x) else 0.0
+
+fn relative_uncertainty(x):
+    let v = x / __unit_one(x) if _is_q(x) else x
+    return v.sigma() / abs(v.x) if _is_u(v) and v.x != 0 else 0.0
+
+fn new_source() = _new_id()

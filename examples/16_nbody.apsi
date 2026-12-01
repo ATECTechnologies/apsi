@@ -1,4 +1,5 @@
 # 16_nbody.apsi — gravity between 200 bodies, fully vectorized (40,000 pairs per step)
+# parity: rel 1e-3 (200 bodies: the order of float sums changes the last digits, chaos grows them)
 use physics.constants
 
 let N = 200

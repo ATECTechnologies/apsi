@@ -1,0 +1,19 @@
+use models
+use precision
+let params = record(layers=[record(W=randn(64, 32, seed=1), b=zeros(32)), record(W=randn(32, 10, seed=2), b=zeros(10))],
+                    mass=tensor([1.0, 2.0]) * 1kg)
+save_model("out/m.apsim", params, metadata=record(arch="mlp", step=7), sign=true)
+let back = load_model("out/m.apsim", key=true)
+print(back.mass, max(abs(back.layers[0].W - params.layers[0].W)))
+for f in [int8, int4, fp8_e4m3, fp6_e3m2, fp4_e2m1, bf16, uint8]:
+    let small = quantize_model(params, f, min_size=100)
+    save_model("out/q.apsim", small)
+    let b2 = load_model("out/q.apsim")
+    print(f, model_info("out/q.apsim").bytes, round(float(max(abs(dequantize(b2.layers[0].W) - dequantize(small.layers[0].W)))), 9), type(b2.layers[0].W))
+let idx = save_model("out/sh.apsim", params, shard="5KB", sign="team secret")
+print(model_info(idx).files, max(abs(load_model(idx, key="team secret").layers[1].W - params.layers[1].W)))
+try:
+    load_model(idx, key="wrong")
+except RuntimeError as e:
+    print("refused:", str(e)[:40])
+print(model_info("out/m.apsim"))

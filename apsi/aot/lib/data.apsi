@@ -134,6 +134,11 @@ fn from_jsonl(path):
 
 fn load_tensor(path, mmap=false):
     let p = path if path.endswith(".npy") or __fs("isfile", path, none) else path + ".npy"
+    if mmap:
+        try:
+            return __npy_map(p, none, "f64", "r")       # read in place, page by page (larger than RAM)
+        except ValueError:
+            return __npy_load(p)                         # (a type that is not mapped natively: read whole)
     return __npy_load(p)
 
 fn save_tensor(path, x):
@@ -374,9 +379,68 @@ fn cache(p, directory=none, shard=4096):
                 yield x
     return Pipeline(run, src._len, f"{src.desc} -> cache")
 
-fn disk_cache(directory="cache") = fn(p) => cache(p, directory)
+# ---- @disk_cache(dir): a function's results kept on disk across runs (JSON with types; checked by SHA-256, never
+# code: a changed or broken file is thrown away and the result computed again)
+fn _enc(v):
+    if v == none or isinstance(v, bool) or isinstance(v, int) or isinstance(v, float) or isinstance(v, str):
+        return v
+    if isinstance(v, tuple):
+        return {"__tuple": [_enc(x) for x in v]}
+    if isinstance(v, list):
+        return [_enc(x) for x in v]
+    if isinstance(v, dict):
+        return {"__dict": [[_enc(k), _enc(x)] for k, x in v.items()]}
+    if str(type(v)).startswith("Tensor"):
+        return {"__tensor": tolist(v), "shape": list(shape(v)), "dtype": "int64" if "int" in str(type(v)) else ("bool" if "bool" in str(type(v)) else "float64")}
+    if __is_rec(v):
+        return {"__record": [[k, _enc(x)] for k, x in __rec_dict(v).items()]}
+    raise TypeError(f"disk_cache: a {type(v)} result cannot be kept on disk")
 
-fn flush(x) = x
+fn _dec(v):
+    if isinstance(v, list):
+        return [_dec(x) for x in v]
+    if isinstance(v, dict):
+        if "__tuple" in v:
+            return tuple([_dec(x) for x in v["__tuple"]])
+        if "__dict" in v:
+            var d = {}
+            for kv in v["__dict"]:
+                d[_dec(kv[0])] = _dec(kv[1])
+            return d
+        if "__tensor" in v:
+            let t = tensor(v["__tensor"], v["dtype"])
+            return reshape(t, *v["shape"]) if len(v["shape"]) > 0 else t
+        if "__record" in v:
+            var d = {}
+            for kv in v["__record"]:
+                d[kv[0]] = _dec(kv[1])
+            return record(**d)
+    return v
+
+fn disk_cache(directory="cache"):
+    fn deco(f):
+        let name = str(f)
+        fn wrapped(*args, **kw):
+            let key = __hash(json_str([name, _enc(list(args)), _enc(kw)]), "sha256")
+            let path = directory + "/" + key + ".json"
+            if __fs("isfile", path, none):
+                try:
+                    let doc = json_parse(read_text(path))
+                    if __hash(doc["value"], "sha256") == doc["sha256"]:
+                        return _dec(json_parse(doc["value"]))
+                except Exception:
+                    none
+            let r = f(*args, **kw)
+            let body = json_str(_enc(r))
+            write_text(path, json_str({"sha256": __hash(body, "sha256"), "value": body}))
+            return r
+        return wrapped
+    return deco
+
+fn flush(x):
+    # the writes to a memory-mapped tensor (open_tensor), onto the disk
+    __npy_flush(x)
+    return x
 
 fn detect_format(rec):
     if isinstance(rec, str):
@@ -403,7 +467,10 @@ fn _not_native(what):
 
 fn from_parquet(path, columns=none, rows=65536) = _not_native("from_parquet")
 
-fn open_tensor(path, shape, dtype="f32", mode="w+") = _not_native("open_tensor")
+fn open_tensor(path, shape, dtype="f32", mode="w+"):
+    # a tensor kept in a .npy file on disk (it may be larger than RAM), read and written in place
+    let p = path if path.endswith(".npy") else path + ".npy"
+    return __npy_map(p, shape, str(dtype), mode)
 
 fn text_dataset(source, tokenizer="bytes", seq_len=512, format="auto", field=none, template=none, chat="auto", eos=none, train_on_prompt=false, pack=true, stride=none, text_split="file") = _not_native("text_dataset")
 
