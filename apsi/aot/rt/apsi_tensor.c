@@ -2203,6 +2203,21 @@ static AV tb_to_host1(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (vo
 BI(tb_to_gpu) { UNUSED; if (!a_gpu_available()) return a[0]; return move_tree(a[0], 1); }   /* no card: the tensor stays here, as apsi run */
 BI(tb_to_host) { UNUSED; return move_tree(a[0], 0); }
 BI(tb_gpu_available) { UNUSED; return a_bool(a_gpu_available()); }
+BI(tb_gpu_devices) {          /* __gpu_devices(): [[index, name, "major.minor", multiprocessors, memory bytes], ...] */
+    UNUSED;
+    int a_gpu_device(int, char *, int, int *, int *, int *, size_t *);
+    AV out = a_list(0, NULL); int sp = a_ntmp; A_PUSH(out);
+    if (!a_gpu_available()) { a_ntmp = sp; return out; }
+    for (int i = 0; i < 64; i++) {
+        char nm[256] = ""; int ma, mi, sm; size_t mem;
+        if (!a_gpu_device(i, nm, sizeof nm, &ma, &mi, &sm, &mem)) break;
+        char cc[32]; snprintf(cc, sizeof cc, "%d.%d", ma, mi);
+        AV row = a_list(0, NULL); a_list_append(((AList *)out.o), row);          /* rooted through out before more allocations */
+        a_list_append(((AList *)row.o), a_int(i)); a_list_append(((AList *)row.o), a_str(nm)); a_list_append(((AList *)row.o), a_str(cc));
+        a_list_append(((AList *)row.o), a_int(sm)); a_list_append(((AList *)row.o), a_int((int64_t)mem));
+    }
+    a_ntmp = sp; return out;
+}
 BI(tb_gpu_info) {
     UNUSED;
     if (!a_gpu_available()) return a_str(a_gpu_name());
@@ -2307,7 +2322,7 @@ static const TEnt tensor_builtins[] = {
     {"record", tb_record}, {"item", tb_item}, {"to_float", tb_to_float}, {"tolist", tb_tolist},
     {"param_count", tb_param_count}, {"tree_map", tb_tree_map}, {"tree_leaves", tb_tree_leaves},
     {"to_gpu", tb_to_gpu}, {"gpu_tensor", tb_to_gpu}, {"to_host", tb_to_host}, {"to_cpu", tb_to_host},
-    {"gpu_available", tb_gpu_available}, {"__gpu_info", tb_gpu_info}, {"gpu_sync", tb_gpu_sync},
+    {"gpu_available", tb_gpu_available}, {"__gpu_info", tb_gpu_info}, {"__gpu_devices", tb_gpu_devices}, {"gpu_sync", tb_gpu_sync},
     {NULL, NULL}};
 /* the maths built-ins of the core take tensors and nodes through these */
 static const TEnt tensor_overrides[] = {

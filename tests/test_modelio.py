@@ -267,3 +267,17 @@ def test_named_tensors_round_trip_and_layer_state(tmp_path):
     L.restore_state_arrays(m, arrs)
     assert m.layers[1].st["n"] == 3.0 and list(m.layers[1].st["seen"]) == [1.0, 2.0]
     assert len(L.model_state(m)) == 1
+
+
+def test_save_over_a_loaded_model_on_windows(tmp_path, monkeypatch):
+    """Windows will not replace a mapped file: there a model under 2 GB is read into memory, so saving over the file
+    a model was loaded from works (the checkpoint loop: load, train, save to the same path)."""
+    import numpy as np
+    from apsi import modelio
+    monkeypatch.setattr(modelio, "_WINDOWS", True)
+    path = str(tmp_path / "m.apsim")
+    modelio.save_model(path, {"W": np.arange(6.0).reshape(2, 3)})
+    back = modelio.load_model(path)
+    assert not isinstance(back["W"].base, np.memmap)
+    modelio.save_model(path, {"W": back["W"] * 2})
+    assert modelio.load_model(path)["W"][1, 2] == 10.0

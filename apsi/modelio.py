@@ -208,7 +208,7 @@ def save_gguf(path, params, metadata=None, dtype="f16", name=None, architecture=
         fh.write(head)
         for b in blobs:
             fh.write(b)
-    os.replace(tmp, str(path))
+    _replace(tmp, str(path))
     return str(path)
 
 
@@ -249,7 +249,7 @@ class _Reader:
 def _gguf_parse(path):
     if os.path.getsize(str(path)) < 24:
         raise RuntimeErr(f"{path} is not a GGUF file")
-    mm = np.memmap(str(path), dtype=np.uint8, mode="r")
+    mm = _map(str(path))
     r = _Reader(mm)
     if bytes(mm[:4]) != GGUF_MAGIC:
         raise RuntimeErr(f"{path} is not a GGUF file")
@@ -410,7 +410,7 @@ def _write_shard(path, tensors, meta_strings):
         for a in tensors.values():
             if a.size:
                 fh.write(memoryview(a).cast("B"))
-    os.replace(tmp, str(path))
+    _replace(tmp, str(path))
     return meta["sha256"]
 
 
@@ -459,7 +459,7 @@ def save_model(path, params, metadata=None, shard="4GB", sign=False, check=None)
     idx = check(path + ".index.json")
     with open(idx + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(index, fh, indent=1)
-    os.replace(idx + ".tmp", idx)
+    _replace(idx + ".tmp", idx)
     return idx
 
 
@@ -473,11 +473,36 @@ def _write_signature(path, digests, base, sign):
         json.dump({"signature": _signature(digests, base, sign)}, fh)
 
 
+_WINDOWS = os.name == "nt"
+_WIN_COPY_BELOW = 2 << 30
+
+
+def _map(path):
+    """The file's bytes, mapped (a model bigger than RAM loads lazily). Windows will not replace a file that is mapped,
+    so there a file under 2 GB is read into memory: saving over a model you loaded works as on Linux and macOS."""
+    if _WINDOWS and os.path.getsize(path) < _WIN_COPY_BELOW:
+        with open(path, "rb") as fh:
+            return np.frombuffer(fh.read(), np.uint8)
+    return np.memmap(path, dtype=np.uint8, mode="r")
+
+
+def _replace(tmp, path):
+    try:
+        os.replace(tmp, path)
+    except PermissionError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise RuntimeErr(f"cannot replace '{path}': it is open elsewhere (on Windows, a model over 2 GB loaded from "
+                         f"it keeps it open until its tensors are gone; save under another name)")
+
+
 def _read_shard(path, verify):
     bad = f"{os.path.basename(path)} is not a valid Apsi checkpoint"
     if os.path.getsize(path) < 8:
         raise RuntimeErr(bad + " (too short)")
-    mm = np.memmap(path, dtype=np.uint8, mode="r")
+    mm = _map(path)
     n = int(np.frombuffer(mm[:8], "<u8")[0])
     if n > min(len(mm) - 8, 100 << 20):
         raise RuntimeErr(bad + " (header size out of range)")

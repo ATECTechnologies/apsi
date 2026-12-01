@@ -56,7 +56,7 @@ static inline float POWF(float x, float y) {
     float yi = FLOORF(y);
     if (yi != y) return 0.0f / 0.0f;
     float r = __nvvm_ex2_approx_f(y * __nvvm_lg2_approx_f(-x));
-    long q = (long)yi; return (q & 1) ? -r : r;
+    long long q = (long long)yi; return (q & 1) ? -r : r;
 }
 static inline float FMODF(float x, float y) { float q = x / y; q = q < 0 ? -FLOORF(-q) : FLOORF(q); return x - q * y; }
 #define ATOMIC_ADD(p, v) __nvvm_atom_add_gen_f((p), (v))
@@ -97,52 +97,52 @@ static inline float eun(int op, float x) {
 
 /* c = a op b, both broadcast to the output shape (strides 0 on broadcast axes) */
 KERNEL void k_binary(KArgs k) {
-    long i = (long)BID * NTID + TID;
-    for (; i < k.n; i += (long)NBID * NTID) {
-        long ia = 0, ib = 0, r = i;
-        for (int d = k.nd - 1; d >= 0; d--) { long q = r % k.sh[d]; r /= k.sh[d]; ia += q * k.sa[d]; ib += q * k.sb[d]; }
+    long long i = (long long)BID * NTID + TID;
+    for (; i < k.n; i += (long long)NBID * NTID) {
+        long long ia = 0, ib = 0, r = i;
+        for (int d = k.nd - 1; d >= 0; d--) { long long q = r % k.sh[d]; r /= k.sh[d]; ia += q * k.sa[d]; ib += q * k.sb[d]; }
         k.c[i] = ebin(k.op, k.a[ia], k.b[ib]);
     }
 }
 /* c = a op s  (or s op a when k.flag) */
 KERNEL void k_scalar(KArgs k) {
-    long i = (long)BID * NTID + TID;
-    for (; i < k.n; i += (long)NBID * NTID) k.c[i] = k.flag ? ebin(k.op, k.s, k.a[i]) : ebin(k.op, k.a[i], k.s);
+    long long i = (long long)BID * NTID + TID;
+    for (; i < k.n; i += (long long)NBID * NTID) k.c[i] = k.flag ? ebin(k.op, k.s, k.a[i]) : ebin(k.op, k.a[i], k.s);
 }
 KERNEL void k_unary(KArgs k) {
-    long i = (long)BID * NTID + TID;
-    for (; i < k.n; i += (long)NBID * NTID) k.c[i] = eun(k.op, k.a[i]);
+    long long i = (long long)BID * NTID + TID;
+    for (; i < k.n; i += (long long)NBID * NTID) k.c[i] = eun(k.op, k.a[i]);
 }
 KERNEL void k_fill(KArgs k) {
-    long i = (long)BID * NTID + TID;
-    for (; i < k.n; i += (long)NBID * NTID) k.c[i] = k.s;
+    long long i = (long long)BID * NTID + TID;
+    for (; i < k.n; i += (long long)NBID * NTID) k.c[i] = k.s;
 }
 /* c = cond ? a : b, broadcast (strides in sa / sb / sc) */
 KERNEL void k_where(KArgs k) {
-    long i = (long)BID * NTID + TID;
-    for (; i < k.n; i += (long)NBID * NTID) {
-        long ia = 0, ib = 0, ic = 0, r = i;
-        for (int d = k.nd - 1; d >= 0; d--) { long q = r % k.sh[d]; r /= k.sh[d]; ia += q * k.sa[d]; ib += q * k.sb[d]; ic += q * k.sc[d]; }
+    long long i = (long long)BID * NTID + TID;
+    for (; i < k.n; i += (long long)NBID * NTID) {
+        long long ia = 0, ib = 0, ic = 0, r = i;
+        for (int d = k.nd - 1; d >= 0; d--) { long long q = r % k.sh[d]; r /= k.sh[d]; ia += q * k.sa[d]; ib += q * k.sb[d]; ic += q * k.sc[d]; }
         k.c[i] = k.d[ic] != 0 ? k.a[ia] : k.b[ib];
     }
 }
 /* out[i] = a[the element of a at output index i under a permutation]: sa holds a's strides per output axis */
 KERNEL void k_permute(KArgs k) {
-    long i = (long)BID * NTID + TID;
-    for (; i < k.n; i += (long)NBID * NTID) {
-        long src = 0, r = i;
-        for (int d = k.nd - 1; d >= 0; d--) { long q = r % k.sh[d]; r /= k.sh[d]; src += q * k.sa[d]; }
+    long long i = (long long)BID * NTID + TID;
+    for (; i < k.n; i += (long long)NBID * NTID) {
+        long long src = 0, r = i;
+        for (int d = k.nd - 1; d >= 0; d--) { long long q = r % k.sh[d]; r /= k.sh[d]; src += q * k.sa[d]; }
         k.c[i] = k.a[src];
     }
 }
 /* one block per output element of a reduction over an axis: a is viewed as [outer, len, inner] */
 KERNEL void k_reduce(KArgs k) {
     SHARED float part[256];
-    long o = BID;
-    long outer_i = o / k.inner, inner_i = o % k.inner;
+    long long o = BID;
+    long long outer_i = o / k.inner, inner_i = o % k.inner;
     const float *base = k.a + outer_i * k.len * k.inner + inner_i;
     float acc = k.op == K_MAX ? -3.4e38f : k.op == K_MIN ? 3.4e38f : 0.0f;
-    for (long j = TID; j < k.len; j += NTID) {
+    for (long long j = TID; j < k.len; j += NTID) {
         float x = base[j * k.inner];
         if (k.op == K_MAX) acc = x > acc ? x : acc; else if (k.op == K_MIN) acc = x < acc ? x : acc; else acc += x;
     }
@@ -160,38 +160,38 @@ KERNEL void k_reduce(KArgs k) {
 /* softmax / log-softmax along the last axis: one block per row */
 KERNEL void k_softmax(KArgs k) {
     SHARED float part[256];
-    const float *x = k.a + (long)BID * k.len;
-    float *y = k.c + (long)BID * k.len;
+    const float *x = k.a + (long long)BID * k.len;
+    float *y = k.c + (long long)BID * k.len;
     float m = -3.4e38f;
-    for (long j = TID; j < k.len; j += NTID) m = x[j] > m ? x[j] : m;
+    for (long long j = TID; j < k.len; j += NTID) m = x[j] > m ? x[j] : m;
     part[TID] = m; SYNC();
     for (unsigned s = NTID / 2; s > 0; s >>= 1) { if (TID < s && part[TID + s] > part[TID]) part[TID] = part[TID + s]; SYNC(); }
     m = part[0]; SYNC();
     float sum = 0;
-    for (long j = TID; j < k.len; j += NTID) sum += EXPF(x[j] - m);
+    for (long long j = TID; j < k.len; j += NTID) sum += EXPF(x[j] - m);
     part[TID] = sum; SYNC();
     for (unsigned s = NTID / 2; s > 0; s >>= 1) { if (TID < s) part[TID] += part[TID + s]; SYNC(); }
     float ls = LOGF(part[0]);
-    for (long j = TID; j < k.len; j += NTID) y[j] = k.flag ? x[j] - m - ls : EXPF(x[j] - m - ls);
+    for (long long j = TID; j < k.len; j += NTID) y[j] = k.flag ? x[j] - m - ls : EXPF(x[j] - m - ls);
 }
 /* C[b] = A[b] @ B[b]: 64x64 tiles of C, 16 deep, each of 256 threads makes a 4x4 block */
 KERNEL void k_gemm(KArgs k) {
     SHARED float As[16][64 + 1];
     SHARED float Bs[16][64 + 1];
-    long tiles_n = (k.N + 63) / 64, tiles_m = (k.M + 63) / 64;
-    long t = BID % (tiles_m * tiles_n), batch = BID / (tiles_m * tiles_n);
-    long tm = t / tiles_n, tn = t % tiles_n;
+    long long tiles_n = (k.N + 63) / 64, tiles_m = (k.M + 63) / 64;
+    long long t = BID % (tiles_m * tiles_n), batch = BID / (tiles_m * tiles_n);
+    long long tm = t / tiles_n, tn = t % tiles_n;
     const float *A = k.a + batch * k.sa[0], *B = k.b + batch * k.sb[0];
     float *C = k.c + batch * k.M * k.N;
     int tx = TID % 16, ty = TID / 16;
     float acc[4][4];
     for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) acc[i][j] = 0;
-    for (long k0 = 0; k0 < k.K; k0 += 16) {
+    for (long long k0 = 0; k0 < k.K; k0 += 16) {
         for (int q = TID; q < 16 * 64; q += 256) {
             int kk = q / 64, mm = q % 64;
-            long gm = tm * 64 + mm, gk = k0 + kk;
+            long long gm = tm * 64 + mm, gk = k0 + kk;
             As[kk][mm] = (gm < k.M && gk < k.K) ? A[gm * k.K + gk] : 0.0f;
-            long gn = tn * 64 + mm;
+            long long gn = tn * 64 + mm;
             Bs[kk][mm] = (gk < k.K && gn < k.N) ? B[gk * k.N + gn] : 0.0f;
         }
         SYNC();
@@ -204,24 +204,24 @@ KERNEL void k_gemm(KArgs k) {
         SYNC();
     }
     for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) {
-        long gm = tm * 64 + ty * 4 + i, gn = tn * 64 + tx * 4 + j;
+        long long gm = tm * 64 + ty * 4 + i, gn = tn * 64 + tx * 4 + j;
         if (gm < k.M && gn < k.N) C[gm * k.N + gn] = acc[i][j];
     }
 }
 /* gather rows: c[i, :] = a[idx[i], :] (row length k.len); idx are floats holding whole numbers */
 KERNEL void k_gather(KArgs k) {
-    long i = (long)BID * NTID + TID;
-    for (; i < k.n; i += (long)NBID * NTID) { long r = i / k.len, c = i % k.len; k.c[i] = k.a[(long)k.d[r] * k.len + c]; }
+    long long i = (long long)BID * NTID + TID;
+    for (; i < k.n; i += (long long)NBID * NTID) { long long r = i / k.len, c = i % k.len; k.c[i] = k.a[(long long)k.d[r] * k.len + c]; }
 }
 /* scatter-add rows: c[idx[i], :] += a[i, :] */
 KERNEL void k_scatter_add(KArgs k) {
-    long i = (long)BID * NTID + TID;
-    for (; i < k.n; i += (long)NBID * NTID) { long r = i / k.len, c = i % k.len; ATOMIC_ADD(&k.c[(long)k.d[r] * k.len + c], k.a[i]); }
+    long long i = (long long)BID * NTID + TID;
+    for (; i < k.n; i += (long long)NBID * NTID) { long long r = i / k.len, c = i % k.len; ATOMIC_ADD(&k.c[(long long)k.d[r] * k.len + c], k.a[i]); }
 }
 /* the whole Adam update in one pass: p, m, v updated in place from g */
 KERNEL void k_adam(KArgs k) {
-    long i = (long)BID * NTID + TID;
-    for (; i < k.n; i += (long)NBID * NTID) {
+    long long i = (long long)BID * NTID + TID;
+    for (; i < k.n; i += (long long)NBID * NTID) {
         float g = k.b[i];
         float m = k.s2 * k.c[i] + (1 - k.s2) * g, v = k.s3 * k.d[i] + (1 - k.s3) * g * g;
         k.c[i] = m; k.d[i] = v;

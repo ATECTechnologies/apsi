@@ -68,7 +68,8 @@ def load_safetensors(path, dtype=None, names=None, nested=True):
     """
     header, start = _read_header(path)
     size = os.path.getsize(path)
-    mm = np.memmap(path, dtype=np.uint8, mode="r")
+    from .modelio import _map
+    mm = _map(path)                         # mapped; read into memory on Windows below 2 GB (the file stays replaceable)
     want = None if dtype is None else getattr(dtype, "name", dtype)
     out = {}
     for name, info in header.items():

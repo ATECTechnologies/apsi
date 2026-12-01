@@ -826,7 +826,10 @@ fn gpu_info():
     let s = __gpu_info()
     if not gpu_available():
         return record(available=false, reason=s, devices=[])
-    return record(available=true, devices=[record(name=s.split(",")[0], detail=s)], reason="")
+    var devs = []
+    for d in __gpu_devices():
+        devs.append(record(index=d[0], name=d[1], compute_capability=d[2], multiprocessors=d[3], memory_gb=round(d[4] / 1073741824, 2)))
+    return record(available=true, devices=devs, reason="")
 
 fn magnitude(x) = x.magnitude if __unit_str(x) != none else x
 

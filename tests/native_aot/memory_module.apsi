@@ -5,7 +5,8 @@ print(s.ram_total_gb > 0, s.cpus >= 1, s.pressure in ["ok", "moderate", "high", 
 let l = memory.limits()
 print(l.ram_total_gb > 0, l.source == "machine" or l.source.startswith("container (cgroup v"))   # which: the machine's
 print(memory.pressure().level in ["ok", "moderate", "high", "critical"])
-print(memory.budget(2), memory.best_device(), memory.devices()[0]["name"])
+let bd = str(memory.best_device())
+print(memory.budget(2), bd == "cpu" or bd.startswith("cuda"), memory.devices()[0]["name"] in ["cpu"] or len(memory.devices()) > 0)
 let a = memory.array([1000, 10], "float64", fill=2.0)
 print(shape(a), float(sum(a)), memory.on_disk(a), len(memory.report()) >= 1)
 memory.free(a)

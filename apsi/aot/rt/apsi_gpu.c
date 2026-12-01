@@ -42,6 +42,7 @@ static struct {
     CUresult (*ModuleGetFunction)(CUfunction *, CUmodule, const char *);
     CUresult (*LaunchKernel)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **, void **);
     CUresult (*GetErrorString)(CUresult, const char **);
+    CUresult (*DeviceGetAttribute)(int *, int, CUdevice);
 } cu;
 static int g_state = 0;            /* 0 not tried, 1 ready (card), 2 ready (emulated), -1 no card */
 static char g_why[256] = "";
@@ -115,6 +116,7 @@ static int g_open(void) {
     L(ModuleLoadDataEx, "cuModuleLoadDataEx") L(ModuleGetFunction, "cuModuleGetFunction") L(LaunchKernel, "cuLaunchKernel")
     L(GetErrorString, "cuGetErrorString")
     #undef L
+    *(void **)&cu.DeviceGetAttribute = sym(lib, "cuDeviceGetAttribute");      /* optional: only gpu_info's details */
     int count = 0; CUdevice dev; CUcontext ctx;
     if (cu.Init(0) || cu.DeviceGetCount(&count) || count < 1) { g_state = -1; snprintf(g_why, sizeof g_why, "no CUDA card is available"); return 0; }
     int which = getenv("APSI_GPU") ? atoi(getenv("APSI_GPU")) : 0;
@@ -202,6 +204,19 @@ void a_gpu_launch(const char *name, KArgs *k, unsigned grid, unsigned block) {
     }
     void *params[1] = {k};
     check(cu.LaunchKernel(f, grid, 1, 1, block, 1, 1, 0, NULL, params, NULL), name);
+}
+/* card i as apsi run describes it: name, compute capability, multiprocessors, memory; 0 when there is no card i */
+int a_gpu_device(int i, char *name, int nname, int *ccmaj, int *ccmin, int *sms, size_t *mem) {
+    int count = 0; CUdevice d;
+    if (g_state != 1 || cu.DeviceGetCount(&count) || i < 0 || i >= count || cu.DeviceGet(&d, i)) return 0;
+    cu.DeviceGetName(name, nname, d);
+    *ccmaj = *ccmin = *sms = 0; *mem = 0;
+    if (cu.DeviceGetAttribute) {
+        cu.DeviceGetAttribute(ccmaj, 75, d); cu.DeviceGetAttribute(ccmin, 76, d);       /* COMPUTE_CAPABILITY_MAJOR / MINOR */
+        cu.DeviceGetAttribute(sms, 16, d);                                              /* MULTIPROCESSOR_COUNT */
+    }
+    cu.DeviceTotalMem(mem, d);
+    return 1;
 }
 void a_gpu_info(size_t *free_b, size_t *total_b) {
     *free_b = *total_b = 0;
