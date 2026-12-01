@@ -133,5 +133,36 @@ class ModelServer(unittest.TestCase):
             srv.stop()
 
 
+    def test_keys_per_client_with_limits(self):
+        """One key per client, each with its own requests per minute; another client's key is not slowed; model
+        failures reach the client without their details."""
+        srv = ai_server.Server(self.lm, port=0, api_key={"alpha-key": 2, "beta-key": None}, log=False).start()
+        try:
+            body = {"prompt": "hi", "max_tokens": 1}
+            self.assertEqual(call(srv, "POST", "/v1/completions", body, key="nope")[0], 401)
+            self.assertEqual(call(srv, "POST", "/v1/completions", body, key="alpha-key")[0], 200)
+            self.assertEqual(call(srv, "POST", "/v1/completions", body, key="alpha-key")[0], 200)
+            s, j, hd = call(srv, "POST", "/v1/completions", body, key="alpha-key")
+            self.assertEqual((s, j["error"]["type"]), (429, "rate_limit_error"))
+            self.assertGreaterEqual(int(hd["Retry-After"]), 1)
+            for _ in range(3):
+                self.assertEqual(call(srv, "POST", "/v1/completions", body, key="beta-key")[0], 200)
+            m = call(srv, "GET", "/metrics", key="beta-key")[1]
+            self.assertEqual(m["per_client"], {"alph…": 3, "beta…": 3})
+            real = srv.model.generate
+
+            def boom(*a, **k):
+                raise RuntimeError("secret internal path /srv/weights")
+            srv.model.generate = boom
+            try:
+                s, j, _ = call(srv, "POST", "/v1/completions", body, key="beta-key")
+            finally:
+                srv.model.generate = real
+            self.assertEqual(s, 500)
+            self.assertNotIn("secret", j["error"]["message"])
+        finally:
+            srv.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

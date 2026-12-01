@@ -34,6 +34,9 @@
   `new_signing_key`, `pack_model(sign=)`, `load_package(signer=)`, checked by `package_info` without the key) and
   `expires=`. Watermarks per copy (`watermark`, `watermark_check`, with or without the unmarked weights). The library
   built from a package checks the signature and offers `as_torch()`.
+- **Model server keys per client:** `api_key=` takes a list of keys or `{key: requests per minute}`; each client has
+  its own limit (429 with Retry-After), `/metrics` counts requests per client. A failure inside the model is logged
+  on the server and no longer sends its details to the client.
 - Worker threads leave one core to the operating system and run below normal priority.
 - **The standard library in native programs:** `linalg` (LU, Cholesky, QR, symmetric and general eigenproblems,
   SVD, least squares), `stats` (every distribution, test and model of `apsi run`, the same results), `sci` (FFT,

@@ -14,7 +14,10 @@ Endpoints:
 The model computes one request at a time, in arrival order (first come, first served); the others wait in a queue
 of at most `max_queue` (more get 429 with Retry-After). A client that disconnects stops its generation at the next
 token, so the model is free for the next one at once. Each request gets a time limit (`timeout`). With an API key
-(api_key= or APSI_API_KEY), requests need "Authorization: Bearer <key>". Errors are JSON in the OpenAI shape.
+(api_key= or APSI_API_KEY), requests need "Authorization: Bearer <key>". api_key may also be a list of keys (one per
+client) or a dict {key: requests per minute}: each key then has its own limit (429 with Retry-After above it), and
+/metrics counts requests per client (by the first characters of the key only). Errors are JSON in the OpenAI shape; a
+failure inside the model is logged in full on the server and reported to the client without its details.
 """
 import json
 import os
@@ -25,6 +28,54 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: F401
 
 from .hub_models import StopGeneration
+
+
+class _Keys:
+    """The API keys a server accepts, each with its own limit of requests per minute (None: no limit)."""
+
+    def __init__(self, spec):
+        if spec is None or spec == "":
+            self.limits = {}
+        elif isinstance(spec, dict):
+            self.limits = {str(k): (None if v is None else float(v)) for k, v in spec.items()}
+        elif isinstance(spec, (list, tuple, set)):
+            self.limits = {str(k): None for k in spec}
+        else:
+            self.limits = {str(spec): None}
+        self.recent = {k: deque() for k in self.limits}
+        self.lock = threading.Lock()
+
+    def __bool__(self):
+        return bool(self.limits)
+
+    def match(self, header):
+        """The key the Authorization header carries, or None (compared in constant time against every key)."""
+        import hmac
+        got = (header or "").encode()
+        found = None
+        for k in self.limits:
+            if hmac.compare_digest(got, f"Bearer {k}".encode()):
+                found = k
+        return found
+
+    def admit(self, k):
+        """None when the request may run, else the seconds until it may."""
+        limit = self.limits.get(k)
+        if not limit:
+            return None
+        now = time.monotonic()
+        with self.lock:
+            q = self.recent[k]
+            while q and now - q[0] >= 60.0:
+                q.popleft()
+            if len(q) >= limit:
+                return max(1, int(60.0 - (now - q[0])) + 1)
+            q.append(now)
+        return None
+
+    @staticmethod
+    def label(k):
+        return (k[:4] + "…") if k else "-"
 
 
 class _Gate:
@@ -135,6 +186,8 @@ class Server:
         self.model = model
         self.name = name or os.path.basename(str(getattr(model, "name", "model")).rstrip("/\\")) or "model"
         self.api_key = api_key if api_key is not None else (os.environ.get("APSI_API_KEY") or None)
+        self.keys = _Keys(self.api_key)
+        self.per_client = {}
         self.max_tokens = int(max_tokens)
         self.timeout = float(timeout)
         self.log = log
@@ -174,11 +227,11 @@ class Server:
                 self.end_headers()
 
             def _authorized(self):
-                if not server.api_key:
+                if not server.keys:
+                    self._client = None
                     return True
-                import hmac
-                got = self.headers.get("Authorization", "")
-                return hmac.compare_digest(got.encode(), f"Bearer {server.api_key}".encode())
+                self._client = server.keys.match(self.headers.get("Authorization", ""))
+                return self._client is not None
 
             def do_GET(self):
                 path = self.path.split("?")[0].rstrip("/") or "/"
@@ -193,7 +246,7 @@ class Server:
                 if path == "/metrics":
                     from . import thermal
                     return self._json(200, dict(server.stats.snapshot(), device=server.device(),
-                                                gpu_temperature=thermal.status()))
+                                                gpu_temperature=thermal.status(), per_client=dict(server.per_client)))
                 if path == "/":
                     return self._json(200, {"model": server.name, "endpoints": [
                         "/v1/chat/completions", "/v1/completions", "/v1/models", "/health", "/metrics"]})
@@ -201,11 +254,20 @@ class Server:
 
             def do_POST(self):
                 path = self.path.split("?")[0].rstrip("/")
+                self._wait = 2
                 try:
                     if not self._authorized():
                         raise _ApiError(401, "missing or wrong API key", "authentication_error")
                     if path not in ("/v1/chat/completions", "/v1/completions"):
                         raise _ApiError(404, f"no endpoint {path}", "not_found")
+                    if self._client is not None:
+                        wait = server.keys.admit(self._client)
+                        with server.stats.lock:
+                            lab = _Keys.label(self._client)
+                            server.per_client[lab] = server.per_client.get(lab, 0) + 1
+                        if wait is not None:
+                            self._wait = wait
+                            raise _ApiError(429, "this API key's requests per minute are used up", "rate_limit_error")
                     n = int(self.headers.get("Content-Length") or 0)
                     if n > 8 << 20:
                         raise _ApiError(413, "request body over 8 MB")
@@ -224,7 +286,7 @@ class Server:
                         else:
                             server.stats.errors += 1
                     try:
-                        self._error(e, {"Retry-After": "2"} if e.status == 429 else None)
+                        self._error(e, {"Retry-After": str(getattr(self, "_wait", 2))} if e.status == 429 else None)
                     except OSError:
                         pass
                 except (BrokenPipeError, ConnectionResetError):
@@ -237,11 +299,13 @@ class Server:
                     print(f"apsi serve-model: request failed: {msg}", flush=True)
                     try:
                         if getattr(self, "_streaming", False):
-                            self.wfile.write(b"data: " + json.dumps({"error": {"message": msg, "type": "server_error",
-                                                                     "code": 500}}).encode() + b"\n\n")
+                            self.wfile.write(b"data: " + json.dumps({"error": {
+                                "message": "the model failed on this request (see the server's log)",
+                                "type": "server_error", "code": 500}}).encode() + b"\n\n")
                             self.wfile.flush()
                         else:
-                            self._error(_ApiError(500, msg, "server_error"))
+                            self._error(_ApiError(500, "the model failed on this request (see the server's log)",
+                                                  "server_error"))
                     except OSError:
                         pass
 
