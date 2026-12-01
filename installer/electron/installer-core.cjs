@@ -487,24 +487,43 @@ function winUninstallScript(record) {
     "$ErrorActionPreference = 'Continue'",
   ];
   if (record.version) {
-    // the GPU helper (a Task Scheduler task, set up as administrator) runs the Python of one version and keeps its
-    // files open: when it runs from this folder it is removed first, with one administrator prompt
+    // Everything that runs from this folder is stopped first, so nothing keeps its files open: Apsi programs, the
+    // language server an editor started, and the GPU helper (a Task Scheduler task that runs as administrator).
+    // What a normal user cannot stop is stopped with ONE administrator prompt, together with removing the helper.
     const py = pythonIn(record.dir);
+    const d = q(record.dir.toLowerCase());
+    lines.push(`$dir = '${d}'`);
+    lines.push(`function Get-ApsiProcs { @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.ToLower().StartsWith($dir + '\\') }) }`);
+    lines.push(`Get-ApsiProcs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`);
+    lines.push(`Start-Sleep -Milliseconds 500`);
     lines.push(`$task = (schtasks /Query /TN 'Apsi GPU helper' /XML 2>$null) -join ''`);
-    lines.push(`if ($task -and $task.ToLower().Contains('${q(record.dir.toLowerCase())}')) {`);
-    lines.push(`  Write-Host 'Removing the Apsi GPU helper first (approve the administrator prompt)...'`);
-    lines.push(`  try { Start-Process -FilePath '${q(py)}' -ArgumentList '-I','-X','utf8','-m','apsi','gpu','remove' -Verb RunAs -WindowStyle Hidden -Wait -ErrorAction Stop } catch { Write-Host 'The GPU helper was not removed: run  apsi gpu remove  in a terminal opened as administrator, then uninstall again.' }`);
+    lines.push(`$helper = [bool]($task -and $task.ToLower().Contains($dir))`);
+    lines.push(`if ($helper -or (Get-ApsiProcs).Count -gt 0) {`);
+    lines.push(`  Write-Host 'Stopping what still runs from Apsi and removing the GPU helper (approve the one administrator prompt)...'`);
+    lines.push(`  $admin = @'`);
+    lines.push(`\$d = '${d}'`);
+    lines.push(`if (Test-Path -LiteralPath '${q(py)}') { & '${q(py)}' -I -X utf8 -m apsi gpu remove 2>\$null | Out-Null }`);
+    lines.push(`schtasks /End /TN 'Apsi GPU helper' 2>\$null | Out-Null; schtasks /Delete /TN 'Apsi GPU helper' /F 2>\$null | Out-Null`);
+    lines.push(`Get-CimInstance Win32_Process | Where-Object { \$_.ExecutablePath -and \$_.ExecutablePath.ToLower().StartsWith(\$d + '\\') } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }`);
+    lines.push(`'@`);
+    lines.push(`  $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($admin))`);
+    lines.push(`  try { Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$enc -Verb RunAs -WindowStyle Hidden -Wait -ErrorAction Stop }`);
+    lines.push(`  catch { Write-Host 'The administrator prompt was declined: the GPU helper stays and some files may stay until the next restart.' }`);
+    lines.push(`  Start-Sleep -Seconds 1`);
     lines.push(`}`);
-    lines.push(`Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.ToLower().StartsWith('${q(record.dir.toLowerCase())}\\') } | Stop-Process -Force -ErrorAction SilentlyContinue`);
   }
   if (record.pathEntry) {
     lines.push(`$p=[Environment]::GetEnvironmentVariable('Path','User'); if($p){ $parts=$p.Split(';')|Where-Object{$_ -ne '' -and $_ -ne '${q(record.pathEntry)}'}; [Environment]::SetEnvironmentVariable('Path',($parts -join ';'),'User') }`);
   }
-  for (const cli of record.extensionClis || []) lines.push(`& '${q(cli)}' --uninstall-extension ${EXT_ID} 2>$null | Out-Null`);
+  // an editor that was uninstalled since (or moved) is skipped quietly
+  for (const cli of record.extensionClis || []) lines.push(`if (Test-Path -LiteralPath '${q(cli)}') { try { & '${q(cli)}' --uninstall-extension ${EXT_ID} 2>$null | Out-Null } catch {} }`);
   for (const k of record.registryKeys || []) lines.push(`Remove-Item -Path 'Registry::${q(k)}' -Recurse -Force -ErrorAction SilentlyContinue`);
   for (const f of record.files || []) lines.push(`Remove-Item -LiteralPath '${q(f)}' -Force -ErrorAction SilentlyContinue`);
   for (const d of record.dirs || []) lines.push(`Remove-Item -LiteralPath '${q(d)}' -Recurse -Force -ErrorAction SilentlyContinue`);
-  lines.push(`Remove-Item -LiteralPath '${q(record.dir)}' -Recurse -Force -ErrorAction SilentlyContinue`);
+  // the folder, with a few tries (an antivirus scan or an editor can hold a file for a moment); what is still locked
+  // is removed at the next sign-in, and the user is told so
+  lines.push(`$gone = $false; for ($i = 0; $i -lt 10 -and -not $gone; $i++) { Remove-Item -LiteralPath '${q(record.dir)}' -Recurse -Force -ErrorAction SilentlyContinue; $gone = -not (Test-Path -LiteralPath '${q(record.dir)}'); if (-not $gone) { Start-Sleep -Milliseconds 700 } }`);
+  lines.push(`if (-not $gone) { New-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce' -Name 'ApsiCleanup' -Value ('cmd /c rmdir /s /q "' + '${q(record.dir)}' + '"') -Force | Out-Null; Write-Host 'A few files were still in use: they are removed when you next sign in.' }`);
   if (record.root && record.root !== record.dir) {
     // other versions keep the shared commands; the last one removes them
     const r = q(record.root);
@@ -1028,6 +1047,18 @@ async function undo(record, removeDir = true) {
 
 // The GPU helper (Task Scheduler task / systemd service, set up as administrator) runs one version's Python and keeps
 // its files open. Before that version's folder is removed or replaced, the helper is removed (one administrator prompt).
+// Stop every process this user runs from `dir` (Apsi programs, an editor's language server, the REPL).
+async function stopProcessesIn(dir) {
+  if (IS_WIN) {
+    const q = (x) => `'${String(x).replace(/'/g, "''")}'`;
+    await run("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+      `Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.ToLower().StartsWith(${q(dir.toLowerCase() + '\\')}) } | ` +
+      `ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`], { timeoutMs: 30000 }).catch(() => {});
+  } else {
+    await run("pkill", ["-f", dir]).catch(() => {});
+  }
+}
+
 async function removeGpuHelperOf(dir, say = () => {}) {
   const low = dir.toLowerCase();
   let uses = false;
@@ -1042,7 +1073,14 @@ async function removeGpuHelperOf(dir, say = () => {}) {
   let r = null;
   if (IS_WIN) {
     const q = (x) => `'${String(x).replace(/'/g, "''")}'`;
-    const ps = `try { $p = Start-Process -FilePath ${q(pythonIn(dir))} -ArgumentList '-I','-X','utf8','-m','apsi','gpu','remove' ` +
+    // one administrator prompt: the helper removed, its task deleted, and everything still running from this folder
+    // stopped (the helper's own Python runs as administrator, so a normal user cannot stop it)
+    const admin = `& ${q(pythonIn(dir))} -I -X utf8 -m apsi gpu remove 2>$null | Out-Null; ` +
+      `schtasks /End /TN 'Apsi GPU helper' 2>$null | Out-Null; schtasks /Delete /TN 'Apsi GPU helper' /F 2>$null | Out-Null; ` +
+      `Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.ToLower().StartsWith(${q(low + '\\')}) } | ` +
+      `ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; exit 0`;
+    const enc = Buffer.from(admin, "utf16le").toString("base64");
+    const ps = `try { $p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','${enc}' ` +
                `-Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { exit 1223 }`;
     r = await run("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], { timeoutMs: 180000 });
   } else if (which("pkexec")) {
@@ -1059,8 +1097,18 @@ async function uninstall(dir, hooks = {}) {
   const record = JSON.parse(await fsp.readFile(f, "utf8"));
   const root = record.root && record.root !== record.dir ? record.root : null;
   hooks.onLog && hooks.onLog(`Removing Apsi ${record.version} from ${record.dir}`);
+  await stopProcessesIn(record.dir);
   await removeGpuHelperOf(record.dir, (m) => hooks.onLog && hooks.onLog(m));
-  await undo(record, true);
+  await undo(record, false);
+  // the folder, with a few tries (an antivirus scan or an editor can hold a file for a moment)
+  for (let i = 0; i < 10 && fs.existsSync(record.dir); i++) {
+    await fsp.rm(record.dir, { recursive: true, force: true }).catch(() => {});
+    if (fs.existsSync(record.dir)) { await stopProcessesIn(record.dir); await new Promise((r) => setTimeout(r, 700)); }
+  }
+  if (fs.existsSync(record.dir) && IS_WIN) {
+    await run("reg", ["add", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce", "/v", "ApsiCleanup", "/t", "REG_SZ", "/d", `cmd /c rmdir /s /q "${record.dir}"`, "/f"]);
+    hooks.onLog && hooks.onLog("A few files were still in use: they are removed when you next sign in.");
+  }
   if (!root) {
     hooks.onLog && hooks.onLog("Apsi has been removed.");
     return { ok: true };
