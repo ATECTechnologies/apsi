@@ -289,7 +289,7 @@ Thank you to everyone who reports problems, writes libraries and shares their wo
 
 ## License
 
-Apsi is developed by **ATEC** and published under the [Apsi License 2.0](LICENSE). In short: use it for anything,
+Apsi is developed by **ATEC** and published under the [Apsi License 2.2](LICENSE). In short: use it for anything,
 including commercial work; the programs, libraries and models you build with it are yours; Apsi itself may not be
 sold or offered as a paid service without a licence from ATEC; copies and changed versions of Apsi credit ATEC and
 stay under the same licence. Plain-language guide with examples: [`docs/LICENSING.md`](docs/LICENSING.md).

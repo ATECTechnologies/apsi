@@ -293,7 +293,7 @@ npm install pyodide@0.27.7 && node tools/test_playground.mjs playground/apsi_bun
 
 ## License and credit
 
-Apsi is developed by **ATEC** and distributed under the [Apsi License 2.0](https://github.com/ATECTechnologies/apsi/blob/main/LICENSE): free to use for any purpose,
+Apsi is developed by **ATEC** and distributed under the [Apsi License 2.2](https://github.com/ATECTechnologies/apsi/blob/main/LICENSE): free to use for any purpose,
 including commercial work; the programs, libraries and models you build with Apsi are yours to license and sell;
 Apsi itself may not be sold or offered as a paid service without a licence from ATEC; copies and changed versions of
 Apsi credit ATEC and stay under the same licence. Plain-language guide with examples:

@@ -124,6 +124,18 @@
   memory over 200 000 iterations, 10 000 async tasks with threads and generators, hostile model / data files, JSON
   fuzzing and the sandbox.
 
+### Licence and security policy 2.2
+- **Apsi License 2.2** replaces 2.0, with nothing that 2.0 allowed taken away: clearer definitions (affiliates,
+  paid accounts and plug-ins, package registries, electronic notices); model training and analysis of the source
+  allowed; licence notices and protection measures kept; forks must say when they turn off a security protection by
+  default; your work and data stay yours and are never collected; duties for personal data, regulated uses, export
+  control and lawful use; the liability that law does not allow anyone to exclude named; no waiver, transfer,
+  survival and notices. `docs/LICENSING.md` explains each change and the laws behind it.
+- **Security Policy 2.2** (`docs/SECURITY.md`): supported versions, scope, private reporting channels, what a report
+  needs, response and fix times by CVSS severity, 90-day coordinated disclosure, advisories and CVEs, safe harbour for
+  good-faith research, reporters' personal data, third-party issues, legal reporting duties and credit. The security
+  model follows as Part B.
+
 ### C and C++
 - **`cload("file.c")` / `cload("file.cpp")`:** the source file itself. `apsi run` builds it once into a cached shared
   library, and native builds compile it into the program with a typed call per `lib.fn(...)`.

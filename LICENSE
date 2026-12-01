@@ -1,34 +1,38 @@
 # Apsi License
 
-Version 2.0 · 10 November 2026
+Version 2.2 · 2 December 2026
 
 Copyright © 2026 ATEC. All rights not granted below are reserved.
 
 Licensor: **ATEC** · Official source: https://github.com/ATECTechnologies/apsi · Official website: https://apsi.dev
 
 A plain-language guide with examples is in `docs/LICENSING.md`. It explains this License but does not change it;
-if the two ever differ, this License applies.
+if the two ever differ, this License applies. The security policy (how to report a vulnerability, and what ATEC does
+with a report) is in `docs/SECURITY.md`.
 
 ## 1. Purpose
 
-Apsi is free to use, and its source code is open so that anyone can learn from it, build with it and improve it.
-This License keeps three promises at the same time:
+Apsi is free to use, and its source code is published so that anyone can learn from it, build with it and improve
+it. Apsi is not "open source" in the sense of the Open Source Definition: one kind of use, selling Apsi itself, is
+reserved to ATEC. This License keeps four promises at the same time:
 
 1. **Anyone may use Apsi for any purpose**, including at work, in companies, in government and in products they
    sell, without paying.
 2. **Nobody may sell Apsi itself**, or charge for access to Apsi itself, without a separate written licence from
    ATEC. Changed versions of Apsi stay available under this License.
 3. **The origin is always credited** to ATEC.
+4. **What You make with Apsi is Yours.** ATEC claims nothing in Your programs, models, data or results.
 
 ## 2. Definitions
 
 **"Software"** means the Apsi programming language implementation that ATEC publishes under this License: its
-compiler, interpreter, runtime, standard library, command-line tools, editor extensions, installers, documentation,
-examples and website source code, and any part of them, in source or compiled form.
+compiler, interpreter, native compiler and runtime, standard library, command-line tools, editor extensions,
+installers, documentation, examples, tests and website source code, and any part of them, in source or compiled
+form.
 
 **"Modified Version"** means a work that contains the Software or a substantial part of it, changed or not,
-including forks, ports, translations into another language, and works that are based on the Software's source code.
-A Modified Version does not include Your Programs.
+including forks, ports, translations into another programming or human language, and works that are based on the
+Software's source code. A Modified Version does not include Your Programs.
 
 **"Your Programs"** means anything You create *with* the Software rather than *from* it: programs and libraries
 written in the Apsi language, programs converted to Apsi with `apsi convert`, models You train, data, files and
@@ -36,25 +40,34 @@ other results Your programs produce, and executables made from Your programs wit
 
 **"Runtime Copy"** means an unmodified copy of the Software's runtime and standard library that is included in, or
 installed together with, one of Your Programs so that it can run (for example inside an executable made with
-`apsi build`, a container image, or an installer of Your application).
+`apsi build` or `apsi build --native`, a container image, or an installer of Your application).
 
-**"Selling the Software"** means any of the following, done for money or other compensation:
+**"Selling the Software"** means any of the following, done for money or other compensation (including
+compensation in personal data, advertising revenue that depends on access to the Software, or paid tokens):
 
-1. selling, renting, sublicensing or charging for copies of the Software or a Modified Version;
+1. selling, renting, leasing, sublicensing or charging for copies of the Software or a Modified Version;
 2. charging for downloading, installing or accessing the Software or a Modified Version, or placing it behind a
    paywall or a paid account;
 3. offering the Software or a Modified Version to third parties as a hosted service — for example a paid online
-   Apsi compiler, notebook, playground, IDE, API or package registry — where the Software provides a substantial
-   part of what the customer pays for;
+   Apsi compiler, notebook, playground, IDE, API, model-training service or package registry — where the Software
+   provides a substantial part of what the customer pays for;
 4. selling a product whose main value is the Software or a Modified Version itself, such as a paid distribution,
    a paid plug-in that unlocks parts of the Software, or a paid language or compiler built from the Software.
 
 Selling the Software does **not** include: selling or running Your Programs (with Runtime Copies); using the
 Software inside an organisation; charging for Your own work, such as development, consulting, teaching, training,
-support or hosting of Your Programs; or receiving donations, grants or sponsorship.
+support, audits or hosting of Your Programs; selling hardware or a computer on which the Software is installed
+free of charge and can be obtained free of charge elsewhere; or receiving donations, grants or sponsorship.
 
 **"You"** means the person or legal entity exercising rights under this License. For a legal entity, "You" includes
-every entity that controls it, is controlled by it, or is under common control with it.
+every entity that controls it, is controlled by it, or is under common control with it ("control" means owning
+more than half of the voting rights, or the power to direct its management).
+
+**"Contribution"** means material that You submit to ATEC for inclusion in the official Software (section 9).
+
+**"In writing"** includes electronic form — an e-mail, a message through the official repository or website, or a
+signed electronic document — as long as it can be kept and read again without changing its meaning (in Thailand,
+the Electronic Transactions Act B.E. 2544, section 8).
 
 ## 3. Licence granted to You
 
@@ -65,21 +78,25 @@ long as the copyright lasts, to:
 2. **study** the source code and **modify** it;
 3. **make and distribute copies** of the Software and of Modified Versions, free of charge;
 4. **create, use, sell and distribute Your Programs**, including with Runtime Copies;
-5. **analyse** the Software with any tool, including automated analysis and the training of machine-learning
-   models. Distributing a substantial part of the Software's code, also when a model reproduces it, is distribution
-   under this License.
+5. **analyse** the Software with any tool, including security testing of Your own copies, automated analysis and
+   the training, testing and evaluation of machine-learning models. Distributing a substantial part of the
+   Software's code, also when a model reproduces it, is distribution under this License and must follow
+   section 5.
+
+This licence cannot be revoked except as section 10 describes.
 
 ## 4. Patent licence
 
 ATEC grants You a licence under every patent claim it can license that would be infringed by using the Software as
 ATEC published it, for the purposes allowed in section 3. If You, or an entity acting on Your behalf, start a legal
-claim alleging that the Software infringes a patent, this patent licence ends on the date the claim is filed.
+claim (including a counterclaim) alleging that the Software infringes a patent, this patent licence ends on the date
+the claim is filed.
 
 ## 5. Conditions
 
 ### 5.1 Do not sell the Software
 
-You may not engage in Selling the Software without a separate written licence from ATEC (section 11). This applies
+You may not engage in Selling the Software without a separate written licence from ATEC (section 12). This applies
 to the Software and to every Modified Version.
 
 ### 5.2 Credit
@@ -89,102 +106,172 @@ Every copy of the Software and every Modified Version that You distribute, in so
 1. keep this License and all copyright, licence and attribution notices intact;
 2. say, where users will see it (for example in the README, the "about" screen or the documentation), that it is
    based on Apsi, originally developed by ATEC, with the address https://github.com/ATECTechnologies/apsi;
-3. say that it was changed, if it was, and by whom.
+3. say that it was changed, if it was, by whom, and in what way in general terms.
 
 For Your Programs that include a Runtime Copy, a one-line credit in the program's documentation, licence file or
-"about" information is enough: `Uses the Apsi runtime by ATEC (https://apsi.dev), Apsi License 2.0.`
+"about" information is enough: `Uses the Apsi runtime by ATEC (https://apsi.dev), Apsi License 2.2.`
 
 Credit may not be hidden, removed or made misleading.
 
 ### 5.3 Modified Versions stay under this License
 
-Modified Versions may be distributed only under this License, with sections 5.1 to 5.4 unchanged, and with their
-source code available to the people who receive them at no charge. You may not add terms that take away rights this
-License gives. This condition does not apply to Your Programs, which You may license as You choose.
+Modified Versions may be distributed only under this License, with sections 5.1 to 5.6 unchanged, and with their
+complete source code available to the people who receive them at no charge, for as long as You distribute the
+Modified Version. You may not add terms or technical measures that take away rights this License gives. This
+condition does not apply to Your Programs, which You may license as You choose.
 
 ### 5.4 Names and logo
 
-This License does not grant rights to the names "Apsi" and "ATEC" or to the Apsi logo, except to state truthfully
-where a work comes from as section 5.2 requires. You may not suggest that ATEC endorses, sponsors or certifies You
-or Your work. A Modified Version must not be presented as the official Apsi; give it a name of its own (for example
-"X, based on Apsi"). Your Programs may say that they are written in Apsi.
+This License does not grant rights to the names "Apsi" and "ATEC" or to the Apsi logo, which ATEC uses as trade
+marks, except to state truthfully where a work comes from as section 5.2 requires. You may not suggest that ATEC
+endorses, sponsors or certifies You or Your work. A Modified Version must not be presented as the official Apsi;
+give it a name of its own (for example "X, based on Apsi"). Your Programs may say that they are written in Apsi.
+
+### 5.5 Notices and protection information
+
+You may not remove or change copyright notices, licence notices, or the rights-management information that comes
+with the Software (such as the licence identifiers in package metadata and the notice in section 16), and You may
+not circumvent a technological measure that protects the Software, except as the law allows (section 7). The
+copyright law of Thailand protects rights-management information and technological measures; this section repeats
+that protection, it does not add to it.
+
+### 5.6 Security protections in Modified Versions
+
+The Software includes protections for the people who run it: permission checks, sandboxing, signed caches and
+packages, and the checks listed in `docs/SECURITY.md`. If a Modified Version that You distribute removes or weakens
+one of them by default, You must say so clearly where users will see it before they run it. You may not present a
+Modified Version as having a protection that it does not have.
 
 ## 6. What stays Yours
 
-Your Programs and everything they produce belong to You. ATEC claims no rights in them, and this License places no
-conditions on them other than the credit for a Runtime Copy in section 5.2.
+Your Programs and everything they produce belong to You, as far as the law gives anyone rights in them. ATEC claims
+no rights in them, and this License places no conditions on them other than the credit for a Runtime Copy in
+section 5.2. In particular:
+
+1. models You train with the Software, their weights, and their outputs are Yours;
+2. ATEC does not collect Your code, data, models or results through the Software. The Software does not send them
+   to ATEC; any network access happens only when You or Your program asks for it;
+3. You choose the licence of Your Programs, including closed and paid licences.
 
 ## 7. Rights the law gives You
 
 Nothing in this License limits what the law allows without a licence, such as fair use, fair dealing, or the
-exceptions for computer programs in the copyright law that applies to You (in Thailand, the Copyright Act B.E. 2537,
-including sections 32 and 35). Where such an exception allows more than this License, You may rely on it.
+exceptions for computer programs in the copyright law that applies to You (in Thailand, the Copyright Act B.E. 2537
+as amended, including sections 32, 32/1 and 35: for example research and study, back-up copies, and adapting a
+program You lawfully use). Where such an exception allows more than this License, You may rely on it.
 
-## 8. Contributions
+## 8. Your responsibilities when You use the Software
 
-If You submit a contribution (code, documentation, examples or other material) for inclusion in the official
-Software, You confirm that You have the right to do so and You grant ATEC and everyone who receives the Software a
-licence to it under this License. You also grant ATEC a perpetual, worldwide, royalty-free, irrevocable licence to
-use, change and relicense Your contribution as part of the Software, including under the separate licences of
-section 11, so that the Software can keep a single licence. You keep the copyright in Your contribution. A
-contribution You mark in writing as "not a contribution" is not covered by this section.
+The Software is a general-purpose tool. When You build something with it, You decide what it does, and the duties
+that come with it are Yours, for example:
 
-## 9. Violations and how to fix them
+1. **Personal data.** If Your Programs process personal data, You are its controller (or processor) under the
+   data-protection law that applies to You, such as Thailand's Personal Data Protection Act B.E. 2562 or the EU
+   General Data Protection Regulation. ATEC is not a controller or processor of data that Your Programs handle.
+2. **High-risk and regulated uses.** If You use the Software in medical, safety-critical, financial, legal,
+   automotive, aviation, nuclear, critical-infrastructure or other regulated settings, or to build an AI system
+   that the law treats as high-risk (for example under the EU Artificial Intelligence Act), You are responsible for
+   the validation, certification, human oversight and records that the law or Your sector requires. ATEC is not
+   the provider, manufacturer or operator of the systems You build.
+3. **Export control and sanctions.** The Software contains cryptography (hashing, signatures, authenticated
+   encryption) and tools for scientific computing. You are responsible for complying with the export-control and
+   sanctions laws that apply to You, such as Thailand's Trade Controls on Weapons of Mass Destruction Related
+   Items Act B.E. 2562 and the rules of the countries You export to. You may not use the Software to develop
+   weapons of mass destruction or to break such laws.
+4. **Lawful use.** You may not use the Software to gain access to computer systems or data without permission, or
+   for any other purpose that the law where You use it forbids (in Thailand, for example, the Computer-Related
+   Crime Act B.E. 2550 as amended). Security research on Your own systems and copies is allowed (section 3.5); for
+   research that involves ATEC's systems, follow `docs/SECURITY.md`.
+
+## 9. Contributions
+
+If You submit a Contribution (code, documentation, examples, tests or other material) for inclusion in the
+official Software:
+
+1. You confirm that You wrote it, or that You otherwise have the right to submit it under these terms, and that, as
+   far as You know, it does not include material copied from elsewhere under terms that conflict with this License.
+   If it was produced with the help of an AI tool, You remain responsible for this confirmation;
+2. You grant ATEC and everyone who receives the Software a licence to it under this License;
+3. You grant ATEC a perpetual, worldwide, royalty-free, irrevocable licence to use, change and relicense Your
+   Contribution as part of the Software, including under the separate licences of section 12, so that the Software
+   can keep a single licence;
+4. You keep the copyright in Your Contribution, and You may use it in any other way You like.
+
+A Contribution You mark in writing as "not a contribution" is not covered by this section.
+
+## 10. Violations and how to fix them
 
 If You break a condition of this License and ATEC notifies You in writing, Your rights continue if, within 30 days
 of the notice, You stop the violation and take reasonable steps to correct its effects (for example removing paid
 offers or adding the missing credit). If You do not, all Your rights under this License end. The first time You are
 notified about a violation, Your rights are restored as soon as You comply, even after the 30 days. People who
 received copies from You keep their rights as long as they comply themselves. Section 4 ends patent rights
-separately.
+separately. Ending Your rights does not end what ATEC may claim under the law for the violation itself.
 
-## 10. No warranty; limitation of liability
+## 11. No warranty; limitation of liability
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY AND NON-INFRINGEMENT, TO THE EXTENT THE APPLICABLE LAW
-ALLOWS. YOU ARE RESPONSIBLE FOR CHECKING THAT RESULTS PRODUCED WITH THE SOFTWARE ARE CORRECT FOR YOUR PURPOSE, IN
-PARTICULAR IN MEDICAL, SAFETY-CRITICAL, ENGINEERING, LEGAL AND FINANCIAL USE.
+THE SOFTWARE IS PROVIDED FREE OF CHARGE AND "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY, SECURITY AND NON-INFRINGEMENT, TO THE
+EXTENT THE APPLICABLE LAW ALLOWS. YOU ARE RESPONSIBLE FOR CHECKING THAT RESULTS PRODUCED WITH THE SOFTWARE ARE
+CORRECT FOR YOUR PURPOSE, IN PARTICULAR IN MEDICAL, SAFETY-CRITICAL, ENGINEERING, LEGAL AND FINANCIAL USE.
 
 TO THE EXTENT THE APPLICABLE LAW ALLOWS, ATEC AND THE CONTRIBUTORS ARE NOT LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR ITS
-USE. THIS DOES NOT LIMIT LIABILITY THAT CANNOT BE LIMITED BY LAW, SUCH AS LIABILITY FOR FRAUD, FOR WILFUL
-MISCONDUCT OR GROSS NEGLIGENCE, OR UNDER CONSUMER-PROTECTION LAW THAT CANNOT BE WAIVED.
+USE, INCLUDING LOSS OF DATA, PROFITS OR BUSINESS.
 
-## 11. Other licences
+THIS SECTION DOES NOT LIMIT LIABILITY THAT CANNOT BE LIMITED BY LAW, INCLUDING LIABILITY FOR DEATH OR BODILY INJURY
+CAUSED BY NEGLIGENCE (IN THAILAND, THE UNFAIR CONTRACT TERMS ACT B.E. 2540, SECTION 8), FOR FRAUD, WILFUL
+MISCONDUCT OR GROSS NEGLIGENCE, UNDER PRODUCT-LIABILITY LAW THAT APPLIES TO THE SOFTWARE (SUCH AS THAILAND'S ACT ON
+LIABILITY FOR INJURIES FROM UNSAFE PRODUCTS B.E. 2551 OR THE LAWS OF EUROPEAN UNION MEMBER STATES IMPLEMENTING
+DIRECTIVE (EU) 2024/2853), OR UNDER CONSUMER-PROTECTION LAW THAT CANNOT BE WAIVED. WHERE A COURT FINDS A LIMITATION
+UNFAIR, IT APPLIES TO THE EXTENT THE COURT FINDS FAIR AND REASONABLE.
+
+## 12. Other licences
 
 ATEC may grant other permissions, including commercial licences for Selling the Software, in writing. Contact ATEC
-through https://apsi.dev or the official repository. No permission exists unless it is in writing.
+through https://apsi.dev or the official repository. No permission exists unless it is in writing and comes from
+ATEC; a statement by anyone else, including in a fork, a package or a website, does not grant one.
 
-## 12. Third-party components
+## 13. Third-party components
 
 Parts of the Software that were written by others (for example fonts, icons and libraries in the `node_modules`,
-`fonts` or vendor folders, and the Python packages Apsi uses) remain under their own licences, which are listed with
-them. This License does not change those licences.
+`fonts` or vendor folders, the C toolchain that `apsi toolchain` downloads, and the Python packages Apsi uses)
+remain under their own licences, which are listed with them. This License does not change those licences, and
+section 11 also applies to them as far as ATEC is concerned.
 
-## 13. Versions of this License
+## 14. Versions of this License
 
 ATEC may publish new versions of this License. Each version of the Software is licensed under the version of this
-License that comes with it. You may also choose to follow the terms of a later version that ATEC publishes.
-Versions of the Software released earlier under the Apsi Non-Commercial License 1.0 may, at Your choice, be used
-under this version instead.
+License that comes with it. You may also choose to follow the terms of a later version that ATEC publishes. Versions
+of the Software released earlier under the Apsi License 2.0 or the Apsi Non-Commercial License 1.0 may, at Your
+choice, be used under this version instead. A new version never takes away rights You already received for a
+version of the Software You obtained before it was published.
 
-## 14. General
+## 15. General
 
 1. **Governing law.** This License is governed by the laws of Thailand, without regard to conflict-of-law rules.
    This does not take away protection that mandatory law where You live gives You.
 2. **Courts.** Disputes go to the courts of Thailand that have jurisdiction, including the Central Intellectual
-   Property and International Trade Court, unless mandatory law gives You the right to go to another court.
+   Property and International Trade Court, unless mandatory law gives You the right to go to another court. ATEC
+   may also seek urgent relief to stop an ongoing violation in a court where it takes place.
 3. **Severability.** If a court finds a provision unenforceable, it is changed to the minimum extent needed to make
    it enforceable, and the rest of this License stays in force.
-4. **Language.** This License is written in English. Translations are for convenience; the English text applies.
-5. **Entire licence.** This License is the whole licence between You and ATEC for the Software, unless You have a
+4. **No waiver.** If ATEC does not enforce a provision at once, it has not given it up.
+5. **Transfer.** ATEC may transfer its rights and duties under this License to a successor that continues the
+   Software. You may pass this License on only together with a copy of the Software, as section 5 describes.
+6. **Survival.** Sections 6, 7, 11 and 15 continue after Your rights end.
+7. **Notices.** ATEC sends notices to the contact details You gave it or that You publish with Your work; You send
+   notices to ATEC through https://apsi.dev or the official repository. Notices in writing include electronic
+   notices (section 2).
+8. **Language.** This License is written in English. Translations are for convenience; the English text applies.
+9. **Entire licence.** This License is the whole licence between You and ATEC for the Software, unless You have a
    separate written agreement with ATEC.
 
-## 15. Notice to include
+## 16. Notice to include
 
 Put this notice in the README, "about" information or documentation of every copy and every Modified Version:
 
 ```text
 Based on Apsi, originally developed by ATEC — https://github.com/ATECTechnologies/apsi
-Licensed under the Apsi License 2.0. Apsi itself may not be sold; programs written in Apsi are yours.
+Licensed under the Apsi License 2.2. Apsi itself may not be sold; programs written in Apsi are yours.
 ```
