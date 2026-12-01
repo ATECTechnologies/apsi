@@ -1,0 +1,9 @@
+# async functions and tasks: natively as is; under apsi run with --allow-python=all (Python's asyncio)
+import asyncio
+async fn fetch(name, delay):
+    await asyncio.sleep(delay)
+    return name + " done"
+async fn main():
+    let results = await asyncio.gather(fetch("a", 0.02), fetch("b", 0.01))
+    print(results)
+asyncio.run(main())

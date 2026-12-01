@@ -1,0 +1,9 @@
+# a physics-informed network solves u'' + 4u = 0, u(0) = 1, u'(0) = 0  (the answer is cos(2t))
+use pinn
+let net = pinn.mlp([1, 24, 24, 1], act="tanh")
+let t = reshape(linspace(0.0, 2.0, 40), 40, 1)
+fn loss(x, u, du, d2u):
+    return [mean((d2u[:, 0, 0] + 4.0 * u[:, 0]) ** 2), (u[0, 0] - 1.0) ** 2 + du[0, 0, 0] ** 2]
+let r = net.fit(t, loss, epochs=1500, lr=1e-2, adapt=true, verbose=false)
+let v = net.u(tensor([[1.0]]))
+print(round(float(v[0, 0]), 2), "against", round(cos(2.0), 2))

@@ -1,0 +1,21 @@
+# your own small language model: a tokenizer, a modern decoder, training, writing
+use layers
+use data
+use nn
+
+let corpus = ["The planet orbits the star once a year. " * 4,
+              "Energy is mass times the speed of light squared. " * 4]
+let tok = data.train_tokenizer(corpus, vocab_size=300)
+let batches = [b for b in (data.text_dataset(corpus, tokenizer=tok, seq_len=24) |> batch(8))]
+let lm = transformer_lm(tok.vocab_size, d=64, heads=4, layers=2, context=24,
+                        kv_heads=2, rope=true, qk_norm=true, norm="rms", ffn="swiglu")
+let r = fit_batches(lm, lm.init(seed=0), batches, loss="cross_entropy",
+                    opt=adamw(lr=3e-3), epochs=40, clip=1.0)
+print(f"loss {r.history[0]:.2f} -> {r.history[-1]:.2f}")
+
+fn write(prompt, n):
+    var ids = tok.encode(prompt)
+    for k in 0..n:
+        ids.append(int(argmax(predict(lm, r.params, tensor([ids]))[0, len(ids) - 1])))
+    return tok.decode(ids)
+print(write("The planet", 10))

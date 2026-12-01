@@ -1,0 +1,14 @@
+# a falling ball with air drag, step by step (units are checked before the program runs)
+let m = 0.145[kg]
+let k = 0.0013[kg/m]
+let g = 9.81[m/s^2]
+var y = 100.0[m]
+var v = 0.0[m/s]
+let dt = 0.01[s]
+var t = 0.0[s]
+while y > 0.0[m]:
+    let a = -g + k * v * v / m
+    v = v + a * dt
+    y = y + v * dt
+    t = t + dt
+print(f"lands after {t}, at {v}")

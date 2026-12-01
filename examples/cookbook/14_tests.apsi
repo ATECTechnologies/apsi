@@ -1,0 +1,6 @@
+# test blocks run with: apsi test file.apsi
+fn clamp(x, lo, hi) = max(lo, min(x, hi))
+test "clamp keeps values in range":
+    assert clamp(5, 0, 3) == 3
+    assert clamp(-1, 0, 3) == 0
+print(clamp(2, 0, 3))

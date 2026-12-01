@@ -1,0 +1,7 @@
+# tensors and gradients
+let x = tensor([[1.0, 2.0], [3.0, 4.0]])
+print(x @ x, mean(x), shape(x))
+fn loss(w):
+    return sum((x @ w - tensor([1.0, 2.0])) ** 2)
+let w = tensor([0.0, 0.0])
+print(grad(loss)(w))

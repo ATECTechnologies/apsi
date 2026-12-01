@@ -1,0 +1,17 @@
+# a JSON API: apsi run 08_server.apsi --allow-net   (or build it natively with --allow-net)
+use web
+let app = server()
+var todos = []
+
+@app.get("/todos")
+fn list_todos(req) = {"todos": todos}
+
+@app.post("/todos")
+fn add_todo(req):
+    todos.append(req.json()["text"])
+    return {"ok": true, "count": len(todos)}
+
+@app.get("/hello/{name}")
+fn hello(req) = {"hello": req.params["name"]}
+
+app.run(port=8000)

@@ -1,0 +1,10 @@
+# files and JSON
+import json
+let data = {"name": "probe", "readings": [1.5, 2.25, 3.0]}
+write_text("probe.json", json.dumps(data))
+let back = json.loads(read_text("probe.json"))
+print(back["name"], sum(back["readings"]))
+with open("log.txt", "w") as f:
+    for i in range(3):
+        f.write(f"line {i}\n")
+print(read_text("log.txt").splitlines())

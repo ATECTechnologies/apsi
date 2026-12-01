@@ -1,0 +1,7 @@
+# SQLite with nothing to install (":memory:" needs no permission; a file needs --allow-read / --allow-write)
+use db
+let shop = db.sqlite(":memory:")
+shop.execute("create table items (name text, price real)")
+shop.insert_many("items", [["pen", 1.5], ["book", 12.0], ["lamp", 30.0]])
+for row in shop.query("select name, price from items where price > ? order by price", 2.0).dicts():
+    print(row["name"], row["price"])

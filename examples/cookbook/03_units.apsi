@@ -1,0 +1,8 @@
+# physical units are checked before the program runs
+let g = 9.81[m/s^2]
+let t = 2.5[s]
+let fall = 0.5 * g * t ** 2
+print(fall)                       # 30.65625 m
+print(fall as [km])
+let v = 72[km/h]
+print(v as [m/s])                 # 20 m/s

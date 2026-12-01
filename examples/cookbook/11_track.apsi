@@ -1,0 +1,11 @@
+# find moving things in video and follow them (works natively too)
+use rt
+let bg = rt.background()
+let tr = rt.tracker()
+var last = [none]
+fn process(frame, info):
+    let tracks = tr.update(bg.update(frame).objects)
+    if len(tracks) > 0:
+        last[0] = tracks[0]
+rt.video(rt.synthetic("hd", fps=0), process, frames=120, warmup=0)
+print(last[0].box, round(abs(last[0].vx), 1), "pixels per frame")

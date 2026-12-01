@@ -7,6 +7,7 @@ Every page, grouped by what you want to do. New to Apsi? Read **Getting started*
 | Page | What it covers |
 |---|---|
 | [Getting started](GETTING-STARTED.md) | install, a first program, a first model and a first library in about ten minutes |
+| [Cookbook](COOKBOOK.md) | fifteen complete programs to copy and adapt: classes, files, units, training, an LLM, a web API, databases, tables, video tracking, C, async, tests, PINNs |
 | [Write Apsi your way](WRITE-APSI.md) | three ways to write Apsi: like Python, the Apsi way, or mixed |
 | [What's new in 2.6.6](WHATS-NEW.md) | native programs, C and C++, Python habits, real time, PINNs on the GPU, Windows speed, licence 2.2 |
 | [Project overview](OVERVIEW.md) | everything Apsi does on one page, commands, examples, source layout |

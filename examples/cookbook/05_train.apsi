@@ -1,0 +1,8 @@
+# a small network learns XOR
+use layers
+use nn
+let X = tensor([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]])
+let Y = tensor([[0.0], [1.0], [1.0], [0.0]])
+let model = layers.sequential([layers.dense(2, 16, act="tanh"), layers.dense(16, 1)])
+let r = layers.fit(model, model.init(seed=0), X, Y, loss="mse", opt=adam(lr=0.02), epochs=800, batch_size=4, verbose=false)
+print([round(float(v), 2) for v in layers.predict(model, r.params, X)[:, 0]])     # [0.0, 1.0, 1.0, 0.0]

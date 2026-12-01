@@ -1,0 +1,29 @@
+# values, functions, classes, errors, collections
+fn area(w: Float, h: Float) -> Float = w * h
+
+class Shape:
+    def __init__(self, name):
+        self.name = name
+    def describe(self):
+        return f"{self.name} with area {self.area():.2f}"
+
+class Rect(Shape):
+    def __init__(self, w, h):
+        super().__init__("rect")
+        self.w = w
+        self.h = h
+    def area(self):
+        return area(self.w, self.h)
+
+let shapes = [Rect(2.0, 3.0), Rect(1.5, 4.0)]
+for s in shapes:
+    print(s.describe())
+let big = [s.name for s in shapes if s.area() > 5.5]
+print(big, len(shapes))
+let counts = {"a": 1, "b": 2}
+counts["c"] = 3
+print(sorted(counts.items()))
+try:
+    let x = int("not a number")
+except ValueError as e:
+    print("could not parse:", e)
