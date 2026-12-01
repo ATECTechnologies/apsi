@@ -148,11 +148,15 @@ class Detection(unittest.TestCase):
         def proc(frame, info):
             tracks = tr.update(bg.update(frame).objects)
             if tracks:
-                seen.append(tracks[0])
-        rep = rt.video(rt.synthetic("hd", fps=0), proc, frames=60)
+                seen.append(tracks)
+        rep = rt.video(rt.synthetic("hd", fps=0), proc, frames=100)
         self.assertEqual(rep.dropped, 0)                       # uncapped: every frame made is processed
-        self.assertGreater(len(seen), 40)
-        self.assertAlmostEqual(abs(seen[-1].vx), 7, delta=0.5)
+        self.assertGreater(len(seen), 80)
+        last = seen[-1]
+        self.assertEqual(len(last), 1)                         # the ghost of where it stood while learning is gone
+        self.assertAlmostEqual(abs(last[0].vx), 7, delta=0.15) # the square moves 7 pixels per frame
+        self.assertEqual(last[0].box[3] - last[0].box[1] + 1, 120)
+        self.assertLess(last[0].error, 2.0)
 
     def test_3d(self):
         K = rt.intrinsics(640, 480, fov=90)

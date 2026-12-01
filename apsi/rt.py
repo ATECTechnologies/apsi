@@ -824,6 +824,180 @@ class Camera(Source):
         self.cap.release()
 
 
+
+# ------------------------------------------------------------------------------------------- ffmpeg sources
+def _ffmpeg():
+    return os.environ.get("APSI_FFMPEG") or "ffmpeg"
+
+
+def _ffprobe():
+    return os.environ.get("APSI_FFPROBE") or "ffprobe"
+
+
+def _run(args, timeout=30):
+    import subprocess
+    try:
+        p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                           timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return p.returncode, p.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return -1, ""
+
+
+def _probe(inp):
+    code, out = _run([_ffprobe(), "-v", "error"] + inp + ["-select_streams", "v:0", "-show_entries",
+                                                          "stream=width,height,r_frame_rate", "-of", "csv=p=0"])
+    if code != 0:
+        return None
+    for line in out.splitlines():
+        parts = line.strip().split(",")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            f = 0.0
+            if len(parts) >= 3 and "/" in parts[2]:
+                a, b = parts[2].split("/")[:2]
+                f = float(a) / float(b) if float(b) > 0 else 0.0
+            return int(parts[0]), int(parts[1]), f
+    return None
+
+
+def _dshow_name(index):
+    _code, out = _run([_ffmpeg(), "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+    names = [ln[ln.index('"') + 1:ln.index('"', ln.index('"') + 1)] for ln in out.splitlines()
+             if "(video)" in ln and '"' in ln]
+    if int(index) >= len(names):
+        raise RuntimeError(f"rt.camera: camera {index} not found ({len(names)} cameras)")
+    return names[int(index)]
+
+
+class FfmpegSource(Source):
+    """Frames from an ffmpeg process (a camera, a file, an RTSP/HTTP stream) as raw RGB on a pipe. Live sources keep
+    only the newest frame; a file read with realtime=false gives every frame."""
+
+    def __init__(self, name, inp, width=None, height=None, fps=None, scale=False, realtime=False, loop=False,
+                 live=True):
+        if width is None or height is None:
+            p = _probe(inp)
+            if p is None:
+                raise RuntimeError(f"{name}: cannot open {' '.join(inp)} (is ffmpeg installed and the source "
+                                   "reachable? Windows: winget install ffmpeg, Linux: apt install ffmpeg)")
+            width, height = p[0], p[1]
+            if fps is None and p[2] > 0:
+                fps = p[2]
+        self.name, self.width, self.height = name, int(width), int(height)
+        self.fps = float(fps) if fps else 0.0
+        args = [_ffmpeg(), "-hide_banner", "-loglevel", "fatal", "-nostdin"]
+        if realtime:
+            args.append("-re")
+        if loop:
+            args += ["-stream_loop", "-1"]
+        args += list(inp) + ["-an", "-sn"]
+        if scale:
+            args += ["-vf", f"scale={self.width}:{self.height}"]
+        self.args = args + ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+        self.every = not realtime and not live
+        self.proc = None
+
+    def _open(self):
+        import subprocess
+        if self.proc is None:
+            try:
+                self.proc = subprocess.Popen(self.args, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                             bufsize=0, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except OSError as e:
+                raise RuntimeError(f"{self.name}: could not start ffmpeg ({e}); install it (Windows: winget install "
+                                   "ffmpeg, Linux: apt install ffmpeg, macOS: brew install ffmpeg)") from None
+
+    def _one(self, buf):
+        view = memoryview(buf).cast("B")
+        got, n = 0, len(view)
+        while got < n:
+            k = self.proc.stdout.readinto(view[got:])
+            if not k:
+                return False
+            got += k
+        return True
+
+    def read(self):
+        self._open()
+        buf = np.empty((self.height, self.width, 3), np.uint8)
+        if not self._one(buf):
+            raise RuntimeError(f"{self.name}: no frame")
+        return buf
+
+    def _produce(self):
+        self._open()
+        bufs = [np.empty((self.height, self.width, 3), np.uint8) for _ in range(4)]
+        k = 0
+        while not self._stop.is_set():
+            # 4 buffers, never more than 2 frames ahead: the frame being processed is never overwritten
+            self.slot.wait_room(1 if self.every else 2, self._stop)
+            if self._stop.is_set():
+                break
+            b = bufs[k % 4]
+            if not self._one(b):
+                break
+            self.slot.put(b, time.perf_counter_ns())
+            k += 1
+
+    def close(self):
+        if self.proc is not None:
+            try:
+                self.proc.kill()
+                self.proc.wait(5)
+            except Exception:                               # noqa: BLE001
+                pass
+            self.proc = None
+
+
+def _camera_ffmpeg(index=0, width=None, height=None, fps=None, fourcc=None):
+    if isinstance(index, str) and index.startswith("lavfi:"):
+        inp = ["-f", "lavfi", "-i", index[6:] + ",realtime"]
+    elif sys.platform.startswith("win"):
+        inp = ["-f", "dshow", "-rtbufsize", "16M"]
+        if fps:
+            inp += ["-framerate", str(fps)]
+        if width:
+            inp += ["-video_size", f"{width}x{height}"]
+        if fourcc and str(fourcc).upper() == "MJPG":
+            inp += ["-vcodec", "mjpeg"]
+        inp += ["-i", "video=" + (index if isinstance(index, str) else _dshow_name(index))]
+    elif sys.platform == "darwin":
+        inp = ["-f", "avfoundation"] + (["-framerate", str(fps)] if fps else []) + \
+              (["-video_size", f"{width}x{height}"] if width else []) + ["-i", str(index)]
+    else:
+        inp = ["-fflags", "nobuffer", "-flags", "low_delay", "-f", "v4l2"]
+        if fps:
+            inp += ["-framerate", str(fps)]
+        if width:
+            inp += ["-video_size", f"{width}x{height}"]
+        if fourcc:
+            inp += ["-input_format", "mjpeg" if str(fourcc).upper() == "MJPG" else str(fourcc).lower()]
+        inp += ["-i", index if isinstance(index, str) else f"/dev/video{int(index)}"]
+    return FfmpegSource("camera", inp, width, height, fps)
+
+
+def stream(source, width=None, height=None, fps=None, realtime=None, loop=False):
+    """A video file or a network stream (rtsp://, rtmp://, http(s)://, udp://, srt://, or "lavfi:testsrc=…")
+    through ffmpeg. width/height scale the frames. Files play at their own speed (realtime=true, the default) or
+    give every frame as fast as they decode (realtime=false); loop=true repeats a file."""
+    if isinstance(width, (str, tuple, list)):
+        width, height = size(width, height)
+    src = str(source)
+    net = "://" in src
+    if src.startswith("lavfi:"):
+        inp = ["-f", "lavfi", "-i", src[6:] + ("" if realtime is False else ",realtime")]
+    elif src.startswith(("rtsp://", "rtsps://")):
+        inp = ["-rtsp_transport", "tcp", "-fflags", "nobuffer", "-flags", "low_delay", "-i", src]
+    elif net:
+        inp = ["-fflags", "nobuffer", "-flags", "low_delay", "-i", src]
+    else:
+        inp = ["-i", src]
+    file = not net and not src.startswith("lavfi:")
+    rt_ = realtime if realtime is not None else not net
+    return FfmpegSource("stream", inp, width, height, fps, scale=width is not None and height is not None,
+                        realtime=bool(rt_ and file), loop=loop, live=not file)
+
+
 class _ArraySource(Source):
     """Frames from a list/tensor of images (or a generator) — replays them at `fps`."""
 
@@ -1106,17 +1280,18 @@ class Background:
     counts as foreground only when it differs by more than `k` × its own usual noise (and at least `min_diff`).
     A change of lighting over the whole frame is taken out first, so switching on a lamp or a camera's
     auto-exposure does not light up the whole mask. Things that stop moving fade into the background after about
-    `absorb` seconds' worth of frames (none = never)."""
+    `absorb` frames of standing still (none = never); this also clears "ghosts", the places an object stood while the
+    model was learning. Moving things are never learned into the scene."""
 
-    def __init__(self, alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=300, step=None):
+    def __init__(self, alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=60, step=None):
         self.alpha, self.k, self.min_diff = float(alpha), float(k), float(min_diff)
         self.warmup, self.absorb, self.step = int(warmup), absorb, step
-        self.mean = self.var = None
+        self.mean = self.var = self.prev = self.still = None
         self.n = 0
         self.light = 0.0
 
     def reset(self):
-        self.mean = self.var = None
+        self.mean = self.var = self.prev = self.still = None
         self.n = 0
 
     def update(self, frame, min_area=0.0005):
@@ -1129,17 +1304,19 @@ class Background:
         x = (g[::st, ::st] if st > 1 else g).astype(np.float32)
         if self.mean is None or self.mean.shape != x.shape:
             self.mean, self.var = x.copy(), np.full(x.shape, 25.0, np.float32)
+            self.prev, self.still = x.copy(), np.zeros(x.shape, np.int32)
             self.n = 1
             return _record(moving=False, fraction=0.0, mask=np.zeros(x.shape, bool), objects=[], light=0.0)
         d = x - self.mean
-        shift = float(np.median(d[::4, ::4]))               # whole-frame brightness change (most pixels are scene)
+        smp = d[::4, ::4].ravel()                            # whole-frame brightness change (most pixels are scene):
+        shift = float(np.partition(smp, smp.size // 2)[smp.size // 2]) if smp.size else 0.0   # the median
         self.light = shift
         a = 1.0 / (self.n + 1) if self.n < self.warmup else self.alpha
-        slow = (1.0 / float(self.absorb)) if self.absorb else 0.0
+        hold = int(self.absorb) if self.absorb else 0
         k2, md2 = self.k * self.k, self.min_diff * self.min_diff
         fg = np.empty(x.shape, bool)
         learning = self.n < self.warmup
-        mean, var = self.mean, self.var
+        mean, var, prev, still = self.mean, self.var, self.prev, self.still
 
         def band(r0, r1):                                  # all in place, one band of rows per core
             dd = d[r0:r1]
@@ -1147,19 +1324,41 @@ class Background:
             sq = dd * dd
             v = var[r0:r1]
             f = fg[r0:r1]
+            xx = x[r0:r1]
+            lim = v * k2
+            np.maximum(lim, md2, out=lim)
             if learning:
                 f[:] = False
             else:
-                lim = v * k2
-                np.maximum(lim, md2, out=lim)
                 np.greater(sq, lim, out=f)
-            # learn the scene where it is background; foreground very slowly (parked objects fade in)
-            rate = np.where(f, np.float32(slow), np.float32(a))
-            mean[r0:r1] += rate * dd + shift
+            # background pixels learn; foreground never does, but foreground that stands still for `absorb` frames
+            # becomes background at once (a parked object, or a ghost where something stood during learning)
+            st = still[r0:r1]
+            if hold:
+                moved = np.subtract(xx, prev[r0:r1])
+                moved -= shift
+                np.multiply(moved, moved, out=moved)
+                lim *= 0.25
+                fs = np.less_equal(moved, lim)
+                fs &= f
+                st += fs
+                st *= fs
+            keep = ~f
+            dd *= keep
+            dd *= np.float32(a)
+            dd += shift
+            mean[r0:r1] += dd
             sq -= v
-            sq *= rate
+            sq *= keep
+            sq *= np.float32(a)
             v += sq
             np.maximum(v, 4.0, out=v)
+            if hold and st.max(initial=0) >= hold:
+                snap = st >= hold
+                mean[r0:r1][snap] = xx[snap]
+                st[snap] = 0
+                f[snap] = False
+            prev[r0:r1] = xx
         _par_rows(x.shape[0], band, min_rows=max(16, 65536 // max(1, x.shape[1])))
         self.n += 1
         objs = blobs(fg, min_area=min_area, scale=st)
@@ -1167,40 +1366,68 @@ class Background:
         return _record(moving=bool(objs), fraction=frac, mask=fg, objects=objs, light=shift)
 
 
-def background(alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=300, step=None):
+def background(alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=60, step=None):
     return Background(alpha, k, min_diff, warmup, absorb, step)
 
 
 class Tracker:
     """Keeps an identity on each moving thing from frame to frame: the same id while it moves, its velocity in
-    pixels per frame, and a predicted position when it is hidden for a few frames. Matching is by distance to each
-    track's predicted position (closest pairs first), smoothed with an alpha-beta filter."""
+    pixels per frame, and a predicted position while it is hidden for a few frames. Each track is a constant-velocity
+    Kalman filter per axis (position and velocity with their uncertainty), so noisy detections give a smooth, unbiased
+    position and an accurate velocity; matching is by distance to each track's prediction (closest pairs first).
+    noise = how far a detection may be off (pixels, standard deviation); agility = how quickly things can change
+    speed (pixels per frame², standard deviation)."""
 
-    def __init__(self, max_distance=None, max_missed=10, min_hits=2, alpha=0.6, beta=0.3):
+    def __init__(self, max_distance=None, max_missed=10, min_hits=2, noise=1.5, agility=0.3):
         self.max_distance = max_distance
         self.max_missed, self.min_hits = int(max_missed), int(min_hits)
-        self.alpha, self.beta = float(alpha), float(beta)
+        self.R = float(noise) ** 2
+        self.q = float(agility) ** 2
         self.tracks = []
         self.next_id = 1
 
+    def _predict(self, t):
+        for ax in ("x", "y"):
+            p, v = t[ax], t["v" + ax]
+            P = t["P" + ax]
+            a, b, d = P[0] + 2 * P[1] + P[2] + self.q / 4, P[1] + P[2] + self.q / 2, P[2] + self.q
+            t["p" + ax] = p + v
+            t["Q" + ax] = [a, b, d]
+
+    def _correct(self, t, ax, z):
+        a, b, d = t["Q" + ax]
+        S = a + self.R
+        k0, k1 = a / S, b / S
+        y = z - t["p" + ax]
+        t[ax] = t["p" + ax] + k0 * y
+        t["v" + ax] = t["v" + ax] + k1 * y
+        t["P" + ax] = [(1 - k0) * a, (1 - k0) * b, d - k1 * b]
+
     def update(self, objects):
         """objects: rt.blobs / background.update(...).objects (records with cx, cy, box), or [x, y] points.
-        Returns the confirmed tracks: record(id, cx, cy, vx, vy, box, age, missed, speed)."""
+        Returns the confirmed tracks: record(id, cx, cy, vx, vy, box, age, missed, speed, error) — error is the
+        standard deviation of the position estimate in pixels."""
         pts = []
         for o in objects or []:
             if isinstance(o, (list, tuple)):
                 pts.append((float(o[0]), float(o[1]), None))
             else:
                 f = o.fields if hasattr(o, "fields") else o
-                pts.append((float(f["cx"]), float(f["cy"]), list(f["box"]) if "box" in f else None))
-        for t in self.tracks:                                # predict
-            t["px"], t["py"] = t["x"] + t["vx"], t["y"] + t["vy"]
-        gate = self.max_distance
-        if gate is None:
+                if "box" in f and f["box"] is not None:          # the box centre: steadier than the pixel centroid
+                    b = list(f["box"])                           # when the object has holes in its mask
+                    pts.append(((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0, b))
+                else:
+                    pts.append((float(f["cx"]), float(f["cy"]), None))
+        for t in self.tracks:
+            self._predict(t)
+        gate0 = self.max_distance
+        if gate0 is None:
             spans = [max(b[2] - b[0], b[3] - b[1]) for _, _, b in pts if b] or [40.0]
-            gate = max(40.0, 2.0 * float(np.median(spans)))
+            gate0 = max(40.0, 2.0 * float(np.median(spans)))
         pairs = []
         for i, t in enumerate(self.tracks):
+            gate = max(gate0, 4.0 * (t["Qx"][0] + t["Qy"][0] + 2 * self.R) ** 0.5) if self.max_distance is None \
+                else gate0
             for j, (x, y, _b) in enumerate(pts):
                 dd = ((t["px"] - x) ** 2 + (t["py"] - y) ** 2) ** 0.5
                 if dd <= gate:
@@ -1214,33 +1441,33 @@ class Tracker:
             pj.add(j)
             t = self.tracks[i]
             x, y, b = pts[j]
-            rx, ry = x - t["px"], y - t["py"]
-            t["x"], t["y"] = t["px"] + self.alpha * rx, t["py"] + self.alpha * ry
-            t["vx"] += self.beta * rx
-            t["vy"] += self.beta * ry
+            self._correct(t, "x", x)
+            self._correct(t, "y", y)
             t["box"], t["hits"], t["missed"] = b, t["hits"] + 1, 0
             t["age"] += 1
         for i, t in enumerate(self.tracks):
-            if i not in ti:
-                t["x"], t["y"] = t["px"], t["py"]
+            if i not in ti:                                  # hidden: keep the prediction and its growing doubt
+                t["x"], t["y"], t["Px"], t["Py"] = t["px"], t["py"], t["Qx"], t["Qy"]
                 t["missed"] += 1
                 t["age"] += 1
         self.tracks = [t for t in self.tracks if t["missed"] <= self.max_missed]
         for j, (x, y, b) in enumerate(pts):
             if j not in pj:
-                self.tracks.append({"id": self.next_id, "x": x, "y": y, "vx": 0.0, "vy": 0.0, "box": b, "hits": 1,
-                                    "missed": 0, "age": 1})
+                P0 = [self.R, 0.0, 100.0]
+                self.tracks.append({"id": self.next_id, "x": x, "y": y, "vx": 0.0, "vy": 0.0, "Px": list(P0),
+                                    "Py": list(P0), "box": b, "hits": 1, "missed": 0, "age": 1})
                 self.next_id += 1
         out = []
         for t in self.tracks:
             if t["hits"] >= self.min_hits:
                 out.append(_record(id=t["id"], cx=t["x"], cy=t["y"], vx=t["vx"], vy=t["vy"], box=t["box"],
-                                   age=t["age"], missed=t["missed"], speed=(t["vx"] ** 2 + t["vy"] ** 2) ** 0.5))
+                                   age=t["age"], missed=t["missed"], speed=(t["vx"] ** 2 + t["vy"] ** 2) ** 0.5,
+                                   error=((t["Px"][0] + t["Py"][0]) / 2) ** 0.5))
         return out
 
 
-def tracker(max_distance=None, max_missed=10, min_hits=2, alpha=0.6, beta=0.3):
-    return Tracker(max_distance, max_missed, min_hits, alpha, beta)
+def tracker(max_distance=None, max_missed=10, min_hits=2, noise=1.5, agility=0.3):
+    return Tracker(max_distance, max_missed, min_hits, noise, agility)
 
 
 # ------------------------------------------------------------------------------------------- 3-D
@@ -1335,14 +1562,24 @@ def module(interp=None):
          "backproject": backproject, "stereo_depth": stereo_depth}
     if interp is not None:
         def camera(index=0, width=None, height=None, fps=None, fourcc=None):
-            """A camera through OpenCV (pip install opencv-python); needs --allow-python. `width` may be a size
-            name or "WxH" ("fhd", "1600x900")."""
+            """A camera: through OpenCV when it is installed (needs --allow-python), otherwise through ffmpeg as in
+            native programs (needs --allow-ffi). `width` may be a size name or "WxH" ("fhd", "1600x900")."""
             from .security import need
-            need(interp, "python", "rt.camera()")
             if isinstance(width, (str, tuple, list)):
-                width, height = size(width)
-            return Camera(index, width, height, fps, fourcc)
+                width, height = size(width, height)
+            if _cv and not (isinstance(index, str) and index.startswith("lavfi:")):
+                need(interp, "python", "rt.camera()")
+                return Camera(index, width, height, fps, fourcc)
+            need(interp, "ffi", "rt.camera / rt.stream (runs ffmpeg)")
+            return _camera_ffmpeg(index, width, height, fps, fourcc)
+
+        def stream_(source, width=None, height=None, fps=None, realtime=None, loop=False):
+            """A video file or network stream (RTSP, HTTP, ...) through ffmpeg; needs --allow-ffi."""
+            from .security import need
+            need(interp, "ffi", "rt.camera / rt.stream (runs ffmpeg)")
+            return stream(source, width, height, fps, realtime, loop)
         m["camera"] = camera
+        m["stream"] = stream_
     return m
 
 

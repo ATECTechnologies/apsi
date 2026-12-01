@@ -1,0 +1,282 @@
+/* Video capture for `use rt` in native programs: cameras, video files and network streams (RTSP, HTTP, ...) read
+   through an ffmpeg process as raw RGB frames on a pipe. A reader thread keeps only the newest frame, so latency
+   never builds up when the program is slower than the source; frames that were replaced before being taken are
+   counted as dropped. Included at the end of apsi_tensor.c.
+     __rt_cap_open(args, width, height, every_frame) -> handle   (args: the ffmpeg command line)
+     __rt_cap_read(handle, timeout_s)       -> [frame or none, t_ns, ended, dropped]
+     __rt_cap_close(handle)
+     __rt_run(args)                         -> [exit code, output text]   (stdout and stderr together; for probes) */
+#define RT_CAPS 16
+typedef struct {
+    int used, ended, closing, lossless;
+    int64_t w, h, bytes, seq, taken, t_ns, dropped;
+    uint8_t *buf[2]; int latest, have;
+#ifdef _WIN32
+    HANDLE proc, rd, thread; CRITICAL_SECTION mu; CONDITION_VARIABLE cv;
+#else
+    pid_t pid; int fd; pthread_t thread; pthread_mutex_t mu; pthread_cond_t cv;
+#endif
+} RtCap;
+static RtCap rt_caps[RT_CAPS];
+
+static char **rt_argv(AV list, int *count) {
+    AV l = list; int64_t n = a_len(l);
+    char **argv = (char **)calloc((size_t)n + 1, sizeof(char *));
+    for (int64_t i = 0; i < n; i++) {
+        AV s = a_to_str(a_getitem(l, a_int(i)));
+        argv[i] = strdup(STR(s)->s);
+    }
+    *count = (int)n;
+    return argv;
+}
+static void rt_argv_free(char **argv, int n) { for (int i = 0; i < n; i++) free(argv[i]); free(argv); }
+
+#ifdef _WIN32
+static char *rt_cmdline(char **argv, int n) {        /* Windows quoting rules for CreateProcess */
+    size_t cap = 16; for (int i = 0; i < n; i++) cap += strlen(argv[i]) * 2 + 3;
+    char *s = (char *)malloc(cap), *p = s;
+    for (int i = 0; i < n; i++) {
+        if (i) *p++ = ' ';
+        *p++ = '"';
+        int bs = 0;
+        for (const char *c = argv[i]; *c; c++) {
+            if (*c == '\\') { bs++; continue; }
+            if (*c == '"') { for (int k = 0; k < bs * 2 + 1; k++) *p++ = '\\'; bs = 0; *p++ = '"'; continue; }
+            for (int k = 0; k < bs; k++) *p++ = '\\';
+            bs = 0; *p++ = *c;
+        }
+        for (int k = 0; k < bs * 2; k++) *p++ = '\\';
+        *p++ = '"';
+    }
+    *p = 0;
+    return s;
+}
+static int rt_spawn(char **argv, int n, HANDLE *proc, HANDLE *rd, int merge_err) {
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE r, w;
+    if (!CreatePipe(&r, &w, &sa, 1 << 20)) return 0;
+    SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof si); si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = w;
+    si.hStdError = merge_err ? w : GetStdHandle(STD_ERROR_HANDLE); si.hStdInput = NULL;
+    char *cmd = rt_cmdline(argv, n);
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    free(cmd); CloseHandle(w);
+    if (!ok) { CloseHandle(r); return 0; }
+    CloseHandle(pi.hThread);
+    *proc = pi.hProcess; *rd = r;
+    return 1;
+}
+static int64_t rt_read_full(RtCap *c, uint8_t *dst, int64_t n) {
+    int64_t got = 0;
+    while (got < n) {
+        DWORD k = 0; DWORD want = (DWORD)((n - got) > (1 << 30) ? (1 << 30) : (n - got));
+        if (!ReadFile(c->rd, dst + got, want, &k, NULL) || k == 0) break;
+        got += k;
+    }
+    return got;
+}
+#define RT_LOCK(c) EnterCriticalSection(&(c)->mu)
+#define RT_UNLOCK(c) LeaveCriticalSection(&(c)->mu)
+#define RT_SIGNAL(c) WakeAllConditionVariable(&(c)->cv)
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <errno.h>
+extern char **environ;
+static int rt_spawn(char **argv, int n, pid_t *pid, int *rd, int merge_err) {
+    (void)n;
+    int p[2];
+    if (pipe(p) != 0) return 0;
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+    if (merge_err) posix_spawn_file_actions_adddup2(&fa, p[1], 2);
+    posix_spawn_file_actions_addclose(&fa, p[0]);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", 0, 0);
+    int rc = posix_spawnp(pid, argv[0], &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(p[1]);
+    if (rc != 0) { close(p[0]); return 0; }
+    *rd = p[0];
+    return 1;
+}
+static int64_t rt_read_full(RtCap *c, uint8_t *dst, int64_t n) {
+    int64_t got = 0;
+    while (got < n) {
+        ssize_t k = read(c->fd, dst + got, (size_t)(n - got));
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) break;
+        got += k;
+    }
+    return got;
+}
+#define RT_LOCK(c) pthread_mutex_lock(&(c)->mu)
+#define RT_UNLOCK(c) pthread_mutex_unlock(&(c)->mu)
+#define RT_SIGNAL(c) pthread_cond_broadcast(&(c)->cv)
+#endif
+
+#ifdef _WIN32
+static DWORD WINAPI rt_cap_reader(LPVOID p) {
+#else
+static void *rt_cap_reader(void *p) {
+#endif
+    RtCap *c = (RtCap *)p;
+    for (;;) {
+        RT_LOCK(c);
+        while (c->lossless && c->seq > c->taken && !c->closing) {   /* every frame: wait until the last one was taken */
+#ifdef _WIN32
+            SleepConditionVariableCS(&c->cv, &c->mu, 50);
+#else
+            struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 50000000;
+            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&c->cv, &c->mu, &ts);
+#endif
+        }
+        int w = c->have ? 1 - c->latest : 0; int stop = c->closing; RT_UNLOCK(c);
+        if (stop) break;
+        if (rt_read_full(c, c->buf[w], c->bytes) < c->bytes) break;
+        RT_LOCK(c);
+        if (c->seq > c->taken) c->dropped++;              /* the newest frame replaces one nobody took */
+        c->latest = w; c->have = 1; c->seq++; c->t_ns = mono_ns();
+        RT_SIGNAL(c); RT_UNLOCK(c);
+    }
+    RT_LOCK(c); c->ended = 1; RT_SIGNAL(c); RT_UNLOCK(c);
+    return 0;
+}
+
+BI(tb_rt_cap_open) {
+    UNUSED;
+    a_need(A_PERM_FFI, "rt.camera / rt.stream (runs ffmpeg)");
+    int slot = -1; for (int i = 0; i < RT_CAPS; i++) if (!rt_caps[i].used) { slot = i; break; }
+    if (slot < 0) a_error("RuntimeError", "rt: too many video sources open at once (16)");
+    RtCap *c = &rt_caps[slot]; memset(c, 0, sizeof *c);
+    c->w = rt_int(a[1]); c->h = rt_int(a[2]); c->bytes = c->w * c->h * 3;
+    c->lossless = n > 3 && a[3].t == T_BOOL ? a[3].i != 0 : 0;
+    if (c->w <= 0 || c->h <= 0) a_error("ValueError", "rt: the frame size is not known");
+    int argc_; char **argv = rt_argv(a[0], &argc_);
+#ifdef _WIN32
+    int ok = rt_spawn(argv, argc_, &c->proc, &c->rd, 0);
+#else
+    int ok = rt_spawn(argv, argc_, &c->pid, &c->fd, 0);
+#endif
+    rt_argv_free(argv, argc_);
+    if (!ok) a_error("RuntimeError", "rt: could not start ffmpeg; install it (Windows: winget install ffmpeg, Linux: apt install ffmpeg, macOS: brew install ffmpeg) or put it on PATH");
+    c->buf[0] = (uint8_t *)malloc((size_t)c->bytes); c->buf[1] = (uint8_t *)malloc((size_t)c->bytes);
+    c->used = 1;
+#ifdef _WIN32
+    InitializeCriticalSection(&c->mu); InitializeConditionVariable(&c->cv);
+    c->thread = CreateThread(NULL, 0, rt_cap_reader, c, 0, NULL);
+#else
+    pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cv, NULL);
+    pthread_create(&c->thread, NULL, rt_cap_reader, c);
+#endif
+    return a_int(slot);
+}
+static RtCap *rt_cap_get(AV h) {
+    int64_t i = rt_int(h);
+    if (i < 0 || i >= RT_CAPS || !rt_caps[i].used) a_error("ValueError", "rt: this video source is closed");
+    return &rt_caps[i];
+}
+BI(tb_rt_cap_read) {
+    UNUSED;
+    RtCap *c = rt_cap_get(a[0]);
+    double timeout = n > 1 ? rt_num(a[1]) : 1.0;
+    int64_t deadline = mono_ns() + (int64_t)(timeout * 1e9);
+    int64_t sh[3] = {c->h, c->w, 3};
+    ATensor *o = NULL; int64_t t = 0; int ended = 0;
+    uint8_t *tmp = NULL;
+    RT_LOCK(c);
+    while (c->seq == c->taken && !c->ended) {
+        int64_t left = deadline - mono_ns();
+        if (left <= 0) break;
+#ifdef _WIN32
+        SleepConditionVariableCS(&c->cv, &c->mu, (DWORD)(left / 1000000 + 1));
+#else
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        int64_t ns = ts.tv_nsec + (left < 50000000 ? left : 50000000);
+        ts.tv_sec += ns / 1000000000; ts.tv_nsec = ns % 1000000000;
+        pthread_cond_timedwait(&c->cv, &c->mu, &ts);
+#endif
+    }
+    if (c->seq > c->taken) {
+        tmp = (uint8_t *)malloc((size_t)c->bytes);
+        memcpy(tmp, c->buf[c->latest], (size_t)c->bytes);  /* copy out quickly; convert outside the lock */
+        c->taken = c->seq; t = c->t_ns;
+        RT_SIGNAL(c);                                     /* room for the reader (every-frame mode) */
+    }
+    ended = c->ended && c->seq == c->taken;
+    int64_t dropped = c->dropped;
+    RT_UNLOCK(c);
+    AV fr = A_NONE;
+    if (tmp) {
+        o = t_new(DT_F32, 3, sh);
+        float *r = (float *)o->p;
+        for (int64_t i = 0; i < c->bytes; i++) r[i] = (float)tmp[i];
+        free(tmp);
+        fr = a_obj(o);
+    }
+    int sp = a_ntmp; A_PUSH(fr);
+    AV it[4] = {fr, a_int(t), a_bool(ended && !tmp), a_int(dropped)};
+    AV out = a_list(4, it);
+    a_ntmp = sp;
+    return out;
+}
+BI(tb_rt_cap_close) {
+    UNUSED;
+    int64_t i = rt_int(a[0]);
+    if (i < 0 || i >= RT_CAPS || !rt_caps[i].used) return A_NONE;
+    RtCap *c = &rt_caps[i];
+    RT_LOCK(c); c->closing = 1; RT_SIGNAL(c); RT_UNLOCK(c);
+#ifdef _WIN32
+    TerminateProcess(c->proc, 0);
+    WaitForSingleObject(c->thread, 2000); CloseHandle(c->thread); CloseHandle(c->rd);
+    WaitForSingleObject(c->proc, 2000); CloseHandle(c->proc);
+    DeleteCriticalSection(&c->mu);
+#else
+    kill(c->pid, SIGTERM);
+    pthread_join(c->thread, NULL); close(c->fd);
+    int st; waitpid(c->pid, &st, 0);
+    pthread_mutex_destroy(&c->mu); pthread_cond_destroy(&c->cv);
+#endif
+    free(c->buf[0]); free(c->buf[1]);
+    c->used = 0;
+    return A_NONE;
+}
+BI(tb_rt_run) {               /* a short helper process (ffprobe, ffmpeg -list_devices): its exit code and output */
+    UNUSED;
+    a_need(A_PERM_FFI, "rt.camera / rt.stream (runs ffmpeg)");
+    int argc_; char **argv = rt_argv(a[0], &argc_);
+    RtCap c; memset(&c, 0, sizeof c);
+#ifdef _WIN32
+    int ok = rt_spawn(argv, argc_, &c.proc, &c.rd, 1);
+#else
+    int ok = rt_spawn(argv, argc_, &c.pid, &c.fd, 1);
+#endif
+    rt_argv_free(argv, argc_);
+    if (!ok) { AV it[2] = {a_int(-1), a_str("")}; return a_list(2, it); }
+    size_t cap = 4096, len = 0; char *s = (char *)malloc(cap);
+    for (;;) {
+        if (len + 4096 > cap) { cap *= 2; s = (char *)realloc(s, cap); }
+#ifdef _WIN32
+        DWORD k = 0; if (!ReadFile(c.rd, s + len, 4096, &k, NULL) || k == 0) break;
+#else
+        ssize_t k = read(c.fd, s + len, 4096); if (k < 0 && errno == EINTR) continue; if (k <= 0) break;
+#endif
+        len += (size_t)k;
+        if (len > (64u << 20)) break;
+    }
+    s[len] = 0;
+    int code;
+#ifdef _WIN32
+    CloseHandle(c.rd); WaitForSingleObject(c.proc, 10000); DWORD ec = 0; GetExitCodeProcess(c.proc, &ec); CloseHandle(c.proc); code = (int)ec;
+#else
+    close(c.fd); int st = 0; waitpid(c.pid, &st, 0); code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+#endif
+    AV txt = a_str(s); free(s);
+    int sp = a_ntmp; A_PUSH(txt);
+    AV it[2] = {a_int(code), txt};
+    AV out = a_list(2, it);
+    a_ntmp = sp;
+    return out;
+}

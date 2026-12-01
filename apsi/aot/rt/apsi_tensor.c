@@ -1133,6 +1133,18 @@ static void t_setitem_host(AV v, AV index, AV val, int add) {
         }
         a_ntmp = sp; return;
     }
+    if (a->nd > 0 && sels[last].kind == 1 && sels[last].step == 1 && s->n == 1 && total > 0 && !add && (a->dt == DT_F64 || a->dt == DT_F32)) {
+        int64_t run = sels[last].len, nruns = total / (run ? run : 1);       /* x[...] = number: fill whole runs */
+        double xv = t_get(s, 0);
+        for (int64_t r = 0; r < nruns; r++) {
+            int64_t dst = sels[last].start;
+            for (int d = 0; d < last; d++) dst += sel_pos(&sels[d], cnt[d], a->sh[d]) * st[d];
+            if (a->dt == DT_F64) { double *x = (double *)a->p + dst; for (int64_t i = 0; i < run; i++) x[i] = xv; }
+            else { float *x = (float *)a->p + dst; float fv = (float)xv; for (int64_t i = 0; i < run; i++) x[i] = fv; }
+            for (int d = last - 1; d >= 0; d--) { if (sels[d].kind == 0) continue; if (++cnt[d] < sels[d].len) break; cnt[d] = 0; }
+        }
+        a_ntmp = sp; return;
+    }
     for (int64_t i = 0; i < total; i++) {
         int64_t dst = 0, si = 0;
         for (int d = 0; d < a->nd; d++) dst += sel_pos(&sels[d], cnt[d], a->sh[d]) * st[d];
@@ -2376,28 +2388,45 @@ BI(tb_rt_cells) {             /* __rt_cells(mask, c): the number of nonzero pixe
     }
     a_ntmp = sp; return a_obj(o);
 }
-static int rt_fcmp(const void *p, const void *q) { float a = *(const float *)p, b = *(const float *)q; return (a > b) - (a < b); }
-BI(tb_rt_bg) {   /* __rt_bg(x, mean, var, rate, slow, k2, min2, learning): background step in place -> [mask, light] */
+BI(tb_rt_bg) {   /* __rt_bg(x, mean, var, prev, still, rate, hold, k2, min2, learning): one background step in place
+                   -> [mask, light]. Foreground is never learned; foreground standing still for `hold` frames becomes
+                   background at once (parked objects, ghosts of where something stood while learning). */
     UNUSED;
     int sp = a_ntmp; AV vx = rt_f32_host(a[0]); A_PUSH(vx);
-    ATensor *X = TT(vx), *M = TT(a[1]), *V = TT(a[2]);
-    if (M->dt != DT_F32 || V->dt != DT_F32 || !same_shape(X, M) || !same_shape(X, V) || M->dev || V->dev)
+    ATensor *X = TT(vx), *M = TT(a[1]), *V = TT(a[2]), *Pv = TT(a[3]), *St = TT(a[4]);
+    if (M->dt != DT_F32 || V->dt != DT_F32 || Pv->dt != DT_F32 || St->dt != DT_F32 || !same_shape(X, M) || !same_shape(X, V)
+        || !same_shape(X, Pv) || !same_shape(X, St) || M->dev || V->dev || Pv->dev || St->dev)
         a_error("ValueError", "rt.background: the model does not match the frame");
-    float rate = (float)rt_num(a[3]), slow = (float)rt_num(a[4]), k2 = (float)rt_num(a[5]), md2 = (float)rt_num(a[6]);
-    int learning = a[7].t == T_BOOL ? a[7].i != 0 : rt_int(a[7]) != 0;
-    const float *x = (const float *)X->p; float *m = (float *)M->p, *va = (float *)V->p;
+    float rate = (float)rt_num(a[5]), hold = (float)rt_num(a[6]), k2 = (float)rt_num(a[7]), md2 = (float)rt_num(a[8]);
+    int learning = a[9].t == T_BOOL ? a[9].i != 0 : rt_int(a[9]) != 0;
+    const float *x = (const float *)X->p; float *m = (float *)M->p, *va = (float *)V->p, *pv = (float *)Pv->p, *st = (float *)St->p;
     int64_t nn = X->n, H = X->nd == 2 ? X->sh[0] : 1, W = X->nd == 2 ? X->sh[1] : nn, ns = 0;
     float *smp = (float *)malloc((size_t)(((H + 3) / 4) * ((W + 3) / 4) + 1) * sizeof(float));
     for (int64_t i = 0; i < H; i += 4) for (int64_t j = 0; j < W; j += 4) smp[ns++] = x[i * W + j] - m[i * W + j];
-    qsort(smp, (size_t)ns, sizeof(float), rt_fcmp);
-    float shift = ns ? smp[ns / 2] : 0.0f; free(smp);
+    float shift = 0.0f;
+    if (ns) {                                  /* the median by selection (Hoare), not a full sort */
+        int64_t lo = 0, hi = ns - 1, k = ns / 2;
+        while (lo < hi) {
+            float piv = smp[(lo + hi) / 2]; int64_t i = lo, j = hi;
+            while (i <= j) { while (smp[i] < piv) i++; while (smp[j] > piv) j--; if (i <= j) { float t = smp[i]; smp[i] = smp[j]; smp[j] = t; i++; j--; } }
+            if (k <= j) hi = j; else if (k >= i) lo = i; else break;
+        }
+        shift = smp[k];
+    }
+    free(smp);
     ATensor *o = t_new(DT_F32, X->nd, X->sh); float *f = (float *)o->p;
     for (int64_t i = 0; i < nn; i++) {
         float d = x[i] - m[i] - shift, sq = d * d, lim = va[i] * k2; if (lim < md2) lim = md2;
-        int fg = !learning && sq > lim; float r = fg ? slow : rate;
-        f[i] = fg ? 1.0f : 0.0f;
+        int fg = !learning && sq > lim;
+        float mv = x[i] - pv[i] - shift, slim = va[i] * (k2 / 4); if (slim < md2 / 4) slim = md2 / 4;
+        int still = fg && mv * mv <= slim;
+        st[i] = still ? st[i] + 1.0f : 0.0f;
+        float r = fg ? 0.0f : rate;
         m[i] += r * d + shift;
         float nv = va[i] + r * (sq - va[i]); va[i] = nv > 4.0f ? nv : 4.0f;
+        if (hold > 0 && st[i] >= hold) { m[i] = x[i]; st[i] = 0.0f; fg = 0; }
+        f[i] = fg ? 1.0f : 0.0f;
+        pv[i] = x[i];
     }
     AV items[2] = {a_obj(o), a_float(shift)}; A_PUSH(items[0]);
     AV out = a_list(2, items);
@@ -2429,6 +2458,7 @@ BI(tb_rt_label) {   /* __rt_label(cells, need_px): 8-connected groups of cells w
     free(seen); free(stack);
     a_ntmp = sp; return out;
 }
+BI(tb_rt_cap_open); BI(tb_rt_cap_read); BI(tb_rt_cap_close); BI(tb_rt_run);     /* apsi_capture.c */
 BI(tb_backend) { UNUSED; return a_str("native"); }
 BI(tb_card) { UNUSED; return a_bool(a_gpu_available()); }      /* __card(): tensors can live on a card here */          /* __backend(): shared modules ask which runtime runs them */
 BI(tb_gpu_devices) {          /* __gpu_devices(): [[index, name, "major.minor", multiprocessors, memory bytes], ...] */
@@ -2550,7 +2580,7 @@ static const TEnt tensor_builtins[] = {
     {"record", tb_record}, {"item", tb_item}, {"to_float", tb_to_float}, {"tolist", tb_tolist},
     {"param_count", tb_param_count}, {"tree_map", tb_tree_map}, {"tree_leaves", tb_tree_leaves},
     {"to_gpu", tb_to_gpu}, {"gpu_tensor", tb_to_gpu}, {"to_host", tb_to_host}, {"to_cpu", tb_to_host},
-    {"gpu_available", tb_gpu_available}, {"__gpu_info", tb_gpu_info}, {"__gpu_devices", tb_gpu_devices}, {"__backend", tb_backend}, {"__rt_gray", tb_rt_gray}, {"__rt_mask", tb_rt_mask}, {"__rt_sub", tb_rt_sub}, {"__rt_cells", tb_rt_cells}, {"__rt_bg", tb_rt_bg}, {"__rt_label", tb_rt_label}, {"__card", tb_card}, {"gpu_sync", tb_gpu_sync},
+    {"gpu_available", tb_gpu_available}, {"__gpu_info", tb_gpu_info}, {"__gpu_devices", tb_gpu_devices}, {"__backend", tb_backend}, {"__rt_gray", tb_rt_gray}, {"__rt_mask", tb_rt_mask}, {"__rt_sub", tb_rt_sub}, {"__rt_cells", tb_rt_cells}, {"__rt_bg", tb_rt_bg}, {"__rt_label", tb_rt_label}, {"__rt_cap_open", tb_rt_cap_open}, {"__rt_cap_read", tb_rt_cap_read}, {"__rt_cap_close", tb_rt_cap_close}, {"__rt_run", tb_rt_run}, {"__card", tb_card}, {"gpu_sync", tb_gpu_sync},
     {NULL, NULL}};
 /* the maths built-ins of the core take tensors and nodes through these */
 static const TEnt tensor_overrides[] = {
@@ -2564,6 +2594,7 @@ static const TEnt tensor_overrides[] = {
 #include "apsi_linalg.c"
 #include "apsi_lib.c"
 #include "apsi_frame.c"
+#include "apsi_capture.c"
 #include "apsi_sqlite.c"
 #include "apsi_net.c"
 #include "apsi_cplx.c"

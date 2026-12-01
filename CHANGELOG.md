@@ -135,10 +135,16 @@
   for comparisons, `where`, float32 arithmetic, `abs` / `sqrt`, dtype conversions and `x[..., k]`.
 - **Loops adapt to the machine:** the spin before each deadline is twice the worst recent sleep overshoot
   (0.1–3 ms) instead of a fixed 1.5 ms: less CPU on a quiet machine, no missed deadlines on a busy one.
-- **`rt.background()`**: a per-pixel model of the scene (mean and spread), lighting changes taken out, parked
-  objects fade in; `.update(frame)` gives `moving`, `mask`, `objects`, `light`.
-- **`rt.blobs(mask)`**: separate objects with tight boxes and true centres, a few milliseconds at 4K.
-- **`rt.tracker()`**: ids that stay with each object, velocity, prediction through short occlusions.
+- **`rt.background()`**: a per-pixel model of the scene (mean and spread), lighting changes taken out, moving things
+  never learned, things standing still for `absorb` frames (and ghosts of where something stood while learning)
+  taken into the scene at once; `.update(frame)` gives `moving`, `mask`, `objects`, `light`.
+- **`rt.blobs(mask)`**: separate objects with boxes exact to the pixel and true centres, a few milliseconds at 4K.
+- **`rt.tracker()`**: a constant-velocity Kalman filter per track: ids that stay with each object, velocity to
+  ±0.05 pixel per frame on the test square, the position's uncertainty (`error`), prediction through short
+  occlusions.
+- **Cameras, files and streams natively:** `rt.camera` and the new `rt.stream` (files, RTSP / HTTP / HLS / UDP /
+  SRT, test patterns) read through ffmpeg with a newest-frame reader thread, in native programs and under `apsi run`
+  without OpenCV (`--allow-ffi`); files can give every frame (`realtime=false`).
 - **3-D:** `rt.intrinsics`, `rotation`, `transform`, `project`, `locate`, `backproject` (depth image → point cloud),
   `stereo_depth`.
 - Same answers natively and under `apsi run` (`tests/native_aot/rt_detect.apsi`); `examples/48_detect_and_track.apsi`.

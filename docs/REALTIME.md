@@ -86,19 +86,29 @@ fn process(frame, info):
 rt.video(rt.camera(0, "fhd", fps=60), process, fps=60, seconds=30)
 ```
 
-* **`rt.background(alpha=0.03, k=3.0, min_diff=12, warmup=10, absorb=300)`** keeps the mean and the spread of every
+* **`rt.background(alpha=0.03, k=3.0, min_diff=12, warmup=10, absorb=60)`** keeps the mean and the spread of every
   pixel. A pixel is foreground only when it differs by more than `k` times *its own* usual noise (and at least
   `min_diff`), so a flickering screen or leaves in the wind do not count as motion while a still wall reacts to small
   changes. A brightness change over the whole frame (a lamp, the camera's auto-exposure) is measured and taken out
-  first (`r.light`). Something that stops moving fades into the background after about `absorb` frames
-  (`absorb=none`: never). Above 640×480 it works on every second pixel: the same objects, 4× less work.
+  first (`r.light`). Moving things are never learned into the scene, so they do not leave a smear in it; something
+  that stands still for `absorb` frames becomes scene at once (`absorb=none`: never). That also clears **ghosts**,
+  the places where something stood while the model was still learning. Above 640×480 it works on every second pixel:
+  the same objects, 4× less work.
 * **`rt.blobs(mask, min_area=0.0005)`** splits a mask into separate objects, largest first: `box` (tight, in pixels),
   `cx`, `cy` (true centre), `area`, `fraction`. Parts of one object that are a few pixels apart join into one blob.
   The cost stays a few milliseconds even at 4K.
-* **`rt.tracker(max_distance=none, max_missed=10, min_hits=2)`** matches objects to tracks by distance to each
-  track's predicted position, smooths position and velocity (alpha-beta filter), keeps a hidden object for
-  `max_missed` frames at its predicted place, and reports a track only after `min_hits` frames (no flicker from a
-  single noisy frame). It also takes plain `[x, y]` points, for example from your own detector or a model.
+* **`rt.tracker(max_distance=none, max_missed=10, min_hits=2, noise=1.5, agility=0.3)`** runs a constant-velocity
+  Kalman filter per axis for every track: position and velocity with their uncertainty, so noisy detections give a
+  smooth, unbiased position and an accurate velocity (`t.error` is the position's standard deviation in pixels).
+  `noise` is how far a detection may be off and `agility` how quickly things change speed (pixels per frame²).
+  Objects are matched to the closest predicted positions, a hidden object is kept for `max_missed` frames where it
+  should be, and a track is reported only after `min_hits` frames (no flicker from a single noisy frame). It measures
+  each object at the centre of its box, which holes in the mask do not move. It also takes plain `[x, y]` points,
+  for example from your own detector or a model.
+
+On the synthetic square (7 pixels per frame, 1280×720), the tracker reports 7.00 ± 0.05 pixels per frame and a box
+exact to the pixel (± 1 pixel from the 2× grid above 640×480); the ghost of where the square stood while the model
+learned is gone 60 frames after it left.
 
 The same code runs in native programs (`apsi build --native`) with the same answers.
 
@@ -183,11 +193,25 @@ the background model and tracker on every frame: 409 fps at 640×480, 235 fps at
   took the last one, so nothing is made just to be dropped, and every frame of a list is processed. A paced source
   never runs more than two frames ahead, so the frame you are working on is never painted over.
 
-### Cameras
+### Cameras, video files and network streams
 
-`rt.camera(index, size, fps=…)` opens a camera through OpenCV with the settings that matter for latency: a one-frame
-driver buffer, MJPG at 1280×720 and above (USB cameras reach 60–120 fps there only in MJPG), V4L2 on Linux and
-DirectShow on Windows. It needs `--allow-python` (OpenCV is a Python library) and `pip install opencv-python`.
+`rt.camera(index, size, fps=…)` opens a camera. Under `apsi run` with OpenCV installed it uses OpenCV (needs
+`--allow-python`) with a one-frame driver buffer and MJPG at 1280×720 and above (USB cameras reach 60–120 fps there
+only in MJPG). Everywhere else — native programs, and `apsi run` without OpenCV — it reads the camera through
+**ffmpeg**: DirectShow on Windows, V4L2 on Linux, AVFoundation on macOS. A reader thread keeps only the newest frame,
+so latency never builds up.
+
+```apsi
+let cam = rt.camera(0, "fhd", fps=60)                       # or "/dev/video2", or a DirectShow name on Windows
+let ip = rt.stream("rtsp://user:pass@10.0.0.5/stream1")     # IP cameras: RTSP over TCP, low-delay flags
+let web = rt.stream("https://example.com/live.m3u8", "hd")  # HTTP / HLS, scaled to 1280×720
+let file = rt.stream("clip.mp4")                            # plays at its own speed
+let all = rt.stream("clip.mp4", realtime=false)             # every frame, as fast as it decodes
+let test = rt.camera("lavfi:testsrc=size=1280x720:rate=60") # a test pattern paced like a camera
+```
+
+The ffmpeg sources need `--allow-ffi` (they run a program) and ffmpeg on the PATH (Windows: `winget install ffmpeg`,
+Linux: `apt install ffmpeg`, macOS: `brew install ffmpeg`); `APSI_FFMPEG` / `APSI_FFPROBE` point to another copy.
 
 ### CPU or GPU
 

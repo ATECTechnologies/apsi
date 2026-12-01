@@ -488,3 +488,37 @@ def test_windows_cross_build(tmp_path, monkeypatch):
     for prog in ("hello.apsi", "deep_recursion.apsi", "token_focus.apsi"):
         exe = build(os.path.join(HERE, "native_aot", prog), str(tmp_path / prog[:-5]), target="x86_64-w64-mingw32")
         assert exe.endswith(".exe") and os.path.getsize(exe) > 100000
+
+
+@pytest.mark.skipif(CC is None or not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="needs ffmpeg")
+def test_rt_stream_and_camera_native(tmp_path):
+    """rt.stream (a file, every frame) and rt.camera (an ffmpeg test pattern, paced live) natively, as apsi run."""
+    from apsi.aot.build import build
+    clip = tmp_path / "clip.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30",
+                    "-t", "2", "-pix_fmt", "yuv420p", str(clip)], check=True)
+    src = tmp_path / "cam.apsi"
+    src.write_text(
+        "use rt\n"
+        f"let s = rt.stream({str(clip)!r}, realtime=false)\n"
+        "print(s.width, s.height, round(s.fps))\n"
+        "let bg = rt.background()\nvar n = [0]\nvar seen = [0]\n"
+        "fn proc(frame, info):\n    n[0] = n[0] + 1\n    if bg.update(frame).moving:\n        seen[0] = seen[0] + 1\n"
+        "let r = rt.video(s, proc, warmup=0)\n"
+        "print(n[0], r.frames, r.dropped, seen[0] > 20)\n"
+        f"let f = rt.stream({str(clip)!r}, width=160, height=120).read()\n"
+        "print(shape(f), float(f[0, 0, 0]) >= 0)\n"
+        "let cam = rt.camera(\"lavfi:testsrc=size=320x240:rate=50\")\n"
+        "let r2 = rt.video(cam, proc, seconds=1.0)\n"
+        "print(cam.width, cam.height, r2.fps > 40 and r2.fps < 60, r2.latency_p50_ms < 30)\n")
+    exe = build(str(src), str(tmp_path / "cam"), perms=15)
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(HERE) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    want = subprocess.run([sys.executable, "-m", "apsi", "run", str(src), "--allow-ffi"], capture_output=True,
+                          text=True, env=env, timeout=120)
+    got = subprocess.run([exe], capture_output=True, text=True, timeout=120)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout == want.stdout
+    assert got.stdout.splitlines()[:2] == ["320 240 30", "60 60 0 true"]
+    assert got.stdout.splitlines()[-1] == "320 240 true true"
+    denied = subprocess.run([exe, "--sandbox"], capture_output=True, text=True, timeout=60)
+    assert "needs permission 'ffi'" in denied.stderr

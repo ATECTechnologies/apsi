@@ -3,8 +3,9 @@
 #   frames: gray resize downsample diff motion ema box_blur threshold edges fps_meter
 #   detection: blobs(mask) background() -> .update(frame) tracker() -> .update(objects)
 #   3-D: intrinsics rotation transform project locate backproject stereo_depth
+#   cameras and streams through ffmpeg: camera(index, size, fps) stream(file or rtsp:// / http:// url) (--allow-ffi)
 #   sources: synthetic(width, height, fps, noise), a list of frames; video(source, process, …) -> report
-# Native frames are float32 tensors with values 0…255. rt.camera needs OpenCV and runs with apsi run.
+# Native frames are float32 tensors with values 0…255.
 
 let _SPIN_NS = 200000
 
@@ -471,8 +472,177 @@ class _Frames(Source):
     fn _count(self) = len(self.frames)
     fn _frame(self, k) = _f32(self.frames[k])
 
+# ------------------------------------------------------------------------------------------- cameras and streams
+# Read through ffmpeg (on PATH, or APSI_FFMPEG / APSI_FFPROBE): a reader thread keeps only the newest frame.
+fn _ffmpeg() = getenv("APSI_FFMPEG") or "ffmpeg"
+fn _ffprobe() = getenv("APSI_FFPROBE") or "ffprobe"
+class _Capture(Source):
+    var handle = -1
+    var args = []
+    var timeout = 5.0
+    var every = false
+    fn start(self):
+        self.t0 = _now_ns()
+        self.k = 0
+        self.dropped = 0
+        if self.handle < 0:
+            self.handle = __rt_cap_open(self.args, self.width, self.height, self.every)
+        return self
+    fn stop(self):
+        self.closed = true
+        if self.handle >= 0:
+            __rt_cap_close(self.handle)
+            self.handle = -1
+    fn next(self):
+        if self.handle < 0:
+            self.start()
+        let r = __rt_cap_read(self.handle, self.timeout)
+        self.dropped = r[3]
+        if r[0] == none:
+            if r[2]:
+                self.closed = true
+                return none
+            if self.k == 0:
+                raise RuntimeError(f"{self.name}: no frame within {self.timeout:g} s; run this to see why: {' '.join(self.args[0:1] + self.args[4:])}")
+            return none
+        self.k = self.k + 1
+        return [r[0], r[1]]
+    fn read(self):
+        let got = self.next()
+        if got == none:
+            raise RuntimeError(f"{self.name}: no frame")
+        return got[0]
+    fn close(self) = self.stop()
+
+fn _probe(inp):
+    # [width, height, fps] of the first video stream of an input (a list of ffmpeg input arguments)
+    let r = __rt_run([_ffprobe(), "-v", "error"] + inp + ["-select_streams", "v:0", "-show_entries",
+                     "stream=width,height,r_frame_rate", "-of", "csv=p=0"])
+    if r[0] != 0:
+        return none
+    for line in r[1].splitlines():
+        let parts = line.strip().split(",")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            var f = 0.0
+            if len(parts) >= 3 and "/" in parts[2]:
+                let q = parts[2].split("/")
+                if float(q[1]) > 0:
+                    f = float(q[0]) / float(q[1])
+            return [int(parts[0]), int(parts[1]), f]
+    return none
+
+fn _windows() = _native_info()["os"] == "windows"
+
+fn _dshow_name(index):
+    # the name of the index-th DirectShow camera (Windows)
+    let r = __rt_run([_ffmpeg(), "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+    var names = []
+    for line in r[1].splitlines():
+        if "(video)" in line and "\"" in line:
+            let a = line.index("\"")
+            let b = line.index("\"", a + 1)
+            names.append(line[a + 1:b])
+    if int(index) >= len(names):
+        raise RuntimeError(f"rt.camera: camera {index} not found ({len(names)} cameras)")
+    return names[int(index)]
+
+fn _open(name, inp, width, height, fps, scale, realtime, loop, live=true):
+    var w = width
+    var h = height
+    var f = fps
+    if w == none or h == none:
+        let p = _probe(inp)
+        if p == none:
+            raise RuntimeError(f"{name}: cannot open {' '.join(inp)} (is ffmpeg installed and the source reachable?)")
+        w = p[0]
+        h = p[1]
+        if f == none and p[2] > 0:
+            f = p[2]
+    var args = [_ffmpeg(), "-hide_banner", "-loglevel", "fatal", "-nostdin"]
+    if realtime:
+        args.append("-re")
+    if loop:
+        args = args + ["-stream_loop", "-1"]
+    args = args + inp + ["-an", "-sn"]
+    if scale:
+        args = args + ["-vf", f"scale={int(w)}:{int(h)}"]
+    args = args + ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    var c = _Capture()
+    c.name = name
+    c.width = int(w)
+    c.height = int(h)
+    c.fps = float(f) if f != none else 0.0
+    c.args = args
+    c.every = not realtime and not live
+    return c
+
 fn camera(index=0, width=none, height=none, fps=none, fourcc=none):
-    raise NotImplementedError("rt.camera uses OpenCV and runs with apsi run; native programs: rt.synthetic(...) or a list of frames")
+    # a camera through ffmpeg: DirectShow on Windows, V4L2 on Linux (index or "/dev/videoN"), AVFoundation on macOS.
+    # width may be a size name or "WxH"; needs --allow-ffi (it runs ffmpeg)
+    var w = width
+    var h = height
+    if isinstance(width, str) or isinstance(width, tuple) or isinstance(width, list):
+        let wh = size(width, height)
+        w = wh[0]
+        h = wh[1]
+    var inp = []
+    let lowlat = ["-fflags", "nobuffer", "-flags", "low_delay"]
+    if isinstance(index, str) and (index.startswith("lavfi:")):
+        inp = ["-f", "lavfi", "-i", index[6:] + ",realtime"]            # a test pattern, paced like a camera
+    elif _windows():
+        inp = ["-f", "dshow", "-rtbufsize", "16M"]
+        if fps != none:
+            inp = inp + ["-framerate", str(fps)]
+        if w != none:
+            inp = inp + ["-video_size", f"{w}x{h}"]
+        if fourcc != none and str(fourcc).upper() == "MJPG":
+            inp = inp + ["-vcodec", "mjpeg"]
+        inp = inp + ["-i", "video=" + (index if isinstance(index, str) else _dshow_name(index))]
+    elif _native_info()["os"] == "macos":
+        inp = ["-f", "avfoundation"]
+        if fps != none:
+            inp = inp + ["-framerate", str(fps)]
+        if w != none:
+            inp = inp + ["-video_size", f"{w}x{h}"]
+        inp = inp + ["-i", str(index)]
+    else:
+        inp = lowlat + ["-f", "v4l2"]
+        if fps != none:
+            inp = inp + ["-framerate", str(fps)]
+        if w != none:
+            inp = inp + ["-video_size", f"{w}x{h}"]
+        if fourcc != none:
+            inp = inp + ["-input_format", "mjpeg" if str(fourcc).upper() == "MJPG" else str(fourcc).lower()]
+        inp = inp + ["-i", index if isinstance(index, str) else f"/dev/video{int(index)}"]
+    return _open("camera", inp, w, h, fps, false, false, false)
+
+fn stream(source, width=none, height=none, fps=none, realtime=none, loop=false):
+    # a video file or a network stream (rtsp://, rtmp://, http(s)://, udp://, srt://, or "lavfi:testsrc=…") through
+    # ffmpeg. width/height scale the frames; files play at their own speed (realtime=true, the default for files)
+    # or as fast as they decode (realtime=false); loop=true repeats a file. Needs --allow-ffi
+    var w = width
+    var h = height
+    if isinstance(width, str) or isinstance(width, tuple) or isinstance(width, list):
+        let wh = size(width, height)
+        w = wh[0]
+        h = wh[1]
+    let src = str(source)
+    let net = "://" in src
+    var inp = []
+    if src.startswith("lavfi:"):
+        inp = ["-f", "lavfi", "-i", src[6:] + ("" if realtime == false else ",realtime")]
+    elif src.startswith("rtsp://") or src.startswith("rtsps://"):
+        inp = ["-rtsp_transport", "tcp", "-fflags", "nobuffer", "-flags", "low_delay", "-i", src]
+    elif net:
+        inp = ["-fflags", "nobuffer", "-flags", "low_delay", "-i", src]
+    else:
+        inp = ["-i", src]
+    # files play at their own speed unless realtime=false (then every frame, as fast as it decodes); a test pattern
+    # (lavfi) is paced like a camera; network streams arrive at their own speed
+    let file = not net and not src.startswith("lavfi:")
+    let rt_ = realtime if realtime != none else (not net)
+    let scale = w != none and h != none
+    return _open("stream", inp, w, h, fps, scale, rt_ and file, loop, not file)
 
 # ------------------------------------------------------------------------------------------- detection
 fn _sub(a, st):
@@ -553,15 +723,19 @@ class Background:
     var k = 3.0
     var min_diff = 12.0
     var warmup = 10
-    var absorb = 300
+    var absorb = 60
     var step = none
     var mean = none
     var var_ = none
+    var prev = none
+    var still = none
     var n = 0
     var light = 0.0
     fn reset(self):
         self.mean = none
         self.var_ = none
+        self.prev = none
+        self.still = none
         self.n = 0
     fn update(self, frame, min_area=0.0005):
         let g = gray(frame)
@@ -572,11 +746,14 @@ class Background:
         if self.mean == none or shape(self.mean) != shape(x):
             self.mean = x + 0.0
             self.var_ = x * 0.0 + 25.0
+            self.prev = x + 0.0
+            self.still = x * 0.0
             self.n = 1
             return record(moving=false, fraction=0.0, mask=x * 0.0, objects=[], light=0.0)
         let a = 1.0 / (self.n + 1) if self.n < self.warmup else self.alpha
-        let slow = (1.0 / float(self.absorb)) if self.absorb else 0.0
-        let r = __rt_bg(x, self.mean, self.var_, a, slow, self.k * self.k, self.min_diff * self.min_diff, self.n < self.warmup)
+        let hold = float(self.absorb) if self.absorb else 0.0
+        let r = __rt_bg(x, self.mean, self.var_, self.prev, self.still, a, hold, self.k * self.k, self.min_diff * self.min_diff,
+                        self.n < self.warmup)
         let fg = r[0]
         let shift = r[1]
         self.light = shift
@@ -585,7 +762,7 @@ class Background:
         let frac = float(sum(fg)) / (shape(fg)[0] * shape(fg)[1])
         return record(moving=len(objs) > 0, fraction=frac, mask=fg, objects=objs, light=shift)
 
-fn background(alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=300, step=none):
+fn background(alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=60, step=none):
     var b = Background()
     b.alpha = float(alpha)
     b.k = float(k)
@@ -602,34 +779,49 @@ fn _median(xs):
     return float(a[len(a) // 2])
 
 class Tracker:
-    # an identity per moving thing from frame to frame, its velocity (pixels per frame), alpha-beta smoothed
+    # an identity per moving thing from frame to frame: a constant-velocity Kalman filter per axis (as apsi run)
     var max_distance = none
     var max_missed = 10
     var min_hits = 2
-    var alpha = 0.6
-    var beta = 0.3
+    var R = 2.25
+    var q = 0.09
     var tracks = []
     var next_id = 1
+    fn _predict(self, t):
+        for ax in ["x", "y"]:
+            let P = t["P" + ax]
+            t["p" + ax] = t[ax] + t["v" + ax]
+            t["Q" + ax] = [P[0] + 2 * P[1] + P[2] + self.q / 4, P[1] + P[2] + self.q / 2, P[2] + self.q]
+    fn _correct(self, t, ax, z):
+        let Q = t["Q" + ax]
+        let S = Q[0] + self.R
+        let k0 = Q[0] / S
+        let k1 = Q[1] / S
+        let y = z - t["p" + ax]
+        t[ax] = t["p" + ax] + k0 * y
+        t["v" + ax] = t["v" + ax] + k1 * y
+        t["P" + ax] = [(1 - k0) * Q[0], (1 - k0) * Q[1], Q[2] - k1 * Q[1]]
     fn update(self, objects):
         var pts = []
         for o in (objects if objects != none else []):
             if isinstance(o, list) or isinstance(o, tuple):
                 pts.append([float(o[0]), float(o[1]), none])
             else:
-                pts.append([float(o.cx), float(o.cy), list(o.box)])
+                let b = list(o.box)
+                pts.append([(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0, b])     # the box centre: steadier than the centroid
         for t in self.tracks:
-            t["px"] = t["x"] + t["vx"]
-            t["py"] = t["y"] + t["vy"]
-        var gate = self.max_distance
-        if gate == none:
+            self._predict(t)
+        var gate0 = self.max_distance
+        if gate0 == none:
             var spans = []
             for p in pts:
                 if p[2] != none:
                     spans.append(max(p[2][2] - p[2][0], p[2][3] - p[2][1]))
-            gate = max(40.0, 2.0 * _median(spans))
+            gate0 = max(40.0, 2.0 * _median(spans))
         var pairs = []
         for i in range(len(self.tracks)):
             let t = self.tracks[i]
+            let gate = max(gate0, 4.0 * sqrt(t["Qx"][0] + t["Qy"][0] + 2 * self.R)) if self.max_distance == none else gate0
             for j in range(len(pts)):
                 let dd = sqrt((t["px"] - pts[j][0]) ** 2 + (t["py"] - pts[j][1]) ** 2)
                 if dd <= gate:
@@ -645,12 +837,8 @@ class Tracker:
             ti.add(i)
             pj.add(j)
             var t = self.tracks[i]
-            let rx = pts[j][0] - t["px"]
-            let ry = pts[j][1] - t["py"]
-            t["x"] = t["px"] + self.alpha * rx
-            t["y"] = t["py"] + self.alpha * ry
-            t["vx"] = t["vx"] + self.beta * rx
-            t["vy"] = t["vy"] + self.beta * ry
+            self._correct(t, "x", pts[j][0])
+            self._correct(t, "y", pts[j][1])
             t["box"] = pts[j][2]
             t["hits"] = t["hits"] + 1
             t["missed"] = 0
@@ -660,28 +848,33 @@ class Tracker:
                 var t = self.tracks[i]
                 t["x"] = t["px"]
                 t["y"] = t["py"]
+                t["Px"] = t["Qx"]
+                t["Py"] = t["Qy"]
                 t["missed"] = t["missed"] + 1
                 t["age"] = t["age"] + 1
         self.tracks = [t for t in self.tracks if t["missed"] <= self.max_missed]
         for j in range(len(pts)):
             if not (j in pj):
                 self.tracks.append({"id": self.next_id, "x": pts[j][0], "y": pts[j][1], "vx": 0.0, "vy": 0.0,
-                                    "px": pts[j][0], "py": pts[j][1], "box": pts[j][2], "hits": 1, "missed": 0, "age": 1})
+                                    "px": pts[j][0], "py": pts[j][1], "Px": [self.R, 0.0, 100.0], "Py": [self.R, 0.0, 100.0],
+                                    "Qx": [self.R, 0.0, 100.0], "Qy": [self.R, 0.0, 100.0],
+                                    "box": pts[j][2], "hits": 1, "missed": 0, "age": 1})
                 self.next_id = self.next_id + 1
         var out = []
         for t in self.tracks:
             if t["hits"] >= self.min_hits:
                 out.append(record(id=t["id"], cx=t["x"], cy=t["y"], vx=t["vx"], vy=t["vy"], box=t["box"], age=t["age"],
-                                  missed=t["missed"], speed=sqrt(t["vx"] ** 2 + t["vy"] ** 2)))
+                                  missed=t["missed"], speed=sqrt(t["vx"] ** 2 + t["vy"] ** 2),
+                                  error=sqrt((t["Px"][0] + t["Py"][0]) / 2)))
         return out
 
-fn tracker(max_distance=none, max_missed=10, min_hits=2, alpha=0.6, beta=0.3):
+fn tracker(max_distance=none, max_missed=10, min_hits=2, noise=1.5, agility=0.3):
     var t = Tracker()
     t.max_distance = max_distance
     t.max_missed = int(max_missed)
     t.min_hits = int(min_hits)
-    t.alpha = float(alpha)
-    t.beta = float(beta)
+    t.R = float(noise) ** 2
+    t.q = float(agility) ** 2
     t.tracks = []
     return t
 
