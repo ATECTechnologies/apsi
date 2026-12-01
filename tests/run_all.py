@@ -245,6 +245,18 @@ def stage_gpu(r):
             bad = rc != 0 or re.search(r"\bFAIL\b|Error:", text) or (card and "gpu: none" in text)   # a card the program did not use
             st = "FAIL" if bad else ("PASS" if card else "SKIP")
             r.item("gpu", "native card: " + label, st, sec, _last(lg) if card or bad else "no card")
+    pexe = os.path.join(r.out, "pinn_gpu_check" + EXE)          # a PINN trained on the card, native
+    plog = r.log_path("gpu_pinn")
+    rc, sec = r.sh([PY, "-m", "apsi.aot.build", os.path.join(HERE, "native_win", "pinn_gpu_check.apsi"), "-o", pexe],
+                   plog, timeout=900)
+    if rc != 0 or not os.path.exists(pexe):
+        r.item("gpu", "native PINN on the card: build", "FAIL", sec, _last(plog))
+    else:
+        rc, sec = r.sh([pexe], plog, timeout=1800, append=True)
+        text = _read(plog)
+        bad = rc != 0 or re.search(r"\bFAIL\b|Error:", text) or (card and "gpu: none" in text)
+        st = "FAIL" if bad else ("PASS" if card else "SKIP")
+        r.item("gpu", "native PINN on the card", st, sec, _last(plog) if card or bad else "no card")
     for ex in GPU_EXAMPLES:
         p = os.path.join(ROOT, "examples", ex)
         if not os.path.exists(p):

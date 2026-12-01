@@ -1,0 +1,43 @@
+# A physics-informed network trained on the card from a native program, checked against the processor.
+# Run by tests/run_all.py (gpu stage).
+use gpu
+use pinn
+
+if not gpu_available():
+    print("gpu: none (", gpu_info(), ")")
+    exit(0)
+print("gpu:", gpu_info())
+# u'' + 4u = 0, u(0) = 1, u'(0) = 0  ->  u = cos(2t)
+fn loss(x, u, du, d2u):
+    return [mean((d2u[:, 0, 0] + 4.0 * u[:, 0]) ** 2), (u[0, 0] - 1.0) ** 2 + du[0, 0, 0] ** 2]
+
+# same weights on both sides: values, first and second derivatives, a few training steps
+seed(3)
+let small_gpu = pinn.mlp([1, 8, 1], act="tanh", device="gpu")
+seed(3)
+let small_cpu = pinn.mlp([1, 8, 1], act="tanh")
+print("device:", small_gpu.device, small_gpu.dtype, "PASS" if small_gpu.device == "gpu" else "FAIL")
+let t8 = reshape(linspace(0.0, 2.0, 8), 8, 1)
+let a = small_gpu.derivatives(t8)
+let b = small_cpu.derivatives(t8)
+let eu = float(max(abs(a.u - b.u)))
+let ed = float(max(abs(a.du - b.du)))
+let e2 = float(max(abs(a.d2u - b.d2u)))
+print("u / du / d2u vs processor:", eu, ed, e2, "PASS" if eu < 1e-4 and ed < 1e-3 and e2 < 1e-3 else "FAIL")
+let r1 = small_gpu.fit(t8, loss, epochs=5, lr=1e-2, verbose=false)
+let r2 = small_cpu.fit(t8, loss, epochs=5, lr=1e-2, verbose=false)
+let el = abs(r1.loss - r2.loss) / max(1e-6, r2.loss)
+print("5 training steps, relative loss difference:", el, "PASS" if el < 1e-2 else "FAIL")
+
+# a full solve on the card: the answer must be cos(2t)
+seed(1)
+let net = pinn.mlp([1, 32, 32, 1], act="tanh", device="gpu")
+let t = reshape(linspace(0.0, 2.0, 64), 64, 1)
+let t0 = clock()
+let epochs = int(getenv("APSI_PINN_EPOCHS", "1500"))
+let r = net.fit(t, loss, epochs=epochs, lr=1e-2, adapt=true, verbose=false)
+let dt = float((clock() - t0) / u.s)
+let v = net.u(tensor([[0.5], [1.0]]))
+let err = max(abs(float(v[0, 0]) - cos(1.0)), abs(float(v[1, 0]) - cos(2.0)))
+print("solve on the card: loss", r.loss, "error vs cos(2t)", round(err, 4), "in", round(dt, 2), "s",
+      "PASS" if err < 5e-2 or epochs < 1500 else "FAIL")
