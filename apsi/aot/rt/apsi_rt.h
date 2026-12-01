@@ -25,7 +25,7 @@ typedef enum {
     O_BIG                                                    /* an Int beyond 64 bits (apsi_dec.c) */
 } AKind;
 
-typedef struct AObj { struct AObj *gcnext; uint8_t kind, mark; } AObj;
+typedef struct AObj { struct AObj *gcnext; uint8_t kind, mark, pool; } AObj;   /* pool: its size class (0: malloc'd) */
 
 typedef struct AStr { AObj h; int64_t len; int64_t nchars; uint64_t hash; int ascii; char s[]; } AStr;
 typedef struct AList { AObj h; int64_t len, cap; AV *v; } AList;           /* list and tuple */
@@ -68,6 +68,8 @@ typedef struct AIter { AObj h; int kind; AV src; int64_t pos, end, step; AV aux;
 
 /* ------------------------------------------------------------------ values */
 #define A_NONE ((AV){.t = T_NONE, .i = 0})
+/* copy a value field by field: a whole-struct copy right after the fields were written stalls on store forwarding */
+#define A_CP(d, s) do { AV a_cp_ = (s); (d).t = a_cp_.t; (d).i = a_cp_.i; } while (0)
 static inline AV a_int(int64_t i) { AV v; v.t = T_INT; v.i = i; return v; }
 static inline AV a_float(double f) { AV v; v.t = T_FLOAT; v.f = f; return v; }
 static inline AV a_bool(int b) { AV v; v.t = T_BOOL; v.i = b ? 1 : 0; return v; }
@@ -78,7 +80,9 @@ static inline int a_is(AV v, AKind k) { return v.t == T_OBJ && v.o->kind == k; }
 typedef struct AFrame { struct AFrame *prev; int n; AV *slots; const char *name; int pos; int mod; } AFrame;   /* pos: line << 12 | column; mod: the file (0: the program) */
 void a_modules(const char **files, const char **sources, const unsigned char *internal, int n);
 extern AFrame *a_frame;
-void a_gc_safe(void);
+extern size_t a_allocated, a_threshold, a_dev_since, a_dev_limit;
+void a_gc_now(void);
+static inline void a_gc_safe(void) { if (a_allocated > a_threshold || a_dev_since > a_dev_limit) a_gc_now(); }   /* the safe-point check, inline */
 void a_gc_full(void);                       /* collect now (the card ran out of memory) */                      /* a safe point: collects when enough was allocated */
 void a_root(AV *slots, int n);             /* module globals */
 void *a_alloc(size_t size, AKind kind);
@@ -157,7 +161,8 @@ int a_isinstance(AV v, AV cls);
 AV a_super_attr(AV self, AV cls, const char *name);
 void a_init(int argc, char **argv);
 AV a_attr(AV o, const char *name);           /* o.name, AttributeError if missing */
-AV a_attrk(AV o, AV key);                    /* o.key with a prebuilt name string */
+AV a_attrk(AV o, AV key);
+AV a_callattr(AV o, AV key, int n, AV *args, ADict *kw);                    /* o.key with a prebuilt name string */
 void a_setattrk(AV o, AV key, AV v);
 AV a_call_spread(AV f, AV args, AV kw);      /* f(*args, **kw): a tuple/list and a dict (or None) */
 AV a_inplace(int op, AV a, AV b);            /* a op= b: lists and dicts change in place */
@@ -212,6 +217,15 @@ enum { OP_ADD = 1, OP_SUB, OP_MUL, OP_DIV, OP_FLOORDIV, OP_MOD, OP_POW, OP_MATMU
 /* ------------------------------------------------------------------ fast paths the compiler inlines */
 static inline AV a_add(AV a, AV b) { int64_t r; if (a.t == T_INT && b.t == T_INT && !__builtin_add_overflow(a.i, b.i, &r)) return a_int(r); if (a.t == T_FLOAT && b.t == T_FLOAT) return a_float(a.f + b.f); return a_binop(OP_ADD, a, b); }
 static inline AV a_sub(AV a, AV b) { int64_t r; if (a.t == T_INT && b.t == T_INT && !__builtin_sub_overflow(a.i, b.i, &r)) return a_int(r); if (a.t == T_FLOAT && b.t == T_FLOAT) return a_float(a.f - b.f); return a_binop(OP_SUB, a, b); }
+/* % and // on integers as Python has them (the result takes the divisor's sign); zero and the rest go the long way */
+static inline AV a_mod(AV a, AV b) {
+    if (a.t == T_INT && b.t == T_INT && b.i != 0 && b.i != -1) { int64_t r = a.i % b.i; if (r != 0 && ((r < 0) != (b.i < 0))) r += b.i; return a_int(r); }
+    return a_binop(OP_MOD, a, b);
+}
+static inline AV a_floordiv(AV a, AV b) {
+    if (a.t == T_INT && b.t == T_INT && b.i != 0 && b.i != -1) { int64_t q = a.i / b.i; if ((a.i % b.i != 0) && ((a.i < 0) != (b.i < 0))) q--; return a_int(q); }
+    return a_binop(OP_FLOORDIV, a, b);
+}
 static inline AV a_mul(AV a, AV b) { int64_t r; if (a.t == T_INT && b.t == T_INT && !__builtin_mul_overflow(a.i, b.i, &r)) return a_int(r); if (a.t == T_FLOAT && b.t == T_FLOAT) return a_float(a.f * b.f); return a_binop(OP_MUL, a, b); }
 /* a op b where a is a temporary nobody else holds: a tensor's buffer is reused */
 static inline AV a_binop_tmp(int op, AV a, AV b) {

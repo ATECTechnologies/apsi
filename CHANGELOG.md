@@ -111,6 +111,12 @@
   the same merges as `apsi run`) and `data.text_dataset` (text, JSONL, JSON, CSV, chat / instruction / Q&A records),
   `tokens.focus` / `unfold` / `fit_chat` / `outline` (Python read by a reader of Python's own syntax: the same parts
   as `apsi run`), `CustomLayer.train()` / `.eval()`. Every example prints the same under `apsi run` and natively.
+- **Native programs are faster:** integer loops about 7x faster than before (a slot copied whole right after it was
+  written stalled the processor; copies now go field by field), `for i in range(...)` is a C loop, `%` and `//` on
+  integers inline, `obj.method()` calls the method without making a bound method, list / str / dict methods are
+  called directly, small objects come from per-size free lists, small dicts are searched along their entries, and
+  integers turn into text without printf. `tests/speed` times eight programs against `apsi run` (6.5x faster on
+  average here; 18x on integer loops, 80x on start-up).
 - **One command runs every test:** `python tests/run_all.py` (or `TEST_APSI_2.6.6_ALL.bat` on Windows) goes through
   the environment, the toolchain, every `apsi run` test file, the native tests, every example on both backends, the
   stress tests, the security tests and the card, item by item, and writes `SUMMARY.txt` and `ALL_LOGS.txt`.

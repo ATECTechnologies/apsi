@@ -1,0 +1,7 @@
+# speed: tensors (tests/run_all.py times it native and under apsi run)
+seed(0)
+let a = randn(512, 512)
+var s = 0.0
+for i in range(20):
+    s = s + float(sum(a @ a))
+print(round(s, 3) != 0)

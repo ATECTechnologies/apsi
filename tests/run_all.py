@@ -8,6 +8,8 @@ Stages (in this order; each one runs even when an earlier one failed):
   native     every native test: each program built to an executable must print what apsi run prints
   examples   every example under apsi run and as a native program: the same output
   stress     many clients and tasks at once, memory over long runs, hostile files, fuzzing, the sandbox
+  speed      tests/speed/*.apsi: start-up, integer loops, calls, lists, dicts and strings, objects, text, tensors,
+             native against apsi run (the same output, then the time of each, best of three)
   security   permissions, signed packages, the servers, file formats, the fuzzers
   gpu        apsi cuda, the GPU test files, the card from a native program (exact, own kernels, tf32, bf16),
              the GPU examples, speed against apsi run
@@ -28,7 +30,7 @@ PY = sys.executable
 WIN = os.name == "nt"
 EXE = ".exe" if WIN else ""
 
-STAGES = ["env", "toolchain", "host", "native", "examples", "stress", "security", "gpu"]
+STAGES = ["env", "toolchain", "host", "native", "examples", "stress", "speed", "security", "gpu"]
 SECURITY = ["test_security.py", "test_modelpack.py", "test_ai_server.py", "test_web.py", "test_websocket.py",
             "test_native_fuzz.py", "test_venv.py"]
 OWN_STAGE = {"test_native_aot.py", "test_stress.py"} | set(SECURITY)
@@ -166,6 +168,47 @@ def stage_examples(r):
 
 def stage_stress(r):
     r.pytest("stress", os.path.join(HERE, "test_stress.py"))
+
+
+def _timed(r, cmd, log, env=None, cwd=ROOT, best_of=3):
+    best = None
+    for _ in range(best_of):
+        rc, sec = r.sh(cmd, log, timeout=900, env=env, cwd=cwd, append=True)
+        if rc != 0:
+            return rc, sec
+        best = sec if best is None else min(best, sec)
+    return 0, best
+
+
+def stage_speed(r):
+    folder = os.path.join(HERE, "speed")
+    rows = []
+    for f in sorted(os.listdir(folder)):
+        if not f.endswith(".apsi"):
+            continue
+        name, src = f[:-5], os.path.join(folder, f)
+        log = r.log_path("speed_" + name)
+        exe = os.path.join(r.out, "speed_" + name + EXE)
+        rc, bsec = r.sh([PY, "-m", "apsi.aot.build", src, "-o", exe], log, timeout=900)
+        if rc != 0:
+            r.item("speed", name, "FAIL", bsec, "native build failed: " + _last(log))
+            continue
+        nout = subprocess.run([exe], capture_output=True, text=True, timeout=900).stdout
+        hout = subprocess.run([PY, "-m", "apsi", "run", src], capture_output=True, text=True, timeout=1800,
+                              env=r.env, cwd=ROOT).stdout
+        if nout != hout:
+            r.item("speed", name, "FAIL", 0.0, f"native printed {nout[:60]!r}, apsi run {hout[:60]!r}")
+            continue
+        rc1, tn = _timed(r, [exe], log)
+        rc2, th = _timed(r, [PY, "-m", "apsi", "run", src], log, best_of=2)
+        ok = rc1 == 0 and rc2 == 0
+        rows.append((name, tn, th))
+        r.item("speed", name, "PASS" if ok else "FAIL", tn,
+               f"native {tn:.3f} s | apsi run {th:.3f} s | {th / tn:.1f}x  (built in {bsec:.1f} s)" if ok else _last(log))
+    if rows:
+        import math
+        g = math.exp(sum(math.log(th / tn) for _, tn, th in rows) / len(rows))
+        r.line(f"      native is {g:.1f}x apsi run's speed over these {len(rows)} programs (geometric mean)")
 
 
 def stage_security(r):

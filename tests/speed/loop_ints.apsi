@@ -1,0 +1,5 @@
+# speed: loop ints (tests/run_all.py times it native and under apsi run)
+var s = 0
+for i in range(20000000):
+    s = s + i % 7
+print(s)

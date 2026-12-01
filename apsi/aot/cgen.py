@@ -195,7 +195,10 @@ BINOPS = {"+": "OP_ADD", "-": "OP_SUB", "*": "OP_MUL", "/": "OP_DIV", "//": "OP_
 CMPOPS = {"==": "OP_EQ", "!=": "OP_NE", "<": "OP_LT", "<=": "OP_LE", ">": "OP_GT", ">=": "OP_GE", "in": "OP_IN",
           "not in": "OP_NOTIN", "is": "OP_IS", "is not": "OP_ISNOT"}
 FAST_CMP = {"<": "a_lt", "<=": "a_le", ">": "a_gt", ">=": "a_ge", "==": "a_eqf"}
-FAST_BIN = {"+": "a_add", "-": "a_sub", "*": "a_mul"}
+# `S[3] = S[T+2];`: a slot copied to a slot. Copied whole, the 16-byte load right after the value was written as a
+# tag byte and an 8-byte payload cannot take the data from the store buffer and waits for it (7x slower loops)
+_SLOT_COPY = re.compile(r"^((?:S|G)\[[A-Za-z0-9_+ ]+\]) = ((?:S|G)\[[A-Za-z0-9_+ ]+\]);$")
+FAST_BIN = {"+": "a_add", "-": "a_sub", "*": "a_mul", "%": "a_mod", "//": "a_floordiv"}
 
 
 def cstr(s):
@@ -782,6 +785,9 @@ class CGen:
 
     # ---- output helpers
     def emit(self, s):
+        m = _SLOT_COPY.match(s)
+        if m:                     # a value moved between slots: field by field (see A_CP in apsi_rt.h)
+            s = f"A_CP({m.group(1)}, {m.group(2)});"
         self.fn.lines.append("    " * self.fn.ind + s)
 
     def tmp(self):
@@ -1381,6 +1387,28 @@ class CGen:
 
             def pre():
                 self.emit(f"if ({st}.t == T_NONE) {{ if ({c} >= {e}) break; {cur} = a_int({c}++); }}")
+                self.emit(f"else if (!a_next({st}, &{cur})) break;")
+                self.bind_for(targets, cur)
+            self.loop(["for (;;) {", "    a_gc_safe();"], s.body, s.else_body, pre)
+            return
+        if (isinstance(it, A.Call) and isinstance(it.func, A.Name) and it.func.id == "range" and not it.kwargs
+                and 1 <= len(it.args) <= 3 and not any(isinstance(x, A.Spread) for x in it.args)
+                and self.where("range")[0] == "builtin"):
+            # for i in range(a, b, c): a C integer loop when the bounds are integers (else the range object, as before)
+            vals = [self.hold(self.expr(x)) for x in it.args]
+            lo, hi, step = (("a_int(0)", vals[0], "a_int(1)") if len(vals) == 1 else
+                            (vals[0], vals[1], "a_int(1)") if len(vals) == 2 else tuple(vals))
+            ints = " && ".join(f"({v}.t == T_INT || {v}.t == T_BOOL)" for v in vals)
+            st = self.tmp()
+            base = self.block_of(vals)
+            self.emit(f"{st} = ({ints} && {step}.i != 0) ? A_NONE : a_iter(a_call({self.k_builtin('range')}, "
+                      f"{len(vals)}, &{base}, NULL));")
+            c, e, d = self.label("i"), self.label("e"), self.label("d")
+            cur = self.tmp()
+            self.emit(f"int64_t {c} = {lo}.i, {e} = {hi}.i, {d} = {step}.i;")
+
+            def pre():
+                self.emit(f"if ({st}.t == T_NONE) {{ if ({d} > 0 ? {c} >= {e} : {c} <= {e}) break; {cur} = a_int({c}); {c} += {d}; }}")
                 self.emit(f"else if (!a_next({st}, &{cur})) break;")
                 self.bind_for(targets, cur)
             self.loop(["for (;;) {", "    a_gc_safe();"], s.body, s.else_body, pre)
@@ -2194,13 +2222,21 @@ finally:
             self.thunks.append("\n".join(lines))
             lib = self.hold(self.expr(f.obj))
             return self.hold(f"a_builtin({cstr(name)}, cthunk{k}, a_int((int64_t)(intptr_t)a_csym({lib}, {cstr(name)})))")
+        meth = None
         # super().name(...) inside a method
         if isinstance(f, A.Attr) and isinstance(f.obj, A.Call) and isinstance(f.obj.func, A.Name) and \
                 f.obj.func.id == "super" and not f.obj.args:
             cls_name, self_name = self.method_owner(e)
             fv = self.hold(f"a_super_attr({self.load(self_name)}, {self.load(cls_name)}, {cstr(f.name)})")
+        elif isinstance(f, A.Attr) and not (isinstance(f.obj, A.Name) and f.obj.id == "u"):
+            # obj.method(...): a method found on the class is called with obj first, without making a bound method
+            meth = (self.hold(self.expr(f.obj)), self.k_str(f.name))
+            fv = None
         else:
             fv = self.hold(self.expr(f))
+        if fv is None and (any(isinstance(a, A.Spread) for a in e.args) or any(k is None for k, _ in e.kwargs)):
+            fv = self.hold(f"a_attrk({meth[0]}, {meth[1]})")
+            meth = None
         dspread = [a.value for a in e.args if isinstance(a, A.Spread) and a.double]
         pargs = [a for a in e.args if not (isinstance(a, A.Spread) and a.double)]
         spread = any(isinstance(a, A.Spread) for a in pargs) or any(k is None for k, _ in e.kwargs) or dspread
@@ -2216,6 +2252,8 @@ finally:
             d = self.e_DictLit(A.DictLit([(A.Str(k), v) for k, v in e.kwargs]))
             kw = f"(ADict *){d}.o"
         if not e.args:
+            if meth is not None:
+                return self.hold(f"a_callattr({meth[0]}, {meth[1]}, 0, NULL, {kw})")
             return self.hold(f"a_call({fv}, 0, NULL, {kw})")
         f_ = self.fn
         base = f_.t
@@ -2224,6 +2262,8 @@ finally:
         for i, a in enumerate(e.args):
             v = self.expr(a)
             self.emit(f"S[T+{base + i}] = {v};")
+        if meth is not None:
+            return self.hold(f"a_callattr({meth[0]}, {meth[1]}, {len(e.args)}, &S[T+{base}], {kw})")
         return self.hold(f"a_call({fv}, {len(e.args)}, &S[T+{base}], {kw})")
 
     def method_owner(self, node):

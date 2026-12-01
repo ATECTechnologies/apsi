@@ -1,0 +1,12 @@
+# speed: dicts strings (tests/run_all.py times it native and under apsi run)
+var d = {}
+for i in range(500000):
+    d[str(i)] = i
+var n = 0
+for k in d:
+    n = n + d[k]
+print(n)
+var parts = []
+for i in range(300000):
+    parts.append(f"{i}:{i * 2}")
+print(len(",".join(parts)))

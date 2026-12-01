@@ -14,7 +14,7 @@
 /* =================================================================== memory: mark and sweep at safe points */
 AFrame *a_frame = NULL;
 static AObj *a_objects = NULL;
-static size_t a_allocated = 0, a_threshold = 64u << 20;
+size_t a_allocated = 0, a_threshold = 64u << 20;
 typedef struct ARoots { AV *slots; int n; struct ARoots *next; } ARoots;
 static ARoots *a_roots = NULL;
 AHandler *a_handler = NULL;
@@ -44,9 +44,18 @@ static void *xrealloc(void *p, size_t n) {
     return q;
 }
 
+/* small objects come from free lists by size class (16 bytes apart, up to 256): most objects are small and short-lived,
+   and taking one back from a list costs far less than malloc + free each time */
+#define POOL_CLASSES 16
+#define POOL_KEEP 65536                         /* at most this many spare objects per class are kept */
+static AObj *pool_free[POOL_CLASSES + 1]; static int pool_n[POOL_CLASSES + 1];
 void *a_alloc(size_t size, AKind kind) {
-    AObj *o = (AObj *)xmalloc(size);
-    memset(o, 0, size);
+    AObj *o;
+    unsigned cls = size <= 16 * POOL_CLASSES ? (unsigned)((size + 15) / 16) : 0;
+    if (cls && pool_free[cls]) { o = pool_free[cls]; pool_free[cls] = o->gcnext; pool_n[cls]--; }
+    else o = (AObj *)xmalloc(cls ? cls * 16 : size);
+    memset(o, 0, cls ? cls * 16 : size);
+    o->pool = (uint8_t)cls;
     o->kind = (uint8_t)kind;
     o->gcnext = a_objects;
     a_objects = o;
@@ -133,6 +142,8 @@ static void free_obj(AObj *o) {
     case O_TENSOR: a_tensor_free(o); break;
     default: break;
     }
+    unsigned cls = o->pool;
+    if (cls && pool_n[cls] < POOL_KEEP) { o->gcnext = pool_free[cls]; pool_free[cls] = o; pool_n[cls]++; return; }
     free(o);
 }
 
@@ -155,7 +166,7 @@ static void a_collect(void) {
 }
 void a_gc_full(void) { a_collect(); }
 extern size_t a_dev_since, a_dev_limit;
-void a_gc_safe(void) { if (a_allocated > a_threshold || a_dev_since > a_dev_limit) { a_collect(); a_dev_since = 0; } }
+void a_gc_now(void) { a_collect(); a_dev_since = 0; }
 
 static _Noreturn void a_key_error(AV k);
 #define QTY(v) ((AQty *)(v).o)
@@ -175,9 +186,21 @@ static uint64_t fnv(const char *s, int64_t n) {
     return h ? h : 1;
 }
 static int64_t utf8_count(const char *s, int64_t n, int *ascii) {
-    int64_t c = 0; *ascii = 1;
-    for (int64_t i = 0; i < n; i++) { unsigned char b = (unsigned char)s[i]; if (b >= 0x80) *ascii = 0; if ((b & 0xC0) != 0x80) c++; }
+    int64_t i = 0;                                   /* ASCII text, eight bytes at a time */
+    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, s + i, 8); if (w & 0x8080808080808080ull) break; }
+    for (; i < n && !((unsigned char)s[i] & 0x80); i++) {}
+    if (i == n) { *ascii = 1; return n; }
+    int64_t c = i; *ascii = 0;
+    for (; i < n; i++) if ((((unsigned char)s[i]) & 0xC0) != 0x80) c++;
     return c;
+}
+/* an integer in decimal: what printf("%lld") writes, without printf */
+static int fmt_i64(char *t, int64_t v) {
+    char buf[24]; int k = 0; uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+    do { buf[k++] = (char)('0' + u % 10); u /= 10; } while (u);
+    int n = 0; if (v < 0) t[n++] = '-';
+    while (k) t[n++] = buf[--k];
+    t[n] = 0; return n;
 }
 AV a_strn(const char *s, int64_t n) {
     AStr *o = (AStr *)a_alloc(sizeof(AStr) + (size_t)n + 1, O_STR);
@@ -309,8 +332,9 @@ static int64_t dict_find(ADict *d, AV k, uint64_t h, uint64_t *slot) {
         p = (p + 1) & (uint64_t)(d->icap - 1);
     }
 }
+static inline uint64_t hash_of(AV k);
 void a_dict_set(ADict *d, AV k, AV v) {
-    uint64_t h = a_hash(k), slot;
+    uint64_t h = hash_of(k), slot;
     int64_t i = dict_find(d, k, h, &slot);
     if (i >= 0) { d->e[i].v = v; return; }
     if ((d->nent + 1) * 3 > d->icap * 2 || d->nent + 1 > d->cap) {
@@ -326,8 +350,24 @@ void a_dict_set(ADict *d, AV k, AV v) {
     d->e[i].k = k; d->e[i].v = v; d->e[i].hash = h; d->e[i].used = 1;
     d->idx[slot] = i; d->len++;
 }
+static inline uint64_t hash_of(AV k) {          /* a string's hash is kept in it */
+    if (k.t == T_OBJ && k.o->kind == O_STR && ((AStr *)k.o)->hash) return ((AStr *)k.o)->hash;
+    return a_hash(k);
+}
 int a_dict_get(ADict *d, AV k, AV *out) {
-    int64_t i = dict_find(d, k, a_hash(k), NULL);
+    if (d->nent <= 8 && k.t == T_OBJ && k.o->kind == O_STR) {   /* an instance's few fields: look along them */
+        uint64_t h = hash_of(k); AStr *ks = (AStr *)k.o;
+        for (int64_t j = 0; j < d->nent; j++) {
+            ADEnt *e = &d->e[j];
+            if (!e->used || e->hash != h || e->k.t != T_OBJ) continue;
+            if (e->k.o == k.o || (e->k.o->kind == O_STR && ((AStr *)e->k.o)->len == ks->len && !memcmp(((AStr *)e->k.o)->s, ks->s, (size_t)ks->len))) {
+                if (out) *out = e->v;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    int64_t i = dict_find(d, k, hash_of(k), NULL);
     if (i < 0) return 0;
     if (out) *out = d->e[i].v;
     return 1;
@@ -714,7 +754,7 @@ static void repr_into(SB *b, AV v, int repr) {
     switch (v.t) {
     case T_NONE: sb_puts(b, a_pymode ? "None" : "none"); return;
     case T_BOOL: sb_puts(b, v.i ? (a_pymode ? "True" : "true") : (a_pymode ? "False" : "false")); return;
-    case T_INT: snprintf(t, sizeof t, "%lld", (long long)v.i); sb_puts(b, t); return;
+    case T_INT: fmt_i64(t, v.i); sb_puts(b, t); return;
     case T_FLOAT: float_repr(v.f, t, sizeof t); sb_puts(b, t); return;
     default: break;
     }
@@ -839,6 +879,7 @@ static void repr_into(SB *b, AV v, int repr) {
 }
 AV a_to_str(AV v) {
     if (a_is(v, O_STR)) return v;
+    if (v.t == T_INT) { char t[24]; int n = fmt_i64(t, v.i); return a_strn(t, n); }     /* the common case, no builder */
     SB b = {0}; repr_into(&b, v, 0); return sb_done(&b);
 }
 AV a_repr(AV v) { SB b = {0}; repr_into(&b, v, 1); return sb_done(&b); }
@@ -1971,16 +2012,26 @@ void a_unpack(AV v, int n, AV *out) {
 /* =================================================================== attributes and calls */
 /* names looked up by C code (class_lookup, descriptors): one string object each, made once */
 static AV intern_tab[2048]; static int intern_n = 0, intern_rooted = 0;
-static AV a_intern(const char *name) {
+static AV a_intern_slow(const char *name);
+static int intern_tabled;
+static AV a_intern(const char *name) {         /* the same literal again: found by its address (then checked) */
+    static struct { const char *p; AV v; } memo[64];
+    unsigned k = (unsigned)(((uintptr_t)name >> 3) & 63);
+    if (memo[k].p == name && memo[k].v.t == T_OBJ && !strcmp(STR(memo[k].v)->s, name)) return memo[k].v;
+    AV v = a_intern_slow(name);
+    if (intern_tabled) { memo[k].p = name; memo[k].v = v; }      /* only strings in the table: they stay alive */
+    return v;
+}
+static AV a_intern_slow(const char *name) {
     size_t len = strlen(name); uint64_t h = 1469598103934665603ULL; for (size_t i = 0; i < len; i++) h = (h ^ (unsigned char)name[i]) * 1099511628211ULL;
     if (!intern_rooted) { for (int i = 0; i < 2048; i++) intern_tab[i] = A_NONE; a_root(intern_tab, 2048); intern_rooted = 1; }
     size_t p = h & 2047;
     for (int tries = 0; tries < 2048; tries++, p = (p + 1) & 2047) {
         AV v = intern_tab[p];
-        if (v.t == T_NONE) { if (intern_n > 1500) return a_str(name); AV s = a_strn(name, (int64_t)len); intern_tab[p] = s; intern_n++; return s; }
-        if ((size_t)STR(v)->len == len && !memcmp(STR(v)->s, name, len)) return v;
+        if (v.t == T_NONE) { if (intern_n > 1500) { intern_tabled = 0; return a_str(name); } AV s = a_strn(name, (int64_t)len); intern_tab[p] = s; intern_n++; intern_tabled = 1; return s; }
+        if ((size_t)STR(v)->len == len && !memcmp(STR(v)->s, name, len)) { intern_tabled = 1; return v; }
     }
-    return a_str(name);
+    intern_tabled = 0; return a_str(name);
 }
 static AV class_lookup(AClass *c, const char *name) {
     AV k = a_intern(name), v;
@@ -2788,10 +2839,11 @@ static AV str_format_impl(AV fmt, int n, AV *a, ADict *kw, AV mapping) {
 }
 static AV m_str_format(int n, AV *a, ADict *kw, AV s) { return str_format_impl(s, n, a, kw, A_NONE); }
 static AV m_str_format_map(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return str_format_impl(s, 0, NULL, NULL, a[0]); }
+static ABuiltinFn *mo_out;                     /* set: method_of only reports the C function (no object made) */
 static AV method_of(AV o, const char *name) {
     AV none; none.t = 255; none.i = 0;
     if (o.t != T_OBJ) return none;
-    #define M(n_, f_) if (!strcmp(name, n_)) return a_builtin(n_, f_, o)
+    #define M(n_, f_) if (!strcmp(name, n_)) { if (mo_out) { *mo_out = f_; return A_NONE; } return a_builtin(n_, f_, o); }
     switch (o.o->kind) {
     case O_BYTES:
         M("decode", m_bytes_decode); M("hex", m_bytes_hex); M("startswith", m_bytes_startswith); M("endswith", m_bytes_endswith);
@@ -3309,7 +3361,7 @@ static void json_out(SB *b, AV v, int indent, int depth) {
     switch (v.t) {
     case T_NONE: sb_puts(b, "null"); return;
     case T_BOOL: sb_puts(b, v.i ? "true" : "false"); return;
-    case T_INT: snprintf(t, sizeof t, "%lld", (long long)v.i); sb_puts(b, t); return;
+    case T_INT: fmt_i64(t, v.i); sb_puts(b, t); return;
     case T_FLOAT: if (isnan(v.f)) sb_puts(b, "NaN"); else if (isinf(v.f)) sb_puts(b, v.f > 0 ? "Infinity" : "-Infinity"); else { float_repr(v.f, t, sizeof t); sb_puts(b, t); } return;
     default: break;
     }
@@ -3709,6 +3761,37 @@ AV a_attrk(AV o, AV key) {
         for (AClass *c = s->cls; c; c = c->base) if (a_dict_get(c->attrs, key, &v)) { if (a_is(v, O_INST) && descr_kind(v)) return a_attr(o, STR(key)->s); return a_is(v, O_FUNC) ? a_bound(o, v) : v; }
     }
     return a_attr(o, STR(key)->s);
+}
+static AV method_of(AV o, const char *name);
+static ABuiltinFn *mo_out;
+static ABuiltinFn method_fn(AV o, const char *name) { ABuiltinFn f = NULL; mo_out = &f; method_of(o, name); mo_out = NULL; return f; }
+/* o.key(args): a function found on o's class is called with o first; a list / str / dict ... method is called on o
+   directly (the C function found once per call site's name); anything else as o.key, then called */
+AV a_callattr(AV o, AV key, int n, AV *args, ADict *kw) {
+    if (o.t == T_OBJ) {
+        uint8_t kd = o.o->kind;
+        if (kd == O_LIST || kd == O_STR || kd == O_DICT || kd == O_SET || kd == O_TUPLE || kd == O_BYTES || kd == O_BYTEARRAY) {
+            static struct { AObj *key; uint8_t kind; ABuiltinFn fn; } memo[256];
+            unsigned h = (unsigned)((((uintptr_t)key.o) >> 4) ^ kd) & 255;
+            ABuiltinFn fn = NULL;
+            if (memo[h].key == key.o && memo[h].kind == kd) fn = memo[h].fn;           /* names are program constants */
+            else if ((fn = method_fn(o, STR(key)->s)) != NULL) { memo[h].key = key.o; memo[h].kind = kd; memo[h].fn = fn; }
+            if (fn) return fn(n, args, kw, o);
+        }
+    }
+    if (a_is(o, O_INST)) {
+        AInst *s = (AInst *)o.o; AV v;
+        if (!a_dict_get(s->attrs, key, &v))
+            for (AClass *c = s->cls; c; c = c->base) if (a_dict_get(c->attrs, key, &v)) {
+                if (a_is(v, O_FUNC)) {
+                    AV buf[n + 1]; buf[0] = o;
+                    for (int i = 0; i < n; i++) buf[i + 1] = args[i];
+                    return a_call(v, n + 1, buf, kw);
+                }
+                break;
+            }
+    }
+    return a_call(a_attrk(o, key), n, args, kw);
 }
 void a_setattrk(AV o, AV key, AV v) {
     if (a_is(o, O_INST) && a_is(key, O_STR) && class_has_descr(((AInst *)o.o)->cls)) {

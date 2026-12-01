@@ -1,0 +1,11 @@
+# speed: objects (tests/run_all.py times it native and under apsi run)
+class P:
+    fn __init__(self, x, y):
+        self.x = x
+        self.y = y
+    fn norm2(self) = self.x * self.x + self.y * self.y
+var acc = 0.0
+for i in range(1000000):
+    let p = P(i * 1.0, 2.0)
+    acc = acc + p.norm2()
+print(acc)

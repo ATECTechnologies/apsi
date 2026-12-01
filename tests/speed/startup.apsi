@@ -1,0 +1,2 @@
+# speed: startup (tests/run_all.py times it native and under apsi run)
+print("hello")

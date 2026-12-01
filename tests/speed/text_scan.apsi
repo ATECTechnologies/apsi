@@ -1,0 +1,7 @@
+# speed: text scan (tests/run_all.py times it native and under apsi run)
+let text = "naïve café, 東京 and Bangkok; " * 20000
+var letters = 0
+for i in range(len(text)):
+    if text[i].isalpha():
+        letters = letters + 1
+print(letters)
