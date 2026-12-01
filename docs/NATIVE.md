@@ -155,16 +155,19 @@ about 1.7× faster than `apsi run` on a small CNN.
 
 These programs keep running with `apsi run`. A native build that reaches one of them stops with a message that says so.
 
-- in `layers`: `diagnose`, `pack_model` / `load_package`, `training_params` / `training_update`, `pinn_fit` (use `pinn`) and the PyTorch bridge; GGUF, ONNX and PyTorch files in `models`;
-  `text_dataset`, `train_tokenizer` and Parquet in `data`; `tokens.focus` / `fit_chat` / `outline` (they read
-  Python syntax trees); PostgreSQL / Redis / MySQL over TLS and TLS serving on Windows; `layout`'s `numpy_dtype()`;
-  WebSocket session mode (`handler(ws)` looping over messages: write `handler(ws, msg)`)
+- in `layers`: `diagnose`, `pack_model` / `load_package`, `training_params` / `training_update` and the PyTorch
+  bridge; ONNX and PyTorch files in `models`; `pinn_fit(backend="gpu")` (Taylor mode on the card; the processor path
+  is native); Parquet and `train_tokenizer(engine="rust")` in `data`; PostgreSQL / Redis / MySQL over TLS and TLS
+  serving on Windows; `layout`'s `numpy_dtype()`; WebSocket session mode (`handler(ws)` looping over messages: write
+  `handler(ws, msg)`)
 - `rt.camera` (OpenCV) and the module `python`; in programs converted from Python, Python modules other than the
   stand-ins listed under "Programs converted from Python"
 - Python modules (`pyimport`, `import numpy`), except `asyncio`
 
 Random numbers are the same as in `apsi run`: `seed`, `rand`, `randn`, `randint` and `permutation` draw NumPy's
-Generator (PCG64) sequence bit for bit.
+Generator (PCG64) sequence bit for bit. What draws from a generator of its own under `apsi run` does so natively too
+(a layer's `init(seed=…)` in `torch`, a seeded `DataLoader`, every environment and algorithm in `rl`), so dropout
+masks, shuffles, episodes and actions come out the same.
 
 ### Errors
 

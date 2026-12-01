@@ -32,9 +32,16 @@ fn _prod(xs):
     return p
 fn _raw(x) = stop_gradient(x) if not (isinstance(x, int) or isinstance(x, float)) else x
 fn _seed_for(seed, i) = none if seed == none else int(seed) * 7919 + i
-fn _setseed(seed):
-    if seed != none:
-        __builtin("seed")(int(seed))
+# a layer's init(seed=…) draws from its own generator, as torch_compat's default_rng(seed): the global stream
+# (dropout masks, rand()) is left where it was
+fn _seeded(layer, seed):
+    if seed == none:
+        return layer._draw(seed)
+    seed_push(int(seed))
+    try:
+        return layer._draw(seed)
+    finally:
+        seed_pop()
 fn _uniform(bound, shp) = (rand(*shp) * 2.0 - 1.0) * bound
 fn _neg_inf(shp) = full(shp, -inf)
 fn _is_float_tensor(t) = not (isinstance(t, int) or isinstance(t, float) or isinstance(t, bool)) and (str(t.dtype).startswith("float"))
@@ -210,8 +217,8 @@ class Linear(TorchLayer):
         self.i = int(in_features)
         self.o = int(out_features)
         self.bias = bool(bias)
-    fn init(self, seed=0):
-        _setseed(seed)
+    fn init(self, seed=0) = _seeded(self, seed)
+    fn _draw(self, seed=0):
         let b = 1 / sqrt(self.i) if self.i else 0
         let w = _uniform(b, [self.o, self.i])
         return record(weight=w, bias=_uniform(b, [self.o])) if self.bias else record(weight=w)
@@ -227,8 +234,8 @@ class Bilinear(TorchLayer):
         self.b = int(in2_features)
         self.o = int(out_features)
         self.bias = bool(bias)
-    fn init(self, seed=0):
-        _setseed(seed)
+    fn init(self, seed=0) = _seeded(self, seed)
+    fn _draw(self, seed=0):
         let bd = 1 / sqrt(self.a)
         let w = _uniform(bd, [self.o, self.a, self.b])
         return record(weight=w, bias=_uniform(bd, [self.o])) if self.bias else record(weight=w)
@@ -268,8 +275,8 @@ class Embedding(TorchLayer):
         self.pad = none if padding_idx == none else int(padding_idx) % self.n
         if max_norm != none:
             raise RuntimeError("Embedding(max_norm=…) is not supported")
-    fn init(self, seed=0):
-        _setseed(seed)
+    fn init(self, seed=0) = _seeded(self, seed)
+    fn _draw(self, seed=0):
         var w = randn(self.n, self.d)
         if self.pad != none:
             w[self.pad] = 0.0
@@ -354,8 +361,8 @@ class _ConvNd(TorchLayer):
         else:
             self.pad = _tuple(padding, nd)
         self.name = f"Conv{nd}d"
-    fn init(self, seed=0):
-        _setseed(seed)
+    fn init(self, seed=0) = _seeded(self, seed)
+    fn _draw(self, seed=0):
         let fan_in = self.cin // self.groups * _prod(self.k)
         let b = 1 / sqrt(fan_in)
         let w = _uniform(b, [self.cout, self.cin // self.groups] + self.k)
@@ -646,8 +653,8 @@ class _RNNBase(TorchLayer):
             for d in range(2 if self.bi else 1):
                 out.append([layer, d, f"_l{layer}{'_reverse' if d else ''}"])
         return out
-    fn init(self, seed=0):
-        _setseed(seed)
+    fn init(self, seed=0) = _seeded(self, seed)
+    fn _draw(self, seed=0):
         let b = 1 / sqrt(self.h)
         var out = {}
         let G = self.gates * self.h
@@ -807,8 +814,8 @@ class MultiheadAttention(TorchLayer):
         self.kdim = int(kdim) if kdim != none else self.E
         self.vdim = int(vdim) if vdim != none else self.E
         self.same = self.kdim == self.E and self.vdim == self.E
-    fn init(self, seed=0):
-        _setseed(seed)
+    fn init(self, seed=0) = _seeded(self, seed)
+    fn _draw(self, seed=0):
         var out = {}
         if self.same:
             out["in_proj_weight"] = _xavier([3 * self.E, self.E])
@@ -1854,13 +1861,28 @@ class DataLoader:
         self.shuffle = bool(shuffle)
         self.drop = bool(drop_last)
         self.collate = collate_fn
-        _setseed(seed)
+        self._rng = none                    # its own generator when seeded, as torch_compat's default_rng(seed)
+        if seed != none:
+            seed_push(int(seed))
+            self._rng = __rng_get()
+            seed_pop()
     fn __len__(self):
         let n = len(self.ds)
         return n // self.bs if self.drop else -((-n) // self.bs)
+    fn _order(self, n):
+        if not self.shuffle:
+            return list(range(n))
+        if self._rng == none:
+            return [int(v) for v in permutation(n)]
+        let outer = __rng_get()
+        __rng_put(self._rng)
+        let order = [int(v) for v in permutation(n)]
+        self._rng = __rng_get()
+        __rng_put(outer)
+        return order
     fn __iter__(self):
         let n = len(self.ds)
-        let order = [int(v) for v in permutation(n).tolist()] if self.shuffle else list(range(n))
+        let order = self._order(n)
         for i in range(0, n, self.bs):
             let idx = order[i:i + self.bs]
             if self.drop and len(idx) < self.bs:

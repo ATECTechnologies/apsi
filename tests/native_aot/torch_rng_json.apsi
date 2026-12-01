@@ -1,0 +1,20 @@
+use torch as torch
+print(rand(2))
+let X = randn(4, 2, seed=0)
+print(rand(2))
+let l = torch.Linear(2, 3)
+let p = l.init(seed=1)
+print(rand(2))
+print(torch.dropout(ones(6), 0.5))
+let ds = torch.TensorDataset(arange(10.0))
+let dl = torch.DataLoader(ds, batch_size=4, shuffle=true, seed=7)
+for ep in range(2):
+    for b in dl:
+        print(b)
+print(rand(2))
+var deep = "[" * 50000
+try:
+    json_parse(deep)
+except RecursionError:
+    print("deep json refused")
+print("ok", flush=true)

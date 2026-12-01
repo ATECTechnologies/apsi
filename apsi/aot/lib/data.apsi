@@ -2,6 +2,8 @@
 # Sources: from_list, from_range, from_tensors, from_generator, from_csv, from_jsonl, from_npy, from_files;
 # stages: map, filter, batch, unbatch, shuffle, take, skip, repeat, window, shard, interleave, prefetch, cache.
 
+use hub as __hub
+
 class LengthUnknown(TypeError):
     pass
 
@@ -472,6 +474,500 @@ fn open_tensor(path, shape, dtype="f32", mode="w+"):
     let p = path if path.endswith(".npy") else path + ".npy"
     return __npy_map(p, shape, str(dtype), mode)
 
-fn text_dataset(source, tokenizer="bytes", seq_len=512, format="auto", field=none, template=none, chat="auto", eos=none, train_on_prompt=false, pack=true, stride=none, text_split="file") = _not_native("text_dataset")
 
-fn train_tokenizer(source, vocab_size=8000, min_frequency=2, special_tokens=["<|endoftext|>"], lower=false, format="auto", field=none, template=none, text_split="file", verbose=false, engine="auto") = _not_native("train_tokenizer")
+# ================================================================ training text (apsi run's textdata and bpe)
+let _TEXT_KEYS = ["text", "content", "body", "document", "story"]
+let _CHAT_KEYS = ["messages", "conversations", "conversation", "dialog"]
+let _ROLE_MAP = {"human": "user", "user": "user", "gpt": "assistant", "assistant": "assistant", "bot": "assistant",
+                 "model": "assistant", "system": "system", "tool": "tool"}
+let _IGNORE = -100
+
+fn _text_kind(name):
+    let n = name.lower()
+    for pair in [[".jsonl", "jsonl"], [".ndjson", "jsonl"], [".json", "json"], [".csv", "csv"], [".tsv", "tsv"],
+                 [".parquet", "parquet"], [".txt", "text"], [".md", "text"], [".text", "text"]]:
+        if n.endswith(pair[0]):
+            return pair[1]
+    return none
+
+# a string that names files (a path, a glob, a folder), not text itself (text has new lines or is long)
+fn _path_like(s) = isinstance(s, str) and "\n" not in s and len(s) < 1024 and (_text_kind(s) != none or exists(s) or "*" in s or "?" in s or "[" in s)
+
+fn _text_files(src):
+    var out = []
+    for s0 in (src if isinstance(src, list) or isinstance(src, tuple) else [src]):
+        let s = str(s0)
+        if "*" in s or "?" in s or "[" in s:
+            out.extend(sorted(_glob(s)))
+        elif is_dir(s):
+            out.extend(sorted([f for f in _glob(s.rstrip("/\\") + "/**/*") if _text_kind(f) != none]))
+        else:
+            out.append(s)
+    if len(out) == 0:
+        raise RuntimeError(f"text_dataset: no files match {src}")
+    return out
+
+fn _read_records(path, text_split="file"):
+    let kind = _text_kind(path) or "text"
+    if not exists(path):
+        raise RuntimeError(f"text_dataset: '{path}' does not exist")
+    let text = read_text(path)
+    let body = text[1:] if text.startswith("﻿") else text
+    if kind == "jsonl":
+        var n = 0
+        var out = []
+        for line in body.splitlines():
+            n = n + 1
+            if line.strip() != "":
+                try:
+                    out.append(json_parse(line))
+                except ValueError as e:
+                    raise RuntimeError(f"{path} line {n}: not valid JSON ({e})")
+        return out
+    if kind == "json":
+        var v = json_parse(body)
+        if isinstance(v, dict):
+            let lists = [v[k] for k in v if isinstance(v[k], list)]
+            v = lists[0] if len(lists) == 1 else [v]
+        return v
+    if kind == "csv" or kind == "tsv":
+        let rows = [r for r in body.splitlines() if r != ""]
+        if len(rows) == 0:
+            return []
+        let sep = "\t" if kind == "tsv" else ","
+        let head = rows[0].split(sep)
+        return [{head[i]: (cells[i] if i < len(cells) else none) for i in range(len(head))} for cells in [r.split(sep) for r in rows[1:]]]
+    if kind == "parquet":
+        raise RuntimeError("reading .parquet runs with apsi run (pyarrow); native programs read jsonl, json, csv and text")
+    if text_split == "line":
+        return [l for l in body.splitlines() if l.strip() != ""]
+    if text_split == "paragraph":
+        return [q.strip() for q in body.split("\n\n") if q.strip() != ""]
+    return [body]
+
+fn _rget(rec, k):
+    if isinstance(rec, dict):
+        return rec.get(k)
+    if __is_rec(rec):
+        return rec[k] if k in keys(rec) else none
+    return getattr(rec, k, none)
+
+fn _rkeys(rec) = list(rec) if isinstance(rec, dict) else (list(keys(rec)) if __is_rec(rec) else [])
+
+# the format of one record: text, chat, instruction, completion, qa or other
+fn detect_format(rec):
+    if isinstance(rec, str):
+        return "text"
+    let ks = set(_rkeys(rec))
+    if any([k in ks for k in _CHAT_KEYS]):
+        return "chat"
+    if "instruction" in ks and ("output" in ks or "response" in ks):
+        return "instruction"
+    if "prompt" in ks and ("completion" in ks or "response" in ks or "chosen" in ks):
+        return "completion"
+    if "question" in ks and "answer" in ks:
+        return "qa"
+    if any([k in ks for k in _TEXT_KEYS]):
+        return "text"
+    return "other"
+
+fn _chat_turns(msgs):
+    var out = []
+    for m in (msgs or []):
+        let role = _rget(m, "role") or _rget(m, "from") or "user"
+        var text = _rget(m, "content")
+        if text == none:
+            text = _rget(m, "value")
+        if isinstance(text, list):
+            text = "".join([str(_rget(q, "text") or "") for q in text])
+        let r = str(role).lower()
+        out.append([_ROLE_MAP.get(r, r), "" if text == none else str(text)])
+    return out
+
+fn _render_chat(turns, style):
+    var parts = []
+    for t in turns:
+        let role = t[0]
+        let text = t[1]
+        let train = role == "assistant"
+        if style == "chatml":
+            parts.extend([[false, f"<|im_start|>{role}\n"], [train, text + "<|im_end|>"], [false, "\n"]])
+        elif style == "llama3":
+            parts.extend([[false, f"<|start_header_id|>{role}<|end_header_id|>\n\n"], [train, text + "<|eot_id|>"]])
+        elif style == "gemma":
+            let r = "model" if role == "assistant" else "user"
+            parts.extend([[false, f"<start_of_turn>{r}\n"], [train, text + "<end_of_turn>"], [false, "\n"]])
+        elif style == "mistral":
+            parts.extend([[false, f"[INST] {text} [/INST]"]] if not train else [[true, f" {text}</s>"]])
+        else:
+            let name = {"user": "User", "assistant": "Assistant", "system": "System"}.get(role, role.title())
+            parts.extend([[false, f"{name}: "], [train, text], [false, "\n"]])
+    if style == "llama3" and len(parts) > 0:
+        parts.insert(0, [false, "<|begin_of_text|>"])
+    return parts
+
+fn _first_of(rec, names):
+    for k in names:
+        if _rget(rec, k) != none:
+            return _rget(rec, k)
+    return none
+
+# one record as [[trained?, text]] in order
+fn _to_parts(rec, fmt="auto", field=none, template=none, chat_style="plain"):
+    if template != none:
+        if callable(template):
+            let out = template(rec)
+            if (isinstance(out, list) or isinstance(out, tuple)) and len(out) == 2 and isinstance(out[0], str) and isinstance(out[1], str):
+                return [[false, out[0]], [true, out[1]]]
+            return [[true, str(out)]]
+        var vals = {}
+        for k in _rkeys(rec):
+            let v = _rget(rec, k)
+            vals[k] = "" if v == none else v
+        try:
+            return [[true, str(template).format(**vals)]]
+        except KeyError as e:
+            raise RuntimeError(f"text_dataset: the template uses {e} but a record has only {sorted(list(vals))}")
+    if field != none:
+        let v = rec if isinstance(rec, str) else _rget(rec, field)
+        if v == none:
+            raise RuntimeError(f"text_dataset: a record has no field '{field}' (it has {_rkeys(rec)})")
+        return [[true, str(v)]]
+    let kind = detect_format(rec) if fmt == "auto" else fmt
+    if kind == "text":
+        return [[true, rec]] if isinstance(rec, str) else [[true, str(_first_of(rec, _TEXT_KEYS))]]
+    if kind == "chat":
+        var turns = _chat_turns(_first_of(rec, _CHAT_KEYS))
+        if _rget(rec, "system") and not any([t[0] == "system" for t in turns]):
+            turns.insert(0, ["system", str(_rget(rec, "system"))])
+        return _render_chat(turns, chat_style)
+    if kind == "instruction":
+        let inp = _rget(rec, "input")
+        var out = _rget(rec, "output")
+        if out == none:
+            out = _rget(rec, "response")
+        if chat_style != "plain":
+            return _render_chat([["user", str(_rget(rec, "instruction")) + (f"\n\n{inp}" if inp else "")], ["assistant", str(out)]], chat_style)
+        let pr = f"### Instruction:\n{_rget(rec, 'instruction')}\n\n" + (f"### Input:\n{inp}\n\n" if inp else "") + "### Response:\n"
+        return [[false, pr], [true, str(out)]]
+    if kind == "completion" or kind == "qa":
+        let q = _rget(rec, "prompt") if kind == "completion" else _rget(rec, "question")
+        let a0 = _first_of(rec, ["completion", "response", "chosen", "answer"])
+        let a = "" if a0 == none else a0
+        if chat_style != "plain":
+            return _render_chat([["user", str(q)], ["assistant", str(a)]], chat_style)
+        if kind == "qa":
+            return [[false, f"Question: {q}\nAnswer: "], [true, str(a)]]
+        return [[false, str(q)], [true, str(a)]]
+    let strs = [str(_rget(rec, k)) for k in _rkeys(rec) if isinstance(_rget(rec, k), str)]
+    if len(strs) == 0:
+        raise RuntimeError(f"text_dataset: cannot tell how to read a record with fields {_rkeys(rec)}; give field=\"name\" or template=\"... {{name}} ...\"")
+    return [[true, "\n".join(strs)]]
+
+# ---- tokenizers for text_dataset: "bytes", "chars", anything with encode(text), or a function
+class ByteTokenizer:
+    var vocab_size = 257
+    var eos_id = 256
+    fn encode(self, text) = list(text.encode("utf-8"))
+    fn decode(self, ids) = bytes([int(i) for i in ids if 0 <= int(i) and int(i) < 256]).decode("utf-8", "replace")
+
+class CharTokenizer:
+    fn __init__(self):
+        self.stoi = {}
+        self.itos = [""]
+        self.eos_id = 0
+        self.vocab_size = 1
+    fn encode(self, text):
+        var out = []
+        for ch in text:
+            if ch not in self.stoi:
+                self.stoi[ch] = len(self.itos)
+                self.itos.append(ch)
+                self.vocab_size = len(self.itos)
+            out.append(self.stoi[ch])
+        return out
+    fn decode(self, ids) = "".join([self.itos[int(i)] for i in ids if 0 < int(i) and int(i) < len(self.itos)])
+
+fn _make_tokenizer(tok):
+    if tok == none or tok == "bytes":
+        return ByteTokenizer()
+    if tok == "chars" or tok == "char":
+        return CharTokenizer()
+    if isinstance(tok, str):
+        raise RuntimeError(f"text_dataset: tokenizer '{tok}' is not known: give hub.tokenizer(\"repo\"), lm.tokenizer, a function, \"bytes\" or \"chars\"")
+    return tok
+
+fn _encode_text(tok, text):
+    var ids = none
+    if hasattr(tok, "encode"):
+        try:
+            ids = tok.encode(text, add_special_tokens=false)
+        except TypeError:
+            ids = tok.encode(text)
+    elif callable(tok):
+        ids = tok(text)
+    else:
+        raise RuntimeError("text_dataset: the tokenizer needs an encode(text) method or must be a function")
+    if hasattr(ids, "ids"):
+        ids = ids.ids
+    return [int(i) for i in ids]
+
+fn _eos_of(tok, eos):
+    if eos != none:
+        return none if eos == false else int(eos)
+    for name in ["eos_id", "eos_token_id"]:
+        let v = getattr(tok, name, none)
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+    let added = getattr(tok, "added", none) or {}
+    for t in ["<|endoftext|>", "<|im_end|>", "<|eot_id|>", "</s>", "<eos>"]:
+        if t in added:
+            return int(added[t])
+    return none
+
+fn _chat_style(tok, style):
+    if style != none and style != "auto":
+        return style
+    let added = getattr(tok, "added", none) or {}
+    for pair in [["<|start_header_id|>", "llama3"], ["<start_of_turn>", "gemma"], ["<|im_start|>", "chatml"]]:
+        if pair[0] in added:
+            return pair[1]
+    return "plain"
+
+fn _token_stream(records, tok, fmt, field, template, style, eos, train_on_prompt):
+    let eos_id = _eos_of(tok, eos)
+    for rec in records:
+        var ids = []
+        var lab = []
+        for part in _to_parts(rec, fmt, field, template, style):
+            if not part[1]:
+                continue
+            let t = _encode_text(tok, part[1])
+            ids.extend(t)
+            lab.extend(t if (part[0] or train_on_prompt) else [_IGNORE] * len(t))
+        if eos_id != none:
+            ids.append(eos_id)
+            lab.append(eos_id)
+        if len(ids) > 0:
+            yield [ids, lab]
+
+fn _windows(stream, seq_len, pack=true, stride=none, pad_id=0):
+    let n = int(seq_len)
+    if n < 1:
+        raise RuntimeError("text_dataset: seq_len must be at least 1")
+    let step = int(stride) if stride else n
+    if not pack:
+        for pair in stream:
+            let ids = pair[0][:n + 1]
+            let lab = pair[1][:n + 1]
+            var x = [pad_id] * n
+            var y = [_IGNORE] * n
+            for i in range(len(ids) - 1):
+                x[i] = ids[i]
+            for i in range(len(lab) - 1):
+                y[i] = lab[i + 1]
+            let w = (tensor(x, "int32"), tensor(y, "int32"))
+            yield w
+        return
+    var bx = []
+    var by = []
+    var at = 0                                           # the window starts here: the consumed part is cut in chunks
+    for pair in stream:
+        bx.extend(pair[0])
+        by.extend(pair[1])
+        while len(bx) - at >= n + 1:
+            let w = (tensor(bx[at:at + n], "int32"), tensor(by[at + 1:at + n + 1], "int32"))
+            yield w
+            at = at + step
+        if at > 65536:
+            bx = bx[at:]
+            by = by[at:]
+            at = 0
+
+# training windows (x, y) from text in any shape and any tokenizer; y is x moved by one
+fn text_dataset(source, tokenizer="bytes", seq_len=512, format="auto", field=none, template=none, chat="auto", eos=none, train_on_prompt=false, pack=true, stride=none, text_split="file"):
+    let tok = _make_tokenizer(tokenizer)
+    let style = _chat_style(tok, chat)
+    fn records():
+        if isinstance(source, Pipeline) or ((isinstance(source, list) or isinstance(source, tuple)) and len(source) > 0 and not all([_path_like(x) for x in source])):
+            for r in source:
+                yield r
+            return
+        for f in _text_files(source):
+            for r in _read_records(f, text_split):
+                yield r
+    fn run():
+        for w in _windows(_token_stream(records(), tok, format, field, template, style, eos, train_on_prompt), seq_len, pack, stride):
+            yield w
+    var p = Pipeline(run, none, f"text_dataset({format}, seq_len={seq_len})")
+    p.tokenizer = tok
+    return p
+
+# ---- byte-level BPE training (apsi run's bpe.train, engine "apsi": the same merges in the same order)
+fn _hpush(h, e):
+    h.append(e)
+    var i = len(h) - 1
+    while i > 0:
+        let up = (i - 1) // 2
+        if h[i] < h[up]:
+            let t = h[i]
+            h[i] = h[up]
+            h[up] = t
+            i = up
+        else:
+            break
+
+fn _hpop(h):
+    let top = h[0]
+    let last = h.pop()
+    if len(h) > 0:
+        h[0] = last
+        var i = 0
+        let n = len(h)
+        while true:
+            let l = 2 * i + 1
+            let r = l + 1
+            var m = i
+            if l < n and h[l] < h[m]:
+                m = l
+            if r < n and h[r] < h[m]:
+                m = r
+            if m == i:
+                break
+            let t = h[i]
+            h[i] = h[m]
+            h[m] = t
+            i = m
+    return top
+
+fn _bpe_texts(source, fmt, field, template, text_split):
+    if isinstance(source, str) and not _path_like(source):
+        return [source]
+    if (isinstance(source, list) or isinstance(source, tuple)) and len(source) > 0 and not all([_path_like(x) for x in source]):
+        var out = []
+        for rec in source:
+            if isinstance(rec, str):
+                out.append(rec)
+            else:
+                out.extend([part[1] for part in _to_parts(rec, fmt, field, template)])
+        return out
+    var out = []
+    for f in _text_files(source):
+        for rec in _read_records(f, text_split):
+            if isinstance(rec, str):
+                out.append(rec)
+            else:
+                out.extend([part[1] for part in _to_parts(rec, fmt, field, template)])
+    return out
+
+fn _bpe_train(texts, vocab_size, min_frequency, special_tokens, lower, verbose):
+    var words = {}                                       # distinct byte-level pre-tokens and their counts
+    for t0 in texts:
+        let t = str(t0).lower() if lower else str(t0)
+        for w in __hub.byte_pretokens(t):
+            words[w] = words.get(w, 0) + 1
+    let alphabet = __hub.byte_alphabet()
+    var sym = {}
+    for i in range(len(alphabet)):
+        sym[alphabet[i]] = i
+    var names = list(alphabet)
+    let specials = [x for x in (special_tokens or []) if x]
+    let want = max(0, int(vocab_size) - len(alphabet) - len(specials))
+    var seqs = []
+    var freq = []
+    for w in words:
+        seqs.append([sym[ch] for ch in w])
+        freq.append(words[w])
+    let K = 4294967296                                   # a pair (a, b) as one dictionary key
+    var pc = {}
+    var where = {}
+    for wi in range(len(seqs)):
+        let s = seqs[wi]
+        let f = freq[wi]
+        for j in range(len(s) - 1):
+            let q = s[j] * K + s[j + 1]
+            pc[q] = pc.get(q, 0) + f
+            if q not in where:
+                where[q] = set()
+            where[q].add(wi)
+    var heap = []
+    for q in pc:
+        _hpush(heap, [-pc[q], names[q // K], names[q % K], q // K, q % K])
+    var merges = []
+    while len(merges) < want and len(heap) > 0:
+        let e = _hpop(heap)
+        let a = e[3]
+        let b = e[4]
+        let p = a * K + b
+        let cnt = pc.get(p, 0)
+        if cnt <= 0 or e[0] != -cnt or e[1] != names[a] or e[2] != names[b]:     # stale: the count changed since
+            if cnt > 0:
+                _hpush(heap, [-cnt, names[a], names[b], a, b])
+            continue
+        if cnt < min_frequency:
+            break
+        let nw = len(names)
+        names.append(names[a] + names[b])
+        merges.append(names[a] + " " + names[b])
+        var touched = set()
+        for wi in list(where[p]):
+            let s = seqs[wi]
+            let f = freq[wi]
+            var out = []
+            var i = 0
+            var changed = false
+            while i < len(s):
+                if i + 1 < len(s) and s[i] == a and s[i + 1] == b:
+                    out.append(nw)
+                    i = i + 2
+                    changed = true
+                else:
+                    out.append(s[i])
+                    i = i + 1
+            if not changed:
+                continue
+            for j in range(len(s) - 1):                  # the old pairs of this word go ...
+                let q = s[j] * K + s[j + 1]
+                pc[q] = pc.get(q, 0) - f
+                touched.add(q)
+            for j in range(len(out) - 1):                # ... and its new pairs come
+                let q = out[j] * K + out[j + 1]
+                pc[q] = pc.get(q, 0) + f
+                if q not in where:
+                    where[q] = set()
+                where[q].add(wi)
+                touched.add(q)
+            seqs[wi] = out
+        if p in pc:
+            pc.pop(p)
+        if p in where:
+            where.pop(p)
+        for q in touched:
+            let c = pc.get(q, 0)
+            if c > 0:
+                _hpush(heap, [-c, names[q // K], names[q % K], q // K, q % K])
+            elif q in pc:
+                pc.pop(q)
+        if verbose and len(merges) % 1000 == 0:
+            print(f"  merges {len(merges):,} / {want:,}")
+    var vocab = {}
+    for i in range(len(names)):
+        vocab[names[i]] = i
+    var added = []
+    for j in range(len(specials)):
+        added.append({"id": len(names) + j, "content": specials[j], "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true})
+    let spec = {"version": "1.0", "truncation": none, "padding": none, "added_tokens": added,
+                "normalizer": {"type": "Lowercase"} if lower else none,
+                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+                "post_processor": none,
+                "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+                "model": {"type": "BPE", "dropout": none, "unk_token": none, "continuing_subword_prefix": none,
+                          "end_of_word_suffix": none, "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+                          "vocab": vocab, "merges": merges}}
+    return __hub.trained_tokenizer(spec)
+
+# a byte-level BPE tokenizer trained on text (files, globs, records or strings): .encode, .decode, .save(path)
+fn train_tokenizer(source, vocab_size=8000, min_frequency=2, special_tokens=["<|endoftext|>"], lower=false, format="auto", field=none, template=none, text_split="file", verbose=false, engine="auto"):
+    if engine == "rust":
+        raise RuntimeError("train_tokenizer(engine=\"rust\") uses Hugging Face tokenizers under apsi run; native programs train with engine=\"apsi\"")
+    return _bpe_train(_bpe_texts(source, format, field, template, text_split), vocab_size, min_frequency, special_tokens, lower, verbose)

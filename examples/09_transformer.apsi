@@ -1,4 +1,5 @@
 # 09_transformer.apsi — a character-level language model (mini GPT) written entirely in Apsi
+# parity: rel 1e-5 (a long training: float sums in another order move the last digits)
 use nn
 
 let text = "hello apsi. apsi is fast. apsi learns physics. hello physics. "

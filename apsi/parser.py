@@ -197,6 +197,12 @@ class Parser:
         tok = self.t[self.i + k] if k < 8 else self.peek(k)
         return tok.type == type_ and (value is None or tok.value == value)
 
+    def _touching(self, k):
+        """The token k ahead starts right where the current one ends: `yield[0]` indexes a name, `yield [a, b]`
+        yields a list."""
+        a, b = self.t[self.i], self.t[self.i + k] if k < 8 else self.peek(k)
+        return a.line == b.line and b.col == a.col + len(str(a.value))
+
     def at_op(self, v, k=0):
         tok = self.t[self.i + k] if k < 8 else self.peek(k)
         return tok.value == v and tok.type == OP
@@ -459,8 +465,7 @@ class Parser:
             self.expect_eol()
             return A.Raise(val, cause, **self.pos(tok))
         if tok.type == NAME and tok.value == "yield" and not (self.at_op("=", 1) or self.at_op(".", 1)
-                                                               or self.at_op("[", 1) or self.at_op("(", 1)
-                                                               and False):
+                                                               or (self.at_op("[", 1) and self._touching(1))):
             self.next()
             frm = False
             if self.peek().type == NAME and self.peek().value == "from":

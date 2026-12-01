@@ -153,7 +153,7 @@ static int dt_from_name(AV d) {
     if (!strcmp(s, "float")) return DT_F64;
     if (!strcmp(s, "float64") || !strcmp(s, "f64") || !strcmp(s, "fp64")) return DT_F64;
     if (!strcmp(s, "float32") || !strcmp(s, "f32") || !strcmp(s, "fp32") || !strcmp(s, "f16") || !strcmp(s, "fp16") || !strcmp(s, "bf16")) return DT_F32;
-    if (!strcmp(s, "int64") || !strcmp(s, "i64") || !strcmp(s, "int") || !strcmp(s, "int8") || !strcmp(s, "uint8") || !strcmp(s, "int4") || !strcmp(s, "i32")) return DT_I64;
+    if (!strcmp(s, "int64") || !strcmp(s, "i64") || !strcmp(s, "int") || !strcmp(s, "int8") || !strcmp(s, "uint8") || !strcmp(s, "int4") || !strcmp(s, "i32") || !strcmp(s, "int32") || !strcmp(s, "int16") || !strcmp(s, "uint16") || !strcmp(s, "uint32") || !strcmp(s, "uint64")) return DT_I64;   /* integers are held as int64 */
     if (!strcmp(s, "bool")) return DT_BOOL;
     a_error("ValueError", "unknown dtype '%s'", s);
 }
@@ -1240,7 +1240,7 @@ static AV d_where(AV c, AV a, AV b) {
 
 /* ================================================================== automatic differentiation */
 enum { N_LEAF, N_ADD, N_SUB, N_MUL, N_DIV, N_POW, N_NEG, N_MATMUL, N_UNARY, N_SUM, N_MEAN, N_RESHAPE, N_TRANSPOSE,
-       N_INDEX, N_SOFTMAX, N_LOGSOFTMAX, N_MAXRED, N_CONCAT, N_STACK, N_WHERE, N_MAXIMUM, N_PERMUTE, N_ABS, N_SQRT_Q, N_CONV2D, N_MAXPOOL, N_SEGSUM };
+       N_INDEX, N_SOFTMAX, N_LOGSOFTMAX, N_MAXRED, N_CONCAT, N_STACK, N_WHERE, N_MAXIMUM, N_PERMUTE, N_ABS, N_SQRT_Q, N_CONV2D, N_MAXPOOL, N_SEGSUM, N_SCATTER };
 static void conv_backward(AV g, AV a, AV b, AV opts); static void pool_backward(AV g, AV a, AV idx);
 static int64_t node_ids = 0;
 static AV node_new(AV val, int op, AV a, AV b, AV x) {
@@ -1472,8 +1472,11 @@ static void backward_one(ANode *n) {
     case N_INDEX: {
         AV z = a_obj(t_like(TT(dva), TT(dva)->dt == DT_F32 ? DT_F32 : DT_F64)); A_PUSH(z);
         t_setitem(z, n->x, deepval(g), 1);
+        /* keep the outer graph alive so nested grad() sees through indexing */
+        if (is_n(g)) { z = node_new(z, N_SCATTER, g, A_NONE, n->x); A_PUSH(z); }
         acc_grad(a, z); break;
     }
+    case N_SCATTER: acc_grad(a, a_tensor_getitem(g, n->x)); break;   /* zeros with g placed at x */
     case N_SOFTMAX: {        /* g_x = y * (g - sum(g * y, axis)) */
         int ax = (int)n->x.i; AV y = n->val;
         AV gy = gv_mul(g, y); A_PUSH(gy);

@@ -1,14 +1,32 @@
 # use rl: reinforcement learning, learning from preferences (RLHF, DPO, GRPO) and search for native programs, the
-# same methods as apsi run. Environments, PPO, DQN and REINFORCE draw from the native random generator, so a seed
-# gives different (but repeatable) episodes than in apsi run; everything deterministic gives the same numbers.
+# same methods as apsi run. Every environment and algorithm draws from a generator of its own, seeded as in apsi run
+# (NumPy's default_rng(seed)), so a seed gives the same episodes, actions and results on both.
 
 fn _v(x):
     let p = si_magnitude(x)
     return tensor(p, f64) if isinstance(p, list) or ndim(p) > 0 else float(p)
 fn _val(x) = stop_gradient(x) if ndim(x) > 0 else x
-fn _seed(seed):
+# a generator of its own (NumPy's default_rng(seed) in apsi run); seed none draws from the global stream.
+# Draw between g.on() and g.off(outer): the global stream is put back afterwards.
+class _Gen:
+    var st = none
+    fn on(self):
+        if self.st == none:
+            return none
+        let outer = __rng_get()
+        __rng_put(self.st)
+        return outer
+    fn off(self, outer):
+        if self.st != none:
+            self.st = __rng_get()
+            __rng_put(outer)
+fn _gen(seed):
+    var g = _Gen()
     if seed != none:
-        __builtin("seed")(int(seed))
+        seed_push(int(seed))
+        g.st = __rng_get()
+        seed_pop()
+    return g
 fn _uniform(lo, hi, n, m) = lo + (hi - lo) * rand(n, m)
 fn _clamp(x, lo, hi) = clip(x, lo, hi)
 fn _ilist(t) = [int(v) for v in t.tolist()] if str(type(t)).startswith("Tensor") else [int(v) for v in t]
@@ -23,9 +41,13 @@ class CartPole:
     var t = []
     var returns = []
     var episode_returns = []
+    var rng = none
     fn reset(self, seed=none):
-        _seed(seed)
+        if seed != none:
+            self.rng = _gen(seed)
+        let o = self.rng.on()
         self.state = _uniform(-0.05, 0.05, self.n, 4)
+        self.rng.off(o)
         self.t = [0] * self.n
         self.returns = [0.0] * self.n
         return self.state * 1.0
@@ -68,7 +90,9 @@ class CartPole:
         for i in range(self.n):
             if done[i] or trunc[i]:
                 self.episode_returns.append(self.returns[i])
+                let o = self.rng.on()
                 new[i] = _uniform(-0.05, 0.05, 1, 4).tolist()[0]
+                self.rng.off(o)
                 self.t[i] = 0
                 self.returns[i] = 0.0
         self.state = tensor(new)
@@ -89,7 +113,6 @@ class GridWorld:
             o[i, self.pos[i][0] * self.size + self.pos[i][1]] = 1.0
         return o
     fn reset(self, seed=none):
-        _seed(seed)
         self.pos = [[0, 0] for i in range(self.n)]
         self.t = [0] * self.n
         self.returns = [0.0] * self.n
@@ -125,18 +148,21 @@ class Bandit:
     var obs_dim = 1
     var n_actions = 10
     var episode_returns = []
+    var rng = none
     fn reset(self, seed=none) = ones(self.n, 1)
     fn step(self, actions):
         let a = _ilist(reshape(_v(actions), -1))
+        let o = self.rng.on()
         let noise = randn(self.n).tolist()
+        self.rng.off(o)
         let r = [float(self.means[a[i]]) + noise[i] for i in range(self.n)]
         for v in r:
             self.episode_returns.append(v)
         return record(obs=ones(self.n, 1), reward=tensor(r), done=ones(self.n), truncated=zeros(self.n), final_obs=ones(self.n, 1))
 
 fn cartpole(n=1, seed=none, max_steps=500):
-    _seed(seed)
     var e = CartPole()
+    e.rng = _gen(seed)
     e.n = int(n)
     e.max_steps = int(max_steps)
     e.state = zeros(e.n, 4)
@@ -146,7 +172,6 @@ fn cartpole(n=1, seed=none, max_steps=500):
     return e
 
 fn gridworld(size=5, n=1, seed=none):
-    _seed(seed)
     var e = GridWorld()
     e.size = int(size)
     e.n = int(n)
@@ -158,12 +183,14 @@ fn gridworld(size=5, n=1, seed=none):
     return e
 
 fn bandit(arms=10, n=1, seed=none):
-    _seed(seed)
     var e = Bandit()
+    e.rng = _gen(seed)
     e.k = int(arms)
     e.n = int(n)
     e.n_actions = e.k
+    let o = e.rng.on()
     e.means = randn(e.k)
+    e.rng.off(o)
     e.episode_returns = []
     return e
 
@@ -208,12 +235,14 @@ fn categorical_entropy(logits):
     let lp = log_softmax(logits, axis=-1)
     return -sum(exp(lp) * lp, axis=-1)
 
-fn _gumbel(shape_) = -log(-log(clip(rand(*shape_), 1e-300, 1.0)))
+fn _gumbel(shape_) = -log(-log(clip(1.0 - rand(*shape_), 1e-300, 1.0)))   # NumPy's gumbel: U = 1 - next_double
 
 fn categorical_sample(logits, seed=none, rng=none):
-    _seed(seed)
     let lg = _v(_val(logits))
+    let gen = rng if rng != none else _gen(seed)
+    let o = gen.on()
     let g = _gumbel(list(shape(lg)))
+    gen.off(o)
     return argmax(lg + g, axis=-1)
 
 fn gaussian_log_prob(mean, log_std, actions):
@@ -307,7 +336,7 @@ fn _rows_at(T, idx) = T[tensor(idx, "int64")]
 # =============================================================================== algorithms
 fn ppo(env, model, params, total_steps=100000, rollout=128, epochs=4, minibatch=256, lr=3e-4, gamma=0.99, lam=0.95, clip=0.2,
        vf_coef=0.5, ent_coef=0.0, max_grad_norm=0.5, normalize_advantages=true, anneal_lr=true, seed=0, verbose=false, opt=none):
-    _seed(seed)
+    let rng = _gen(seed)
     let n = env.n
     var obs = env.reset(seed)
     var op = opt if opt != none else _adam(lr, 1e-5)
@@ -326,7 +355,7 @@ fn ppo(env, model, params, total_steps=100000, rollout=128, epochs=4, minibatch=
         for t in range(rollout):
             let out = _split(model(p, obs))
             let lg = _v(_val(out[0]))
-            let a = categorical_sample(lg)
+            let a = categorical_sample(lg, rng=rng)
             let lsm = log_softmax(lg, axis=-1)
             let r = env.step(a)
             O.append(obs)
@@ -349,7 +378,9 @@ fn ppo(env, model, params, total_steps=100000, rollout=128, epochs=4, minibatch=
         let bRet = reshape(g.returns, -1)
         let N = shape(bO)[0]
         for ep in range(int(epochs)):
+            let o = rng.on()
             let perm = _ilist(permutation(N))
+            rng.off(o)
             for s in range(0, N, int(minibatch)):
                 let idx = perm[s:s + int(minibatch)]
                 var adv = _rows_at(bAdv, idx)
@@ -381,7 +412,7 @@ fn ppo(env, model, params, total_steps=100000, rollout=128, epochs=4, minibatch=
 fn dqn(env, model, params, total_steps=50000, buffer_size=50000, batch_size=64, lr=1e-3, gamma=0.99, learning_starts=1000,
        train_every=1, target_every=500, eps_start=1.0, eps_end=0.05, eps_fraction=0.3, double=true, max_grad_norm=10.0,
        seed=0, verbose=false):
-    _seed(seed)
+    let rng = _gen(seed)
     let n = env.n
     var obs = env.reset(seed)
     let B = int(buffer_size)
@@ -400,9 +431,11 @@ fn dqn(env, model, params, total_steps=50000, buffer_size=50000, batch_size=64, 
         let q = _v(_val(model(p, obs)))
         let qa = _ilist(argmax(q, axis=1))
         let nact = shape(q)[1]
-        var a = []
-        for i in range(n):
-            a.append(randint(0, nact) if float(rand()) < eps else qa[i])
+        let o = rng.on()
+        let u = rand(n).tolist()
+        let ri = _ilist(randint(0, nact, n))
+        rng.off(o)
+        let a = [ri[i] if u[i] < eps else qa[i] for i in range(n)]
         let r = env.step(tensor(a, "int64"))
         let ol = obs.tolist()
         let fl = r.final_obs.tolist()
@@ -423,7 +456,9 @@ fn dqn(env, model, params, total_steps=50000, buffer_size=50000, batch_size=64, 
             ptr = (ptr + 1) % B
         obs = r.obs
         if len(bo) >= learning_starts and t % train_every == 0:
-            let idx = [randint(0, len(bo)) for k in range(batch_size)]
+            let o2 = rng.on()
+            let idx = _ilist(randint(0, len(bo), batch_size))
+            rng.off(o2)
             let BO = tensor([bo[i] for i in idx])
             let BN = tensor([bn[i] for i in idx])
             let BA = [ba[i] for i in idx]
@@ -451,7 +486,7 @@ fn dqn(env, model, params, total_steps=50000, buffer_size=50000, batch_size=64, 
     return record(params=p, episode_returns=list(env.episode_returns))
 
 fn reinforce(env, model, params, episodes=500, lr=1e-2, gamma=0.99, seed=0, max_steps=1000):
-    _seed(seed)
+    let rng = _gen(seed)
     var op = _adam(lr)
     var baseline = 0.0
     var totals = []
@@ -463,7 +498,7 @@ fn reinforce(env, model, params, episodes=500, lr=1e-2, gamma=0.99, seed=0, max_
         var R = []
         for st in range(int(max_steps)):
             let lg = _v(_val(model(p, obs)))
-            let a = categorical_sample(lg)
+            let a = categorical_sample(lg, rng=rng)
             let r = env.step(a)
             O.append(obs[0])
             A.append(int(a[0]))
@@ -563,7 +598,7 @@ fn _node(state, parent, action, untried):
     return nd
 
 fn mcts(state, legal_actions, apply, is_terminal, reward, simulations=1000, c=1.41, rollout_depth=200, seed=0, two_player=false):
-    _seed(seed)
+    let rng = _gen(seed)
     let root = _node(state, none, none, legal_actions(state))
     for sim in range(int(simulations)):
         var node = root
@@ -578,7 +613,10 @@ fn mcts(state, legal_actions, apply, is_terminal, reward, simulations=1000, c=1.
                     best = ch
             node = best
         if len(node.untried) > 0 and not is_terminal(node.state):
-            let a = node.untried.pop(randint(0, len(node.untried)))
+            let o = rng.on()
+            let k = randint(0, len(node.untried))
+            rng.off(o)
+            let a = node.untried.pop(k)
             let s2 = apply(node.state, a)
             let child = _node(s2, node, a, [] if is_terminal(s2) else legal_actions(s2))
             node.children.append(child)
@@ -588,7 +626,10 @@ fn mcts(state, legal_actions, apply, is_terminal, reward, simulations=1000, c=1.
         var flips = 0
         while not is_terminal(s) and depth < rollout_depth:
             let acts = legal_actions(s)
-            s = apply(s, acts[randint(0, len(acts))])
+            let o = rng.on()
+            let k = randint(0, len(acts))
+            rng.off(o)
+            s = apply(s, acts[k])
             depth = depth + 1
             flips = flips + 1
         var v = float(reward(s))

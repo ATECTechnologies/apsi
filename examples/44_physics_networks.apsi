@@ -1,4 +1,6 @@
 # 44_physics_networks.apsi — physics-informed networks with pinn_fit
+# parity: ignore ^(heat: loss|largest error|oscillator: loss)
+# (thousands of training steps: float sums in another order move the trained numbers; the "within" lines check both)
 # the network learns the solution of an equation from the equation itself (no solution data):
 #   1) the heat equation  u_t = a u_xx  on x in [0, 1], t in [0, 0.5], u(x, 0) = sin(pi x), u(0, t) = u(1, t) = 0
 #      exact solution: exp(-a pi^2 t) sin(pi x)
@@ -41,6 +43,7 @@ let pred = heat(r.params, test_pts)[:, 0]
 let exact = exp(-a * pi * pi * test_pts[:, 1]) * sin(pi * test_pts[:, 0])
 let heat_err = max(abs(pred - exact))
 print("largest error against the exact solution:", heat_err)
+print("heat solution within 0.05:", heat_err < 0.05)
 
 # 2) the damped oscillator, with sin activations
 let w = 3.0
@@ -58,6 +61,7 @@ let t3 = tensor([[0.5], [1.0], [2.0]])
 let exact2 = exp(-z * w * t3[:, 0]) * (cos(wd * t3[:, 0]) + z * w / wd * sin(wd * t3[:, 0]))
 let osc_err = max(abs(osc(r2.params, t3)[:, 0] - exact2))
 print(f"oscillator: loss {r2.history[-1]:.5f}, largest error {osc_err:.4f}")
+print("oscillator solution within 0.05:", osc_err < 0.05)
 
 test "the heat equation learned from the equation alone":
     assert heat_err < 0.05

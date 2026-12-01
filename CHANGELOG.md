@@ -107,6 +107,17 @@
   `nan_to_num`, `jacobian`, `hessian`, `laplace`, bit operations, `format` and `platform` in native programs.
 - "Did you mean …?" for misspelt attributes and methods at run time and for module names at build time.
 
+- **Native now covers:** `pinn_fit` / `pinn_derivatives` on the processor, `data.train_tokenizer` (byte-level BPE,
+  the same merges as `apsi run`) and `data.text_dataset` (text, JSONL, JSON, CSV, chat / instruction / Q&A records),
+  `tokens.focus` / `unfold` / `fit_chat` / `outline` (Python read by a reader of Python's own syntax: the same parts
+  as `apsi run`), `CustomLayer.train()` / `.eval()`. Every example prints the same under `apsi run` and natively.
+- **One command runs every test:** `python tests/run_all.py` (or `TEST_APSI_2.6.6_ALL.bat` on Windows) goes through
+  the environment, the toolchain, every `apsi run` test file, the native tests, every example on both backends, the
+  stress tests, the security tests and the card, item by item, and writes `SUMMARY.txt` and `ALL_LOGS.txt`.
+- **Stress tests** (`tests/test_stress.py`): 64 clients at once on the native server, slow and broken clients,
+  memory over 200 000 iterations, 10 000 async tasks with threads and generators, hostile model / data files, JSON
+  fuzzing and the sandbox.
+
 ### C and C++
 - **`cload("file.c")` / `cload("file.cpp")`:** the source file itself. `apsi run` builds it once into a cached shared
   library, and native builds compile it into the program with a typed call per `lib.fn(...)`.
@@ -115,6 +126,15 @@
 - Element-wise maths on two tensors with the same number of elements but different shapes took the same-shape path
   in the native runtime.
 - Gradients through `concat` / `stack` reached only the first part in the native runtime.
+- Native programs: a gradient of a gradient through indexing (`grad(fn(y) => grad(f)(y)[0])`) was zero.
+- Native programs: thousands of suspended async tasks could free each other's temporaries and crash; each generator
+  now keeps its own. Deeply nested JSON raises `RecursionError` instead of ending the program.
+- Native programs: `print(..., flush=true)` did not flush into a pipe; `input()` flushes what was printed first.
+- Native programs: indexing a non-ASCII string in a loop took time proportional to the position (now constant).
+- Native programs: a torch layer's `init(seed=…)` moved the global random stream; `rl` drew from the global stream
+  instead of the environment's and algorithm's own generators.
+- `yield [a, b]` yields a list (it was read as indexing a variable named `yield`); `yield[0]` still indexes.
+- `str.splitlines(keepends)` in native programs.
 - `logsumexp` dropped gradients in `apsi run`.
 - In native programs, `x = …` inside a nested function now sets the enclosing function's variable, as in `apsi run`.
 - In native programs, a class whose `__iter__` returns a generator can be looped over.

@@ -20,7 +20,12 @@ def find_cc():
 
 class CheckError(NativeError):
     def __init__(self, err, src, path):
-        super().__init__(str(err))
+        errs = getattr(err, "errors", None) or [err]
+        try:
+            text = "\n".join(e.format(src, path) for e in errs)
+        except Exception:                                # noqa: BLE001 - the plain message is still useful
+            text = str(err)
+        super().__init__(text)
         self.err, self.src, self.path = err, src, path
 
 

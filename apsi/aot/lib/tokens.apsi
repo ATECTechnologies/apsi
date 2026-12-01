@@ -292,12 +292,1754 @@ fn restore(text, method):
         return unpack(expand(text))
     raise ValueError(f"unknown method '{method}'")
 
-fn _host_only(name) = RuntimeError(f"tokens.{name}() reads Python syntax trees and runs with apsi run; native programs have pack, dedupe, diff, best and count")
+# ================================================================ focus: send a model only what it needs
+# apsi run's token_focus, natively. Python source is read by a small reader of Python's own syntax (tokens, logical
+# lines, blocks by indentation): the same units, calls and names that Python's syntax tree gives.
+let _PY_KW = set(["False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def",
+                  "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is",
+                  "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"])
+let _STOP = set("a an the and or but if then else of to in on at by for with from as is are was were be been being it its this that these those there here what which who whom whose why how when where do does did done not no yes can could should would will shall may might must i you he she we they me him her us them my your our their mine yours self cls def class return import pass none true false print let fn var".split())
+let _OPS3 = set(["**=", "//=", ">>=", "<<=", "..."])
+let _OPS2 = set(["==", "!=", "<=", ">=", "->", ":=", "**", "//", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "@="])
+
+fn _w_start(c) = ("a" <= c and c <= "z") or ("A" <= c and c <= "Z") or c == "_"
+fn _w_char(c) = _w_start(c) or ("0" <= c and c <= "9")
+fn _id_start(c) = _w_start(c) or (ord(c) >= 128 and c.isalpha())
+fn _id_char(c) = _w_char(c) or (ord(c) >= 128 and (c.isalpha() or c.isdigit()))
+
+# _WORD: [A-Za-z_][A-Za-z0-9_]*|\d+
+fn _words(text):
+    var out = []
+    var i = 0
+    let n = len(text)
+    while i < n:
+        let c = text[i]
+        if _w_start(c):
+            var k = i + 1
+            while k < n and _w_char(text[k]):
+                k = k + 1
+            out.append(text[i:k])
+            i = k
+        elif "0" <= c and c <= "9":
+            var k = i + 1
+            while k < n and "0" <= text[k] and text[k] <= "9":
+                k = k + 1
+            out.append(text[i:k])
+            i = k
+        else:
+            i = i + 1
+    return out
+
+fn _lower(c) = "a" <= c and c <= "z"
+fn _upper(c) = "A" <= c and c <= "Z"
+# _PIECES: [A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+
+fn _pieces(w):
+    var out = []
+    var i = 0
+    let n = len(w)
+    while i < n:
+        let c = w[i]
+        if _lower(c) or (_upper(c) and i + 1 < n and _lower(w[i + 1])):
+            var k = i + 1
+            while k < n and _lower(w[k]):
+                k = k + 1
+            out.append(w[i:k])
+            i = k
+        elif _upper(c):
+            var k = i + 1
+            while k < n and _upper(w[k]):
+                k = k + 1
+            if k < n and _lower(w[k]):
+                k = k - 1
+            out.append(w[i:k])
+            i = k
+        elif "0" <= c and c <= "9":
+            var k = i + 1
+            while k < n and "0" <= w[k] and w[k] <= "9":
+                k = k + 1
+            out.append(w[i:k])
+            i = k
+        else:
+            i = i + 1
+    return out
+
+# lower-case words and their snake_case / camelCase pieces (stop words dropped)
+fn _terms(text):
+    var out = []
+    for w in _words(text):
+        let lw = w.lower()
+        if lw not in _STOP and len(lw) > 1:
+            out.append(lw)
+        let parts = [x.lower() for x in _pieces(w)]
+        if len(parts) > 1:
+            out.extend([x for x in parts if x not in _STOP and len(x) > 1])
+    return out
+
+fn _counter(items):
+    var d = {}
+    for x in items:
+        d[x] = d.get(x, 0) + 1
+    return d
+
+# ---- reading Python: tokens [kind, value, line, col, end line, inner tokens of an f-string]
+# kind: "N" name, "S" string, "D" number, "O" operator. Logical lines: {toks, line, end, indent}
+fn _str_prefix(src, i):
+    var k = i
+    while k < len(src) and k - i < 2 and src[k].lower() in "rbuf":
+        k = k + 1
+    if k < len(src) and (src[k] == "'" or src[k] == "\"") and k > i:
+        return k - i
+    return -1
+
+fn _lex(src, line0=1):
+    var lines = []
+    var cur = []
+    var ok = true
+    let n = len(src)
+    var i = 0
+    var line = line0
+    var lstart = 0
+    var depth = 0
+    var indent = 0
+    var at_start = true
+    var stack = []                                  # open brackets
+    fn close_line():
+        if len(cur) > 0:
+            lines.append({"toks": cur, "line": cur[0][2], "end": cur[len(cur) - 1][4], "indent": indent})
+    while i < n:
+        let c = src[i]
+        if at_start and depth == 0:
+            var w = 0
+            var k = i
+            while k < n and (src[k] == " " or src[k] == "\t" or src[k] == "\f"):
+                w = (w // 8 + 1) * 8 if src[k] == "\t" else (0 if src[k] == "\f" else w + 1)
+                k = k + 1
+            if k >= n:
+                break
+            if src[k] == "\n" or src[k] == "\r" or src[k] == "#":
+                while k < n and src[k] != "\n" and src[k] != "\r":
+                    k = k + 1
+                if k < n and src[k] == "\r" and k + 1 < n and src[k + 1] == "\n":
+                    k = k + 1
+                i = k + 1
+                line = line + 1
+                lstart = i
+                continue
+            if src[k] == "\\" and k + 1 < n and (src[k + 1] == "\n" or src[k + 1] == "\r"):
+                i = k
+                at_start = false
+                indent = w
+                continue
+            indent = w
+            at_start = false
+            i = k
+            continue
+        if c == "\n" or c == "\r":
+            if c == "\r" and i + 1 < n and src[i + 1] == "\n":
+                i = i + 1
+            i = i + 1
+            line = line + 1
+            lstart = i
+            if depth == 0:
+                close_line()
+                cur = []
+                at_start = true
+            continue
+        if c == " " or c == "\t" or c == "\f":
+            i = i + 1
+            continue
+        if c == "#":
+            while i < n and src[i] != "\n" and src[i] != "\r":
+                i = i + 1
+            continue
+        if c == "\\" and i + 1 < n and (src[i + 1] == "\n" or src[i + 1] == "\r"):
+            i = i + 1
+            if src[i] == "\r" and i + 1 < n and src[i + 1] == "\n":
+                i = i + 1
+            i = i + 1
+            line = line + 1
+            lstart = i
+            continue
+        let pl = _str_prefix(src, i) if _id_start(c) else (0 if c == "'" or c == "\"" else -1)
+        if pl >= 0:
+            let pre = src[i:i + pl].lower()
+            let q = src[i + pl]
+            let tri = src[i + pl:i + pl + 3] == q * 3
+            var k = i + pl + (3 if tri else 1)
+            let l0 = line
+            let c0 = i - lstart
+            var closed = false
+            while k < n:
+                let ch = src[k]
+                if ch == "\\":
+                    if k + 1 < n and src[k + 1] == "\n":
+                        line = line + 1
+                        lstart = k + 2
+                    k = k + 2
+                    continue
+                if ch == "\n":
+                    if not tri:
+                        break
+                    line = line + 1
+                    lstart = k + 1
+                if tri and src[k:k + 3] == q * 3:
+                    k = k + 3
+                    closed = true
+                    break
+                if not tri and ch == q:
+                    k = k + 1
+                    closed = true
+                    break
+                k = k + 1
+            if not closed:
+                ok = false
+                k = min(k, n)
+            var inner = []
+            if "f" in pre and closed:
+                inner = _fstring_exprs(src[i + pl + (3 if tri else 1):k - (3 if tri else 1)], l0)
+            cur.append(["S", src[i:k], l0, c0, line, inner])
+            i = k
+            continue
+        if _id_start(c):
+            var k = i + 1
+            while k < n and _id_char(src[k]):
+                k = k + 1
+            cur.append(["N", src[i:k], line, i - lstart, line, none])
+            i = k
+            continue
+        if ("0" <= c and c <= "9") or (c == "." and i + 1 < n and "0" <= src[i + 1] and src[i + 1] <= "9"):
+            var k = i + 1
+            while k < n and (_id_char(src[k]) or src[k] == "." or ((src[k] == "+" or src[k] == "-") and src[k - 1].lower() == "e" and not src[i:i + 2].lower().startswith("0x"))):
+                k = k + 1
+            cur.append(["D", src[i:k], line, i - lstart, line, none])
+            i = k
+            continue
+        var op = c
+        if src[i:i + 3] in _OPS3:
+            op = src[i:i + 3]
+        elif src[i:i + 2] in _OPS2:
+            op = src[i:i + 2]
+        if op == "(" or op == "[" or op == "{":
+            depth = depth + 1
+            stack.append(op)
+        elif op == ")" or op == "]" or op == "}":
+            if len(stack) == 0 or {")": "(", "]": "[", "}": "{"}[op] != stack[len(stack) - 1]:
+                ok = false
+            else:
+                stack.pop()
+            depth = max(0, depth - 1)
+        elif not (op in "+-*/%@&|^~<>=.,:;!" or op in _OPS2 or op in _OPS3):
+            ok = false                                  # $, ?, ` and the like are not Python
+        cur.append(["O", op, line, i - lstart, line, none])
+        i = i + len(op)
+    if depth != 0:
+        ok = false
+    close_line()
+    return [lines, ok]
+
+# the expressions inside an f-string's braces, as tokens
+# the {…} parts of an f-string: [[the value's tokens, [the format spec's own {…} parts]]]
+fn _fstring_exprs(body, line):
+    var out = []
+    var i = 0
+    let n = len(body)
+    var ln = line
+    while i < n:
+        if body[i] == "\n":
+            ln = ln + 1
+        if body[i] == "}" and i + 1 < n and body[i + 1] == "}":
+            i = i + 2
+            continue
+        if body[i] == "{":
+            if i + 1 < n and body[i + 1] == "{":
+                i = i + 2
+                continue
+            var d = 0                                   # brackets inside the expression
+            var q = ""                                  # inside a string literal of the expression
+            var k = i + 1
+            var cut = -1                                # where the conversion (!r) or the format spec (:) starts
+            while k < n:
+                let c = body[k]
+                if q != "":
+                    if c == q:
+                        q = ""
+                elif c == "'" or c == "\"":
+                    q = c
+                elif c in "([{":
+                    d = d + 1
+                elif c in ")]":
+                    d = d - 1
+                elif c == "}":
+                    if d == 0:
+                        break
+                    d = d - 1
+                elif d == 0 and cut < 0 and c == "!" and k + 1 < n and body[k + 1] != "=":
+                    cut = k
+                elif d == 0 and cut < 0 and c == ":":
+                    cut = k
+                k = k + 1
+            let expr = body[i + 1:cut if cut >= 0 else k]
+            var spec = []
+            if cut >= 0:
+                let rest = body[cut:k]
+                let colon = rest.find(":")
+                if colon >= 0:
+                    spec = _fstring_exprs(rest[colon + 1:], ln)
+            var toks = []
+            let e2 = expr.rstrip()
+            for lg in _lex(e2[:len(e2) - 1] if e2.endswith("=") and not e2.endswith("==") else expr, ln)[0]:
+                toks.extend(lg["toks"])
+            out.append([toks, spec])
+            i = k + 1
+            continue
+        i = i + 1
+    return out
+
+fn _decode_str(tok):
+    # a string token's value (the escapes Python knows in a plain string)
+    let t = tok[1]
+    var p = 0
+    while t[p] != "'" and t[p] != "\"":
+        p = p + 1
+    let pre = t[:p].lower()
+    let q = t[p]
+    let tri = t[p:p + 3] == q * 3
+    let body = t[p + (3 if tri else 1):len(t) - (3 if tri else 1)]
+    if "r" in pre:
+        return body
+    var out = []
+    var i = 0
+    let esc = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'", "\"": "\"", "a": "\x07", "b": "\x08", "f": "\x0c", "v": "\x0b", "0": "\x00"}
+    while i < len(body):
+        let c = body[i]
+        if c == "\\" and i + 1 < len(body):
+            let e = body[i + 1]
+            if e == "\n":
+                i = i + 2
+                continue
+            if e in esc:
+                out.append(esc[e])
+                i = i + 2
+                continue
+            if e == "x" and i + 3 < len(body):
+                out.append(chr(int(body[i + 2:i + 4], 16)))
+                i = i + 4
+                continue
+            if e == "u" and i + 5 < len(body):
+                out.append(chr(int(body[i + 2:i + 6], 16)))
+                i = i + 6
+                continue
+            out.append(c)
+            i = i + 1
+            continue
+        out.append(c)
+        i = i + 1
+    return "".join(out)
+
+let _COMPOUND = set(["def", "class", "if", "elif", "else", "for", "while", "try", "except", "finally", "with", "match", "case"])
+
+# the colon that ends a compound statement's header (depth 0), or -1
+fn _header_colon(toks):
+    var d = 0
+    var lam = 0
+    for k in range(len(toks)):
+        let t = toks[k]
+        if t[0] == "O" and (t[1] == "(" or t[1] == "[" or t[1] == "{"):
+            d = d + 1
+        elif t[0] == "O" and (t[1] == ")" or t[1] == "]" or t[1] == "}"):
+            d = d - 1
+        elif d == 0 and t[0] == "N" and t[1] == "lambda":
+            lam = lam + 1
+        elif d == 0 and t[0] == "O" and t[1] == ":":
+            if lam > 0:
+                lam = lam - 1
+            else:
+                return k
+    return -1
+
+fn _head_word(toks):
+    let w = toks[0][1] if toks[0][0] == "N" else ""
+    if w == "async" and len(toks) > 1:
+        return toks[1][1]
+    return w
+
+fn _new_node(kind, line, end, toks):
+    return {"kind": kind, "name": "", "line": line, "end": end, "first": line, "toks": toks, "body": [], "orelse": [], "finalbody": [], "handlers": [], "deco": [], "has_body": false, "is_doc": false}
+
+# statements as a tree, as Python's syntax tree has them (if / elif chains nest in orelse, except clauses are
+# handlers); [module body, ok]
+fn _py_tree(src):
+    let r = _lex(src)
+    let lines = r[0]
+    var ok = r[1]
+    var root = _new_node("module", 1, 1, [])
+    root["has_body"] = true
+    var stack = [[root, -1, "body"]]              # [node, indent of its body (-1: not known yet), the list it fills]
+    var pending_deco = []
+    var expect_body = false
+    for lg in lines:
+        let toks = lg["toks"]
+        let ind = lg["indent"]
+        if expect_body:
+            let top = stack[len(stack) - 1]
+            let parent_ind = stack[len(stack) - 2][1] if len(stack) > 1 else 0
+            if ind <= parent_ind:
+                ok = false                              # a header with no body under it
+            top[1] = ind
+            expect_body = false
+        while len(stack) > 1 and ind < stack[len(stack) - 1][1]:
+            stack.pop()
+        if ind != stack[len(stack) - 1][1] and not (len(stack) == 1 and stack[0][1] == -1):
+            ok = false                                  # an indent no block opened, or a dedent to no level
+        if len(stack) == 1 and stack[0][1] == -1:
+            if ind != 0:
+                ok = false
+            stack[0][1] = ind
+        let frame = stack[len(stack) - 1]
+        let owner = frame[0]
+        if toks[0][0] == "O" and toks[0][1] == "@":
+            pending_deco.append(toks)
+            continue
+        let w = _head_word(toks)
+        let colon = _header_colon(toks)
+        let compound = w in _COMPOUND and colon >= 0 and not (w in ["match", "case"] and (len(toks) < 2 or (toks[1][0] == "O" and toks[1][1] in "=.([,")))
+        if w in _COMPOUND and w not in ["match", "case"] and colon < 0:
+            ok = false
+        if not compound:
+            var nd = _new_node("simple", lg["line"], lg["end"], toks)
+            nd["is_doc"] = all([t[0] == "S" for t in toks])
+            owner[frame[2]].append(nd)
+            continue
+        var nd = _new_node(w, lg["line"], lg["end"], toks)
+        nd["has_body"] = true
+        if w == "def" or w == "class":
+            let k = 2 if toks[0][1] == "async" else 1
+            nd["name"] = toks[k][1] if k < len(toks) else ""
+            nd["deco"] = pending_deco
+            nd["first"] = min([lg["line"]] + [d[0][2] for d in pending_deco])
+        pending_deco = []
+        var target = none                               # where the clause's statements go
+        if w == "elif" or w == "else" or w == "except" or w == "finally" or w == "case":
+            let here = owner[frame[2]]
+            var chain = here[len(here) - 1] if len(here) > 0 else none     # the statement this clause belongs to
+            if w == "case":
+                here.append(nd)                         # the cases are the statements of match's block
+                nd["kind"] = "case"
+            elif chain == none or chain["kind"] not in ["if", "for", "while", "try"]:
+                ok = false
+                here.append(nd)
+            else:
+                while chain["kind"] in ["if", "elif"] and len(chain["orelse"]) == 1 and chain["orelse"][0]["kind"] == "elif":
+                    chain = chain["orelse"][0]
+                let kind0 = chain["kind"]
+                if w == "elif":
+                    if kind0 not in ["if", "elif"]:
+                        ok = false
+                    nd["kind"] = "elif"
+                    chain["orelse"].append(nd)
+                elif w == "else":
+                    target = [chain, "orelse"]
+                elif w == "except":
+                    if kind0 != "try":
+                        ok = false
+                    nd["kind"] = "handler"
+                    chain["handlers"].append(nd)
+                elif w == "finally":
+                    if kind0 != "try":
+                        ok = false
+                    target = [chain, "finalbody"]
+        else:
+            owner[frame[2]].append(nd)
+        var host = nd
+        var field = "body"
+        if target != none:
+            host = target[0]
+            field = target[1]
+        if colon < len(toks) - 1:                       # `if x: return y` - the body on the same line
+            for part in _split_semis(toks[colon + 1:]):
+                var s = _new_node("simple", part[0][2], part[len(part) - 1][4], part)
+                host[field].append(s)
+        else:
+            stack.append([host, -1, field])
+            expect_body = true
+    if expect_body:
+        ok = false
+    _ends(root)
+    return [root["body"], ok, lines]
+
+fn _split_semis(toks):
+    var out = []
+    var cur = []
+    for t in toks:
+        if t[0] == "O" and t[1] == ";":
+            if len(cur) > 0:
+                out.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    if len(cur) > 0:
+        out.append(cur)
+    return out
+
+# end lines: a block ends where its last statement ends
+fn _ends(nd):
+    var e = nd["end"]
+    for f in ["body", "orelse", "finalbody", "handlers"]:
+        for k in nd[f]:
+            e = max(e, _ends(k))
+    nd["end"] = e
+    return e
+
+fn _kids(nd) = nd["body"] + nd["orelse"] + nd["finalbody"] + nd["handlers"]
+
+# ---- Python expressions and statements as a syntax tree, enough to walk it as ast.walk does: every node has its
+# type, its line and its children in Python's field order; names carry their context (load / store / del)
+class _PyErr(Exception):
+    pass
+
+fn _an(t, line, kids) = {"t": t, "line": line, "kids": kids, "id": none, "ctx": "load", "name": none}
+
+class _P:
+    fn __init__(self, toks):
+        self.t = toks
+        self.i = 0
+    fn peek(self, k=0) = self.t[self.i + k] if self.i + k < len(self.t) else none
+    fn at(self, v, k=0):
+        let x = self.peek(k)
+        return x != none and x[1] == v and (x[0] == "O" or (x[0] == "N" and v in _PY_KW))
+    fn at_word(self, v, k=0):
+        let x = self.peek(k)
+        return x != none and x[0] == "N" and x[1] == v
+    fn next(self):
+        let x = self.peek()
+        if x == none:
+            raise _PyErr("unexpected end")
+        self.i = self.i + 1
+        return x
+    fn expect(self, v):
+        if not self.at(v):
+            raise _PyErr(f"expected {v}")
+        return self.next()
+    fn done(self) = self.i >= len(self.t)
+    fn line(self) = self.peek()[2] if self.peek() != none else (self.t[len(self.t) - 1][4] if len(self.t) > 0 else 0)
+
+let _COMP_OPS = set(["<", ">", "==", ">=", "<=", "!="])
+let _STARTS_EXPR_END = set([")", "]", "}", ",", ":", "=", ";"])
+
+fn _set_ctx(nd, ctx):
+    if nd["t"] == "Name":
+        nd["ctx"] = ctx
+    elif nd["t"] == "Tuple" or nd["t"] == "List" or nd["t"] == "Starred":
+        for k in nd["kids"]:
+            _set_ctx(k, ctx)
+    elif nd["t"] in ["Attribute", "Subscript"]:
+        return
+    elif ctx != "load":
+        raise _PyErr("cannot assign to this")
+
+fn _ends_expr(P):
+    let x = P.peek()
+    return x == none or (x[0] == "O" and x[1] in _STARTS_EXPR_END)
+
+fn _star_exprs(P):
+    let line = P.line()
+    var items = [_star_expr(P)]
+    var comma = false
+    while P.at(","):
+        P.next()
+        comma = true
+        if _ends_expr(P) or P.at_word("in") and false:
+            break
+        items.append(_star_expr(P))
+    return _an("Tuple", line, items) if comma else items[0]
+
+fn _star_expr(P):
+    if P.at("*"):
+        let line = P.next()[2]
+        return _an("Starred", line, [_bitor(P)])
+    return _named(P)
+
+fn _named(P):
+    if P.peek() != none and P.peek()[0] == "N" and P.at(":=", 1):
+        let tk = P.next()
+        P.next()
+        var tgt = _an("Name", tk[2], [])
+        tgt["id"] = tk[1]
+        tgt["ctx"] = "store"
+        return _an("NamedExpr", tk[2], [tgt, _test(P)])
+    return _test(P)
+
+fn _test(P):
+    if P.at_word("lambda"):
+        let line = P.next()[2]
+        let args = _params(P, ":", false)
+        P.expect(":")
+        return _an("Lambda", line, [args, _test(P)])
+    let line = P.line()
+    let a = _or(P)
+    if P.at_word("if"):
+        P.next()
+        let c = _or(P)
+        if not P.at_word("else"):
+            raise _PyErr("expected else")
+        P.next()
+        return _an("IfExp", line, [c, a, _test(P)])
+    return a
+
+fn _or(P):
+    let line = P.line()
+    var xs = [_and(P)]
+    while P.at_word("or"):
+        P.next()
+        xs.append(_and(P))
+    return xs[0] if len(xs) == 1 else _an("BoolOp", line, xs)
+
+fn _and(P):
+    let line = P.line()
+    var xs = [_not(P)]
+    while P.at_word("and"):
+        P.next()
+        xs.append(_not(P))
+    return xs[0] if len(xs) == 1 else _an("BoolOp", line, xs)
+
+fn _not(P):
+    if P.at_word("not"):
+        let line = P.next()[2]
+        return _an("UnaryOp", line, [_not(P)])
+    return _compare(P)
+
+fn _is_compop(P):
+    let x = P.peek()
+    if x == none:
+        return false
+    if x[0] == "O" and x[1] in _COMP_OPS:
+        return true
+    if x[0] == "N" and (x[1] == "in" or x[1] == "is"):
+        return true
+    return x[0] == "N" and x[1] == "not" and P.at_word("in", 1)
+
+fn _compare(P):
+    let line = P.line()
+    let a = _bitor(P)
+    var rest = []
+    while _is_compop(P):
+        let x = P.next()
+        if x[1] == "not" or (x[1] == "is" and P.at_word("not")):
+            P.next()
+        rest.append(_bitor(P))
+    return a if len(rest) == 0 else _an("Compare", line, [a] + rest)
+
+fn _binary(P, ops, sub):
+    let line = P.line()
+    var a = sub(P)
+    while P.peek() != none and P.peek()[0] == "O" and P.peek()[1] in ops:
+        P.next()
+        a = _an("BinOp", line, [a, sub(P)])
+    return a
+
+fn _bitor(P) = _binary(P, ["|"], _xor)
+fn _xor(P) = _binary(P, ["^"], _band)
+fn _band(P) = _binary(P, ["&"], _shift)
+fn _shift(P) = _binary(P, ["<<", ">>"], _arith)
+fn _arith(P) = _binary(P, ["+", "-"], _term)
+fn _term(P) = _binary(P, ["*", "/", "//", "%", "@"], _factor)
+
+fn _factor(P):
+    if P.peek() != none and P.peek()[0] == "O" and P.peek()[1] in ["+", "-", "~"]:
+        let line = P.next()[2]
+        return _an("UnaryOp", line, [_factor(P)])
+    return _power(P)
+
+fn _power(P):
+    let line = P.line()
+    var a = none
+    if P.at_word("await"):
+        P.next()
+        a = _an("Await", line, [_primary(P)])
+    else:
+        a = _primary(P)
+    if P.at("**"):
+        P.next()
+        return _an("BinOp", line, [a, _factor(P)])
+    return a
+
+fn _primary(P):
+    let line = P.line()
+    var a = _atom(P)
+    while true:
+        if P.at("."):
+            P.next()
+            let nm = P.next()
+            if nm[0] != "N":
+                raise _PyErr("expected a name after .")
+            a = _an("Attribute", line, [a])
+            a["name"] = nm[1]
+        elif P.at("("):
+            P.next()
+            a = _call_args(P, a, line)
+        elif P.at("["):
+            P.next()
+            let s = _slices(P)
+            P.expect("]")
+            a = _an("Subscript", line, [a, s])
+        else:
+            return a
+
+fn _call_args(P, func, line):
+    var args = []
+    var kws = []
+    while not P.at(")"):
+        if P.at("*"):
+            let l2 = P.next()[2]
+            args.append(_an("Starred", l2, [_test(P)]))
+        elif P.at("**"):
+            let l2 = P.next()[2]
+            kws.append(_an("keyword", l2, [_test(P)]))
+        elif P.peek()[0] == "N" and P.at("=", 1):
+            let l2 = P.next()[2]
+            P.next()
+            kws.append(_an("keyword", l2, [_test(P)]))
+        else:
+            let l2 = P.line()
+            let e = _named(P)
+            if P.at_word("for") or P.at_word("async"):
+                args.append(_an("GeneratorExp", l2, [e] + _comp_for(P)))
+            else:
+                args.append(e)
+        if not P.at(","):
+            break
+        P.next()
+    P.expect(")")
+    var c = _an("Call", line, [func] + args + kws)
+    return c
+
+fn _slices(P):
+    let line = P.line()
+    var items = [_slice(P)]
+    var comma = false
+    while P.at(","):
+        P.next()
+        comma = true
+        if P.at("]"):
+            break
+        items.append(_slice(P))
+    return _an("Tuple", line, items) if comma else items[0]
+
+fn _slice(P):
+    let line = P.line()
+    var lo = none
+    if not P.at(":"):
+        lo = _star_expr(P) if P.at("*") else _named(P)
+        if not P.at(":"):
+            return lo
+    var parts = [] if lo == none else [lo]
+    P.expect(":")
+    if not (P.at(":") or P.at(",") or P.at("]")):
+        parts.append(_test(P))
+    if P.at(":"):
+        P.next()
+        if not (P.at(",") or P.at("]")):
+            parts.append(_test(P))
+    return _an("Slice", line, parts)
+
+fn _comp_for(P):
+    var gens = []
+    while P.at_word("for") or (P.at_word("async") and P.at_word("for", 1)):
+        let line = P.line()
+        if P.at_word("async"):
+            P.next()
+        P.next()
+        let tgt = _targets(P)
+        if not P.at_word("in"):
+            raise _PyErr("expected in")
+        P.next()
+        var kids = [tgt, _or(P)]
+        while P.at_word("if"):
+            P.next()
+            kids.append(_or(P))
+        gens.append(_an("comprehension", line, kids))
+    return gens
+
+# for-targets: names, attributes, subscripts, starred, in parentheses or brackets (no "in" is read)
+fn _targets(P):
+    let line = P.line()
+    var items = [_target(P)]
+    var comma = false
+    while P.at(","):
+        P.next()
+        comma = true
+        if P.at_word("in") or P.at("=") or _ends_expr(P):
+            break
+        items.append(_target(P))
+    let t = _an("Tuple", line, items) if comma else items[0]
+    _set_ctx(t, "store")
+    return t
+
+fn _target(P):
+    let line = P.line()
+    if P.at("*"):
+        P.next()
+        return _an("Starred", line, [_target(P)])
+    if P.at("(") or P.at("["):
+        let open = P.next()[1]
+        let close = ")" if open == "(" else "]"
+        var items = []
+        var comma = false
+        while not P.at(close):
+            items.append(_target(P))
+            if not P.at(","):
+                break
+            P.next()
+            comma = true
+        P.expect(close)
+        var t = none
+        if open == "(" and len(items) == 1 and not comma:
+            t = items[0]
+        else:
+            t = _an("Tuple" if open == "(" else "List", line, items)
+        while P.at(".") or P.at("["):
+            if P.at("."):
+                P.next()
+                let nm = P.next()
+                t = _an("Attribute", line, [t])
+                t["name"] = nm[1]
+            else:
+                P.next()
+                let s = _slices(P)
+                P.expect("]")
+                t = _an("Subscript", line, [t, s])
+        return t
+    return _primary(P)
+
+fn _strings(P):
+    let line = P.line()
+    var fparts = []
+    var is_f = false
+    while P.peek() != none and P.peek()[0] == "S":
+        let tk = P.next()
+        if tk[5] != none and len(tk[5]) > 0 or _is_fstr(tk):
+            is_f = true
+            for ex in (tk[5] or []):
+                fparts.append(ex)
+    if not is_f:
+        return _an("Constant", line, [])
+    var kids = []
+    for ex in fparts:
+        kids.append(_formatted(ex))
+    return _an("JoinedStr", line, kids)
+
+fn _is_fstr(tk):
+    var p = 0
+    while tk[1][p] != "'" and tk[1][p] != "\"":
+        p = p + 1
+    return "f" in tk[1][:p].lower()
+
+# one {…} of an f-string: [value tokens, [format-spec expressions]]
+fn _formatted(ex):
+    let P2 = _P(ex[0])
+    let v = _star_exprs(P2) if len(ex[0]) > 0 else _an("Constant", 0, [])
+    var kids = [v]
+    if len(ex[1]) > 0:
+        kids.append(_an("JoinedStr", v["line"], [_formatted(s) for s in ex[1]]))
+    return _an("FormattedValue", v["line"], kids)
+
+fn _atom(P):
+    let x = P.peek()
+    if x == none:
+        raise _PyErr("expected an expression")
+    let line = x[2]
+    if x[0] == "N":
+        if x[1] in ["True", "False", "None"]:
+            P.next()
+            return _an("Constant", line, [])
+        if x[1] in _PY_KW:
+            raise _PyErr(f"unexpected {x[1]}")
+        P.next()
+        var nd = _an("Name", line, [])
+        nd["id"] = x[1]
+        return nd
+    if x[0] == "D":
+        P.next()
+        return _an("Constant", line, [])
+    if x[0] == "S":
+        return _strings(P)
+    if x[1] == "...":
+        P.next()
+        return _an("Constant", line, [])
+    if x[1] == "(":
+        P.next()
+        if P.at(")"):
+            P.next()
+            return _an("Tuple", line, [])
+        if P.at_word("yield"):
+            let y = _yield(P)
+            P.expect(")")
+            return y
+        let first = _star_expr(P)
+        if P.at_word("for") or P.at_word("async"):
+            let g = _an("GeneratorExp", line, [first] + _comp_for(P))
+            P.expect(")")
+            return g
+        if P.at(")"):
+            P.next()
+            return first
+        var items = [first]
+        while P.at(","):
+            P.next()
+            if P.at(")"):
+                break
+            items.append(_star_expr(P))
+        P.expect(")")
+        return _an("Tuple", line, items)
+    if x[1] == "[":
+        P.next()
+        if P.at("]"):
+            P.next()
+            return _an("List", line, [])
+        let first = _star_expr(P)
+        if P.at_word("for") or P.at_word("async"):
+            let g = _an("ListComp", line, [first] + _comp_for(P))
+            P.expect("]")
+            return g
+        var items = [first]
+        while P.at(","):
+            P.next()
+            if P.at("]"):
+                break
+            items.append(_star_expr(P))
+        P.expect("]")
+        return _an("List", line, items)
+    if x[1] == "{":
+        P.next()
+        if P.at("}"):
+            P.next()
+            return _an("Dict", line, [])
+        if P.at("**"):
+            P.next()
+            return _dict_rest(P, line, [none], [_bitor(P)])
+        let first = _star_expr(P)
+        if P.at(":"):
+            P.next()
+            let v = _test(P)
+            if P.at_word("for") or P.at_word("async"):
+                let g = _an("DictComp", line, [first, v] + _comp_for(P))
+                P.expect("}")
+                return g
+            return _dict_rest(P, line, [first], [v])
+        if P.at_word("for") or P.at_word("async"):
+            let g = _an("SetComp", line, [first] + _comp_for(P))
+            P.expect("}")
+            return g
+        var items = [first]
+        while P.at(","):
+            P.next()
+            if P.at("}"):
+                break
+            items.append(_star_expr(P))
+        P.expect("}")
+        return _an("Set", line, items)
+    raise _PyErr(f"unexpected {x[1]}")
+
+fn _dict_rest(P, line, ks, vs):
+    var keys_ = ks
+    var vals = vs
+    while P.at(","):
+        P.next()
+        if P.at("}"):
+            break
+        if P.at("**"):
+            P.next()
+            keys_.append(none)
+            vals.append(_bitor(P))
+        else:
+            keys_.append(_test(P))
+            P.expect(":")
+            vals.append(_test(P))
+    P.expect("}")
+    return _an("Dict", line, [k for k in keys_ if k != none] + vals)      # ast: all keys, then all values
+
+fn _yield(P):
+    let line = P.next()[2]
+    if P.at_word("from"):
+        P.next()
+        return _an("YieldFrom", line, [_test(P)])
+    if _ends_expr(P):
+        return _an("Yield", line, [])
+    return _an("Yield", line, [_star_exprs(P)])
+
+# parameters of a def (with annotations) or a lambda, as an `arguments` node in ast's field order:
+# posonlyargs, args, vararg, kwonlyargs, kw_defaults, kwarg, defaults
+fn _params(P, close, annotated):
+    let line = P.line()
+    var pos = []
+    var normal = []
+    var vararg = []
+    var kwonly = []
+    var kwdef = []
+    var kwarg = []
+    var defaults = []
+    var star = false
+    while not P.at(close):
+        if P.at("/"):
+            P.next()
+            pos = normal
+            normal = []
+        elif P.at("*") or P.at("**"):
+            let two = P.next()[1] == "**"
+            if P.peek() != none and P.peek()[0] == "N":
+                let nm = P.next()
+                var arg = _an("arg", nm[2], [])
+                if annotated and P.at(":"):
+                    P.next()
+                    arg["kids"] = [_test(P)]
+                if two:
+                    kwarg.append(arg)
+                else:
+                    vararg.append(arg)
+            star = true
+        else:
+            let nm = P.next()
+            if nm[0] != "N":
+                raise _PyErr("expected a parameter name")
+            var arg = _an("arg", nm[2], [])
+            if annotated and P.at(":"):
+                P.next()
+                arg["kids"] = [_test(P)]
+            var dflt = none
+            if P.at("="):
+                P.next()
+                dflt = _test(P)
+            if star:
+                kwonly.append(arg)
+                if dflt != none:
+                    kwdef.append(dflt)
+            else:
+                normal.append(arg)
+                if dflt != none:
+                    defaults.append(dflt)
+        if not P.at(","):
+            break
+        P.next()
+    return _an("arguments", line, pos + normal + vararg + kwonly + kwdef + kwarg + defaults)
+
+fn _parse_all(toks, f):
+    let P = _P(toks)
+    let r = f(P)
+    if not P.done():
+        raise _PyErr(f"unexpected {P.peek()[1]}")
+    return r
+
+let _AUG = set(["+=", "-=", "*=", "/=", "//=", "%=", "@=", "&=", "|=", "^=", ">>=", "<<=", "**="])
+
+# one simple statement as its syntax-tree node
+fn _simple_ast(toks):
+    let P = _P(toks)
+    let line = toks[0][2]
+    let w = toks[0][1] if toks[0][0] == "N" else ""
+    if w in ["pass", "break", "continue"]:
+        P.next()
+        return _an("Pass", line, [])
+    if w in ["import", "from", "global", "nonlocal"]:
+        return _an("Import", line, [])
+    if w == "return":
+        P.next()
+        return _an("Return", line, [] if P.done() else [_parse_all(toks[1:], _star_exprs)])
+    if w == "del":
+        P.next()
+        let t = _parse_all(toks[1:], _targets)
+        _set_ctx(t, "del")
+        return _an("Delete", line, t["kids"] if t["t"] == "Tuple" else [t])
+    if w == "raise":
+        var k = 1
+        var d = 0
+        var cut = len(toks)
+        while k < len(toks):
+            if toks[k][0] == "O" and toks[k][1] in ["(", "[", "{"]:
+                d = d + 1
+            elif toks[k][0] == "O" and toks[k][1] in [")", "]", "}"]:
+                d = d - 1
+            elif d == 0 and toks[k][0] == "N" and toks[k][1] == "from":
+                cut = k
+            k = k + 1
+        var kids = []
+        if cut > 1:
+            kids.append(_parse_all(toks[1:cut], _test))
+        if cut < len(toks):
+            kids.append(_parse_all(toks[cut + 1:], _test))
+        return _an("Raise", line, kids)
+    if w == "assert":
+        P.next()
+        var kids = [_test(P)]
+        if P.at(","):
+            P.next()
+            kids.append(_test(P))
+        if not P.done():
+            raise _PyErr("assert")
+        return _an("Assert", line, kids)
+    if w == "yield":
+        return _an("Expr", line, [_parse_all(toks, _yield)])
+    var first = _star_exprs(P)
+    if P.done():
+        return _an("Expr", line, [first])
+    if P.at("="):
+        var parts = [first]
+        while P.at("="):
+            P.next()
+            parts.append(_yield(P) if P.at_word("yield") else _star_exprs(P))
+        if not P.done():
+            raise _PyErr("assignment")
+        for k in range(len(parts) - 1):
+            _set_ctx(parts[k], "store")
+        return _an("Assign", line, parts)
+    let op = P.peek()
+    if op[0] == "O" and op[1] in _AUG:
+        P.next()
+        _set_ctx(first, "store")
+        let v = _yield(P) if P.at_word("yield") else _star_exprs(P)
+        if not P.done():
+            raise _PyErr("augmented assignment")
+        return _an("AugAssign", line, [first, v])
+    if op[0] == "O" and op[1] == ":":
+        P.next()
+        _set_ctx(first, "store")
+        var kids = [first, _test(P)]
+        if P.at("="):
+            P.next()
+            kids.append(_yield(P) if P.at_word("yield") else _star_exprs(P))
+        if not P.done():
+            raise _PyErr("annotation")
+        return _an("AnnAssign", line, kids)
+    raise _PyErr(f"unexpected {op[1]}")
+
+# a statement of the block tree (with its blocks) as its syntax-tree node
+fn _stmt_ast(nd):
+    let k = nd["kind"]
+    if k == "simple":
+        return _simple_ast(nd["toks"])
+    let toks = nd["toks"]
+    let colon = _header_colon(toks)
+    var head = toks[1:colon]
+    if len(toks) > 0 and toks[0][1] == "async":
+        head = toks[2:colon]
+    let body = [s["ast"] if "ast" in s else _stmt_ast(s) for s in nd["body"]]
+    let orelse = [s["ast"] if "ast" in s else _stmt_ast(s) for s in nd["orelse"]]
+    let fin = [s["ast"] if "ast" in s else _stmt_ast(s) for s in nd["finalbody"]]
+    let hands = [s["ast"] if "ast" in s else _stmt_ast(s) for s in nd["handlers"]]
+    let line = nd["line"]
+    if k == "def":
+        let P = _P(head)
+        let nm = P.next()
+        P.expect("(")
+        let args = _params(P, ")", true)
+        P.expect(")")
+        var ret = []
+        if P.at("->"):
+            P.next()
+            ret = [_test(P)]
+        if not P.done():
+            raise _PyErr("def")
+        var n = _an("FunctionDef", line, [args] + body + [_parse_all(d[1:], _named) for d in nd["deco"]] + ret)
+        n["name"] = nm[1]
+        return n
+    if k == "class":
+        let P = _P(head)
+        let nm = P.next()
+        var bases = []
+        if P.at("("):
+            P.next()
+            let c = _call_args(P, _an("Name", line, []), line)
+            bases = c["kids"][1:]
+        if not P.done():
+            raise _PyErr("class")
+        var n = _an("ClassDef", line, bases + body + [_parse_all(d[1:], _named) for d in nd["deco"]])
+        n["name"] = nm[1]
+        return n
+    if k == "if" or k == "elif" or k == "while":
+        return _an("If" if k != "while" else "While", line, [_parse_all(head, _named)] + body + orelse)
+    if k == "for":
+        let P = _P(head)
+        let tgt = _targets(P)
+        if not P.at_word("in"):
+            raise _PyErr("for")
+        P.next()
+        let it = _star_exprs(P)
+        if not P.done():
+            raise _PyErr("for")
+        return _an("For", line, [tgt, it] + body + orelse)
+    if k == "with":
+        let P = _P(head)
+        var items = []
+        var paren = false
+        if P.at("(") and head[len(head) - 1][1] == ")":
+            paren = true
+            P.next()
+        while not P.done() and not (paren and P.at(")") and P.i == len(head) - 1):
+            let l2 = P.line()
+            let e = _test(P)
+            var kids = [e]
+            if P.at_word("as"):
+                P.next()
+                let t = _target(P)
+                _set_ctx(t, "store")
+                kids.append(t)
+            items.append(_an("withitem", l2, kids))
+            if not P.at(","):
+                break
+            P.next()
+        if paren:
+            P.expect(")")
+        if not P.done():
+            raise _PyErr("with")
+        return _an("With", line, items + body)
+    if k == "try":
+        return _an("Try", line, body + hands + orelse + fin)
+    if k == "handler":
+        var h = head
+        if len(h) > 0 and h[0][1] == "*":
+            h = h[1:]
+        var kids = []
+        if len(h) > 0:
+            var cut = len(h)
+            for j in range(len(h)):
+                if h[j][0] == "N" and h[j][1] == "as":
+                    cut = j
+            kids.append(_parse_all(h[:cut], _test))
+        return _an("ExceptHandler", line, kids + body)
+    if k == "match":
+        return _an("Match", line, [_parse_all(head, _star_exprs)] + body)
+    if k == "case":
+        var cut = len(head)
+        var d = 0
+        for j in range(len(head)):
+            if head[j][0] == "O" and head[j][1] in ["(", "[", "{"]:
+                d = d + 1
+            elif head[j][0] == "O" and head[j][1] in [")", "]", "}"]:
+                d = d - 1
+            elif d == 0 and head[j][0] == "N" and head[j][1] == "if":
+                cut = j
+        var kids = [_an("pattern", line, [])]
+        if cut < len(head):
+            kids.append(_parse_all(head[cut + 1:], _named))
+        return _an("match_case", line, kids + body)
+    if k == "else" or k == "finally":
+        raise _PyErr(f"{k} without a block before it")
+    raise _PyErr(f"unknown statement {k}")
+
+# the whole tree breadth first, as ast.walk visits it
+fn _bfs(roots):
+    var out = []
+    var q = list(roots)
+    var i = 0
+    while i < len(q):
+        let n = q[i]
+        i = i + 1
+        out.append(n)
+        q.extend(n["kids"])
+    return out
+
+fn _calls_of(nodes):
+    var out = []
+    for n in nodes:
+        if n["t"] == "Call":
+            let f = n["kids"][0]
+            if f["t"] == "Name":
+                out.append([f["id"], n["line"]])
+            elif f["t"] == "Attribute":
+                out.append([f["name"], n["line"]])
+    return out
+
+# ---- units of Python source
+class Unit:
+    fn __init__(self, i, start, end, text, name="", outline=none, kind="text"):
+        self.i = i
+        self.start = start
+        self.end = end
+        self.text = text
+        self.name = name
+        self.outline = outline
+        self.kind = kind
+        self.terms = _counter(_terms(text + " " + name))
+
+fn _py_outline(nd, lines):
+    var head = lines[nd["line"] - 1].rstrip("\n").rstrip("\r")
+    var k = nd["line"]
+    while not head.rstrip().endswith(":") and k < nd["end"]:
+        head = head + "\n" + lines[k].rstrip("\n").rstrip("\r")
+        k = k + 1
+    let l0 = lines[nd["line"] - 1]
+    var lead = 0
+    while lead < len(l0) and (l0[lead] == " " or l0[lead] == "\t"):
+        lead = lead + 1
+    let ind = l0[:lead] + "    "
+    var doc = none
+    if len(nd["body"]) > 0 and nd["body"][0]["is_doc"] and not any([_is_fstr(t) or t[1][:2].lower().startswith("b") or t[1][:2].lower().endswith("b") and t[1][1] in "'\"" for t in nd["body"][0]["toks"]]):
+        doc = "".join([_decode_str(t) for t in nd["body"][0]["toks"]])
+    var names = set()
+    for c in _calls_of(_bfs([nd["ast"]])):
+        names.add(c[0])
+    let calls = sorted(list(names))
+    var body = []
+    if doc and doc.expandtabs().strip() != "":
+        body.append(f'{ind}"""{doc.expandtabs().strip().splitlines()[0]}"""')
+    if len(calls) > 0:
+        body.append(f"{ind}# calls: {', '.join(calls[:12])}{' …' if len(calls) > 12 else ''}")
+    body.append(f"{ind}...")
+    return head + "\n" + "\n".join(body) + "\n"
+
+# the block tree with each statement's syntax tree (nd["ast"]); [statements, ok, logical lines]. One source is
+# read once however many times focus asks
+var _PARSED = [none, none]
+fn _py_parse(src):
+    if _PARSED[0] is src or _PARSED[0] == src:
+        return _PARSED[1]
+    let tr = _py_tree(src)
+    var ok = tr[1]
+    if ok:
+        try:
+            for nd in tr[0]:
+                _attach_ast(nd)
+        except _PyErr:
+            ok = false
+    let r = [tr[0], ok, tr[2]]
+    _PARSED[0] = src
+    _PARSED[1] = r
+    return r
+
+fn _attach_ast(nd):
+    for f in ["body", "orelse", "finalbody", "handlers"]:
+        for k in nd[f]:
+            _attach_ast(k)
+    nd["ast"] = _stmt_ast(nd)
+
+# the node of one statement, its blocks' nodes already made
+
+fn _python_units(src, big=60):
+    let tr = _py_parse(src)
+    if not tr[1]:
+        raise ValueError("this is not Python that parses (kind=\"python\" needs valid Python)")
+    let lines = src.splitlines(true)
+    var cuts = []
+    fn walk(nd, owner):
+        var name = ""
+        var out = none
+        if nd["kind"] == "def":
+            name = f"def {owner}.{nd['name']}" if owner else f"def {nd['name']}"
+            out = _py_outline(nd, lines)
+        elif nd["kind"] == "class":
+            name = f"class {nd['name']}"
+        cuts.append([nd["first"], name, out])
+        if nd["end"] - nd["first"] + 1 > big and nd["has_body"] and len(nd["body"]) > 0 and nd["kind"] != "match":
+            let sub_owner = nd["name"] if nd["kind"] == "class" else owner
+            let inner = name or owner
+            var kids = sorted(_kids(nd), key=fn(k) => k["first"])
+            for kid in kids:
+                if kid["first"] <= nd["line"]:
+                    continue
+                if kid["kind"] == "def" or kid["kind"] == "class":
+                    walk(kid, sub_owner)
+                else:
+                    let before = len(cuts)
+                    walk(kid, sub_owner)
+                    if len(cuts) > before:
+                        let c = cuts[before]
+                        cuts[before] = [c[0], c[1] or (f"{inner} (part)" if inner else ""), c[2]]
+    for nd in tr[0]:
+        walk(nd, "")
+    cuts = sorted(cuts, key=fn(c) => c[0])
+    var dedup = []
+    for c in cuts:
+        if len(dedup) > 0 and dedup[len(dedup) - 1][0] == c[0]:
+            continue
+        dedup.append(c)
+    if len(dedup) == 0 or dedup[0][0] > 1:
+        dedup.insert(0, [1, "", none])
+    var units = []
+    for k in range(len(dedup)):
+        let a = dedup[k][0]
+        let z = dedup[k + 1][0] - 1 if k + 1 < len(dedup) else len(lines)
+        if z < a:
+            continue
+        units.append(Unit(len(units), a, z, "".join(lines[a - 1:z]), dedup[k][1], dedup[k][2], "code"))
+    return _merge_small(units, lines)
+
+fn _merge_small(units, lines):
+    var out = []
+    for u in units:
+        let p = out[len(out) - 1] if len(out) > 0 else none
+        if p != none and u.start == p.end + 1 and (u.end - p.start) < 24 and ((not u.name and not p.name) or (u.name.endswith("(part)") and u.name == p.name)):
+            out[len(out) - 1] = Unit(p.i, p.start, u.end, "".join(lines[p.start - 1:u.end]), p.name, p.outline, p.kind)
+        else:
+            out.append(u)
+    for i in range(len(out)):
+        out[i].i = i
+    return out
+
+fn _is_sent_next(c) = _upper(c) or ("0" <= c and c <= "9") or c == "\"" or c == "'" or c == "(" or c == "["
+
+# the ends of sentences in a paragraph: (?<=[.!?])\s+(?=[A-Z0-9"'(\[])
+fn _sentence_ends(body):
+    var out = []
+    var i = 1
+    let n = len(body)
+    while i < n:
+        if body[i].isspace() and (body[i - 1] == "." or body[i - 1] == "!" or body[i - 1] == "?"):
+            var k = i
+            while k < n and body[k].isspace():
+                k = k + 1
+            if k < n and _is_sent_next(body[k]):
+                out.append(k)
+            i = k
+            continue
+        i = i + 1
+    return out
+
+fn _title(text):
+    let s = text.strip()
+    let t0 = s.splitlines()[0] if s else ""
+    let t = t0.lstrip("#*-> ").strip()
+    return (t[:48] + "…") if len(t) > 48 else t
+
+fn _text_units(text, max_lines=40, long_par=600):
+    let lines = text.splitlines(true)
+    var starts = [0]
+    var run = 0
+    for k in range(len(lines)):
+        if k == 0:
+            continue
+        let ln = lines[k]
+        let prev_blank = lines[k - 1].strip() == ""
+        let heading = ln.lstrip().startswith("#")
+        if (prev_blank and ln.strip() != "") or (heading and k != starts[len(starts) - 1]) or run >= max_lines:
+            starts.append(k)
+            run = 0
+        run = run + 1
+    var units = []
+    for ai in range(len(starts)):
+        let a = starts[ai]
+        let z = starts[ai + 1] if ai + 1 < len(starts) else len(lines)
+        let body = "".join(lines[a:z])
+        if body == "":
+            continue
+        if len(body) > long_par and z - a <= 3:
+            var pos = 0
+            for e in _sentence_ends(body):
+                units.append(Unit(len(units), a + 1, z, body[pos:e], _title(body[pos:e])))
+                pos = e
+            units.append(Unit(len(units), a + 1, z, body[pos:], _title(body[pos:])))
+        else:
+            units.append(Unit(len(units), a + 1, z, body, _title(body)))
+    return units
+
+# ---- the graph
+fn _python_edges(src, units):
+    let starts = [u.start for u in units]
+    fn unit_of(line):
+        if not line:
+            return none
+        var lo = 0
+        var hi = len(units) - 1
+        while lo < hi:
+            let mid = (lo + hi + 1) // 2
+            if starts[mid] <= line:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo if units[lo].start <= line and line <= units[lo].end else none
+    var edges = {}
+    fn bump(a, z, w):
+        let key = a * 1000003 + z
+        edges[key] = max(edges.get(key, 0.0), w)
+    let tr = _py_parse(src)
+    if tr[1]:
+        let nodes = _bfs([nd["ast"] for nd in tr[0]])
+        var defined = {}                                 # name -> the unit that defines or assigns it first
+        for n in nodes:
+            if n["t"] == "FunctionDef" or n["t"] == "ClassDef" or (n["t"] == "Name" and n["ctx"] == "store"):
+                let u = unit_of(n["line"])
+                let nm = n["name"] if n["t"] != "Name" else n["id"]
+                if u != none and nm not in defined:
+                    defined[nm] = u
+        for n in nodes:
+            if n["t"] == "Call":
+                let f = n["kids"][0]
+                let nm = f["id"] if f["t"] == "Name" else (f["name"] if f["t"] == "Attribute" else none)
+                let ua = unit_of(n["line"])
+                let uz = defined.get(nm) if nm != none else none
+                if ua != none and uz != none and ua != uz:
+                    bump(ua, uz, 1.0)
+            elif n["t"] == "Name" and n["ctx"] == "load":
+                let ua = unit_of(n["line"])
+                let uz = defined.get(n["id"])
+                if ua != none and uz != none and ua != uz:
+                    bump(ua, uz, 0.8)
+    var defs = {}
+    for u in units:
+        if u.name:
+            defs[u.name.split()[len(u.name.split()) - 1].split(".")[len(u.name.split()[len(u.name.split()) - 1].split(".")) - 1]] = u.i
+    for u in units:
+        for t in set(_words(u.text)):
+            let d = defs.get(t)
+            if d != none and d != u.i:
+                bump(u.i, d, 0.6)
+    return edges
+
+fn _text_edges(units, idf):
+    var edges = {}
+    fn bump(a, z, w):
+        let key = a * 1000003 + z
+        edges[key] = max(edges.get(key, 0.0), w)
+    for u in units[1:]:
+        edges[(u.i - 1) * 1000003 + u.i] = 0.5
+        edges[u.i * 1000003 + u.i - 1] = 0.5
+    var rare = {}
+    for u in units:
+        for t in u.terms:
+            if idf.get(t, 0) > 1.5:
+                if t not in rare:
+                    rare[t] = []
+                rare[t].append(u.i)
+    for t in rare:
+        let us = rare[t]
+        if 1 < len(us) and len(us) <= 6:
+            for a in us:
+                for z in us:
+                    if a != z:
+                        bump(a, z, 0.4)
+    return edges
+
+# personalised PageRank: what the relevant units depend on scores too
+fn _rank(units, edges, base, alpha=0.35, steps=12):
+    let n = len(units)
+    var out_w = {}
+    for key in edges:
+        let a = key // 1000003
+        out_w[a] = out_w.get(a, 0.0) + edges[key]
+    var tot = 0.0
+    for b in base:
+        tot = tot + b
+    if not tot:
+        tot = 1.0
+    let p = [b / tot for b in base]
+    var s = list(p)
+    for st in range(steps):
+        var nxt = [(1 - alpha) * p[i] for i in range(n)]
+        for key in edges:
+            let a = key // 1000003
+            let z = key % 1000003
+            if out_w.get(a, 0.0):
+                nxt[z] = nxt[z] + alpha * s[a] * edges[key] / out_w[a]
+        s = nxt
+    return s
+
+# ---- choosing
+class Focus:
+    fn __init__(self, text, units, kept, outlined, blocks, before, after, model):
+        self.text = text
+        self.units = units
+        self.kept = kept
+        self.outlined = outlined
+        self.blocks = blocks
+        self.model = model
+        self.tokens = after
+        var s = Savings()
+        s.before = before
+        s.after = after
+        s.saved = before - after
+        s.percent = 100.0 * s.saved / before if before else 0.0
+        s.ratio = before / after if after else inf
+        self.saved = s
+        self.omitted = [u.i for u in units if u.i not in kept and u.i not in outlined]
+    fn __str__(self) = self.text
+    fn __repr__(self) = f"Focus({len(self.kept)} of {len(self.units)} parts whole, {len(self.outlined)} as outlines, {self.saved})"
+
+fn _is_python(text):
+    if not _py_parse(text)[1]:
+        return false
+    for ln in text.splitlines():
+        let s = ln.lstrip()
+        if s.startswith("def ") or s.startswith("class ") or s.startswith("import ") or (s.startswith("from ") and len(s) > 5 and _id_char(s[5])):
+            return true
+    return false
+
+# the parts of `context` that matter for `query`, within `budget` tokens of `model`
 fn focus(context, query="", budget=2000, model="gpt-4o", keep=none, kind="auto", map=true, outlines=true):
-    raise _host_only("focus")
+    let ctx = str(context)
+    let before = count(ctx, model)
+    let py = _is_python(ctx) if kind == "auto" else kind == "python"
+    let units = _python_units(ctx) if py else _text_units(ctx)
+    if before <= budget or len(units) == 0:
+        return Focus(ctx, units, set([u.i for u in units]), set(), {}, before, before, model)
+    var df = {}
+    for u in units:
+        for t in u.terms:
+            df[t] = df.get(t, 0) + 1
+    let n = len(units)
+    var idf = {}
+    for t in df:
+        idf[t] = log(1 + n / df[t])
+    let q = _counter(_terms(str(query)))
+    var mx_idf = 1.0
+    if len(idf) > 0:
+        mx_idf = max([idf[t] for t in idf])
+    var base = []
+    for u in units:
+        var size = 0
+        for t in u.terms:
+            size = size + u.terms[t]
+        if not size:
+            size = 1
+        var sc = 0
+        for t in q:
+            if u.terms.get(t):
+                sc = sc + idf.get(t, 0.0) * q[t] * (1 + log(u.terms[t]))
+        sc = sc / (1 + 0.15 * log(size))
+        if u.name:
+            let nt = _terms(u.name)
+            if any([t in nt for t in q]):
+                sc = sc + 2.0 * mx_idf
+        base.append(sc + 1e-3)
+    if len(q) == 0:
+        base = [1.0 + (2.0 if u.i == 0 else 0.0) + (0.5 if u.name else 0.0) for u in units]
+    let edges = _python_edges(ctx, units) if py else _text_edges(units, idf)
+    let score = _rank(units, edges, base)
+    var must = set()
+    for k in (keep or []):
+        for u in units:
+            if (isinstance(k, int) and u.start <= k and k <= u.end) or (isinstance(k, str) and k in u.name):
+                must.add(u.i)
+    var cost = {}
+    var ocost = {}
+    for u in units:
+        cost[u.i] = count(u.text, model)
+        if u.outline:
+            ocost[u.i] = count(u.outline, model)
+    let marker = 14
+    let head = (24 + 2 * min(len(units), 200)) if map else 0
+    var room = budget - head
+    var kept = set()
+    var outlined = set()
+    for i in sorted(list(must)):
+        kept.add(i)
+        room = room - cost[i]
+    let order = sorted(list(range(n)), key=fn(i) => -score[i])
+    for i in order:
+        if i in kept:
+            continue
+        if cost[i] + marker <= room:
+            kept.add(i)
+            room = room - cost[i]
+        elif outlines and i in ocost and ocost[i] + marker <= room and score[i] > 0:
+            outlined.add(i)
+            room = room - ocost[i]
+    var text = ""
+    var blocks = {}
+    var after = 0
+    for it in range(n + 1):
+        let r = _render(ctx, units, kept, outlined, py, map)
+        text = r[0]
+        blocks = r[1]
+        after = count(text, model)
+        if after <= budget:
+            break
+        var weakest = none
+        for i in sorted(list(kept) + list(outlined)):
+            if i not in must and (weakest == none or score[i] < score[weakest]):
+                weakest = i
+        if weakest == none:
+            break
+        kept.discard(weakest)
+        outlined.discard(weakest)
+    return Focus(text, units, kept, outlined, blocks, before, after, model)
+
+fn _render(context, units, kept, outlined, py, with_map):
+    var out = []
+    var blocks = {}
+    var run = []
+    let comment = "# " if py else ""
+    fn flush():
+        if len(run) == 0:
+            return
+        let k = len(blocks) + 1
+        var names = []
+        for i in run:
+            if units[i].name and units[i].name not in names:
+                names.append(units[i].name)
+        let a = units[run[0]].start
+        let z = units[run[len(run) - 1]].end
+        let what = f": {', '.join(names[:6])}{' …' if len(names) > 6 else ''}" if len(names) > 0 else ""
+        let shown = f"{comment}[[omitted {k}: lines {a}-{z}{what}]]\n"
+        out.append(shown)
+        blocks[k] = (shown, "".join([units[i].text for i in run]))
+        run.clear()
+    for u in units:
+        if u.i in kept:
+            flush()
+            out.append(u.text)
+        elif u.i in outlined:
+            flush()
+            let k = len(blocks) + 1
+            let shown = f"{comment}[[outline {k}: lines {u.start}-{u.end}]]\n{u.outline}"
+            out.append(shown)
+            blocks[k] = (shown, u.text)
+        else:
+            run.append(u.i)
+    flush()
+    var body = "".join(out)
+    if with_map and len(blocks) > 0:
+        let left = ", ".join([str(k) for k in blocks])
+        body = f"{comment}[[map: {len(kept)} parts whole, {len(outlined)} outlined; shortened parts {left} can be asked for by number]]\n" + body
+    return [body, blocks]
+
+# the focused text with shortened parts written out again (all of them when which is none)
 fn unfold(f, which=none):
-    raise _host_only("unfold")
+    var text = f.text
+    if text.startswith("[[map:") or text.startswith("# [[map:"):
+        text = text.split("\n", 1)[1]
+    let ks = list(f.blocks) if which == none else [int(k) for k in which]
+    for k in ks:
+        if k in f.blocks:
+            text = text.replace(f.blocks[k][0], f.blocks[k][1], 1)
+    return text
+
+# a chat history in `budget` tokens: system messages and the last keep_last verbatim, older ones focused
 fn fit_chat(messages, budget=8000, model="gpt-4o", keep_last=4):
-    raise _host_only("fit_chat")
-fn outline(source):
-    raise _host_only("outline")
+    var msgs = [dict(m) for m in messages]
+    if len(msgs) == 0:
+        return msgs
+    fn total(ms):
+        var s = 0
+        for m in ms:
+            s = s + count(str(m.get("content", "")), model) + 4
+        return s
+    if total(msgs) <= budget:
+        return msgs
+    var query = ""
+    for m in reversed(msgs):
+        if m.get("role") == "user":
+            query = str(m.get("content", ""))
+            break
+    var fixed = set([i for i in range(len(msgs)) if msgs[i].get("role") == "system"])
+    for i in range(max(0, len(msgs) - keep_last), len(msgs)):
+        fixed.add(i)
+    var older = [i for i in range(len(msgs)) if i not in fixed]
+    let room = budget - total([msgs[i] for i in sorted(list(fixed))])
+    if len(older) > 0 and room > 0:
+        var sizes = {}
+        var whole = 0
+        for i in older:
+            sizes[i] = count(str(msgs[i].get("content", "")), model)
+            whole = whole + sizes[i]
+        if not whole:
+            whole = 1
+        for i in older:
+            let share = max(32, int(room * sizes[i] / whole) - 4)
+            msgs[i]["content"] = focus(str(msgs[i].get("content", "")), query, share, model, none, "auto", false).text
+    while total(msgs) > budget and len(older) > 0:
+        let i = older.pop(0)
+        msgs = [msgs[j] for j in range(len(msgs)) if j != i]
+        older = [j - 1 for j in older]
+        fixed = set([j - 1 if j > i else j for j in fixed])
+    return msgs
+
+# Python source as its outline: every function's signature, first docstring line and the names it calls
+fn outline(source) = "".join([u.outline if u.outline else u.text for u in _python_units(str(source))])

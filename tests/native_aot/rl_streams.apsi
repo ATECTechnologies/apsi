@@ -1,0 +1,20 @@
+# every environment and algorithm draws from its own generator, as apsi run does: same episodes, same actions
+use rl
+use torch
+let env = rl.cartpole(2, seed=3)
+print(env.reset())
+print(env.step(tensor([1, 0])).obs)
+print(rand(2))
+let b = rl.bandit(4, n=3, seed=1)
+print(b.means)
+print(b.step(tensor([0, 1, 2])).reward)
+print(rl.categorical_sample(tensor([[0.0, 1.0, 2.0], [2.0, 0.0, 0.0]]), seed=5))
+let l = torch.Linear(4, 2)
+let q = rl.dqn(rl.cartpole(1, seed=0), fn(p, o) => l(p, o), l.init(0), total_steps=300, learning_starts=50, batch_size=8)
+print(len(q.episode_returns), q.episode_returns[0:3])
+let g = rl.reinforce(rl.cartpole(1, seed=0), fn(p, o) => l(p, o), l.init(0), episodes=3)
+print(g.episode_returns)
+fn legal(s) = [1, 2] if s[0] < 10 else []
+fn apply(s, a) = [min(s[0] + a, 10), -s[1]]
+print(rl.mcts([0, 1], legal, apply, fn(s) => s[0] >= 10, fn(s) => 1.0, simulations=200, two_player=true, seed=0).action)
+print(rand(2))

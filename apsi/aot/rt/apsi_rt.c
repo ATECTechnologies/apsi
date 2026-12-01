@@ -18,9 +18,18 @@ static size_t a_allocated = 0, a_threshold = 64u << 20;
 typedef struct ARoots { AV *slots; int n; struct ARoots *next; } ARoots;
 static ARoots *a_roots = NULL;
 AHandler *a_handler = NULL;
-AV a_tmp[65536];
+AV *a_tmp = NULL; int a_tmpcap = 0;
 int a_ntmp = 0;
-void a_overflow(void) { fprintf(stderr, "RecursionError: runtime stack overflow\n"); exit(1); }
+void a_overflow(void) {                     /* the temporary-root stack is full: grow it, up to a hard cap */
+    if (a_tmpcap >= (1 << 24) && a_ntmp >= a_tmpcap) {
+        a_ntmp = a_tmpcap - 4096;              /* room to build the error; the handler restores its own depth */
+        a_error("RecursionError", "maximum recursion depth exceeded (too many live temporaries)");
+    }
+    int cap = a_tmpcap ? a_tmpcap * 2 : 65536;
+    AV *t = (AV *)realloc(a_tmp, (size_t)cap * sizeof(AV));
+    if (!t) { fprintf(stderr, "MemoryError: out of memory\n"); exit(1); }
+    a_tmp = t; a_tmpcap = cap;
+}
 AV a_exc;
 const char *a_file = "", *a_source = "";
 
@@ -66,7 +75,7 @@ static const int a_exc_base[A_NEXC] = {-1, 0, 1, 2, 2, 1, 1, 1, 7, 7, 1, 1, 1, 1
     2, 17, 17, 17, 17, 17, 5, 1, 1, 1, 5, 12, 17, 29, 26, 26, 25, 25, 25, 25, 17, 0, 0, 2, 3};
 
 static void mark(AV v);
-struct AGen; static void gen_mark(struct AGen *g); static void gen_free(struct AGen *g); static const char *gen_name(AObj *o);
+struct AGen; static void gen_mark(struct AGen *g); static void gen_free(struct AGen *g); static void gen_mark_callers(void); static const char *gen_name(AObj *o);
 static void mark_obj(AObj *o) {
     while (o && !o->mark) {
         o->mark = 1;
@@ -112,7 +121,9 @@ static void mark_obj(AObj *o) {
 static void mark(AV v) { if (v.t == T_OBJ && v.o) mark_obj(v.o); }
 void a_mark_value(AV v) { mark(v); }
 
+static AStr *off_str;
 static void free_obj(AObj *o) {
+    if ((AObj *)off_str == o) off_str = NULL;           /* the remembered place belonged to this string */
     switch (o->kind) {
     case O_LIST: case O_TUPLE: free(((AList *)o)->v); break;
     case O_DICT: case O_SET: { ADict *d = (ADict *)o; if (d->e != d->ie) free(d->e); if (d->idx != d->iidx) free(d->idx); break; }
@@ -131,6 +142,7 @@ static void a_collect(void) {
     for (int i = 0; i < A_NEXC; i++) mark(a_exc_classes[i]);
     mark(a_exc);
     for (int i = 0; i < a_ntmp; i++) mark(a_tmp[i]);
+    gen_mark_callers();
     AObj **pp = &a_objects;
     size_t live = 0;
     while (*pp) {
@@ -206,12 +218,23 @@ static AV b_bytes_of(AV v);
 #define LIST(v) ((AList *)(v).o)
 #define DICT(v) ((ADict *)(v).o)
 
-/* byte offset of code point i */
+/* byte offset of code point i. A string with non-ASCII text remembers where the last lookup ended, so a loop that
+   walks it (s[i] for i in range(len(s))) costs O(1) a step instead of O(i) */
+static AStr *off_str = NULL; static int64_t off_ci = 0, off_bi = 0;
 static int64_t str_off(AStr *s, int64_t i) {
     if (s->ascii) return i;
-    int64_t c = 0;
-    for (int64_t b = 0; b < s->len; b++) {
-        if ((((unsigned char)s->s[b]) & 0xC0) != 0x80) { if (c == i) return b; c++; }
+    if (i >= s->nchars) return s->len;
+    int64_t c = 0, b = 0;
+    if (off_str == s) {
+        if (i >= off_ci) { c = off_ci; b = off_bi; }
+        else if (off_ci - i < i) {                              /* nearer the last place than the start: back up */
+            c = off_ci; b = off_bi;
+            while (c > i) { b--; while (b > 0 && (((unsigned char)s->s[b]) & 0xC0) == 0x80) b--; c--; }
+            off_ci = c; off_bi = b; return b;
+        }
+    }
+    for (; b < s->len; b++) {
+        if ((((unsigned char)s->s[b]) & 0xC0) != 0x80) { if (c == i) { off_str = s; off_ci = c; off_bi = b; return b; } c++; }
     }
     return s->len;
 }
@@ -1688,6 +1711,7 @@ typedef struct AGen {
     ucontext_t ctx, caller; char *stack;
 #endif
     char *stack_lo, *caller_lo;
+    AV *tmp, *caller_tmp; int ntmp, tmpcap, caller_tmpcap;   /* each generator has its own temporary roots */
 } AGen;
 static AGen *a_cur_gen = NULL;
 static const char *gen_name(AObj *o) { return ((AGen *)o)->fn ? ((AGen *)o)->fn->name : "task"; }
@@ -1695,9 +1719,16 @@ static const char *gen_name(AObj *o) { return ((AGen *)o)->fn ? ((AGen *)o)->fn-
 
 static void gen_mark(AGen *g) {
     mark_obj((AObj *)g->fn); mark(g->args); mark(g->kw); mark(g->value); mark(g->exc); mark(g->ret);
-    if (g->state == 1) for (AFrame *f = g->top; f; f = f->prev) { for (int i = 0; i < f->n; i++) mark(f->slots[i]); if (f == g->base) break; }
+    if (g->state == 1) {
+        for (AFrame *f = g->top; f; f = f->prev) { for (int i = 0; i < f->n; i++) mark(f->slots[i]); if (f == g->base) break; }
+        for (int i = 0; i < g->ntmp; i++) mark(g->tmp[i]);
+    }
+}
+static void gen_mark_callers(void) {          /* the temporaries of everything waiting on a running generator */
+    for (AGen *g = a_cur_gen; g; g = g->outer) for (int i = 0; i < g->caller_ntmp; i++) mark(g->caller_tmp[i]);
 }
 static void gen_free(AGen *g) {
+    free(g->tmp); g->tmp = NULL; g->ntmp = g->tmpcap = 0;
 #ifdef _WIN32
     if (g->fiber) DeleteFiber(g->fiber);
 #else
@@ -1742,7 +1773,9 @@ AV a_gen_new(AFunc *fn, AFnCode body, int n, AV *args, ADict *kw) {
 static int gen_resume(AGen *g, AV send, AV *out) {
     if (g->state == 3) return 0;
     if (g->state == 2) a_error("RuntimeError", "generator already running");
-    g->caller_frame = a_frame; g->caller_handler = a_handler; g->caller_ntmp = a_ntmp;
+    g->caller_frame = a_frame; g->caller_handler = a_handler;
+    g->caller_tmp = a_tmp; g->caller_tmpcap = a_tmpcap; g->caller_ntmp = a_ntmp;
+    a_tmp = g->tmp; a_tmpcap = g->tmpcap; a_ntmp = g->ntmp;
     g->caller_lo = a_stack_lo; if (g->state != 0) a_stack_lo = g->stack_lo;
     g->outer = a_cur_gen; a_cur_gen = g;
     g->value = send;
@@ -1774,6 +1807,8 @@ static int gen_resume(AGen *g, AV send, AV *out) {
     }
     a_cur_gen = g->outer;
     a_stack_lo = g->caller_lo;
+    g->tmp = a_tmp; g->tmpcap = a_tmpcap; g->ntmp = a_ntmp;
+    a_tmp = g->caller_tmp; a_tmpcap = g->caller_tmpcap;
     a_frame = g->caller_frame; a_handler = g->caller_handler; a_ntmp = g->caller_ntmp;
     if (g->state == 3) {
         gen_free(g);
@@ -2641,14 +2676,21 @@ static AV str_part(AV s, AStr *sep, int right) {
 }
 static AV m_str_partition(int n, AV *a, ADict *kw, AV s) { (void)kw; return str_part(s, sarg(n, a, 0, "partition"), 0); }
 static AV m_str_rpartition(int n, AV *a, ADict *kw, AV s) { (void)kw; return str_part(s, sarg(n, a, 0, "rpartition"), 1); }
-static AV m_str_splitlines(int n, AV *a, ADict *kw, AV s) {
-    (void)n; (void)a; (void)kw; AV l = a_list(0, NULL); int sp = a_ntmp; A_PUSH(l); const char *p = STR(s)->s; int64_t L = STR(s)->len, st = 0;
-    for (int64_t i = 0; i < L; i++) if (p[i] == '\n' || p[i] == '\r') {
-        a_list_append(LIST(l), a_strn(p + st, i - st));
-        if (p[i] == '\r' && i + 1 < L && p[i + 1] == '\n') i++;
-        st = i + 1;
+static AV m_str_splitlines(int n, AV *a, ADict *kw, AV s) {   /* Python's line boundaries; keepends keeps them */
+    int keep = a_truthy(n > 0 ? a[0] : kwarg(kw, "keepends", a_bool(0)));
+    AV l = a_list(0, NULL); int sp = a_ntmp; A_PUSH(l); const unsigned char *p = (const unsigned char *)STR(s)->s; int64_t L = STR(s)->len, st = 0;
+    for (int64_t i = 0; i < L; i++) {
+        int w = 0;                                                     /* the boundary's width in bytes */
+        unsigned char c = p[i];
+        if (c == '\r') w = (i + 1 < L && p[i + 1] == '\n') ? 2 : 1;
+        else if (c == '\n' || c == 0x0b || c == 0x0c || c == 0x1c || c == 0x1d || c == 0x1e) w = 1;
+        else if (c == 0xc2 && i + 1 < L && p[i + 1] == 0x85) w = 2;
+        else if (c == 0xe2 && i + 2 < L && p[i + 1] == 0x80 && (p[i + 2] == 0xa8 || p[i + 2] == 0xa9)) w = 3;
+        if (!w) continue;
+        a_list_append(LIST(l), a_strn((const char *)p + st, (keep ? i + w : i) - st));
+        i += w - 1; st = i + 1;
     }
-    if (st < L) a_list_append(LIST(l), a_strn(p + st, L - st));
+    if (st < L) a_list_append(LIST(l), a_strn((const char *)p + st, L - st));
     a_ntmp = sp; return l;
 }
 static AV m_str_rsplit(int n, AV *a, ADict *kw, AV s) {
@@ -2814,6 +2856,7 @@ static AV b_print(int n, AV *a, ADict *kw, AV self) {
         AV s = a_to_str(a[i]); fwrite(STR(s)->s, 1, (size_t)STR(s)->len, stdout);
     }
     if (a_is(end, O_STR)) fwrite(STR(end)->s, 1, (size_t)STR(end)->len, stdout); else fputc('\n', stdout);
+    if (a_truthy(kwarg(kw, "flush", A_NONE))) fflush(stdout);
     return A_NONE;
 }
 static AV b_len(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_int(a_len(a[0])); }
@@ -3006,7 +3049,8 @@ static AV b_type(int n, AV *a, ADict *kw, AV self) {      /* the type's name, as
 }
 static AV b_input(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
-    if (n) { AV s = a_to_str(a[0]); fwrite(STR(s)->s, 1, (size_t)STR(s)->len, stdout); fflush(stdout); }
+    if (n) { AV s = a_to_str(a[0]); fwrite(STR(s)->s, 1, (size_t)STR(s)->len, stdout); }
+    fflush(stdout);                                            /* as Python: pending output is visible before reading */
     SB b = {0}; int c;
     while ((c = fgetc(stdin)) != EOF && c != '\n') { char ch = (char)c; sb_put(&b, &ch, 1); }
     return sb_done(&b);
@@ -3174,6 +3218,17 @@ static void seed_push(AV s) { if (rng_depth >= 16) a_error("RuntimeError", "seed
 static void seed_pop(void) { if (rng_depth > 0) { rng_depth--; rng = rng_saved[rng_depth]; rng_ready = rng_saved_ready[rng_depth]; } }
 static AV b_seed_push(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; seed_push(n ? a[0] : a_int(0)); return A_NONE; }
 static AV b_seed_pop(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; seed_pop(); return A_NONE; }
+/* a generator kept apart from the global stream (a DataLoader's shuffles): its state saved and put back as bytes */
+static AV b_rng_get(int n, AV *a, ADict *kw, AV self) {
+    (void)n; (void)a; (void)kw; (void)self;
+    if (!rng_ready) a_seed(0);
+    return a_bytes((const char *)&rng, (int64_t)sizeof rng);
+}
+static AV b_rng_put(int n, AV *a, ADict *kw, AV self) {
+    (void)kw; (void)self;
+    if (n < 1 || !a_is(a[0], O_BYTES) || STR(a[0])->len != (int64_t)sizeof rng) a_error("ValueError", "not a generator state");
+    memcpy(&rng, STR(a[0])->s, sizeof rng); rng_ready = 1; return A_NONE;
+}
 static AV with_seed(AV (*f)(int, AV *, ADict *, AV), int n, AV *a, ADict *kw, AV self) {
     AV s; if (!(kw && a_dict_get(kw, a_str("seed"), &s)) || s.t == T_NONE) return f(n, a, NULL, self);
     seed_push(s); AV r = f(n, a, NULL, self); seed_pop(); return r;
@@ -3308,9 +3363,14 @@ static void json_out(SB *b, AV v, int indent, int depth) {
     #undef NL
     #undef NLEND
 }
-typedef struct { const char *p; } JP;
+typedef struct { const char *p; int depth; } JP;
 static void jws(JP *j) { while (*j->p == ' ' || *j->p == '\n' || *j->p == '\t' || *j->p == '\r') j->p++; }
-static AV json_in(JP *j) {
+static AV json_in_(JP *j);
+static AV json_in(JP *j) {                  /* nesting is bounded: hostile input gets a RecursionError, not a crash */
+    if (++j->depth > 20000) a_error("RecursionError", "maximum recursion depth exceeded while decoding JSON");
+    AV v = json_in_(j); j->depth--; return v;
+}
+static AV json_in_(JP *j) {
     jws(j);
     char c = *j->p;
     if (c == '{') {
@@ -3508,7 +3568,7 @@ static const BEnt a_builtins[] = {
     {"floor", b_floor}, {"ceil", b_ceil}, {"atan2", b_atan2}, {"hypot", b_hypot}, {"exit", b_exit},
     {"cbrt", b_cbrt}, {"erf", b_erf}, {"erfc", b_erfc}, {"expm1", b_expm1}, {"log1p", b_log1p}, {"lgamma", b_lgamma},
     {"gamma", b_gamma}, {"beta", b_beta}, {"factorial", b_factorial}, {"comb", b_comb}, {"seed", b_seed},
-    {"rand", b_rand}, {"randn", b_randn}, {"randint", b_randint}, {"permutation", b_permutation}, {"seed_push", b_seed_push}, {"seed_pop", b_seed_pop},
+    {"rand", b_rand}, {"randn", b_randn}, {"randint", b_randint}, {"permutation", b_permutation}, {"seed_push", b_seed_push}, {"seed_pop", b_seed_pop}, {"__rng_get", b_rng_get}, {"__rng_put", b_rng_put},
     {"exists", b_exists}, {"read_text", b_read_text}, {"write_text", b_write_text}, {"json_str", b_json_str},
     {"json_parse", b_json_parse}, {"__unit_str", b_unit_str}, {"load_json", b_load_json}, {"save_json", b_save_json},
     {"cpu_threads", b_cpu_threads}, {"clock", b_clock}, {"getenv", b_getenv}, {"__getenv", b_getenv_lib}, {"__program_dir", b_program_dir}, {"__unit_one", b_unit_one}, {"__dim_strs", b_dim_strs}, {"__unit_from_text", b_unit_from_text}, {"__with_dims", b_with_dims}, {"__with_unit_of", b_with_unit_of}, {"__qty_dim", b_qty_dim}, {"permissions", b_permissions}, {"slice", b_slice_new}, {"write_out", b_write_out},

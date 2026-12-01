@@ -2,6 +2,7 @@
 #   apsi --allow-python examples\30_gpu_training.apsi      (GPU / PyTorch when installed)
 #   apsi examples\30_gpu_training.apsi                     (same program on NumPy)
 # parity: ignore ^device:
+# parity: ignore ^trained on
 use layers
 use nn
 

@@ -715,8 +715,9 @@ class Tokenizer:
     fn __repr__(self) = f"<tokenizer {self.type}, {self.vocab_size():,} tokens>"
     fn __str__(self) = self.__repr__()
 
-fn tokenizer_from_spec(spec):
-    var t = Tokenizer()
+fn tokenizer_from_spec(spec, t=none):
+    if t is none:
+        t = Tokenizer()
     t.spec = spec
     let m = spec["model"]
     t.type = m.get("type") or ("WordPiece" if "continuing_subword_prefix" in m and "merges" not in m else "BPE")
@@ -786,6 +787,36 @@ fn tokenizer_from_spec(spec):
     return t
 
 fn tokenizer_from_file(path) = tokenizer_from_spec(json_parse(read_text(path)))
+
+# ------------------------------------------------------------------ tokenizers trained here (data.train_tokenizer)
+# the byte-level pre-tokens of a text: GPT-2's split, then each byte as its printable character
+fn byte_pretokens(text):
+    var out = []
+    for piece in _GPT2.findall(text):
+        out.append("".join([_B2U[b] for b in piece.encode("utf-8")]))
+    return out
+
+fn byte_alphabet() = [_B2U[b] for b in range(256)]
+
+# a Tokenizer that can also be saved (tokenizer.json) and knows its size and end-of-text id; encode gives the ids
+class TrainedTokenizer(Tokenizer):
+    var vocab_size = 0
+    var eos_id = none
+    fn encode(self, text, pair=none, add_special_tokens=false) = Tokenizer.encode(self, text, pair, add_special_tokens).ids
+    fn save(self, path):
+        write_text(path, json_str(self.spec, ensure_ascii=false))
+        return path
+    fn __repr__(self) = f"<tokenizer {self.type}, {self.vocab_size:,} tokens>"
+    fn __str__(self) = self.__repr__()
+
+fn trained_tokenizer(spec):
+    var t = tokenizer_from_spec(spec, TrainedTokenizer())
+    t.vocab_size = len(t.inv)
+    t.eos_id = none
+    for name in ["<|endoftext|>", "</s>", "<eos>"]:
+        if t.eos_id is none and name in t.added:
+            t.eos_id = t.added[name]
+    return t
 
 # ------------------------------------------------------------------ the networks
 fn _ln(x, w, b, eps):

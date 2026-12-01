@@ -1,4 +1,5 @@
 # 43_gpu_video.apsi — your own per-pixel kernel on every video frame: GPU when there is one, all CPU cores otherwise
+# parity: ignore dropped stale (how many frames go stale depends on the speed of the machine)
 # (kept small so it also runs quickly without the native compiler; real cameras: rt.camera(0, "fhd"))
 use rt
 

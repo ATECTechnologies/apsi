@@ -1,0 +1,18 @@
+let x = tensor([3.0, 1.0])
+print(grad(fn(y) => grad(fn(z) => z[0] * z[0])(y)[0])(x))
+print(grad(fn(y) => grad(fn(z) => z[0]^2)(y)[0])(x))
+print(grad(fn(y) => grad(fn(z) => sum(z * z))(y)[0])(x))
+print(grad(fn(y) => sum(grad(fn(z) => sum(z * z * z))(y)))(x))
+fn f(a) = a * a * a
+print(grad(grad(f))(2.0))
+print(grad(fn(y) => grad(fn(z) => sum(concat([z * z, z]) ))(y)[0])(x))
+print(grad(fn(y) => grad(fn(z) => sum(stack([z * z, z]) * 2.0))(y)[1])(x))
+let g = 9.81
+fn L(q, qd) = qd[0]^2 + 0.5 * qd[1]^2 + qd[0] * qd[1] * cos(q[0] - q[1]) + 2.0 * g * cos(q[0]) + g * cos(q[1])
+let q = tensor([1.5, -0.5])
+let v = tensor([0.0, 0.0])
+fn dLv(q, w) = grad(fn(z) => L(q, z))(w)
+print(dLv(q, v))
+print(grad(fn(z) => L(q, z))(tensor([0.3, 0.1])))
+print(jacobian(fn(w) => dLv(q, w))(v))
+print(jacobian(fn(w) => w * w)(tensor([1.0, 2.0])))

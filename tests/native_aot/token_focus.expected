@@ -1,0 +1,65 @@
+temperature of the card 120 110 [2] [] 4
+temperature of the card 400 302 [1, 2, 3] [] 4
+how often does it check 120 110 [2] [] 4
+how often does it check 400 302 [1, 2, 3] [] 4
+ 120 110 [2] [] 4
+ 400 302 [1, 2, 3] [] 4
+"""GPU temperature control: long work on the card (training, answering, serving) stays near a target temperature
+instead of running at the card's own limit (often 83-90 C on desktop cards).
+
+The temperature comes from the NVIDIA driver's management library (NVML: nvml.dll / libnvidia-ml.so.1, installed
+with the display driver). While the card is above the band, the work is paced: after each piece of work (a training
+step, a generated token) Apsi waits a fraction of the time that piece took, so the card does less per second and
+cools; below the band the waiting goes away. The fraction moves a little every half second, so the temperature
+settles in the band rather than swinging. A cool card is never slowed.
+
+    APSI_GPU_TEMP=79        the ceiling in degrees Celsius (default 79): the card is held just under it (78-79), as much
+                            power as that temperature allows and never more heat
+    APSI_GPU_TEMP=off       no control (the card's own limits only)
+                            Data-center cards (B200, H100, A100, L40 …: cooled by the server) are not paced unless
+                            APSI_GPU_TEMP is set: rented time is not spent waiting for a card that is not too hot.
+    APSI_CPU_TEMP=77        the same for the processor during training and answering on it (Linux sensors; on
+                            Windows the ACPI thermal zone, which needs an administrator)
+
+hub.gpu_status() (thermal.status()) -> {"temperature_c", "target_c", "paced_fraction", "max_c", "paced_s"} for each GPU in use.
+"""
+import ctypes
+import os
+import re
+import sys
+import threading
+import time
+
+_lock = threading.Lock()
+_nvml = None
+_nvml_failed = None
+_govs = {}
+
+
+_DATACENTER = re.compile(r"\b(G?B[123]00|H[12]00|H800|GH200|A100|A800|A30|A40|L40S?|L4|L20|MI[23]\d\dX?)\b",
+                         re.I)
+
+
+def datacenter(name):
+    """Whether a card of this name is a data-center card (server cooling: no pacing by default)."""
+    # calls: bool, search, str
+    ...
+def _target():
+    # calls: float, get, lower, max, min, strip
+    ...
+
+[[map: 0 parts whole, 0 outlined; shortened parts 1 can be asked for by number]]
+[[omitted 1: lines 1-54: Notes, The card runs hot under load. Fans spin up at 70…, Power limits keep the clock steady., Cooling, Air flow matters more than paste.]]
+
+228 → 70 tokens (estimated): 69.3 % saved (3.26× fewer)
+[8, 165, 2, 20]
+def f(x):
+    ...
+@dec(1)
+class C(B, metaclass=M):
+    x: int = 1
+    def g(self, /, a, *b, c=2, **d) -> int:
+        with open(p) as fh, q as (r, s):
+            del a[0], self.x
+            return (lambda z=1: z)(f'{a!r:>{w}} {b=}')
+

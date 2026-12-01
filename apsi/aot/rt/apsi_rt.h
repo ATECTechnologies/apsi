@@ -86,8 +86,8 @@ void *a_alloc(size_t size, AKind kind);
 /* ------------------------------------------------------------------ exceptions */
 typedef struct AHandler { jmp_buf jb; struct AHandler *prev; AFrame *frame; int ntmp; } AHandler;
 /* the runtime's own temporaries that must live across a call back into compiled code */
-extern AV a_tmp[]; extern int a_ntmp;
-#define A_PUSH(v) (a_tmp[a_ntmp] = (v), a_ntmp++ < 65535 ? (void)0 : a_overflow())
+extern AV *a_tmp; extern int a_ntmp, a_tmpcap;
+#define A_PUSH(v) do { AV a_pv_ = (v); if (a_ntmp >= a_tmpcap) a_overflow(); a_tmp[a_ntmp++] = a_pv_; } while (0)
 void a_overflow(void);
 #define A_TRY(h) ((h).prev = a_handler, (h).frame = a_frame, (h).ntmp = a_ntmp, a_handler = &(h), setjmp((h).jb))
 extern AHandler *a_handler;

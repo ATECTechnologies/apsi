@@ -443,8 +443,28 @@ class CustomLayer(Layer):
         self.forward_fn = forward_fn
         self.name = str(name)
         self.parts = parts
+        self.training = true            # like a PyTorch module: train() / eval() switch the mode
     fn init(self, seed=0) = self.init_fn(seed=0 if seed == none else int(seed))
+    fn __call__(self, params, x, train=none, **ctx):
+        return Layer.__call__(self, params, x, self.training if train == none else bool(train), **ctx)
     fn apply(self, p, x, train=false) = self.forward_fn(p, x, train)
+    fn train(self, mode=true):
+        self.training = bool(mode)
+        for c in self.children():
+            if hasattr(c, "train"):
+                c.train(mode)
+        return self
+    fn eval(self) = self.train(false)
+    fn children(self):
+        if self.parts == none:
+            return []
+        var out = []
+        for v in ([self.parts[k] for k in keys(self.parts)] if type(self.parts) == "Record" else self.parts):
+            if type(v) == "list":
+                out.extend(v)
+            else:
+                out.append(v)
+        return [c for c in out if hasattr(c, "init")]
     fn describe(self) = self.name
 
 class LambdaLayer(Layer):
@@ -661,6 +681,68 @@ fn fit(model, params, X, y=none, loss="mse", opt=none, epochs=10, batch_size=non
             print(f"epoch {ep + 1}/{epochs}  loss {total:.6g}" + (f"  val {val_hist[len(val_hist) - 1]:.6g}" if val != none else ""))
     seed_pop()
     return record(params=p, history=history, val_history=val_hist, device="native")
+
+# ---- physics-informed networks (the processor path of apsi run's pinn module: autodiff of any order)
+# u [N, m], du [N, d, m] (du[:, i, k] = du_k / dx_i), d2u [N, d, m] (d2u[:, i, k] = d2u_k / dx_i^2)
+fn _pinn_jets(model, p, X, graph):
+    let N = shape(X)[0]
+    let d = shape(X)[1]
+    fn run(q, Z) = model(q, Z) if graph == none else model(q, Z, graph=graph)
+    let u = run(p, X)
+    let m = shape(u)[1]
+    var dus = []
+    var d2us = []
+    for k in range(m):
+        let ek = eye(m)[:, k]
+        let g = grad(fn(Z) => sum(run(p, Z) @ ek))
+        dus.append(reshape(g(X), N, d, 1))
+        var cols = []
+        for i in range(d):
+            let ei = eye(d)[:, i]
+            cols.append(reshape(grad(fn(Z) => sum(g(Z) @ ei))(X) @ ei, N, 1, 1))
+        d2us.append(concat(cols, 1))
+    return [u, concat(dus, 2), concat(d2us, 2)]
+
+fn _pinn_points(points):
+    let X = tensor(points, "float64")
+    return reshape(X, -1, 1) if ndim(X) == 1 else X
+
+fn pinn_derivatives(model, params, points, graph=none):
+    let j = _pinn_jets(model, params, _pinn_points(points), graph)
+    return record(u=stop_gradient(j[0]), du=stop_gradient(j[1]), d2u=stop_gradient(j[2]))
+
+fn pinn_fit(model, params, points, loss, epochs=2000, opt=none, backend="auto", device="cuda", verbose=true, schedule=none,
+            clip=none, every=none, compensated=true, graph=none):
+    # Taylor mode on a card is apsi run's; a native program trains on the processor, as apsi run does without a card
+    if str(backend).lower() == "gpu":
+        raise RuntimeError("pinn_fit(backend=\"gpu\") runs under apsi run; a native program trains on the processor")
+    let t0 = __time()
+    let X = _pinn_points(points)
+    var o = opt if opt != none else adam(1e-3)
+    let E = int(epochs)
+    let ev = int(every) if every else max(1, E // 10)
+    fn objective(q):
+        let j = _pinn_jets(model, q, X, graph)
+        return loss(X, j[0], j[1], j[2])
+    var p = params
+    var history = []
+    for ep in range(E):
+        let vg = value_and_grad(objective)(p)
+        let lv = float(vg[0])
+        if not isfinite(lv):
+            raise RuntimeError(f"the loss became {lv} at step {ep} (a smaller learning rate)")
+        history.append(lv)
+        if schedule != none:
+            o.lr = float(schedule(ep))
+        var g = vg[1]
+        if clip:
+            let norm = sqrt(sum([float(sum(a * a)) for a in tree_leaves(g)]))
+            if norm > clip:
+                g = tree_map(fn(a) => a * (clip / norm), g)
+        p = o.step(p, g)
+        if verbose and (ep % ev == 0 or ep == E - 1):
+            print(f"step {ep:5}  loss {lv:.4e}  (processor)")
+    return record(params=p, history=history, backend="numpy", seconds=round(__time() - t0, 3))
 
 fn predict(model, params, X, backend="numpy", graph=none, **ctx) = model(params, X, false, graph=graph) if graph != none else model(params, X, false)
 
