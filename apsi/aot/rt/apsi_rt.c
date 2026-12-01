@@ -382,7 +382,7 @@ int a_dict_del(ADict *d, AV k) {
 static AV dict_get_str(ADict *d, const char *name) {
     AV k = a_str(name), v;
     if (a_dict_get(d, k, &v)) return v;
-    AV none; none.t = 255; none.i = 0; return none;
+    AV none; none.tw = 255; none.i = 0; return none;
 }
 
 AV a_range(int64_t a, int64_t b, int64_t step) {
@@ -999,7 +999,7 @@ static void unit_string(SB *b, const int16_t *d) {
         if (nden > 1) sb_puts(b, ")");
     }
 }
-static AV b_unit_from_text(int n, AV *a, ADict *kw, AV self) {   /* "kg", "m/s^2" ...: 1 in that SI unit (none if unknown) */
+static A_CC AV b_unit_from_text(int n, AV *a, ADict *kw, AV self) {   /* "kg", "m/s^2" ...: 1 in that SI unit (none if unknown) */
     (void)kw; (void)self; if (!n || !a_is(a[0], O_STR)) return A_NONE;
     const char *t = STR(a[0])->s;
     for (int i = 0; i < n_unit_names; i++) if (!strcmp(unit_names[i].name, t)) return a_qty_make(a_float(1.0), unit_names[i].dim);
@@ -1007,7 +1007,7 @@ static AV b_unit_from_text(int n, AV *a, ADict *kw, AV self) {   /* "kg", "m/s^2
     for (int i = 0; i < 7; i++) if (!strcmp(base[i], t)) { int16_t d[7] = {0}; d[i] = 60; return a_qty_make(a_float(1.0), d); }
     return A_NONE;
 }
-static AV b_dim_strs(int n, AV *a, ADict *kw, AV self) {     /* __dim_strs(q): the 7 exponents as apsi run writes them ("1", "-1/2") */
+static A_CC AV b_dim_strs(int n, AV *a, ADict *kw, AV self) {     /* __dim_strs(q): the 7 exponents as apsi run writes them ("1", "-1/2") */
     (void)kw; (void)self; if (!n || !a_is(a[0], O_QTY)) return A_NONE;
     AV l = a_list(0, NULL); int sp = a_ntmp; A_PUSH(l);
     for (int i = 0; i < 7; i++) {
@@ -1018,7 +1018,7 @@ static AV b_dim_strs(int n, AV *a, ADict *kw, AV self) {     /* __dim_strs(q): t
     }
     a_ntmp = sp; return l;
 }
-static AV b_with_dims(int n, AV *a, ADict *kw, AV self) {   /* __with_dims(value, ["1", "0", ...]): a quantity of those exponents */
+static A_CC AV b_with_dims(int n, AV *a, ADict *kw, AV self) {   /* __with_dims(value, ["1", "0", ...]): a quantity of those exponents */
     (void)kw; (void)self; if (n < 2 || !(a_is(a[1], O_LIST) || a_is(a[1], O_TUPLE))) return a[0];
     AList *L = (AList *)a[1].o; int16_t d[7] = {0};
     for (int64_t i = 0; i < L->len && i < 7; i++) {
@@ -1029,7 +1029,7 @@ static AV b_with_dims(int n, AV *a, ADict *kw, AV self) {   /* __with_dims(value
     }
     return a_qty_make(a[0], d);
 }
-static AV b_unit_str(int n, AV *a, ADict *kw, AV self) {      /* __unit_str(q): the SI unit of a quantity, as apsi run's unit_string */
+static A_CC AV b_unit_str(int n, AV *a, ADict *kw, AV self) {      /* __unit_str(q): the SI unit of a quantity, as apsi run's unit_string */
     (void)kw; (void)self; if (!n || !a_is(a[0], O_QTY)) return A_NONE;          /* none: not a quantity */
     SB b = {0}; unit_string(&b, ((AQty *)a[0].o)->dim); AV r = a_str(b.p ? b.p : ""); free(b.p); return r;
 }
@@ -1475,9 +1475,9 @@ static int tensor_cmp_applies(int op, AV a, AV b) {
 /* a class's rich comparisons (__lt__ ... __eq__) give their own result, with Python's reflected fallback */
 static AV class_lookup(AClass *c, const char *name);
 static AV inst_method(AV o, const char *name) {               /* a method the class defines (not __getattr__) */
-    if (!a_is(o, O_INST)) return (AV){.t = 255};
+    if (!a_is(o, O_INST)) return (AV){.tw = 255};
     AV v = class_lookup(((AInst *)o.o)->cls, name);
-    return a_is(v, O_FUNC) ? a_bound(o, v) : (AV){.t = 255};
+    return a_is(v, O_FUNC) ? a_bound(o, v) : (AV){.tw = 255};
 }
 static int inst_cmp(int op, AV a, AV b, AV *out) {
     if (!(a_is(a, O_INST) || a_is(b, O_INST))) return 0;
@@ -1876,7 +1876,7 @@ AV a_yield(AV v) {
     return g->value;                              /* what the caller sent (none for next()) */
 }
 /* a task of `use parallel`: any callable run on a stack of its own, switched to and from cooperatively */
-static AV task_body(AFunc *fn, int n, AV *a, ADict *kw) { (void)fn; return a_call(a[0], n - 1, a + 1, kw); }
+static A_CC AV task_body(AFunc *fn, int n, AV *a, ADict *kw) { (void)fn; return a_call(a[0], n - 1, a + 1, kw); }
 AV a_task_new(int n, AV *args, ADict *kw) { AV g = a_gen_new(NULL, task_body, n, args, kw); ((AGen *)g.o)->coro = 2; return g; }
 int a_in_task(void) { return a_cur_gen && a_cur_gen->coro == 2; }
 AV a_coro_new(AFunc *fn, AFnCode body, int n, AV *args, ADict *kw) { AV g = a_gen_new(fn, body, n, args, kw); ((AGen *)g.o)->coro = 1; return g; }
@@ -1899,7 +1899,7 @@ AV a_gen_step(AV gv, AV send) {
     return a_tuple(2, p);
 }
 int a_is_coro(AV v) { return a_is(v, O_GEN) && ((AGen *)v.o)->coro; }
-static AV m_gen_send(int n, AV *a, ADict *kw, AV s) { (void)kw; AV v; if (!gen_resume((AGen *)s.o, n ? a[0] : A_NONE, &v)) a_error("StopIteration", ""); return v; }
+static A_CC AV m_gen_send(int n, AV *a, ADict *kw, AV s) { (void)kw; AV v; if (!gen_resume((AGen *)s.o, n ? a[0] : A_NONE, &v)) a_error("StopIteration", ""); return v; }
 
 /* =================================================================== iteration */
 enum { IT_SEQ = 1, IT_STR, IT_DICT, IT_RANGE, IT_INST, IT_ENUM, IT_ZIP, IT_MAP, IT_FILTER, IT_REV, IT_BYTES, IT_SMAP };
@@ -2036,12 +2036,12 @@ static AV a_intern_slow(const char *name) {
 static AV class_lookup(AClass *c, const char *name) {
     AV k = a_intern(name), v;
     for (; c; c = c->base) if (a_dict_get(c->attrs, k, &v)) return v;
-    v.t = 255; v.i = 0; return v;
+    v.tw = 255; v.i = 0; return v;
 }
 static AV method_of(AV self, const char *name);
-static AV b_bytes_fromhex(int n, AV *a, ADict *kw, AV self);
+static A_CC AV b_bytes_fromhex(int n, AV *a, ADict *kw, AV self);
 /* property / classmethod / staticmethod objects (made by pycompat): instances of classes with these names */
-static AV b_unbound(int n, AV *a, ADict *kw, AV self) {       /* str.lower, list.append …: the method of the first argument */
+static A_CC AV b_unbound(int n, AV *a, ADict *kw, AV self) {       /* str.lower, list.append …: the method of the first argument */
     if (n < 1) a_error("TypeError", "unbound method %s needs an argument", STR(self)->s);
     AV m = a_attr(a[0], STR(self)->s); return a_call(m, n - 1, a + 1, kw);
 }
@@ -2091,7 +2091,7 @@ AV a_getattr(AV o, const char *name) {
             }
             return v;
         }
-        v.t = 255; return v;
+        v.tw = 255; return v;
     }
     if (a_is(o, O_CLASS)) {
         AV v = class_lookup((AClass *)o.o, name);
@@ -2164,7 +2164,7 @@ static AV qty_attr(AV o, const char *name) {      /* x.value (SI), x.magnitude (
         if (q->dtext) return a_obj(q->dtext);
         SB b = {0}; unit_string(&b, q->dim); AV r = a_str(b.p ? b.p : ""); free(b.p); return r;
     }
-    return (AV){.t = 255};
+    return (AV){.tw = 255};
 }
 AV a_attr(AV o, const char *name) {
     if (a_is(o, O_QTY)) { AV r = qty_attr(o, name); if (r.t != 255) return r; }
@@ -2191,10 +2191,10 @@ void a_setattr(AV o, const char *name, AV v) {
     if (a_is(o, O_CLASS)) { a_dict_set(((AClass *)o.o)->attrs, a_str(name), v); return; }
     a_error("AttributeError", "cannot set attribute '%s' on '%s'", name, tname(o));
 }
-static AV b_noop_init(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; return A_NONE; }
+static A_CC AV b_noop_init(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; return A_NONE; }
 AV a_super_attr(AV self, AV cls, const char *name) {
     AClass *c = a_is(cls, O_CLASS) ? ((AClass *)cls.o)->base : NULL;
-    AV v = c ? class_lookup(c, name) : (AV){.t = 255};
+    AV v = c ? class_lookup(c, name) : (AV){.tw = 255};
     if (v.t == 255 && !strcmp(name, "__init__")) return a_builtin("__init__", b_noop_init, self);   /* object.__init__ */
     if (v.t == 255) a_error("AttributeError", "'super' object has no attribute '%s'", name);
     return a_is(v, O_FUNC) ? a_bound(self, v) : v;
@@ -2289,7 +2289,7 @@ ADict *a_rest_kw(ADict *kw, int nnames, const char **names) {
 /* =================================================================== methods of built-in types */
 /* ---- bytes */
 static AStr *need_bytes(AV v, const char *what) { v = ba_bytes(v); if (!a_is(v, O_BYTES)) a_error("TypeError", "%s needs bytes, not '%s'", what, tname(v)); return STR(v); }
-static AV m_str_encode(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_str_encode(int n, AV *a, ADict *kw, AV s) {
     (void)kw; const char *enc = n > 0 ? STR(a_to_str(a[0]))->s : "utf-8";
     if (strcmp(enc, "utf-8") && strcmp(enc, "utf8") && strcmp(enc, "UTF-8") && strcmp(enc, "ascii") && strcmp(enc, "latin-1") && strcmp(enc, "latin1"))
         a_error("LookupError", "unknown encoding: %s", enc);
@@ -2305,7 +2305,7 @@ static AV m_str_encode(int n, AV *a, ADict *kw, AV s) {
     }
     return a_bytes(t->s, t->len);
 }
-static AV m_bytes_decode(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_bytes_decode(int n, AV *a, ADict *kw, AV s) {
     (void)kw; const char *enc = n > 0 ? STR(a_to_str(a[0]))->s : "utf-8"; const char *errors = n > 1 ? STR(a_to_str(a[1]))->s : "strict";
     AStr *t = STR(s);
     if (!strncmp(enc, "latin", 5) || !strcmp(enc, "iso-8859-1")) {
@@ -2327,14 +2327,14 @@ static AV m_bytes_decode(int n, AV *a, ADict *kw, AV s) {
     }
     return sb_done(&b);
 }
-static AV m_bytes_hex(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AStr *t = STR(s); SB b = {0}; char h[3]; for (int64_t i = 0; i < t->len; i++) { snprintf(h, 3, "%02x", (unsigned char)t->s[i]); sb_put(&b, h, 2); } return sb_done(&b); }
-static AV m_bytes_startswith(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *t = STR(s), *p = need_bytes(a[0], "startswith"); return a_bool(p->len <= t->len && !memcmp(t->s, p->s, (size_t)p->len)); }
-static AV m_bytes_endswith(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *t = STR(s), *p = need_bytes(a[0], "endswith"); return a_bool(p->len <= t->len && !memcmp(t->s + t->len - p->len, p->s, (size_t)p->len)); }
+static A_CC AV m_bytes_hex(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AStr *t = STR(s); SB b = {0}; char h[3]; for (int64_t i = 0; i < t->len; i++) { snprintf(h, 3, "%02x", (unsigned char)t->s[i]); sb_put(&b, h, 2); } return sb_done(&b); }
+static A_CC AV m_bytes_startswith(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *t = STR(s), *p = need_bytes(a[0], "startswith"); return a_bool(p->len <= t->len && !memcmp(t->s, p->s, (size_t)p->len)); }
+static A_CC AV m_bytes_endswith(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *t = STR(s), *p = need_bytes(a[0], "endswith"); return a_bool(p->len <= t->len && !memcmp(t->s + t->len - p->len, p->s, (size_t)p->len)); }
 static int64_t bytes_find(AStr *t, AStr *p, int64_t from) { for (int64_t i = from < 0 ? 0 : from; i + p->len <= t->len; i++) if (!memcmp(t->s + i, p->s, (size_t)p->len)) return i; return -1; }
-static AV m_bytes_find(int n, AV *a, ADict *kw, AV s) { (void)kw; return a_int(bytes_find(STR(s), need_bytes(a[0], "find"), n > 1 ? a[1].i : 0)); }
-static AV m_bytes_index(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t r = bytes_find(STR(s), need_bytes(a[0], "index"), n > 1 ? a[1].i : 0); if (r < 0) a_error("ValueError", "subsection not found"); return a_int(r); }
-static AV m_bytes_count(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *t = STR(s), *p = need_bytes(a[0], "count"); int64_t c = 0, i = 0; if (!p->len) return a_int(t->len + 1); while ((i = bytes_find(t, p, i)) >= 0) { c++; i += p->len; } return a_int(c); }
-static AV m_bytes_split(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_bytes_find(int n, AV *a, ADict *kw, AV s) { (void)kw; return a_int(bytes_find(STR(s), need_bytes(a[0], "find"), n > 1 ? a[1].i : 0)); }
+static A_CC AV m_bytes_index(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t r = bytes_find(STR(s), need_bytes(a[0], "index"), n > 1 ? a[1].i : 0); if (r < 0) a_error("ValueError", "subsection not found"); return a_int(r); }
+static A_CC AV m_bytes_count(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *t = STR(s), *p = need_bytes(a[0], "count"); int64_t c = 0, i = 0; if (!p->len) return a_int(t->len + 1); while ((i = bytes_find(t, p, i)) >= 0) { c++; i += p->len; } return a_int(c); }
+static A_CC AV m_bytes_split(int n, AV *a, ADict *kw, AV s) {
     (void)kw; AStr *t = STR(s); AV out = a_list(0, NULL); int sp = a_ntmp; A_PUSH(out);
     if (n == 0 || a[0].t == T_NONE) {                         /* on runs of ASCII whitespace */
         int64_t i = 0; while (i < t->len) { while (i < t->len && strchr(" \t\n\r\v\f", t->s[i]) && t->s[i]) i++; if (i >= t->len) break; int64_t j = i; while (j < t->len && !(strchr(" \t\n\r\v\f", t->s[j]) && t->s[j])) j++; a_list_append(LIST(out), a_bytes(t->s + i, j - i)); i = j; }
@@ -2345,12 +2345,12 @@ static AV m_bytes_split(int n, AV *a, ADict *kw, AV s) {
     }
     a_ntmp = sp; return out;
 }
-static AV m_bytes_join(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_bytes_join(int n, AV *a, ADict *kw, AV s) {
     (void)n; (void)kw; AStr *t = STR(s); SB b = {0}; int sp = a_ntmp; AV it = a_iter(a[0]), x; A_PUSH(it); int first = 1;
     while (a_next(it, &x)) { AStr *p = need_bytes(x, "join"); if (!first) sb_put(&b, t->s, t->len); first = 0; sb_put(&b, p->s, p->len); }
     a_ntmp = sp; AV r = a_bytes(b.p ? b.p : "", b.n); free(b.p); return r;
 }
-static AV m_bytes_replace(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_bytes_replace(int n, AV *a, ADict *kw, AV s) {
     (void)n; (void)kw; AStr *t = STR(s), *p = need_bytes(a[0], "replace"), *q = need_bytes(a[1], "replace"); SB b = {0}; int64_t i = 0, j;
     if (!p->len) { AV r = a_bytes(t->s, t->len); return r; }
     while ((j = bytes_find(t, p, i)) >= 0) { sb_put(&b, t->s + i, j - i); sb_put(&b, q->s, q->len); i = j + p->len; }
@@ -2364,13 +2364,13 @@ static AV bytes_strip(int n, AV *a, AV s, int left, int right) {
     if (right) while (j > i && memchr(set, t->s[j - 1], (size_t)sl)) j--;
     return a_bytes(t->s + i, j - i);
 }
-static AV m_bytes_strip(int n, AV *a, ADict *kw, AV s) { (void)kw; return bytes_strip(n, a, s, 1, 1); }
-static AV m_bytes_lstrip(int n, AV *a, ADict *kw, AV s) { (void)kw; return bytes_strip(n, a, s, 1, 0); }
-static AV m_bytes_rstrip(int n, AV *a, ADict *kw, AV s) { (void)kw; return bytes_strip(n, a, s, 0, 1); }
-static AV m_bytes_upper(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AV r = a_bytes(STR(s)->s, STR(s)->len); for (int64_t i = 0; i < STR(r)->len; i++) if (STR(r)->s[i] >= 'a' && STR(r)->s[i] <= 'z') STR(r)->s[i] -= 32; return r; }
-static AV m_bytes_lower(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AV r = a_bytes(STR(s)->s, STR(s)->len); for (int64_t i = 0; i < STR(r)->len; i++) if (STR(r)->s[i] >= 'A' && STR(r)->s[i] <= 'Z') STR(r)->s[i] += 32; return r; }
-static AV b_complex(int n, AV *a, ADict *kw, AV self) { (void)self; if (n == 0) return a_cplx(0, 0); return a_cplx_builtin("complex", n, a, kw); }
-static AV b_bytes(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV m_bytes_strip(int n, AV *a, ADict *kw, AV s) { (void)kw; return bytes_strip(n, a, s, 1, 1); }
+static A_CC AV m_bytes_lstrip(int n, AV *a, ADict *kw, AV s) { (void)kw; return bytes_strip(n, a, s, 1, 0); }
+static A_CC AV m_bytes_rstrip(int n, AV *a, ADict *kw, AV s) { (void)kw; return bytes_strip(n, a, s, 0, 1); }
+static A_CC AV m_bytes_upper(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AV r = a_bytes(STR(s)->s, STR(s)->len); for (int64_t i = 0; i < STR(r)->len; i++) if (STR(r)->s[i] >= 'a' && STR(r)->s[i] <= 'z') STR(r)->s[i] -= 32; return r; }
+static A_CC AV m_bytes_lower(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AV r = a_bytes(STR(s)->s, STR(s)->len); for (int64_t i = 0; i < STR(r)->len; i++) if (STR(r)->s[i] >= 'A' && STR(r)->s[i] <= 'Z') STR(r)->s[i] += 32; return r; }
+static A_CC AV b_complex(int n, AV *a, ADict *kw, AV self) { (void)self; if (n == 0) return a_cplx(0, 0); return a_cplx_builtin("complex", n, a, kw); }
+static A_CC AV b_bytes(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
     if (n == 0) return a_bytes("", 0);
     AV v = a[0];
@@ -2382,17 +2382,17 @@ static AV b_bytes(int n, AV *a, ADict *kw, AV self) {
     while (a_next(it, &x)) { if (x.t != T_INT && x.t != T_BOOL) a_error("TypeError", "'%s' object cannot be interpreted as an integer", tname(x)); if (x.i < 0 || x.i > 255) a_error("ValueError", "bytes must be in range(0, 256)"); char c = (char)x.i; sb_put(&b, &c, 1); }
     a_ntmp = sp; AV r = a_bytes(b.p ? b.p : "", b.n); free(b.p); return r;
 }
-static AV b_bytes_of(AV v) { AV none; none.t = T_NONE; none.i = 0; return b_bytes(1, &v, NULL, none); }
-static AV b_bytearray(int n, AV *a, ADict *kw, AV self) {
+static AV b_bytes_of(AV v) { AV none; none.tw = T_NONE; none.i = 0; return b_bytes(1, &v, NULL, none); }
+static A_CC AV b_bytearray(int n, AV *a, ADict *kw, AV self) {
     if (n == 0) return ba_new("", 0);
     AV r = b_bytes(n, a, kw, self); int sp = a_ntmp; A_PUSH(r); r = ba_from(r); a_ntmp = sp; return r;
 }
-#define BA_READ(f) static AV f##_ba(int n, AV *a, ADict *kw, AV s) { return f(n, a, kw, ba_bytes(s)); }
-#define BA_MAKE(f) static AV f##_ba(int n, AV *a, ADict *kw, AV s) { AV r = f(n, a, kw, ba_bytes(s)); int sp = a_ntmp; A_PUSH(r); r = ba_from(r); a_ntmp = sp; return r; }
+#define BA_READ(f) static A_CC AV f##_ba(int n, AV *a, ADict *kw, AV s) { return f(n, a, kw, ba_bytes(s)); }
+#define BA_MAKE(f) static A_CC AV f##_ba(int n, AV *a, ADict *kw, AV s) { AV r = f(n, a, kw, ba_bytes(s)); int sp = a_ntmp; A_PUSH(r); r = ba_from(r); a_ntmp = sp; return r; }
 BA_READ(m_bytes_decode) BA_READ(m_bytes_hex) BA_READ(m_bytes_startswith) BA_READ(m_bytes_endswith) BA_READ(m_bytes_find)
 BA_READ(m_bytes_count) BA_READ(m_bytes_index) BA_MAKE(m_bytes_join) BA_MAKE(m_bytes_replace) BA_MAKE(m_bytes_strip) BA_MAKE(m_bytes_lstrip) BA_MAKE(m_bytes_rstrip)
 BA_MAKE(m_bytes_upper) BA_MAKE(m_bytes_lower)
-static AV m_bytes_split_ba(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_bytes_split_ba(int n, AV *a, ADict *kw, AV s) {
     AV r = m_bytes_split(n, a, kw, ba_bytes(s)); int sp = a_ntmp; A_PUSH(r);
     for (int64_t i = 0; i < LIST(r)->len; i++) LIST(r)->v[i] = ba_from(LIST(r)->v[i]);
     a_ntmp = sp; return r;
@@ -2402,44 +2402,44 @@ static int ba_byte(AV v) {
     if (v.i < 0 || v.i > 255) a_error("ValueError", "byte must be in range(0, 256)");
     return (int)v.i;
 }
-static AV m_ba_append(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_ba_append(int n, AV *a, ADict *kw, AV s) {
     (void)n; (void)kw; int c = ba_byte(a[0]); AStr *t = STR(BA(s)->data);
     ba_reserve(s, t->len + 1); t = STR(BA(s)->data); t->s[t->len++] = (char)c; t->s[t->len] = 0; t->nchars = t->len;
-    AV none; none.t = T_NONE; none.i = 0; return none;
+    AV none; none.tw = T_NONE; none.i = 0; return none;
 }
-static AV m_ba_extend(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_ba_extend(int n, AV *a, ADict *kw, AV s) {
     (void)n; (void)kw; int sp = a_ntmp; AV src = a_is(a[0], O_BYTES) || a_is(a[0], O_BYTEARRAY) ? ba_bytes(a[0]) : b_bytes_of(a[0]); A_PUSH(src);
     int64_t m = STR(src)->len; AStr *t = STR(BA(s)->data);
     char *tmp = (char *)malloc((size_t)m + 1); memcpy(tmp, STR(src)->s, (size_t)m);
     ba_reserve(s, t->len + m); t = STR(BA(s)->data); memcpy(t->s + t->len, tmp, (size_t)m); free(tmp);
     t->len += m; t->s[t->len] = 0; t->nchars = t->len;
-    a_ntmp = sp; AV none; none.t = T_NONE; none.i = 0; return none;
+    a_ntmp = sp; AV none; none.tw = T_NONE; none.i = 0; return none;
 }
-static AV m_ba_pop(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_ba_pop(int n, AV *a, ADict *kw, AV s) {
     (void)kw; AStr *t = STR(BA(s)->data); if (!t->len) a_error("IndexError", "pop from empty bytearray");
     int64_t k = n > 0 ? norm_index(a[0], t->len) : t->len - 1; int c = (unsigned char)t->s[k];
     memmove(t->s + k, t->s + k + 1, (size_t)(t->len - k)); t->len--; t->nchars = t->len; return a_int(c);
 }
-static AV m_ba_insert(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_ba_insert(int n, AV *a, ADict *kw, AV s) {
     (void)n; (void)kw; int c = ba_byte(a[1]); AStr *t = STR(BA(s)->data); int64_t k = a[0].i;
     if (k < 0) k += t->len; if (k < 0) k = 0; if (k > t->len) k = t->len;
     ba_reserve(s, t->len + 1); t = STR(BA(s)->data);
     memmove(t->s + k + 1, t->s + k, (size_t)(t->len - k + 1)); t->s[k] = (char)c; t->len++; t->nchars = t->len;
-    AV none; none.t = T_NONE; none.i = 0; return none;
+    AV none; none.tw = T_NONE; none.i = 0; return none;
 }
-static AV m_ba_remove(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_ba_remove(int n, AV *a, ADict *kw, AV s) {
     (void)n; (void)kw; int c = ba_byte(a[0]); AStr *t = STR(BA(s)->data);
-    for (int64_t k = 0; k < t->len; k++) if ((unsigned char)t->s[k] == c) { memmove(t->s + k, t->s + k + 1, (size_t)(t->len - k)); t->len--; t->nchars = t->len; AV none; none.t = T_NONE; none.i = 0; return none; }
-    a_error("ValueError", "value not found in bytearray"); AV none; none.t = T_NONE; none.i = 0; return none;
+    for (int64_t k = 0; k < t->len; k++) if ((unsigned char)t->s[k] == c) { memmove(t->s + k, t->s + k + 1, (size_t)(t->len - k)); t->len--; t->nchars = t->len; AV none; none.tw = T_NONE; none.i = 0; return none; }
+    a_error("ValueError", "value not found in bytearray"); AV none; none.tw = T_NONE; none.i = 0; return none;
 }
-static AV m_ba_reverse(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_ba_reverse(int n, AV *a, ADict *kw, AV s) {
     (void)n; (void)a; (void)kw; AStr *t = STR(BA(s)->data);
     for (int64_t i = 0, j = t->len - 1; i < j; i++, j--) { char c = t->s[i]; t->s[i] = t->s[j]; t->s[j] = c; }
-    AV none; none.t = T_NONE; none.i = 0; return none;
+    AV none; none.tw = T_NONE; none.i = 0; return none;
 }
-static AV m_ba_clear(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AStr *t = STR(BA(s)->data); t->len = t->nchars = 0; t->s[0] = 0; AV none; none.t = T_NONE; none.i = 0; return none; }
-static AV m_ba_copy(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return ba_from(BA(s)->data); }
-static AV b_bytes_fromhex(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV m_ba_clear(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AStr *t = STR(BA(s)->data); t->len = t->nchars = 0; t->s[0] = 0; AV none; none.tw = T_NONE; none.i = 0; return none; }
+static A_CC AV m_ba_copy(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return ba_from(BA(s)->data); }
+static A_CC AV b_bytes_fromhex(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self; AStr *t = STR(a_to_str(a[0])); SB b = {0}; int hi = -1;
     for (int64_t i = 0; i < t->len; i++) {
         char c = t->s[i]; if (c == ' ') continue;
@@ -2500,8 +2500,8 @@ static AV str_case(AV s, int up) {
     }
     return sb_done(&b);
 }
-static AV m_str_upper(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_case(s, 1); }
-static AV m_str_lower(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_case(s, 0); }
+static A_CC AV m_str_upper(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_case(s, 1); }
+static A_CC AV m_str_lower(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_case(s, 0); }
 static int is_ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; }
 static AV strip_any(AV s, int n, AV *a, int left, int right) {
     const char *p = STR(s)->s; int64_t lo = 0, hi = STR(s)->len;
@@ -2512,10 +2512,10 @@ static AV strip_any(AV s, int n, AV *a, int left, int right) {
     #undef STRIPC
     return a_strn(p + lo, hi - lo);
 }
-static AV m_str_strip(int n, AV *a, ADict *kw, AV s) { (void)kw; return strip_any(s, n, a, 1, 1); }
-static AV m_str_lstrip(int n, AV *a, ADict *kw, AV s) { (void)kw; return strip_any(s, n, a, 1, 0); }
-static AV m_str_rstrip(int n, AV *a, ADict *kw, AV s) { (void)kw; return strip_any(s, n, a, 0, 1); }
-static AV m_str_split(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_str_strip(int n, AV *a, ADict *kw, AV s) { (void)kw; return strip_any(s, n, a, 1, 1); }
+static A_CC AV m_str_lstrip(int n, AV *a, ADict *kw, AV s) { (void)kw; return strip_any(s, n, a, 1, 0); }
+static A_CC AV m_str_rstrip(int n, AV *a, ADict *kw, AV s) { (void)kw; return strip_any(s, n, a, 0, 1); }
+static A_CC AV m_str_split(int n, AV *a, ADict *kw, AV s) {
     (void)kw;
     AList *r = new_list(0, O_LIST); const char *p = STR(s)->s; int64_t len = STR(s)->len;
     int64_t maxs = n > 1 ? a[1].i : -1;
@@ -2541,7 +2541,7 @@ static AV m_str_split(int n, AV *a, ADict *kw, AV s) {
     a_list_append(r, a_strn(p + start, len - start));
     return a_obj(r);
 }
-static AV m_str_join(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_str_join(int n, AV *a, ADict *kw, AV s) {
     (void)n; (void)kw;
     SB b = {0}; int sp = a_ntmp; AV it = a_iter(a[0]), x; A_PUSH(it); int first = 1;
     while (a_next(it, &x)) {
@@ -2552,7 +2552,7 @@ static AV m_str_join(int n, AV *a, ADict *kw, AV s) {
     a_ntmp = sp;
     return sb_done(&b);
 }
-static AV m_str_replace(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_str_replace(int n, AV *a, ADict *kw, AV s) {
     (void)n; (void)kw;
     AStr *o = STR(a[0]), *w = STR(a[1]); const char *p = STR(s)->s; int64_t len = STR(s)->len;
     if (o->len == 0) return s;
@@ -2563,15 +2563,15 @@ static AV m_str_replace(int n, AV *a, ADict *kw, AV s) {
     }
     return sb_done(&b);
 }
-static AV m_str_startswith(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *x = STR(a[0]); return a_bool(x->len <= STR(s)->len && !memcmp(STR(s)->s, x->s, (size_t)x->len)); }
-static AV m_str_endswith(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *x = STR(a[0]); return a_bool(x->len <= STR(s)->len && !memcmp(STR(s)->s + STR(s)->len - x->len, x->s, (size_t)x->len)); }
+static A_CC AV m_str_startswith(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *x = STR(a[0]); return a_bool(x->len <= STR(s)->len && !memcmp(STR(s)->s, x->s, (size_t)x->len)); }
+static A_CC AV m_str_endswith(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *x = STR(a[0]); return a_bool(x->len <= STR(s)->len && !memcmp(STR(s)->s + STR(s)->len - x->len, x->s, (size_t)x->len)); }
 static int64_t byte_at(AV s, int64_t ch) {       /* the byte offset of character ch (negative: from the end) */
     if (ch < 0) { ch += STR(s)->nchars; if (ch < 0) ch = 0; }
     int64_t b = 0, c = 0, L = STR(s)->len;
     while (b < L && c < ch) { b++; while (b < L && (((unsigned char)STR(s)->s[b]) & 0xC0) == 0x80) b++; c++; }
     return b;
 }
-static AV m_str_find(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_str_find(int n, AV *a, ADict *kw, AV s) {
     (void)kw;
     AStr *x = STR(a[0]);
     int64_t from = n > 1 && a[1].t == T_INT ? byte_at(s, a[1].i) : 0, to = n > 2 && a[2].t == T_INT ? byte_at(s, a[2].i) : STR(s)->len;
@@ -2581,37 +2581,37 @@ static AV m_str_find(int n, AV *a, ADict *kw, AV s) {
     }
     return a_int(-1);
 }
-static AV m_str_count(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_str_count(int n, AV *a, ADict *kw, AV s) {
     (void)n; (void)kw; AStr *x = STR(a[0]); int64_t c = 0;
     if (x->len == 0) return a_int(STR(s)->nchars + 1);
     for (int64_t i = 0; i + x->len <= STR(s)->len;) { if (!memcmp(STR(s)->s + i, x->s, (size_t)x->len)) { c++; i += x->len; } else i++; }
     return a_int(c);
 }
-static AV m_str_isdigit(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (!STR(s)->len) return a_bool(0); for (int64_t i = 0; i < STR(s)->len; i++) if (STR(s)->s[i] < '0' || STR(s)->s[i] > '9') return a_bool(0); return a_bool(1); }
-static AV m_str_isalpha(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (!STR(s)->len) return a_bool(0); for (int64_t i = 0; i < STR(s)->len; i++) { unsigned char c = (unsigned char)STR(s)->s[i]; if (!((c | 32) >= 'a' && (c | 32) <= 'z') && c < 0x80) return a_bool(0); } return a_bool(1); }
-static AV m_str_isspace(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (!STR(s)->len) return a_bool(0); for (int64_t i = 0; i < STR(s)->len; i++) if (!is_ws(STR(s)->s[i])) return a_bool(0); return a_bool(1); }
+static A_CC AV m_str_isdigit(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (!STR(s)->len) return a_bool(0); for (int64_t i = 0; i < STR(s)->len; i++) if (STR(s)->s[i] < '0' || STR(s)->s[i] > '9') return a_bool(0); return a_bool(1); }
+static A_CC AV m_str_isalpha(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (!STR(s)->len) return a_bool(0); for (int64_t i = 0; i < STR(s)->len; i++) { unsigned char c = (unsigned char)STR(s)->s[i]; if (!((c | 32) >= 'a' && (c | 32) <= 'z') && c < 0x80) return a_bool(0); } return a_bool(1); }
+static A_CC AV m_str_isspace(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (!STR(s)->len) return a_bool(0); for (int64_t i = 0; i < STR(s)->len; i++) if (!is_ws(STR(s)->s[i])) return a_bool(0); return a_bool(1); }
 
-static AV m_list_append(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; a_list_append(LIST(s), a[0]); return A_NONE; }
-static AV m_list_extend(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; int sp = a_ntmp; AV it = a_iter(a[0]), x; A_PUSH(it); while (a_next(it, &x)) a_list_append(LIST(s), x); a_ntmp = sp; return A_NONE; }
-static AV m_list_pop(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_list_append(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; a_list_append(LIST(s), a[0]); return A_NONE; }
+static A_CC AV m_list_extend(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; int sp = a_ntmp; AV it = a_iter(a[0]), x; A_PUSH(it); while (a_next(it, &x)) a_list_append(LIST(s), x); a_ntmp = sp; return A_NONE; }
+static A_CC AV m_list_pop(int n, AV *a, ADict *kw, AV s) {
     (void)kw; AList *l = LIST(s);
     if (!l->len) a_error("IndexError", "pop from empty list");
     int64_t k = n ? norm_index(a[0], l->len) : l->len - 1;
     AV v = l->v[k]; memmove(l->v + k, l->v + k + 1, sizeof(AV) * (size_t)(l->len - k - 1)); l->len--;
     return v;
 }
-static AV m_list_insert(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_list_insert(int n, AV *a, ADict *kw, AV s) {
     (void)n; (void)kw; AList *l = LIST(s); int64_t k = a[0].i;
     if (k < 0) k += l->len; if (k < 0) k = 0; if (k > l->len) k = l->len;
     a_list_append(l, A_NONE); memmove(l->v + k + 1, l->v + k, sizeof(AV) * (size_t)(l->len - k - 1)); l->v[k] = a[1];
     return A_NONE;
 }
-static AV m_list_index(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; for (int64_t i = 0; i < LIST(s)->len; i++) if (a_eq(LIST(s)->v[i], a[0])) return a_int(i); a_error("ValueError", "value is not in the list"); }
-static AV m_list_count(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; int64_t c = 0; for (int64_t i = 0; i < LIST(s)->len; i++) if (a_eq(LIST(s)->v[i], a[0])) c++; return a_int(c); }
-static AV m_list_remove(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AList *l = LIST(s); for (int64_t i = 0; i < l->len; i++) if (a_eq(l->v[i], a[0])) { memmove(l->v + i, l->v + i + 1, sizeof(AV) * (size_t)(l->len - i - 1)); l->len--; return A_NONE; } a_error("ValueError", "value is not in the list"); }
-static AV m_list_reverse(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AList *l = LIST(s); for (int64_t i = 0, j = l->len - 1; i < j; i++, j--) { AV t = l->v[i]; l->v[i] = l->v[j]; l->v[j] = t; } return A_NONE; }
-static AV m_list_clear(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (a_is(s, O_LIST)) LIST(s)->len = 0; else { ADict *d = DICT(s); d->len = d->nent = 0; for (int64_t i = 0; i < d->icap; i++) d->idx[i] = -1; } return A_NONE; }
-static AV m_list_copy(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (a_is(s, O_LIST)) return a_list(LIST(s)->len, LIST(s)->v); AV r = s.o->kind == O_SET ? a_set() : a_dict(); ADict *d = DICT(s); for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) a_dict_set(DICT(r), d->e[i].k, d->e[i].v); return r; }
+static A_CC AV m_list_index(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; for (int64_t i = 0; i < LIST(s)->len; i++) if (a_eq(LIST(s)->v[i], a[0])) return a_int(i); a_error("ValueError", "value is not in the list"); }
+static A_CC AV m_list_count(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; int64_t c = 0; for (int64_t i = 0; i < LIST(s)->len; i++) if (a_eq(LIST(s)->v[i], a[0])) c++; return a_int(c); }
+static A_CC AV m_list_remove(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AList *l = LIST(s); for (int64_t i = 0; i < l->len; i++) if (a_eq(l->v[i], a[0])) { memmove(l->v + i, l->v + i + 1, sizeof(AV) * (size_t)(l->len - i - 1)); l->len--; return A_NONE; } a_error("ValueError", "value is not in the list"); }
+static A_CC AV m_list_reverse(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AList *l = LIST(s); for (int64_t i = 0, j = l->len - 1; i < j; i++, j--) { AV t = l->v[i]; l->v[i] = l->v[j]; l->v[j] = t; } return A_NONE; }
+static A_CC AV m_list_clear(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (a_is(s, O_LIST)) LIST(s)->len = 0; else { ADict *d = DICT(s); d->len = d->nent = 0; for (int64_t i = 0; i < d->icap; i++) d->idx[i] = -1; } return A_NONE; }
+static A_CC AV m_list_copy(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (a_is(s, O_LIST)) return a_list(LIST(s)->len, LIST(s)->v); AV r = s.o->kind == O_SET ? a_set() : a_dict(); ADict *d = DICT(s); for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) a_dict_set(DICT(r), d->e[i].k, d->e[i].v); return r; }
 
 /* sort: a stable merge sort on (key, value) */
 static AV sort_keyfn; static int sort_rev;
@@ -2643,21 +2643,21 @@ static void sort_list(AList *l, AV key, int rev) {
     a_ntmp = sp;
 }
 static AV kwarg(ADict *kw, const char *name, AV dflt) { AV v; if (kw && a_dict_get(kw, a_str(name), &v)) return v; return dflt; }
-static AV m_list_sort(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; sort_list(LIST(s), kwarg(kw, "key", A_NONE), a_truthy(kwarg(kw, "reverse", a_bool(0)))); return A_NONE; }
+static A_CC AV m_list_sort(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; sort_list(LIST(s), kwarg(kw, "key", A_NONE), a_truthy(kwarg(kw, "reverse", a_bool(0)))); return A_NONE; }
 
-static AV m_dict_get(int n, AV *a, ADict *kw, AV s) { (void)kw; AV v; if (a_dict_get(DICT(s), a[0], &v)) return v; return n > 1 ? a[1] : A_NONE; }
-static AV m_dict_keys(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AList *l = new_list(0, O_LIST); ADict *d = DICT(s); for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) a_list_append(l, d->e[i].k); return a_obj(l); }
-static AV m_dict_values(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AList *l = new_list(0, O_LIST); ADict *d = DICT(s); for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) a_list_append(l, d->e[i].v); return a_obj(l); }
-static AV m_dict_items(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AList *l = new_list(0, O_LIST); ADict *d = DICT(s); for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { AV p[2] = {d->e[i].k, d->e[i].v}; a_list_append(l, a_tuple(2, p)); } return a_obj(l); }
-static AV m_dict_pop(int n, AV *a, ADict *kw, AV s) { (void)kw; AV v; if (a_dict_get(DICT(s), a[0], &v)) { a_dict_del(DICT(s), a[0]); return v; } if (n > 1) return a[1]; a_key_error(a[0]); }
-static AV m_dict_setdefault(int n, AV *a, ADict *kw, AV s) { (void)kw; AV v; if (a_dict_get(DICT(s), a[0], &v)) return v; v = n > 1 ? a[1] : A_NONE; a_dict_set(DICT(s), a[0], v); return v; }
-static AV m_dict_update(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_dict_get(int n, AV *a, ADict *kw, AV s) { (void)kw; AV v; if (a_dict_get(DICT(s), a[0], &v)) return v; return n > 1 ? a[1] : A_NONE; }
+static A_CC AV m_dict_keys(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AList *l = new_list(0, O_LIST); ADict *d = DICT(s); for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) a_list_append(l, d->e[i].k); return a_obj(l); }
+static A_CC AV m_dict_values(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AList *l = new_list(0, O_LIST); ADict *d = DICT(s); for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) a_list_append(l, d->e[i].v); return a_obj(l); }
+static A_CC AV m_dict_items(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AList *l = new_list(0, O_LIST); ADict *d = DICT(s); for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { AV p[2] = {d->e[i].k, d->e[i].v}; a_list_append(l, a_tuple(2, p)); } return a_obj(l); }
+static A_CC AV m_dict_pop(int n, AV *a, ADict *kw, AV s) { (void)kw; AV v; if (a_dict_get(DICT(s), a[0], &v)) { a_dict_del(DICT(s), a[0]); return v; } if (n > 1) return a[1]; a_key_error(a[0]); }
+static A_CC AV m_dict_setdefault(int n, AV *a, ADict *kw, AV s) { (void)kw; AV v; if (a_dict_get(DICT(s), a[0], &v)) return v; v = n > 1 ? a[1] : A_NONE; a_dict_set(DICT(s), a[0], v); return v; }
+static A_CC AV m_dict_update(int n, AV *a, ADict *kw, AV s) {
     if (n) { ADict *o = DICT(a[0]); for (int64_t i = 0; i < o->nent; i++) if (o->e[i].used) a_dict_set(DICT(s), o->e[i].k, o->e[i].v); }
     if (kw) for (int64_t i = 0; i < kw->nent; i++) if (kw->e[i].used) a_dict_set(DICT(s), kw->e[i].k, kw->e[i].v);
     return A_NONE;
 }
-static AV m_set_add(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; a_dict_set(DICT(s), a[0], A_NONE); return A_NONE; }
-static AV m_set_discard(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; a_dict_del(DICT(s), a[0]); return A_NONE; }
+static A_CC AV m_set_add(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; a_dict_set(DICT(s), a[0], A_NONE); return A_NONE; }
+static A_CC AV m_set_discard(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; a_dict_del(DICT(s), a[0]); return A_NONE; }
 
 /* ---- more str methods (as Python's) */
 static int a_dict_has(ADict *d, AV k) { AV v; return a_dict_get(d, k, &v); }
@@ -2665,9 +2665,9 @@ static int64_t char_index(AV s, int64_t byte) { int64_t c = 0; for (int64_t b = 
 static int64_t byte_rfind(AV s, AStr *x) { for (int64_t i = STR(s)->len - x->len; i >= 0; i--) if (!memcmp(STR(s)->s + i, x->s, (size_t)x->len)) return i; return -1; }
 static int64_t byte_find(AV s, AStr *x) { for (int64_t i = 0; i + x->len <= STR(s)->len; i++) if (!memcmp(STR(s)->s + i, x->s, (size_t)x->len)) return i; return -1; }
 static AStr *sarg(int n, AV *a, int i, const char *what) { if (n <= i || !a_is(a[i], O_STR)) a_error("TypeError", "%s takes text (Str)", what); return STR(a[i]); }
-static AV m_str_index(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t b = byte_find(s, sarg(n, a, 0, "index")); if (b < 0) a_error("ValueError", "substring not found"); return a_int(char_index(s, b)); }
-static AV m_str_rfind(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t b = byte_rfind(s, sarg(n, a, 0, "rfind")); return a_int(b < 0 ? -1 : char_index(s, b)); }
-static AV m_str_rindex(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t b = byte_rfind(s, sarg(n, a, 0, "rindex")); if (b < 0) a_error("ValueError", "substring not found"); return a_int(char_index(s, b)); }
+static A_CC AV m_str_index(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t b = byte_find(s, sarg(n, a, 0, "index")); if (b < 0) a_error("ValueError", "substring not found"); return a_int(char_index(s, b)); }
+static A_CC AV m_str_rfind(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t b = byte_rfind(s, sarg(n, a, 0, "rfind")); return a_int(b < 0 ? -1 : char_index(s, b)); }
+static A_CC AV m_str_rindex(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t b = byte_rfind(s, sarg(n, a, 0, "rindex")); if (b < 0) a_error("ValueError", "substring not found"); return a_int(char_index(s, b)); }
 static AV str_map(AV s, int mode) {          /* 0 swapcase, 1 capitalize, 2 title */
     AV r = a_strn(STR(s)->s, STR(s)->len); char *p = STR(r)->s; int start = 1;
     for (int64_t i = 0; i < STR(r)->len; i++) {
@@ -2678,9 +2678,9 @@ static AV str_map(AV s, int mode) {          /* 0 swapcase, 1 capitalize, 2 titl
     }
     return r;
 }
-static AV m_str_swapcase(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_map(s, 0); }
-static AV m_str_capitalize(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_map(s, 1); }
-static AV m_str_title(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_map(s, 2); }
+static A_CC AV m_str_swapcase(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_map(s, 0); }
+static A_CC AV m_str_capitalize(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_map(s, 1); }
+static A_CC AV m_str_title(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_map(s, 2); }
 static AV str_test(AV s, int mode) {
     AStr *x = STR(s); int any = 0, cased = 0;
     if (!x->len) return a_bool(0);
@@ -2695,10 +2695,10 @@ static AV str_test(AV s, int mode) {
     }
     return a_bool(mode == 1 || mode == 2 ? cased : any);
 }
-static AV m_str_isalnum(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_test(s, 0); }
-static AV m_str_isupper(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_test(s, 1); }
-static AV m_str_islower(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_test(s, 2); }
-static AV m_str_isidentifier(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_test(s, 3); }
+static A_CC AV m_str_isalnum(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_test(s, 0); }
+static A_CC AV m_str_isupper(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_test(s, 1); }
+static A_CC AV m_str_islower(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_test(s, 2); }
+static A_CC AV m_str_isidentifier(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_test(s, 3); }
 static AV str_pad(AV s, int64_t width, const char *fill, int where) {   /* where: 0 left-justify, 1 right, 2 center */
     int64_t have = STR(s)->nchars; if (width <= have) return s;
     int64_t padn = width - have, l = where == 1 ? padn : where == 2 ? padn / 2 + (padn % 2 && width % 2 ? 1 : 0) : 0, r = padn - l;
@@ -2710,10 +2710,10 @@ static AV str_pad(AV s, int64_t width, const char *fill, int where) {   /* where
     AV res = a_strn(o, (int64_t)k); free(o); return res;
 }
 static const char *fillc(int n, AV *a) { return n > 1 && a_is(a[1], O_STR) && STR(a[1])->len ? STR(a[1])->s : " "; }
-static AV m_str_ljust(int n, AV *a, ADict *kw, AV s) { (void)kw; return str_pad(s, a[0].i, fillc(n, a), 0); }
-static AV m_str_rjust(int n, AV *a, ADict *kw, AV s) { (void)kw; return str_pad(s, a[0].i, fillc(n, a), 1); }
-static AV m_str_center(int n, AV *a, ADict *kw, AV s) { (void)kw; return str_pad(s, a[0].i, fillc(n, a), 2); }
-static AV m_str_zfill(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_str_ljust(int n, AV *a, ADict *kw, AV s) { (void)kw; return str_pad(s, a[0].i, fillc(n, a), 0); }
+static A_CC AV m_str_rjust(int n, AV *a, ADict *kw, AV s) { (void)kw; return str_pad(s, a[0].i, fillc(n, a), 1); }
+static A_CC AV m_str_center(int n, AV *a, ADict *kw, AV s) { (void)kw; return str_pad(s, a[0].i, fillc(n, a), 2); }
+static A_CC AV m_str_zfill(int n, AV *a, ADict *kw, AV s) {
     (void)n; (void)kw; AStr *x = STR(s);
     if (x->len && (x->s[0] == '-' || x->s[0] == '+')) { AV rest = str_pad(a_strn(x->s + 1, x->len - 1), a[0].i - 1, "0", 1); AV parts[2] = {a_strn(x->s, 1), rest}; return a_concat_strs(2, parts); }
     return str_pad(s, a[0].i, "0", 1);
@@ -2725,9 +2725,9 @@ static AV str_part(AV s, AStr *sep, int right) {
     else { p[0] = a_strn(STR(s)->s, b); p[1] = a_strn(sep->s, sep->len); p[2] = a_strn(STR(s)->s + b + sep->len, STR(s)->len - b - sep->len); }
     return a_tuple(3, p);
 }
-static AV m_str_partition(int n, AV *a, ADict *kw, AV s) { (void)kw; return str_part(s, sarg(n, a, 0, "partition"), 0); }
-static AV m_str_rpartition(int n, AV *a, ADict *kw, AV s) { (void)kw; return str_part(s, sarg(n, a, 0, "rpartition"), 1); }
-static AV m_str_splitlines(int n, AV *a, ADict *kw, AV s) {   /* Python's line boundaries; keepends keeps them */
+static A_CC AV m_str_partition(int n, AV *a, ADict *kw, AV s) { (void)kw; return str_part(s, sarg(n, a, 0, "partition"), 0); }
+static A_CC AV m_str_rpartition(int n, AV *a, ADict *kw, AV s) { (void)kw; return str_part(s, sarg(n, a, 0, "rpartition"), 1); }
+static A_CC AV m_str_splitlines(int n, AV *a, ADict *kw, AV s) {   /* Python's line boundaries; keepends keeps them */
     int keep = a_truthy(n > 0 ? a[0] : kwarg(kw, "keepends", a_bool(0)));
     AV l = a_list(0, NULL); int sp = a_ntmp; A_PUSH(l); const unsigned char *p = (const unsigned char *)STR(s)->s; int64_t L = STR(s)->len, st = 0;
     for (int64_t i = 0; i < L; i++) {
@@ -2744,7 +2744,7 @@ static AV m_str_splitlines(int n, AV *a, ADict *kw, AV s) {   /* Python's line b
     if (st < L) a_list_append(LIST(l), a_strn((const char *)p + st, L - st));
     a_ntmp = sp; return l;
 }
-static AV m_str_rsplit(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_str_rsplit(int n, AV *a, ADict *kw, AV s) {
     AV mx = n > 1 ? a[1] : kwarg(kw, "maxsplit", a_int(-1));
     if (mx.t != T_INT || mx.i < 0 || n == 0 || !a_is(a[0], O_STR)) return m_str_split(n, a, kw, s);
     AStr *sep = STR(a[0]); if (!sep->len) a_error("ValueError", "empty separator");
@@ -2756,9 +2756,9 @@ static AV m_str_rsplit(int n, AV *a, ADict *kw, AV s) {
     for (int64_t i = 0, j = LIST(l)->len - 1; i < j; i++, j--) { AV t = LIST(l)->v[i]; LIST(l)->v[i] = LIST(l)->v[j]; LIST(l)->v[j] = t; }
     a_ntmp = sp; return l;
 }
-static AV m_str_removeprefix(int n, AV *a, ADict *kw, AV s) { (void)kw; AStr *x = sarg(n, a, 0, "removeprefix"); if (x->len <= STR(s)->len && !memcmp(STR(s)->s, x->s, (size_t)x->len)) return a_strn(STR(s)->s + x->len, STR(s)->len - x->len); return s; }
-static AV m_str_removesuffix(int n, AV *a, ADict *kw, AV s) { (void)kw; AStr *x = sarg(n, a, 0, "removesuffix"); if (x->len && x->len <= STR(s)->len && !memcmp(STR(s)->s + STR(s)->len - x->len, x->s, (size_t)x->len)) return a_strn(STR(s)->s, STR(s)->len - x->len); return s; }
-static AV m_str_expandtabs(int n, AV *a, ADict *kw, AV s) {
+static A_CC AV m_str_removeprefix(int n, AV *a, ADict *kw, AV s) { (void)kw; AStr *x = sarg(n, a, 0, "removeprefix"); if (x->len <= STR(s)->len && !memcmp(STR(s)->s, x->s, (size_t)x->len)) return a_strn(STR(s)->s + x->len, STR(s)->len - x->len); return s; }
+static A_CC AV m_str_removesuffix(int n, AV *a, ADict *kw, AV s) { (void)kw; AStr *x = sarg(n, a, 0, "removesuffix"); if (x->len && x->len <= STR(s)->len && !memcmp(STR(s)->s + STR(s)->len - x->len, x->s, (size_t)x->len)) return a_strn(STR(s)->s, STR(s)->len - x->len); return s; }
+static A_CC AV m_str_expandtabs(int n, AV *a, ADict *kw, AV s) {
     (void)kw; int64_t t = n ? a[0].i : 8, col = 0; AStr *x = STR(s); char *o = (char *)malloc((size_t)x->len * (size_t)(t > 0 ? t : 1) + 1); size_t k = 0;
     for (int64_t i = 0; i < x->len; i++) { char c = x->s[i];
         if (c == '\t') { int64_t sp = t > 0 ? t - col % t : 0; for (int64_t j = 0; j < sp; j++) o[k++] = ' '; col += sp; }
@@ -2783,16 +2783,16 @@ static AV set_op(AV s, int n, AV *a, int op) {    /* 0 union, 1 intersection, 2 
         } }
     a_ntmp = sp; return r;
 }
-static AV m_set_union(int n, AV *a, ADict *kw, AV s) { (void)kw; return set_op(s, n, a, 0); }
-static AV m_set_intersection(int n, AV *a, ADict *kw, AV s) { (void)kw; return set_op(s, n, a, 1); }
-static AV m_set_difference(int n, AV *a, ADict *kw, AV s) { (void)kw; return set_op(s, n, a, 2); }
-static AV m_set_symdiff(int n, AV *a, ADict *kw, AV s) { (void)kw; return set_op(s, n, a, 3); }
-static AV m_set_update(int n, AV *a, ADict *kw, AV s) { (void)kw; for (int j = 0; j < n; j++) { AV o = set_of(a[j]); ADict *O = DICT(o); for (int64_t i = 0; i < O->nent; i++) if (O->e[i].used) a_dict_set(DICT(s), O->e[i].k, A_NONE); } return A_NONE; }
-static AV m_set_issubset(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AV o = set_of(a[0]); ADict *S = DICT(s); for (int64_t i = 0; i < S->nent; i++) if (S->e[i].used && !a_dict_has(DICT(o), S->e[i].k)) return a_bool(0); return a_bool(1); }
-static AV m_set_issuperset(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AV o = set_of(a[0]); ADict *O = DICT(o); for (int64_t i = 0; i < O->nent; i++) if (O->e[i].used && !a_dict_has(DICT(s), O->e[i].k)) return a_bool(0); return a_bool(1); }
-static AV m_set_isdisjoint(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AV o = set_of(a[0]); ADict *S = DICT(s); for (int64_t i = 0; i < S->nent; i++) if (S->e[i].used && a_dict_has(DICT(o), S->e[i].k)) return a_bool(0); return a_bool(1); }
-static AV m_set_pop(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; ADict *S = DICT(s); for (int64_t i = 0; i < S->nent; i++) if (S->e[i].used) { AV k = S->e[i].k; a_dict_del(S, k); return k; } a_error("KeyError", "pop from an empty set"); }
-static AV m_dict_popitem(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; ADict *D = DICT(s); for (int64_t i = D->nent - 1; i >= 0; i--) if (D->e[i].used) { AV p[2] = {D->e[i].k, D->e[i].v}; AV t = a_tuple(2, p); a_dict_del(D, p[0]); return t; } a_error("KeyError", "popitem(): the dictionary is empty"); }
+static A_CC AV m_set_union(int n, AV *a, ADict *kw, AV s) { (void)kw; return set_op(s, n, a, 0); }
+static A_CC AV m_set_intersection(int n, AV *a, ADict *kw, AV s) { (void)kw; return set_op(s, n, a, 1); }
+static A_CC AV m_set_difference(int n, AV *a, ADict *kw, AV s) { (void)kw; return set_op(s, n, a, 2); }
+static A_CC AV m_set_symdiff(int n, AV *a, ADict *kw, AV s) { (void)kw; return set_op(s, n, a, 3); }
+static A_CC AV m_set_update(int n, AV *a, ADict *kw, AV s) { (void)kw; for (int j = 0; j < n; j++) { AV o = set_of(a[j]); ADict *O = DICT(o); for (int64_t i = 0; i < O->nent; i++) if (O->e[i].used) a_dict_set(DICT(s), O->e[i].k, A_NONE); } return A_NONE; }
+static A_CC AV m_set_issubset(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AV o = set_of(a[0]); ADict *S = DICT(s); for (int64_t i = 0; i < S->nent; i++) if (S->e[i].used && !a_dict_has(DICT(o), S->e[i].k)) return a_bool(0); return a_bool(1); }
+static A_CC AV m_set_issuperset(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AV o = set_of(a[0]); ADict *O = DICT(o); for (int64_t i = 0; i < O->nent; i++) if (O->e[i].used && !a_dict_has(DICT(s), O->e[i].k)) return a_bool(0); return a_bool(1); }
+static A_CC AV m_set_isdisjoint(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AV o = set_of(a[0]); ADict *S = DICT(s); for (int64_t i = 0; i < S->nent; i++) if (S->e[i].used && a_dict_has(DICT(o), S->e[i].k)) return a_bool(0); return a_bool(1); }
+static A_CC AV m_set_pop(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; ADict *S = DICT(s); for (int64_t i = 0; i < S->nent; i++) if (S->e[i].used) { AV k = S->e[i].k; a_dict_del(S, k); return k; } a_error("KeyError", "pop from an empty set"); }
+static A_CC AV m_dict_popitem(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; ADict *D = DICT(s); for (int64_t i = D->nent - 1; i >= 0; i--) if (D->e[i].used) { AV p[2] = {D->e[i].k, D->e[i].v}; AV t = a_tuple(2, p); a_dict_del(D, p[0]); return t; } a_error("KeyError", "popitem(): the dictionary is empty"); }
 
 /* "…{}…{0}…{name!r:>8}…".format(*args, **kw), Python's format strings */
 static AV str_format_impl(AV fmt, int n, AV *a, ADict *kw, AV mapping) {
@@ -2837,11 +2837,11 @@ static AV str_format_impl(AV fmt, int n, AV *a, ADict *kw, AV mapping) {
     }
     a_ntmp = sp; return sb_done(&out);
 }
-static AV m_str_format(int n, AV *a, ADict *kw, AV s) { return str_format_impl(s, n, a, kw, A_NONE); }
-static AV m_str_format_map(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return str_format_impl(s, 0, NULL, NULL, a[0]); }
+static A_CC AV m_str_format(int n, AV *a, ADict *kw, AV s) { return str_format_impl(s, n, a, kw, A_NONE); }
+static A_CC AV m_str_format_map(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return str_format_impl(s, 0, NULL, NULL, a[0]); }
 static ABuiltinFn *mo_out;                     /* set: method_of only reports the C function (no object made) */
 static AV method_of(AV o, const char *name) {
-    AV none; none.t = 255; none.i = 0;
+    AV none; none.tw = 255; none.i = 0;
     if (o.t != T_OBJ) return none;
     #define M(n_, f_) if (!strcmp(name, n_)) { if (mo_out) { *mo_out = f_; return A_NONE; } return a_builtin(n_, f_, o); }
     switch (o.o->kind) {
@@ -2894,7 +2894,7 @@ static AV method_of(AV o, const char *name) {
 }
 
 /* =================================================================== built-in functions */
-static AV b_print(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_print(int n, AV *a, ADict *kw, AV self) {
     (void)self;
     AV sep = kwarg(kw, "sep", A_NONE), end = kwarg(kw, "end", A_NONE), file = a_pymode ? kwarg(kw, "file", A_NONE) : A_NONE;
     if (file.t != T_NONE) {                                    /* print(…, file=f): f.write(text), as Python */
@@ -2911,17 +2911,17 @@ static AV b_print(int n, AV *a, ADict *kw, AV self) {
     if (a_truthy(kwarg(kw, "flush", A_NONE))) fflush(stdout);
     return A_NONE;
 }
-static AV b_len(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_int(a_len(a[0])); }
-static AV b_range(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_len(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_int(a_len(a[0])); }
+static A_CC AV b_range(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
     for (int i = 0; i < n; i++) if (!(a[i].t == T_INT || a[i].t == T_BOOL)) a_error("TypeError", "range() needs integers");
     if (n == 1) return a_range(0, a[0].i, 1);
     if (n == 2) return a_range(a[0].i, a[1].i, 1);
     return a_range(a[0].i, a[1].i, a[2].i);
 }
-static AV b_str(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; return n ? a_to_str(a[0]) : a_str(""); }
-static AV b_repr(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_repr(a[0]); }
-static AV b_int(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_str(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; return n ? a_to_str(a[0]) : a_str(""); }
+static A_CC AV b_repr(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_repr(a[0]); }
+static A_CC AV b_int(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
     if (!n) return a_int(0);
     AV v = a[0];
@@ -2953,7 +2953,7 @@ static AV b_int(int n, AV *a, ADict *kw, AV self) {
     if (a_is_tn(v)) { double d = a_tensor_float(v); if (isnan(d) || isinf(d)) a_error("ValueError", "cannot convert float %f to integer", d); return a_int((int64_t)d); }
     a_error("TypeError", "int() of %s", tname(v));
 }
-static AV b_float(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_float(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
     if (!n) return a_float(0.0);
     AV v = a[0];
@@ -2968,11 +2968,11 @@ static AV b_float(int n, AV *a, ADict *kw, AV self) {
     if (a_is(v, O_INST)) { AV f = a_getattr(v, "__float__"); if (f.t != 255) return b_float(1, (AV[]){a_call(f, 0, NULL, NULL)}, NULL, A_NONE); }
     a_error("TypeError", "float() of %s", tname(v));
 }
-static AV b_bool(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; return a_bool(n && a_truthy(a[0])); }
+static A_CC AV b_bool(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; return a_bool(n && a_truthy(a[0])); }
 static AV collect(AV it) { int sp = a_ntmp; AList *l = new_list(0, O_LIST); A_PUSH(a_obj(l)); AV i = a_iter(it), x; A_PUSH(i); while (a_next(i, &x)) a_list_append(l, x); a_ntmp = sp; return a_obj(l); }
-static AV b_list(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; return n ? collect(a[0]) : a_list(0, NULL); }
-static AV b_tuple(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; if (!n) return a_tuple(0, NULL); AV l = collect(a[0]); l.o->kind = O_TUPLE; return l; }
-static AV b_dict(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_list(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; return n ? collect(a[0]) : a_list(0, NULL); }
+static A_CC AV b_tuple(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; if (!n) return a_tuple(0, NULL); AV l = collect(a[0]); l.o->kind = O_TUPLE; return l; }
+static A_CC AV b_dict(int n, AV *a, ADict *kw, AV self) {
     (void)self; AV d = a_dict();
     if (n) {
         if (a_is(a[0], O_DICT)) m_dict_update(1, a, NULL, d);
@@ -2981,8 +2981,8 @@ static AV b_dict(int n, AV *a, ADict *kw, AV self) {
     if (kw) m_dict_update(0, NULL, kw, d);
     return d;
 }
-static AV b_set(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV s = a_set(); if (n) { int sp = a_ntmp; A_PUSH(s); AV it = a_iter(a[0]), x; A_PUSH(it); while (a_next(it, &x)) a_dict_set(DICT(s), x, A_NONE); a_ntmp = sp; } return s; }
-static AV b_abs(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("abs", 1)(n, a, kw, self); (void)n; (void)kw; (void)self; if (a_is(a[0], O_QTY)) return a_qty(fabs(QTY(a[0])->v), QTY(a[0])->dim, NULL, 1); if (a[0].t == T_FLOAT) return a_float(fabs(a[0].f)); if (a[0].t == T_INT || a[0].t == T_BOOL) return a_int(a[0].i < 0 ? -a[0].i : a[0].i); a_error("TypeError", "abs() of %s", tname(a[0])); }
+static A_CC AV b_set(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV s = a_set(); if (n) { int sp = a_ntmp; A_PUSH(s); AV it = a_iter(a[0]), x; A_PUSH(it); while (a_next(it, &x)) a_dict_set(DICT(s), x, A_NONE); a_ntmp = sp; } return s; }
+static A_CC AV b_abs(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("abs", 1)(n, a, kw, self); (void)n; (void)kw; (void)self; if (a_is(a[0], O_QTY)) return a_qty(fabs(QTY(a[0])->v), QTY(a[0])->dim, NULL, 1); if (a[0].t == T_FLOAT) return a_float(fabs(a[0].f)); if (a[0].t == T_INT || a[0].t == T_BOOL) return a_int(a[0].i < 0 ? -a[0].i : a[0].i); a_error("TypeError", "abs() of %s", tname(a[0])); }
 static AV minmax(int n, AV *a, ADict *kw, int mx) {
     if (n == 1 && (a[0].t == T_INT || a[0].t == T_FLOAT)) return a[0];     /* max(x) of a number is x (as apsi run) */
     AV key = kwarg(kw, "key", A_NONE), best = A_NONE, bestk = A_NONE; int have = 0;
@@ -2998,9 +2998,9 @@ static AV minmax(int n, AV *a, ADict *kw, int mx) {
     if (!have) { AV d; if (kw && a_dict_get(kw, a_str("default"), &d)) return d; a_error("ValueError", "%s() of an empty sequence", mx ? "max" : "min"); }
     return best;
 }
-static AV b_min(int n, AV *a, ADict *kw, AV self) { if ((n == 1 || kw) && a_is_tn(a[0])) return a_tensor_builtin("min", 1)(n, a, kw, self); (void)self; return minmax(n, a, kw, 0); }
-static AV b_max(int n, AV *a, ADict *kw, AV self) { if ((n == 1 || kw) && a_is_tn(a[0])) return a_tensor_builtin("max", 1)(n, a, kw, self); (void)self; return minmax(n, a, kw, 1); }
-static AV b_sum(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("sum", 1)(n, a, kw, self);
+static A_CC AV b_min(int n, AV *a, ADict *kw, AV self) { if ((n == 1 || kw) && a_is_tn(a[0])) return a_tensor_builtin("min", 1)(n, a, kw, self); (void)self; return minmax(n, a, kw, 0); }
+static A_CC AV b_max(int n, AV *a, ADict *kw, AV self) { if ((n == 1 || kw) && a_is_tn(a[0])) return a_tensor_builtin("max", 1)(n, a, kw, self); (void)self; return minmax(n, a, kw, 1); }
+static A_CC AV b_sum(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("sum", 1)(n, a, kw, self);
     (void)kw; (void)self;
     if (n && (a[0].t == T_INT || a[0].t == T_FLOAT || a[0].t == T_BOOL || a_is(a[0], O_QTY)))   /* sum of one number, as numpy */
         return n > 1 ? a_add(a[1], a[0]) : (a[0].t == T_BOOL ? a_int(a[0].i) : a[0]);
@@ -3008,19 +3008,19 @@ static AV b_sum(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) retu
     while (a_next(it, &x)) { acc = a_add(acc, x); a_tmp[sp + 1] = acc; }
     a_ntmp = sp; return acc;
 }
-static AV b_sorted(int n, AV *a, ADict *kw, AV self) { (void)n; (void)self; AV l = collect(a[0]); sort_list(LIST(l), kwarg(kw, "key", A_NONE), a_truthy(kwarg(kw, "reverse", a_bool(0)))); return l; }
-static AV b_reversed(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; AV l = (a_is(a[0], O_LIST) || a_is(a[0], O_TUPLE)) ? a[0] : collect(a[0]); AV it = new_iter(IT_REV, l); ((AIter *)it.o)->pos = LIST(l)->len - 1; return it; }
-static AV b_enumerate(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV src = a_iter(a[0]); AV it = new_iter(IT_ENUM, a[0]); ((AIter *)it.o)->aux = src; ((AIter *)it.o)->pos = n > 1 ? a[1].i : 0; return it; }
-static AV b_zip(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AList *its = new_list(n, O_LIST); int sp = a_ntmp; A_PUSH(a_obj(its)); for (int i = 0; i < n; i++) its->v[i] = A_NONE; for (int i = 0; i < n; i++) its->v[i] = a_iter(a[i]); a_ntmp = sp; AV it = new_iter(IT_ZIP, A_NONE); ((AIter *)it.o)->aux = a_obj(its); return it; }
-static AV b_zip(int n, AV *a, ADict *kw, AV self);
-static AV b_map(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self;
+static A_CC AV b_sorted(int n, AV *a, ADict *kw, AV self) { (void)n; (void)self; AV l = collect(a[0]); sort_list(LIST(l), kwarg(kw, "key", A_NONE), a_truthy(kwarg(kw, "reverse", a_bool(0)))); return l; }
+static A_CC AV b_reversed(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; AV l = (a_is(a[0], O_LIST) || a_is(a[0], O_TUPLE)) ? a[0] : collect(a[0]); AV it = new_iter(IT_REV, l); ((AIter *)it.o)->pos = LIST(l)->len - 1; return it; }
+static A_CC AV b_enumerate(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV src = a_iter(a[0]); AV it = new_iter(IT_ENUM, a[0]); ((AIter *)it.o)->aux = src; ((AIter *)it.o)->pos = n > 1 ? a[1].i : 0; return it; }
+static A_CC AV b_zip(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AList *its = new_list(n, O_LIST); int sp = a_ntmp; A_PUSH(a_obj(its)); for (int i = 0; i < n; i++) its->v[i] = A_NONE; for (int i = 0; i < n; i++) its->v[i] = a_iter(a[i]); a_ntmp = sp; AV it = new_iter(IT_ZIP, A_NONE); ((AIter *)it.o)->aux = a_obj(its); return it; }
+static A_CC AV b_zip(int n, AV *a, ADict *kw, AV self);
+static A_CC AV b_map(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self;
     if (n > 2) { int sp = a_ntmp; AV z = b_zip(n - 1, a + 1, NULL, A_NONE); A_PUSH(z); AV it = new_iter(IT_SMAP, a[0]); ((AIter *)it.o)->aux = z; a_ntmp = sp; return it; }
     AV src = a_iter(a[1]); AV it = new_iter(IT_MAP, a[0]); ((AIter *)it.o)->aux = src; return it; }
-static AV b_filter(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; AV src = a_iter(a[1]); AV it = new_iter(IT_FILTER, a[0]); ((AIter *)it.o)->aux = src; return it; }
-static AV b_any(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; int sp = a_ntmp; AV it = a_iter(a[0]), x; A_PUSH(it); while (a_next(it, &x)) if (a_truthy(x)) { a_ntmp = sp; return a_bool(1); } a_ntmp = sp; return a_bool(0); }
-static AV b_all(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; int sp = a_ntmp; AV it = a_iter(a[0]), x; A_PUSH(it); while (a_next(it, &x)) if (!a_truthy(x)) { a_ntmp = sp; return a_bool(0); } a_ntmp = sp; return a_bool(1); }
+static A_CC AV b_filter(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; AV src = a_iter(a[1]); AV it = new_iter(IT_FILTER, a[0]); ((AIter *)it.o)->aux = src; return it; }
+static A_CC AV b_any(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; int sp = a_ntmp; AV it = a_iter(a[0]), x; A_PUSH(it); while (a_next(it, &x)) if (a_truthy(x)) { a_ntmp = sp; return a_bool(1); } a_ntmp = sp; return a_bool(0); }
+static A_CC AV b_all(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; int sp = a_ntmp; AV it = a_iter(a[0]), x; A_PUSH(it); while (a_next(it, &x)) if (!a_truthy(x)) { a_ntmp = sp; return a_bool(0); } a_ntmp = sp; return a_bool(1); }
 #define U_ROUND_ID 15                                           /* U_ROUND in apsi_tensor.c */
-static AV b_round(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_round(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
     if (a_is_tn(a[0])) {                                        /* elementwise, as numpy: rint(x * 10^d) / 10^d */
         int d = (n < 2 || a[1].t == T_NONE) ? 0 : (int)a[1].i;
@@ -3038,8 +3038,8 @@ static AV b_round(int n, AV *a, ADict *kw, AV self) {
     snprintf(buf, sizeof buf, "%.*f", nd > 30 ? 30 : nd, x);     /* exact decimal rounding, half to even */
     return a_float(strtod(buf, NULL));
 }
-static AV b_isinstance(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_bool(a_isinstance(a[0], a[1])); }
-static AV b_ord(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_isinstance(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_bool(a_isinstance(a[0], a[1])); }
+static A_CC AV b_ord(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
     const unsigned char *s = (const unsigned char *)STR(a[0])->s; int64_t cp;
     if (s[0] < 0x80) cp = s[0]; else if (s[0] < 0xE0) cp = ((s[0] & 31) << 6) | (s[1] & 63);
@@ -3047,7 +3047,7 @@ static AV b_ord(int n, AV *a, ADict *kw, AV self) {
     else cp = ((s[0] & 7) << 18) | ((s[1] & 63) << 12) | ((s[2] & 63) << 6) | (s[3] & 63);
     return a_int(cp);
 }
-static AV b_chr(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_chr(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
     int64_t c = a[0].i; char b[5]; int k = 0;
     if (c < 0x80) b[k++] = (char)c;
@@ -3058,7 +3058,7 @@ static AV b_chr(int n, AV *a, ADict *kw, AV self) {
 }
 static const AUnitName *dim_names; static int n_dim_names;
 void a_dim_names(const AUnitName *names, int n) { dim_names = names; n_dim_names = n; }
-static AV b_type(int n, AV *a, ADict *kw, AV self) {      /* the type's name, as apsi run shows it */
+static A_CC AV b_type(int n, AV *a, ADict *kw, AV self) {      /* the type's name, as apsi run shows it */
     (void)n; (void)kw; (void)self;
     AV v = a[0];
     if (a_pymode) {                                            /* Python: the type itself (int, float, str, …) */
@@ -3099,7 +3099,7 @@ static AV b_type(int n, AV *a, ADict *kw, AV self) {      /* the type's name, as
     default: return a_str(tname(v));
     }
 }
-static AV b_input(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_input(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
     if (n) { AV s = a_to_str(a[0]); fwrite(STR(s)->s, 1, (size_t)STR(s)->len, stdout); }
     fflush(stdout);                                            /* as Python: pending output is visible before reading */
@@ -3107,9 +3107,9 @@ static AV b_input(int n, AV *a, ADict *kw, AV self) {
     while ((c = fgetc(stdin)) != EOF && c != '\n') { char ch = (char)c; sb_put(&b, &ch, 1); }
     return sb_done(&b);
 }
-static AV b_hash(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_int((int64_t)(a_hash(a[0]) >> 1)); }
-static AV b_divmod(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; AV p[2] = {a_binop(OP_FLOORDIV, a[0], a[1]), a_binop(OP_MOD, a[0], a[1])}; return a_tuple(2, p); }
-static AV b_pow(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_hash(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_int((int64_t)(a_hash(a[0]) >> 1)); }
+static A_CC AV b_divmod(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; AV p[2] = {a_binop(OP_FLOORDIV, a[0], a[1]), a_binop(OP_MOD, a[0], a[1])}; return a_tuple(2, p); }
+static A_CC AV b_pow(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
     if (n == 3 && a[2].t != T_NONE) {                            /* pow(b, e, m): modular, as Python */
         if ((a[0].t == T_INT || a_is(a[0], O_BIG)) && (a[1].t == T_INT || a_is(a[1], O_BIG)) && (a[2].t == T_INT || a_is(a[2], O_BIG))
@@ -3140,8 +3140,8 @@ static AV inst_math(AV x, const char *nm) {          /* sin(x) of an object that
     if (f.t == 255) a_error("TypeError", "%s() needs a number", nm);
     return a_call(f, 0, NULL, NULL);
 }
-#define MATH1(nm, fn) static AV b_##nm(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; if (a_is(a[0], O_INST)) return inst_math(a[0], #nm); if (a_is_tn(a[0])) return a_tensor_builtin(#nm, 1)(n, a, kw, self); if (a_is(a[0], O_QTY)) a_error("UnitError", #nm "() needs a dimensionless number"); if (!num(a[0])) a_error("TypeError", #nm "() needs a number"); return a_float(fn(fval(a[0]))); }
-static AV b_sqrt(int n, AV *a, ADict *kw, AV self) { if (n && a_is(a[0], O_INST)) return inst_math(a[0], "sqrt"); if (n && a_is_tn(a[0])) return a_tensor_builtin("sqrt", 1)(n, a, kw, self);
+#define MATH1(nm, fn) static A_CC AV b_##nm(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; if (a_is(a[0], O_INST)) return inst_math(a[0], #nm); if (a_is_tn(a[0])) return a_tensor_builtin(#nm, 1)(n, a, kw, self); if (a_is(a[0], O_QTY)) a_error("UnitError", #nm "() needs a dimensionless number"); if (!num(a[0])) a_error("TypeError", #nm "() needs a number"); return a_float(fn(fval(a[0]))); }
+static A_CC AV b_sqrt(int n, AV *a, ADict *kw, AV self) { if (n && a_is(a[0], O_INST)) return inst_math(a[0], "sqrt"); if (n && a_is_tn(a[0])) return a_tensor_builtin("sqrt", 1)(n, a, kw, self);
     (void)n; (void)kw; (void)self;
     if (a_is(a[0], O_QTY)) return qty_binop(OP_POW, a[0], a_float(0.5));
     if (!num(a[0])) a_error("TypeError", "sqrt() needs a number");
@@ -3153,11 +3153,11 @@ MATH1(log10, log10) MATH1(log2, log2) MATH1(atan, atan) MATH1(asin, asin) MATH1(
 MATH1(sinh, sinh) MATH1(cosh, cosh)
 
 /* ---- more mathematics */
-static AV b_cbrt(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; if (a_is(a[0], O_QTY)) return qty_binop(OP_POW, a[0], a_float(1.0 / 3.0)); return a_float(cbrt(fval(a[0]))); }
+static A_CC AV b_cbrt(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; if (a_is(a[0], O_QTY)) return qty_binop(OP_POW, a[0], a_float(1.0 / 3.0)); return a_float(cbrt(fval(a[0]))); }
 MATH1(erf, erf) MATH1(erfc, erfc) MATH1(expm1, expm1) MATH1(log1p, log1p) MATH1(lgamma, lgamma)
-static AV b_gamma(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_float(tgamma(fval(a[0]))); }
-static AV b_beta(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; double x = fval(a[0]), y = fval(a[1]); return a_float(exp(lgamma(x) + lgamma(y) - lgamma(x + y))); }
-static AV b_factorial(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_gamma(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_float(tgamma(fval(a[0]))); }
+static A_CC AV b_beta(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; double x = fval(a[0]), y = fval(a[1]); return a_float(exp(lgamma(x) + lgamma(y) - lgamma(x + y))); }
+static A_CC AV b_factorial(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
     if (a[0].t == T_INT) { if (a[0].i < 0) a_error("ValueError", "factorial() not defined for negative values"); int64_t r = 1; int64_t i = 2; for (; i <= a[0].i; i++) if (__builtin_mul_overflow(r, i, &r)) break;
         if (i > a[0].i) return a_int(r);
@@ -3166,7 +3166,7 @@ static AV b_factorial(int n, AV *a, ADict *kw, AV self) {
         a_ntmp = sp; return acc; }
     return a_float(tgamma(fval(a[0]) + 1));
 }
-static AV b_comb(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_comb(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
     if (a[0].t == T_INT && a[1].t == T_INT) {
         int64_t N = a[0].i, k = a[1].i; if (k < 0 || k > N) return a_int(0); if (k > N - k) k = N - k;
@@ -3268,38 +3268,38 @@ static uint64_t seed_value(AV s) {
 }
 static void seed_push(AV s) { if (rng_depth >= 16) a_error("RuntimeError", "seeds nested too deeply"); rng_saved_ready[rng_depth] = rng_ready; rng_saved[rng_depth++] = rng; a_seed(seed_value(s)); }
 static void seed_pop(void) { if (rng_depth > 0) { rng_depth--; rng = rng_saved[rng_depth]; rng_ready = rng_saved_ready[rng_depth]; } }
-static AV b_seed_push(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; seed_push(n ? a[0] : a_int(0)); return A_NONE; }
-static AV b_seed_pop(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; seed_pop(); return A_NONE; }
+static A_CC AV b_seed_push(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; seed_push(n ? a[0] : a_int(0)); return A_NONE; }
+static A_CC AV b_seed_pop(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; seed_pop(); return A_NONE; }
 /* a generator kept apart from the global stream (a DataLoader's shuffles): its state saved and put back as bytes */
-static AV b_rng_get(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_rng_get(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)a; (void)kw; (void)self;
     if (!rng_ready) a_seed(0);
     return a_bytes((const char *)&rng, (int64_t)sizeof rng);
 }
-static AV b_rng_put(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_rng_put(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
     if (n < 1 || !a_is(a[0], O_BYTES) || STR(a[0])->len != (int64_t)sizeof rng) a_error("ValueError", "not a generator state");
     memcpy(&rng, STR(a[0])->s, sizeof rng); rng_ready = 1; return A_NONE;
 }
-static AV with_seed(AV (*f)(int, AV *, ADict *, AV), int n, AV *a, ADict *kw, AV self) {
+static AV with_seed(AV (A_CC *f)(int, AV *, ADict *, AV), int n, AV *a, ADict *kw, AV self) {
     AV s; if (!(kw && a_dict_get(kw, a_str("seed"), &s)) || s.t == T_NONE) return f(n, a, NULL, self);
     seed_push(s); AV r = f(n, a, NULL, self); seed_pop(); return r;
 }
-static AV b_seed(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; a_seed(seed_value(a[0])); return A_NONE; }
+static A_CC AV b_seed(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; a_seed(seed_value(a[0])); return A_NONE; }
 AV (*a_tensor_random)(int kind, int n, AV *shape, AV lo, AV hi) = NULL;   /* set by the tensor runtime */
 static AV rand_shaped(int kind, int n, AV *a, AV lo, AV hi) {
     if (!a_tensor_random) a_error("NotImplementedError", "tensors are not linked into this program");
     return a_tensor_random(kind, n, a, lo, hi);
 }
-static AV b_rand0(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; if (n) return rand_shaped(0, n, a, A_NONE, A_NONE); return a_float(a_rand_f()); }
-static AV b_randn0(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; if (n) return rand_shaped(1, n, a, A_NONE, A_NONE); return a_float(a_rand_n()); }
-static AV b_randint0(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_rand0(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; if (n) return rand_shaped(0, n, a, A_NONE, A_NONE); return a_float(a_rand_f()); }
+static A_CC AV b_randn0(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; if (n) return rand_shaped(1, n, a, A_NONE, A_NONE); return a_float(a_rand_n()); }
+static A_CC AV b_randint0(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
     if (n > 2) return rand_shaped(2, n - 2, a + 2, a[0], a[1]);
     int64_t lo = a[0].i, hi = a[1].i; if (hi <= lo) a_error("ValueError", "randint(): high must be above low");
     return a_int(a_rand_int(lo, hi));
 }
-static AV b_permutation0(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_permutation0(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
     int64_t m = a[0].i; AList *l = new_list(m, O_LIST);
     for (int64_t i = 0; i < m; i++) l->v[i] = a_int(i);
@@ -3307,13 +3307,13 @@ static AV b_permutation0(int n, AV *a, ADict *kw, AV self) {
     return a_obj(l);
 }
 
-static AV b_rand(int n, AV *a, ADict *kw, AV self) { return with_seed(b_rand0, n, a, kw, self); }
-static AV b_randn(int n, AV *a, ADict *kw, AV self) { return with_seed(b_randn0, n, a, kw, self); }
-static AV b_randint(int n, AV *a, ADict *kw, AV self) { return with_seed(b_randint0, n, a, kw, self); }
-static AV b_permutation(int n, AV *a, ADict *kw, AV self) { return with_seed(b_permutation0, n, a, kw, self); }
+static A_CC AV b_rand(int n, AV *a, ADict *kw, AV self) { return with_seed(b_rand0, n, a, kw, self); }
+static A_CC AV b_randn(int n, AV *a, ADict *kw, AV self) { return with_seed(b_randn0, n, a, kw, self); }
+static A_CC AV b_randint(int n, AV *a, ADict *kw, AV self) { return with_seed(b_randint0, n, a, kw, self); }
+static A_CC AV b_permutation(int n, AV *a, ADict *kw, AV self) { return with_seed(b_permutation0, n, a, kw, self); }
 /* ---- files */
-static AV b_exists(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; FILE *f = fopen(STR(a_to_str(a[0]))->s, "rb"); if (f) fclose(f); return a_bool(f != NULL); }
-static AV b_read_text(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_exists(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; FILE *f = fopen(STR(a_to_str(a[0]))->s, "rb"); if (f) fclose(f); return a_bool(f != NULL); }
+static A_CC AV b_read_text(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
     const char *p = STR(a_to_str(a[0]))->s; FILE *f = fopen(p, "rb");
     if (!f) a_error("FileNotFoundError", "no such file: '%s'", p);
@@ -3344,7 +3344,7 @@ FILE *a_fopen_w(const char *path, const char *mode) {
     for (size_t i = 1; i < n; i++) if (buf[i] == '/' || buf[i] == '\\') { char c = buf[i]; buf[i] = 0; A_MKDIR(buf); buf[i] = c; }
     return fopen(path, mode);
 }
-static AV b_write_text(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_write_text(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
     const char *p = STR(a_to_str(a[0]))->s; FILE *f = a_fopen_w(p, "wb");
     if (!f) a_error("OSError", "cannot write '%s'", p);
@@ -3481,7 +3481,7 @@ static AV json_in_(JP *j) {
     if (isf) { double d = strtod(s, &end); if (end == s) a_error("ValueError", "JSON: bad value"); j->p = end; return a_float(d); }
     long long i = strtoll(s, &end, 10); if (end == s) a_error("ValueError", "JSON: bad value near '%.10s'", s); j->p = end; return a_int(i);
 }
-static AV b_json_str(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_json_str(int n, AV *a, ADict *kw, AV self) {
     (void)self; AV ind = kwarg(kw, "indent", n > 1 ? a[1] : A_NONE), sep = kwarg(kw, "separators", A_NONE);
     const char *oi = js_item, *ok = js_key; int os = js_sort, oa = js_ascii;
     if ((a_is(sep, O_TUPLE) || a_is(sep, O_LIST)) && LIST(sep)->len == 2) { js_item = STR(a_to_str(LIST(sep)->v[0]))->s; js_key = STR(a_to_str(LIST(sep)->v[1]))->s; }
@@ -3491,9 +3491,9 @@ static AV b_json_str(int n, AV *a, ADict *kw, AV self) {
     a_ntmp = sp; js_item = oi; js_key = ok; js_sort = os; js_ascii = oa;
     return sb_done(&b);
 }
-static AV b_json_parse(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; JP j = {STR(a_to_str(a[0]))->s}; AV v = json_in(&j); jws(&j); if (*j.p) a_error("ValueError", "JSON: extra data"); return v; }
-static AV b_load_json(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; AV t = b_read_text(1, a, NULL, self); int sp = a_ntmp; A_PUSH(t); AV r = b_json_parse(1, &t, NULL, self); a_ntmp = sp; return r; }
-static AV b_save_json(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; SB b = {0}; json_out(&b, a[1], 2, 0); AV s = sb_done(&b); AV w[2] = {a[0], s}; return b_write_text(2, w, NULL, self); }
+static A_CC AV b_json_parse(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; JP j = {STR(a_to_str(a[0]))->s}; AV v = json_in(&j); jws(&j); if (*j.p) a_error("ValueError", "JSON: extra data"); return v; }
+static A_CC AV b_load_json(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; AV t = b_read_text(1, a, NULL, self); int sp = a_ntmp; A_PUSH(t); AV r = b_json_parse(1, &t, NULL, self); a_ntmp = sp; return r; }
+static A_CC AV b_save_json(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; SB b = {0}; json_out(&b, a[1], 2, 0); AV s = sb_done(&b); AV w[2] = {a[0], s}; return b_write_text(2, w, NULL, self); }
 
 /* ---- the system */
 #ifdef _WIN32
@@ -3510,48 +3510,48 @@ static int ncpu(void) { SYSTEM_INFO si; GetSystemInfo(&si); return (int)si.dwNum
 static int ncpu(void) { long n = sysconf(_SC_NPROCESSORS_ONLN); return n > 0 ? (int)n : 1; }
 #endif
 #include <time.h>
-static AV b_cpu_threads(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; return a_int(ncpu()); }
-static AV b_clock(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_cpu_threads(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; return a_int(ncpu()); }
+static A_CC AV b_clock(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)a; (void)kw; (void)self;
     struct timespec ts; timespec_get(&ts, TIME_UTC); static const int16_t sec[7] = {0, 0, 60, 0, 0, 0, 0};
     return a_qty((double)ts.tv_sec + ts.tv_nsec * 1e-9, sec, NULL, 1.0);       /* seconds, as in apsi run */
 }
-static AV b_getenv(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; const char *v = getenv(STR(a_to_str(a[0]))->s);
+static A_CC AV b_getenv(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; const char *v = getenv(STR(a_to_str(a[0]))->s);
     if (!(a_perm & A_PERM_ENV) && strncmp(STR(a_to_str(a[0]))->s, "APSI_", 5)) a_error("PermissionError", "reading environment variable '%s' needs --allow-env", STR(a_to_str(a[0]))->s);
     return v ? a_str(v) : (n > 1 ? a[1] : A_NONE); }
-static AV b_getenv_lib(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; const char *v = getenv(STR(a_to_str(a[0]))->s); return v ? a_str(v) : (n > 1 ? a[1] : A_NONE); }
-static AV b_program_dir(int n, AV *a, ADict *kw, AV self) {      /* the folder of the program's source file */
+static A_CC AV b_getenv_lib(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; const char *v = getenv(STR(a_to_str(a[0]))->s); return v ? a_str(v) : (n > 1 ? a[1] : A_NONE); }
+static A_CC AV b_program_dir(int n, AV *a, ADict *kw, AV self) {      /* the folder of the program's source file */
     (void)n; (void)a; (void)kw; (void)self;
     const char *f = a_file; const char *cut = NULL;
     for (const char *p = f; *p; p++) if (*p == '/' || *p == '\\') cut = p;
     if (!cut) return a_str(".");
     return a_strn(f, (int64_t)(cut - f));
 }
-static AV b_with_unit_of(int n, AV *a, ADict *kw, AV self) {      /* val with q's unit (the unit it shows, too) */
+static A_CC AV b_with_unit_of(int n, AV *a, ADict *kw, AV self) {      /* val with q's unit (the unit it shows, too) */
     (void)n; (void)kw; (void)self; if (n < 2 || !a_is(a[1], O_QTY)) return a[0];
     AQty *q = (AQty *)a[1].o; AV r = a_qty_make(qval(a[0]), q->dim);
     if (a_is(r, O_QTY)) { ((AQty *)r.o)->dtext = q->dtext; ((AQty *)r.o)->dscale = q->dscale; }
     return r;
 }
-static AV b_qty_dim(int n, AV *a, ADict *kw, AV self) {          /* val with the dimension of like (SI display) */
+static A_CC AV b_qty_dim(int n, AV *a, ADict *kw, AV self) {          /* val with the dimension of like (SI display) */
     (void)kw; (void)self; if (n < 2 || !a_is(a[1], O_QTY)) return a[0];
     return a_qty_make(qval(a[0]), ((AQty *)a[1].o)->dim);
 }
-static AV b_unit_one(int n, AV *a, ADict *kw, AV self) {          /* 1 in the SI unit of a quantity */
+static A_CC AV b_unit_one(int n, AV *a, ADict *kw, AV self) {          /* 1 in the SI unit of a quantity */
     (void)kw; (void)self; if (!n || !a_is(a[0], O_QTY)) return a_float(1.0);
     return a_qty_make(a_float(1.0), ((AQty *)a[0].o)->dim);
 }
-static AV b_slice_new(int n, AV *a, ADict *kw, AV self) {       /* slice(stop) / slice(start, stop[, step]) */
+static A_CC AV b_slice_new(int n, AV *a, ADict *kw, AV self) {       /* slice(stop) / slice(start, stop[, step]) */
     (void)kw; (void)self;
     if (n == 1) return a_slice(A_NONE, a[0], A_NONE);
     return a_slice(n > 0 ? a[0] : A_NONE, n > 1 ? a[1] : A_NONE, n > 2 ? a[2] : A_NONE);
 }
-static AV b_permissions(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; return a_permissions(); }
-static AV b_write_out(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; for (int i = 0; i < n; i++) { AV s = a_to_str(a[i]); fwrite(STR(s)->s, 1, (size_t)STR(s)->len, stdout); } return A_NONE; }
-static AV b_write_err(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; fflush(stdout); for (int i = 0; i < n; i++) { AV s = a_to_str(a[i]); fwrite(STR(s)->s, 1, (size_t)STR(s)->len, stderr); } return A_NONE; }
-static AV b_flush_out(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; fflush(stdout); return A_NONE; }
-static AV b_isnan(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("isnan", 1)(n, a, kw, self); (void)n; (void)kw; (void)self; return a_bool(a[0].t == T_FLOAT && isnan(a[0].f)); }
-static AV b_isfinite(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("isfinite", 1)(n, a, kw, self); (void)n; (void)kw; (void)self; return a_bool(a[0].t != T_FLOAT || isfinite(a[0].f)); }
+static A_CC AV b_permissions(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; return a_permissions(); }
+static A_CC AV b_write_out(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; for (int i = 0; i < n; i++) { AV s = a_to_str(a[i]); fwrite(STR(s)->s, 1, (size_t)STR(s)->len, stdout); } return A_NONE; }
+static A_CC AV b_write_err(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; fflush(stdout); for (int i = 0; i < n; i++) { AV s = a_to_str(a[i]); fwrite(STR(s)->s, 1, (size_t)STR(s)->len, stderr); } return A_NONE; }
+static A_CC AV b_flush_out(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; fflush(stdout); return A_NONE; }
+static A_CC AV b_isnan(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("isnan", 1)(n, a, kw, self); (void)n; (void)kw; (void)self; return a_bool(a[0].t == T_FLOAT && isnan(a[0].f)); }
+static A_CC AV b_isfinite(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("isfinite", 1)(n, a, kw, self); (void)n; (void)kw; (void)self; return a_bool(a[0].t != T_FLOAT || isfinite(a[0].f)); }
 /* hex / oct / bin of an integer beyond 64 bits: chunks of digits by repeated division */
 static AV big_radix(AV v, int base, const char *prefix) {
     int neg = a_compare(OP_LT, v, a_int(0)); int sp = a_ntmp;
@@ -3573,39 +3573,39 @@ static AV big_radix(AV v, int base, const char *prefix) {
     for (size_t i = nd; i > 0; i--) sb_put(&b, &digs[i - 1], 1);
     free(digs); a_ntmp = sp; return sb_done(&b);
 }
-static AV b_hex(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_hex(int n, AV *a, ADict *kw, AV self) {
     if (a_is(a[0], O_BIG)) return big_radix(a[0], 16, "0x"); (void)n; (void)kw; (void)self; char t[40]; long long v = a[0].i; snprintf(t, sizeof t, "%s0x%llx", v < 0 ? "-" : "", v < 0 ? -v : v); return a_str(t); }
-static AV b_oct(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_oct(int n, AV *a, ADict *kw, AV self) {
     if (a_is(a[0], O_BIG)) return big_radix(a[0], 8, "0o"); (void)n; (void)kw; (void)self; char t[40]; long long v = a[0].i; snprintf(t, sizeof t, "%s0o%llo", v < 0 ? "-" : "", v < 0 ? -v : v); return a_str(t); }
-static AV b_bin(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_bin(int n, AV *a, ADict *kw, AV self) {
     if (a_is(a[0], O_BIG)) return big_radix(a[0], 2, "0b"); (void)n; (void)kw; (void)self; AV s = a_format(a_int(a[0].i < 0 ? -a[0].i : a[0].i), "b"); SB b = {0}; sb_puts(&b, a[0].i < 0 ? "-0b" : "0b"); sb_put(&b, STR(s)->s, STR(s)->len); return sb_done(&b); }
-static AV b_callable(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_bool(a[0].t == T_OBJ && (a[0].o->kind == O_FUNC || a[0].o->kind == O_BUILTIN || a[0].o->kind == O_BOUND || a[0].o->kind == O_CLASS)); }
-static AV b_getattr(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV v = a_getattr(a[0], STR(a_to_str(a[1]))->s); if (v.t == 255) { if (n > 2) return a[2]; a_error("AttributeError", "'%s' object has no attribute '%s'", tname(a[0]), STR(a[1])->s); } return v; }
-static AV b_hasattr(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_bool(a_getattr(a[0], STR(a_to_str(a[1]))->s).t != 255); }
-static AV b_setattr(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; a_setattr(a[0], STR(a_to_str(a[1]))->s, a[2]); return A_NONE; }
-static AV b_iter(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_iter(a[0]); }
-static AV b_next(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV v; if (a_next(a[0], &v)) return v; if (n > 1) return a[1]; a_error("StopIteration", ""); }
-static AV b_set_recursion_limit(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; return A_NONE; }
-static AV b_identity(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; if (n == 1 && !kw) return a[0]; return a_builtin("decorator", b_identity, A_NONE); }
-static AV b_cload_dyn(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_cload(STR(a_to_str(a[0]))->s); }
-static AV b_si_magnitude(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return qval(a[0]); }
-static AV b_to_plain(int n, AV *a, ADict *kw, AV self) {     /* a dimensionless value (or a quantity's SI magnitude) as a number */
+static A_CC AV b_callable(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_bool(a[0].t == T_OBJ && (a[0].o->kind == O_FUNC || a[0].o->kind == O_BUILTIN || a[0].o->kind == O_BOUND || a[0].o->kind == O_CLASS)); }
+static A_CC AV b_getattr(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV v = a_getattr(a[0], STR(a_to_str(a[1]))->s); if (v.t == 255) { if (n > 2) return a[2]; a_error("AttributeError", "'%s' object has no attribute '%s'", tname(a[0]), STR(a[1])->s); } return v; }
+static A_CC AV b_hasattr(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_bool(a_getattr(a[0], STR(a_to_str(a[1]))->s).t != 255); }
+static A_CC AV b_setattr(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; a_setattr(a[0], STR(a_to_str(a[1]))->s, a[2]); return A_NONE; }
+static A_CC AV b_iter(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_iter(a[0]); }
+static A_CC AV b_next(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV v; if (a_next(a[0], &v)) return v; if (n > 1) return a[1]; a_error("StopIteration", ""); }
+static A_CC AV b_set_recursion_limit(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; return A_NONE; }
+static A_CC AV b_identity(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; if (n == 1 && !kw) return a[0]; return a_builtin("decorator", b_identity, A_NONE); }
+static A_CC AV b_cload_dyn(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_cload(STR(a_to_str(a[0]))->s); }
+static A_CC AV b_si_magnitude(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return qval(a[0]); }
+static A_CC AV b_to_plain(int n, AV *a, ADict *kw, AV self) {     /* a dimensionless value (or a quantity's SI magnitude) as a number */
     (void)n; (void)kw; (void)self; AV v = qval(a[0]);
     if (a_is_tn(v)) return a_float(a_tensor_float(v));
     return v;
 }
-static AV b_max_abs(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV b_max_abs(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self; AV v = qval(a[0]);
     if (a_is_tn(v)) { AV ab = a_tensor_unary(1 /* U_ABS */, v); int sp = a_ntmp; A_PUSH(ab); AV r = a_call(a_global_builtin("max"), 1, &ab, NULL); a_ntmp = sp; return r; }
     double x = v.t == T_FLOAT ? v.f : (double)v.i; return a_float(fabs(x));
 }
-static AV b_error(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; a_raise(n ? a_to_str(a[0]) : a_str("error")); }
+static A_CC AV b_error(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; a_raise(n ? a_to_str(a[0]) : a_str("error")); }
 
-static AV b_floor(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("floor", 1)(n, a, kw, self); (void)n; (void)kw; (void)self; if (a[0].t == T_INT) return a[0]; return a_int((int64_t)floor(fval(a[0]))); }
-static AV b_ceil(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("ceil", 1)(n, a, kw, self); (void)n; (void)kw; (void)self; if (a[0].t == T_INT) return a[0]; return a_int((int64_t)ceil(fval(a[0]))); }
-static AV b_atan2(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_float(atan2(fval(a[0]), fval(a[1]))); }
-static AV b_hypot(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_float(hypot(fval(a[0]), fval(a[1]))); }
-static AV b_exit(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; fflush(stdout); exit(n ? (int)a[0].i : 0); }
+static A_CC AV b_floor(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("floor", 1)(n, a, kw, self); (void)n; (void)kw; (void)self; if (a[0].t == T_INT) return a[0]; return a_int((int64_t)floor(fval(a[0]))); }
+static A_CC AV b_ceil(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("ceil", 1)(n, a, kw, self); (void)n; (void)kw; (void)self; if (a[0].t == T_INT) return a[0]; return a_int((int64_t)ceil(fval(a[0]))); }
+static A_CC AV b_atan2(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_float(atan2(fval(a[0]), fval(a[1]))); }
+static A_CC AV b_hypot(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_float(hypot(fval(a[0]), fval(a[1]))); }
+static A_CC AV b_exit(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; fflush(stdout); exit(n ? (int)a[0].i : 0); }
 
 typedef struct { const char *name; ABuiltinFn fn; } BEnt;
 static const BEnt a_builtins[] = {
@@ -3660,10 +3660,10 @@ AV a_global_builtin(const char *name) {
     for (const BEnt *b = a_builtins; b->name; b++) if (!strcmp(b->name, name)) return a_builtin(b->name, b->fn, A_NONE);
     ABuiltinFn tf = a_tensor_builtin(name, 0);
     if (tf) return a_builtin(name, tf, A_NONE);
-    AV v; v.t = 255; v.i = 0; return v;
+    AV v; v.tw = 255; v.i = 0; return v;
 }
 
-static AV exc_init_code(AFunc *f, int n, AV *args, ADict *kw) {
+static A_CC AV exc_init_code(AFunc *f, int n, AV *args, ADict *kw) {
     (void)f; (void)kw;
     AInst *s = (AInst *)args[0].o;
     AV m = n > 1 ? a_to_str(args[1]) : a_str("");

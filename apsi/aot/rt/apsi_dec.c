@@ -598,13 +598,13 @@ static AV m_dec(int n, AV *a, ADict *kw, AV self, const char *name) {
     else { (void)n; out = A_NONE; }
     dv_free(&x); dv_free(&r); return out;
 }
-#define DM(nm) static AV m_dec_##nm(int n, AV *a, ADict *kw, AV s) { return m_dec(n, a, kw, s, #nm); }
+#define DM(nm) static A_CC AV m_dec_##nm(int n, AV *a, ADict *kw, AV s) { return m_dec(n, a, kw, s, #nm); }
 DM(sqrt) DM(exp) DM(ln) DM(log10) DM(adjusted) DM(to_integral_value) DM(to_integral) DM(quantize) DM(is_zero) DM(is_signed) DM(copy_abs) DM(normalize)
 AV a_dec_attr(AV v, const char *name) {
     #define DA(nm) if (!strcmp(name, #nm)) return a_builtin(#nm, m_dec_##nm, v)
     DA(sqrt); DA(exp); DA(ln); DA(log10); DA(adjusted); DA(to_integral_value); DA(to_integral); DA(quantize); DA(is_zero); DA(is_signed); DA(copy_abs); DA(normalize);
     #undef DA
-    AV none; none.t = 255; none.i = 0; return none;
+    AV none; none.tw = 255; none.i = 0; return none;
 }
 
 /* __dec(op, ...): the hp library's access to decimals

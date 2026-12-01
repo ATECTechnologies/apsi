@@ -124,6 +124,16 @@
   memory over 200 000 iterations, 10 000 async tasks with threads and generators, hostile model / data files, JSON
   fuzzing and the sandbox.
 
+### Faster native programs on Windows
+- **Runtime calls in registers on Windows:** the Windows x64 convention passes Apsi's 16-byte values through memory
+  and returns them through a hidden pointer; native programs built with clang for Windows now use the System V
+  convention for every runtime function, builtin and compiled function (`A_CC`), while calls into Windows and the C
+  library keep the Windows one. Measured on Linux by forcing the Windows convention: function calls 2.5× and object
+  code 1.4× faster with it. Checked at compile time: every program and the runtime build for Windows with
+  mismatched function-pointer types as errors.
+- **No partial copies of values:** a value's tag is written and copied as a whole 8-byte word, so values move with two
+  8-byte instructions instead of overlapping partial ones that stall store-to-load forwarding (Zen 3 and others).
+
 ### Real time: faster, steadier, detection, tracking and 3-D
 - **Video pipelines 2–3× faster under `apsi run` and 10–40× faster natively** (2-vCPU VM, gray + motion per frame):
   4K 62 → 161 fps (`apsi run`) and 0 → 42 fps (native); every size from 640×480 to 3840×2160 now holds its target

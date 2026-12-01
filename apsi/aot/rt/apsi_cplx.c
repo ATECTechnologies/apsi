@@ -306,7 +306,7 @@ static AV ct_index(AV v, AV idx, AV set) {
     a_ntmp = sp;
     return set.t == 255 ? ct_result(R) : A_NONE;
 }
-AV a_cplx_getitem(AV v, AV i) { return ct_index(v, i, (AV){.t = 255}); }
+AV a_cplx_getitem(AV v, AV i) { return ct_index(v, i, (AV){.tw = 255}); }
 void a_cplx_setitem(AV v, AV i, AV x) { ct_index(v, i, x); }
 int64_t a_cplx_len(AV v) { if (CT(v)->nd == 0) a_error("TypeError", "len() of a 0-d tensor"); return CT(v)->sh[0]; }
 
@@ -465,7 +465,7 @@ AV a_cplx_builtin(const char *name, int n, AV *a, ADict *kw) {
     if (!strcmp(name, "isnan")) { int sp = a_ntmp; AV c = as_ct(a[0]); A_PUSH(c); AV r = a_obj(t_new(DT_BOOL, CT(c)->nd, CT(c)->sh)); for (int64_t i = 0; i < CT(c)->n; i++) ((uint8_t *)TT(r)->p)[i] = isnan(CT(c)->p[2 * i]) || isnan(CT(c)->p[2 * i + 1]); a_ntmp = sp; return r; }
     if (!strcmp(name, "len")) return a_int(a_cplx_len(as_ct(a[0])));
     if (!strcmp(name, "float") || !strcmp(name, "int")) a_error("TypeError", "can't convert complex to %s", name);
-    return (AV){.t = 255};
+    return (AV){.tw = 255};
 }
 int a_cplx_wants(const char *name, int n, AV *a, ADict *kw) {
     for (int i = 0; i < n && i < 2; i++) if (is_ct(a[i]) || is_cx(a[i])) return 1;
@@ -478,10 +478,10 @@ int a_cplx_wants(const char *name, int n, AV *a, ADict *kw) {
     return 0;
 }
 /* attributes: .real .imag .T .shape .dtype .ndim, and conj() / conjugate() / tolist() / reshape() */
-static AV cm_conj(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return ct_map(s, 0); }
-static AV cm_tolist(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return is_cx(s) ? s : ct_tolist_rec(CT(s), 0, 0); }
-static AV cm_reshape(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t sh[MAXD]; int nd = ct_shape_args(n, a, sh); return ct_reshape(s, nd, sh); }
-static AV cm_copy(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (is_cx(s)) return s; AV r = ct_new(CT(s)->nd, CT(s)->sh); memcpy(CT(r)->p, CT(s)->p, sizeof(double) * 2 * (size_t)CT(s)->n); return r; }
+static A_CC AV cm_conj(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return ct_map(s, 0); }
+static A_CC AV cm_tolist(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return is_cx(s) ? s : ct_tolist_rec(CT(s), 0, 0); }
+static A_CC AV cm_reshape(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t sh[MAXD]; int nd = ct_shape_args(n, a, sh); return ct_reshape(s, nd, sh); }
+static A_CC AV cm_copy(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (is_cx(s)) return s; AV r = ct_new(CT(s)->nd, CT(s)->sh); memcpy(CT(r)->p, CT(s)->p, sizeof(double) * 2 * (size_t)CT(s)->n); return r; }
 AV a_cplx_attr(AV v, const char *name) {
     if (!strcmp(name, "real") || !strcmp(name, "re")) return is_cx(v) ? a_float(CX(v)->re) : ct_part(v, 0);
     if (!strcmp(name, "imag") || !strcmp(name, "im")) return is_cx(v) ? a_float(CX(v)->im) : ct_part(v, 1);
@@ -496,7 +496,7 @@ AV a_cplx_attr(AV v, const char *name) {
         if (!strcmp(name, "dtype")) return a_str("complex128");
         if (!strcmp(name, "reshape")) return a_builtin("reshape", cm_reshape, v);
     }
-    return (AV){.t = 255};
+    return (AV){.tw = 255};
 }
 AV a_cplx_iter_list(AV v) {               /* iteration: the rows (or the numbers of a vector) */
     ACT *t = CT(v); if (t->nd == 0) a_error("TypeError", "iteration over a 0-d tensor");

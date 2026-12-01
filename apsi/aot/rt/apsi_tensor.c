@@ -1894,7 +1894,7 @@ static AV softmax_any(AV x, int ax, int logsm) {
 }
 
 /* ================================================================== the built-in functions */
-#define BI(name) static AV name(int n, AV *a, ADict *kw, AV self)
+#define BI(name) static A_CC AV name(int n, AV *a, ADict *kw, AV self)
 #define UNUSED (void)n; (void)a; (void)kw; (void)self
 static AV cast_any(AV x, int dt) {     /* a copy in another dtype; a recorded value stays differentiable (as apsi run) */
     if (is_n(x)) { AV v = cast_any(ND(x)->val, dt); int sp = a_ntmp; A_PUSH(v); AV r = node_new(v, N_RESHAPE, x, A_NONE, A_NONE); a_ntmp = sp; return r; }
@@ -2020,7 +2020,7 @@ static AV join(int n, AV *a, ADict *kw, int stack) {
 BI(tb_concat) { (void)self; return join(n, a, kw, 0); }
 BI(tb_stack) { (void)self; return join(n, a, kw, 1); }
 BI(tb_matmul) { UNUSED; return a_tensor_binop(OP_MATMUL, a[0], a[1]); }
-static AV tb_dot_h(int n, AV *a, ADict *kw, AV self);
+static A_CC AV tb_dot_h(int n, AV *a, ADict *kw, AV self);
 BI(tb_dot) {
     int any = 0; for (int i = 0; i < n && i < 3; i++) if (on_dev(val_of(a[i]))) any = 1;
     if (!any || is_n(a[0])) return tb_dot_h(n, a, kw, self);
@@ -2028,7 +2028,7 @@ BI(tb_dot) {
     AV r = tb_dot_h(n, h, kw, self); if (is_t(r)) { A_PUSH(r); r = to_dev(r); }
     a_ntmp = sp; return r;
 }
-static AV tb_dot_h(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV tb_dot_h(int n, AV *a, ADict *kw, AV self) {
     UNUSED;
     AV x = val_of(a[0]), y = val_of(a[1]);
     if (is_t(x) && is_t(y) && TT(x)->nd == 1 && TT(y)->nd == 1 && !is_n(a[0]) && !is_n(a[1])) {
@@ -2074,7 +2074,7 @@ BI(tb_logsumexp) {
     if (a_is(x, O_LIST)) x = t_from(x, -1);
     return reduce(R_LOGSUMEXP, x, axis_kw(n, a, kw, 1), 0, 0);
 }
-static AV tb_cumsum_h(int n, AV *a, ADict *kw, AV self);
+static A_CC AV tb_cumsum_h(int n, AV *a, ADict *kw, AV self);
 /* segment_sum(data, ids, n): out[k] = the sum of the rows data[i] with ids[i] == k (differentiable) */
 static AV seg_sum_any(AV data, AV ids, int64_t n) {
     if (is_n(data)) {
@@ -2100,7 +2100,7 @@ BI(tb_cumsum) {
     AV r = tb_cumsum_h(n, h, kw, self); if (is_t(r)) { A_PUSH(r); r = to_dev(r); }
     a_ntmp = sp; return r;
 }
-static AV tb_cumsum_h(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV tb_cumsum_h(int n, AV *a, ADict *kw, AV self) {
     UNUSED; AV x = as_tensor(val_of(a[0])); ATensor *t = TT(x);
     AV axv = n > 1 ? a[1] : kwget(kw, "axis");
     if (axv.t == T_NONE) { int64_t cnt = t->n; ATensor *o = t_new(t->dt == DT_BOOL ? DT_I64 : t->dt, 1, &cnt); double s = 0; for (int64_t i = 0; i < t->n; i++) { s += t_get(t, i); t_set(o, i, s); } return a_obj(o); }
@@ -2110,7 +2110,7 @@ static AV tb_cumsum_h(int n, AV *a, ADict *kw, AV self) {
     return a_obj(o);
 }
 BI(tb_where) { UNUSED; return a_tensor_where(a[0], a[1], a[2]); }
-static AV tb_clip_h(int n, AV *a, ADict *kw, AV self);
+static A_CC AV tb_clip_h(int n, AV *a, ADict *kw, AV self);
 BI(tb_clip) {
     int any = 0; for (int i = 0; i < n && i < 3; i++) if (on_dev(val_of(a[i]))) any = 1;
     if (!any || is_n(a[0])) return tb_clip_h(n, a, kw, self);
@@ -2118,7 +2118,7 @@ BI(tb_clip) {
     AV r = tb_clip_h(n, h, kw, self); if (is_t(r)) { A_PUSH(r); r = to_dev(r); }
     a_ntmp = sp; return r;
 }
-static AV tb_clip_h(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV tb_clip_h(int n, AV *a, ADict *kw, AV self) {
     UNUSED; AV x = a[0];
     int sp = a_ntmp;
     AV lo = a[1], hi = a[2];
@@ -2134,7 +2134,7 @@ static AV tb_clip_h(int n, AV *a, ADict *kw, AV self) {
     return a_obj(o);
 }
 static int cmp_dbl(const void *x, const void *y) { double a = *(const double *)x, b = *(const double *)y; return a < b ? -1 : a > b; }
-static AV tb_sort_h(int n, AV *a, ADict *kw, AV self);
+static A_CC AV tb_sort_h(int n, AV *a, ADict *kw, AV self);
 BI(tb_sort) {
     int any = 0; for (int i = 0; i < n && i < 3; i++) if (on_dev(val_of(a[i]))) any = 1;
     if (!any || is_n(a[0])) return tb_sort_h(n, a, kw, self);
@@ -2142,7 +2142,7 @@ BI(tb_sort) {
     AV r = tb_sort_h(n, h, kw, self); if (is_t(r)) { A_PUSH(r); r = to_dev(r); }
     a_ntmp = sp; return r;
 }
-static AV tb_sort_h(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV tb_sort_h(int n, AV *a, ADict *kw, AV self) {
     UNUSED; AV x = val_of(a[0]);
     if (!is_t(x)) return a_call(a_global_builtin("sorted"), n, a, kw);
     ATensor *t = TT(x); AV r = tcopy(t, t->dt == DT_F32 ? DT_F32 : t->dt);
@@ -2240,8 +2240,8 @@ static AV run_grad(AV f, int n, AV *a, ADict *kw, int with_value) {
     AV pair[2] = {is_t(value) && TT(value)->n == 1 ? t_scalar(TT(value), 0) : value, g};
     return a_tuple(2, pair);
 }
-static AV grad_apply(int n, AV *a, ADict *kw, AV self) { return run_grad(self, n, a, kw, 0); }
-static AV vgrad_apply(int n, AV *a, ADict *kw, AV self) { return run_grad(self, n, a, kw, 1); }
+static A_CC AV grad_apply(int n, AV *a, ADict *kw, AV self) { return run_grad(self, n, a, kw, 0); }
+static A_CC AV vgrad_apply(int n, AV *a, ADict *kw, AV self) { return run_grad(self, n, a, kw, 1); }
 BI(tb_grad) { UNUSED; return a_builtin("grad", grad_apply, a[0]); }
 BI(tb_value_and_grad) { UNUSED; return a_builtin("value_and_grad", vgrad_apply, a[0]); }
 BI(tb_stop_gradient) { UNUSED; return val_of(a[0]); }
@@ -2249,7 +2249,7 @@ BI(tb_stop_gradient) { UNUSED; return val_of(a[0]); }
 
 /* ---- trees of values (lists, tuples, dicts, records) */
 static int leaf(AV v) { return is_t(v) || is_n(v) || is_num(v) || a_is(v, O_QTY); }
-static AV tb_to_gpu1(int n, AV *a, ADict *kw, AV self); static AV tb_to_host1(int n, AV *a, ADict *kw, AV self);
+static A_CC AV tb_to_gpu1(int n, AV *a, ADict *kw, AV self); static A_CC AV tb_to_host1(int n, AV *a, ADict *kw, AV self);
 static AV tree_map_rec(AV f, int k, AV *trees) {
     AV t0 = trees[0];
     if (leaf(t0) || t0.t == T_NONE) return t0.t == T_NONE ? A_NONE : a_call(f, k, trees, NULL);
@@ -2301,8 +2301,8 @@ static AV move_tree(AV v, int dev) {
     }
     return v;
 }
-static AV tb_to_gpu1(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return is_t(a[0]) ? to_dev(a[0]) : a[0]; }
-static AV tb_to_host1(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return is_t(a[0]) ? to_host(a[0]) : a[0]; }
+static A_CC AV tb_to_gpu1(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return is_t(a[0]) ? to_dev(a[0]) : a[0]; }
+static A_CC AV tb_to_host1(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return is_t(a[0]) ? to_host(a[0]) : a[0]; }
 BI(tb_to_gpu) { UNUSED; if (!a_gpu_available()) return a[0]; return move_tree(a[0], 1); }   /* no card: the tensor stays here, as apsi run */
 BI(tb_to_host) { UNUSED; return move_tree(a[0], 0); }
 BI(tb_gpu_available) { UNUSED; return a_bool(a_gpu_available()); }
@@ -2500,7 +2500,7 @@ BI(tb_item) { UNUSED; return a_float(a_tensor_float(a[0])); }
 BI(tb_to_float) { UNUSED; AV x = val_of(a[0]); if (is_t(x)) return tcopy(TT(x), DT_F64);
     if (a_is(x, O_INST)) { AV f = a_getattr(x, "__float__"); if (f.t != 255) return a_call(f, 0, NULL, NULL); }
     return a_float(a_tensor_float(x)); }
-static AV tb_tolist_h(int n, AV *a, ADict *kw, AV self);
+static A_CC AV tb_tolist_h(int n, AV *a, ADict *kw, AV self);
 BI(tb_tolist) {
     int any = 0; for (int i = 0; i < n && i < 3; i++) if (on_dev(val_of(a[i]))) any = 1;
     if (!any || is_n(a[0])) return tb_tolist_h(n, a, kw, self);
@@ -2508,7 +2508,7 @@ BI(tb_tolist) {
     AV r = tb_tolist_h(n, h, kw, self); if (0) { A_PUSH(r); r = to_dev(r); }
     a_ntmp = sp; return r;
 }
-static AV tb_tolist_h(int n, AV *a, ADict *kw, AV self) {
+static A_CC AV tb_tolist_h(int n, AV *a, ADict *kw, AV self) {
     UNUSED; AV x = val_of(a[0]);
     if (!is_t(x)) return x;
     ATensor *t = TT(x);
@@ -2532,22 +2532,22 @@ BI(tb_param_count) {
 /* methods of a tensor: x.shape, x.T, x.sum(), x.reshape(...) */
 static AV method_bound(const char *name, ABuiltinFn fn, AV self) { return a_builtin(name, fn, self); }
 static AV tm_call(ABuiltinFn fn, int n, AV *a, ADict *kw, AV self) { AV args[9]; args[0] = self; for (int i = 0; i < n && i < 8; i++) args[i + 1] = a[i]; return fn(n + 1, args, kw, A_NONE); }
-#define TMD(nm, fn) static AV tmm_##nm(int n, AV *a, ADict *kw, AV self) { return tm_call(fn, n, a, kw, self); }
-static AV tb_sum_bi(int n, AV *a, ADict *kw, AV self) { (void)self; AV r = red(R_SUM, n, a, kw); if (r.t == T_NONE && !is_t(a[0])) return a_call(a_global_builtin("sum"), n, a, kw); return r; }
-static AV tb_max_bi(int n, AV *a, ADict *kw, AV self) { (void)self; return red(R_MAX, n, a, kw); }
-static AV tb_min_bi(int n, AV *a, ADict *kw, AV self) { (void)self; return red(R_MIN, n, a, kw); }
-static AV tb_any_bi(int n, AV *a, ADict *kw, AV self) { (void)self; return red(R_ANY, n, a, kw); }
-static AV tb_all_bi(int n, AV *a, ADict *kw, AV self) { (void)self; return red(R_ALL, n, a, kw); }
+#define TMD(nm, fn) static A_CC AV tmm_##nm(int n, AV *a, ADict *kw, AV self) { return tm_call(fn, n, a, kw, self); }
+static A_CC AV tb_sum_bi(int n, AV *a, ADict *kw, AV self) { (void)self; AV r = red(R_SUM, n, a, kw); if (r.t == T_NONE && !is_t(a[0])) return a_call(a_global_builtin("sum"), n, a, kw); return r; }
+static A_CC AV tb_max_bi(int n, AV *a, ADict *kw, AV self) { (void)self; return red(R_MAX, n, a, kw); }
+static A_CC AV tb_min_bi(int n, AV *a, ADict *kw, AV self) { (void)self; return red(R_MIN, n, a, kw); }
+static A_CC AV tb_any_bi(int n, AV *a, ADict *kw, AV self) { (void)self; return red(R_ANY, n, a, kw); }
+static A_CC AV tb_all_bi(int n, AV *a, ADict *kw, AV self) { (void)self; return red(R_ALL, n, a, kw); }
 TMD(sum, tb_sum_bi) TMD(mean, tb_mean) TMD(max, tb_max_bi) TMD(min, tb_min_bi) TMD(std, tb_std) TMD(var, tb_var)
 TMD(argmax, tb_argmax) TMD(argmin, tb_argmin) TMD(prod, tb_prod) TMD(reshape, tb_reshape) TMD(flatten, tb_flatten)
 TMD(transpose, tb_transpose) TMD(permute, tb_permute) TMD(tolist, tb_tolist) TMD(item, tb_item) TMD(astype, tb_astype)
 TMD(squeeze, tb_squeeze) TMD(unsqueeze, tb_unsqueeze) TMD(any, tb_any_bi) TMD(all, tb_all_bi) TMD(cumsum, tb_cumsum)
 TMD(clip, tb_clip) TMD(norm, tb_norm) TMD(softmax, tb_softmax) TMD(swapaxes, tb_swapaxes) TMD(exp, tb_t_exp)
 TMD(log, tb_t_log) TMD(sqrt, tb_t_sqrt) TMD(abs, tb_t_abs) TMD(tanh, tb_t_tanh) TMD(relu, tb_relu) TMD(sigmoid, tb_sigmoid)
-static AV tmm_copy(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; AV x = val_of(self); return tcopy(TT(x), -1); }
+static A_CC AV tmm_copy(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; AV x = val_of(self); return tcopy(TT(x), -1); }
 AV a_tensor_attr(AV v, const char *name) {
     AV x = val_of(v);
-    if (!is_t(x)) { AV none; none.t = 255; none.i = 0; return none; }
+    if (!is_t(x)) { AV none; none.tw = 255; none.i = 0; return none; }
     ATensor *t = TT(x);
     if (!strcmp(name, "shape")) return tb_shape(1, &x, NULL, A_NONE);
     if (!strcmp(name, "ndim")) return a_int(t->nd);
@@ -2562,7 +2562,7 @@ AV a_tensor_attr(AV v, const char *name) {
     M(clip); M(norm); M(softmax); M(swapaxes); M(exp); M(log); M(sqrt); M(abs); M(tanh); M(relu); M(sigmoid); M(copy);
     #undef M
     if (!strcmp(name, "view")) return method_bound("view", tmm_reshape, v);
-    AV none; none.t = 255; none.i = 0; return none;
+    AV none; none.tw = 255; none.i = 0; return none;
 }
 
 typedef struct { const char *name; ABuiltinFn fn; } TEnt;

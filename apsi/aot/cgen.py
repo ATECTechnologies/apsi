@@ -1002,7 +1002,7 @@ class CGen:
         out.append(f"static AV K[{max(1, len(self.consts))}];")
         out.append(f"static char M[{self.n_mods + 1}];")
         for fn in self.fns:
-            out.append(f"static AV {fn.cname}(AFunc *self, int n, AV *args, ADict *kw);")
+            out.append(f"static A_CC AV {fn.cname}(AFunc *self, int n, AV *args, ADict *kw);")
         out.append("#include <stdint.h>")
         out.extend(self.thunks)
         out.append("")
@@ -1032,7 +1032,7 @@ class CGen:
         dn = [f"{{{self.dim_c(d)}, {cstr(n)}}}" for d, n in _DIM_TO_NAME.items()]
         out.append(f"    static const AUnitName dn[] = {{{', '.join(dn)}}};")
         out.append(f"    a_dim_names(dn, {len(dn)});")
-        out.append(f"    for (int i = 0; i < {max(1, len(self.globals))}; i++) {{ G[i].t = 255; G[i].i = 0; }}")
+        out.append(f"    for (int i = 0; i < {max(1, len(self.globals))}; i++) {{ G[i].tw = 255; G[i].i = 0; }}")
         out.append(f"    a_root(G, {max(1, len(self.globals))});")
         out.append(f"    a_root(K, {max(1, len(self.consts))});")
         for line in self.const_init:
@@ -1074,7 +1074,7 @@ class CGen:
         self.emit("a_frame = fr.prev;")
         self.emit("return A_NONE;")
         nslots = fn.nlocal + fn.tmax
-        head = [f"static AV {cname}(AFunc *self, int n, AV *args, ADict *kw) {{",
+        head = [f"static A_CC AV {cname}(AFunc *self, int n, AV *args, ADict *kw) {{",
                 f"    AV S[{nslots}]; enum {{ T = {fn.nlocal} }};",
                 f"    for (int i = 0; i < {nslots}; i++) S[i] = A_NONE;",
                 "    if (self) S[0] = a_obj(self);",
@@ -1139,7 +1139,7 @@ class CGen:
         if scope.is_gen:
             self.function_body(cname + "_body", scope, name, params, body, expr_body)
             wrap = Fn(cname, scope, name)
-            wrap.text = [f"static AV {cname}(AFunc *self, int n, AV *args, ADict *kw) {{",
+            wrap.text = [f"static A_CC AV {cname}(AFunc *self, int n, AV *args, ADict *kw) {{",
                          f"    return a_{'coro' if getattr(scope, 'is_coro', False) else 'gen'}_new(self, {cname}_body, n, args, kw);", "}"]
             self.fns.append(wrap)
         else:
@@ -2212,7 +2212,7 @@ finally:
             proto = ", ".join(FFI[t][0] for t in argt) or "void"
             conv = ", ".join(FFI[t][1].format(f"a[{i}]") for i, t in enumerate(argt))
             name = e.args[0].value
-            lines = [f"static AV cthunk{k}(int n, AV *a, ADict *kw, AV self) {{",
+            lines = [f"static A_CC AV cthunk{k}(int n, AV *a, ADict *kw, AV self) {{",
                      f"    (void)kw; if (n != {len(argt)}) a_error(\"TypeError\", \"{name}() takes {len(argt)} arguments, %d given\", n);",
                      f"    {FFI[rett][0]} (*fp)({proto}) = ({FFI[rett][0]} (*)({proto}))(intptr_t)self.i;"]
             if rett == "void":
