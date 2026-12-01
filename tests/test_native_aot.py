@@ -470,3 +470,21 @@ def test_native_permissions(tmp_path):
     exe2 = build(str(prog), str(tmp_path / "perm2"), perms=15)           # apsi build --native --allow-all
     out = subprocess.run([exe2], capture_output=True, text=True, cwd=tmp_path).stdout.splitlines()
     assert out[0] == '["fs", "net", "env", "ffi"] []'
+
+
+def _mingw_cc():
+    """A clang that targets Windows (llvm-mingw) on this machine, or None: APSI_MINGW_CC names one."""
+    cc = os.environ.get("APSI_MINGW_CC")
+    return cc if cc and os.path.exists(cc) else None
+
+
+@pytest.mark.skipif(os.name == "nt" or _mingw_cc() is None, reason="set APSI_MINGW_CC to an llvm-mingw clang to "
+                    "check the Windows build from here")
+def test_windows_cross_build(tmp_path, monkeypatch):
+    """The runtime and a program compile and link for Windows: Windows-only code is checked on every machine that
+    has llvm-mingw, not only when the Windows test file runs."""
+    from apsi.aot.build import build
+    monkeypatch.setenv("APSI_CC", _mingw_cc())
+    for prog in ("hello.apsi", "deep_recursion.apsi", "token_focus.apsi"):
+        exe = build(os.path.join(HERE, "native_aot", prog), str(tmp_path / prog[:-5]), target="x86_64-w64-mingw32")
+        assert exe.endswith(".exe") and os.path.getsize(exe) > 100000

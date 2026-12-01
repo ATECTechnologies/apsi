@@ -3672,8 +3672,12 @@ static void stack_init(void) {
     }
 #endif
 #ifdef _WIN32
-    ULONG_PTR lo = 0, hi = 0; GetCurrentThreadStackLimits(&lo, &hi);
-    if (lo && hi > lo) { a_stack_lo = (char *)lo + ((size_t)1 << 20); (void)here; (void)room; return; }
+    /* the reserved stack starts at the allocation base of the region `here` sits in (works with any Windows SDK,
+       unlike GetCurrentThreadStackLimits, which older MinGW headers hide) */
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(&here, &mbi, sizeof mbi) && mbi.AllocationBase) {
+        a_stack_lo = (char *)mbi.AllocationBase + ((size_t)1 << 20); (void)room; return;
+    }
 #endif
     a_stack_lo = &here - (room - ((size_t)1 << 20));
 }
