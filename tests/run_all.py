@@ -199,7 +199,7 @@ def stage_gpu(r):
             lg = r.log_path("gpu_native_" + label)
             rc, sec = r.sh([exe], lg, timeout=900, env=dict(r.env, **extra))
             text = _read(lg)
-            bad = rc != 0 or re.search(r"\bFAIL\b|Error:", text)
+            bad = rc != 0 or re.search(r"\bFAIL\b|Error:", text) or (card and "gpu: none" in text)   # a card the program did not use
             st = "FAIL" if bad else ("PASS" if card else "SKIP")
             r.item("gpu", "native card: " + label, st, sec, _last(lg) if card or bad else "no card")
     for ex in GPU_EXAMPLES:

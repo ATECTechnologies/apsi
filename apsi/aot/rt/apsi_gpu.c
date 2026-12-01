@@ -122,8 +122,9 @@ static int g_open(void) {
     cu.DeviceGetName(g_name, sizeof g_name, dev);
     size_t total = 0; if (!cu.DeviceTotalMem(&total, dev) && total) { a_dev_limit = total / 6; cache_cap = total / 4; }
     if (getenv("APSI_GPU_CACHE_MB")) cache_cap = (size_t)atoll(getenv("APSI_GPU_CACHE_MB")) << 20;
-    char log[4096] = ""; int opts[2] = {4, 5}; void *vals[2] = {log, (void *)(size_t)sizeof log};   /* CU_JIT_ERROR_LOG_BUFFER(_SIZE) */
+    char log[4096] = ""; int opts[2] = {5, 6}; void *vals[2] = {log, (void *)(size_t)sizeof log};   /* CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES */
     CUresult r = cu.ModuleLoadDataEx(&g_mod, apsi_kernels_ptx, 2, opts, vals);
+    if (r == 1) { char keep[4096]; memcpy(keep, log, sizeof keep); r = cu.ModuleLoadDataEx(&g_mod, apsi_kernels_ptx, 0, NULL, NULL); if (r) memcpy(log, keep, sizeof keep); }   /* a driver that refuses the log options */
     if (r) { g_state = -1; snprintf(g_why, sizeof g_why, "the driver did not take the kernels (error %d): %.180s", r, log); return 0; }
     g_state = 1;
     return 1;

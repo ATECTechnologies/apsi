@@ -639,12 +639,14 @@ fn library_path(path):
     else:
         names = ["lib" + base + ".so", base + ".so"]
     let here = __program_dir()
+    let win = platform() == "windows"                   # apsi run gives the path as the system writes it
     for nm in names:
         let full = d + nm if d.startswith("/") or (len(d) > 1 and d[1] == ":") else here + "/" + d + nm
         if exists(full):
-            return full
-    let first = d + names[0]
-    return first if first.startswith("/") or (len(first) > 1 and first[1] == ":") else here + "/" + first
+            return full.replace("/", "\\") if win else full
+    let first0 = d + names[0]
+    let first = first0 if first0.startswith("/") or (len(first0) > 1 and first0[1] == ":") else here + "/" + first0
+    return first.replace("/", "\\") if win else first
 
 # ---- exact fractions: exact("0.1"), @precision(exact) (apsi run's Fraction: type Exact, printed 7381/2520)
 class Exact:

@@ -118,6 +118,14 @@ static int mkdirs(const char *path) {
     }
     return 0;
 }
+/* rename that replaces what is there (os.replace): Windows' rename() refuses an existing target */
+static int a_replace(const char *from, const char *to) {
+#ifdef _WIN32
+    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : (errno = EEXIST, -1);
+#else
+    return rename(from, to);
+#endif
+}
 BI(lb_fs) {
     (void)self; (void)kw; const char *op = lib_str(a[0], "fs")->s, *path = lib_str(a[1], "fs")->s; struct stat st;
     if (!strcmp(op, "list")) {
@@ -143,7 +151,7 @@ BI(lb_fs) {
             a_error("OSError", "cannot remove the folder '%s': %s", path, strerror(errno));
         return A_NONE;
     }
-    if (!strcmp(op, "rename")) { if (rename(path, lib_str(a[2], "fs")->s)) a_error("OSError", "cannot rename '%s': %s", path, strerror(errno)); return A_NONE; }
+    if (!strcmp(op, "rename")) { if (a_replace(path, lib_str(a[2], "fs")->s)) a_error("OSError", "cannot rename '%s': %s", path, strerror(errno)); return A_NONE; }
     if (!strcmp(op, "append")) {
         FILE *f = a_fopen_w(path, "ab"); if (!f) a_error("IOError", "cannot open '%s': %s", path, strerror(errno));
         AStr *s = lib_str(a[2], "append_text"); fwrite(s->s, 1, (size_t)s->len, f); fclose(f); return A_NONE;
@@ -370,7 +378,7 @@ BI(lb_st_save) {
     ok = fclose(f) == 0 && ok; free(hb); free(ts); free(nm); free(lg); free(cd); a_ntmp = sp;
     if (!ok) { remove(tmp); a_error("IOError", "writing '%s' failed (disk full?)", path); }
     remove(path);
-    if (rename(tmp, path)) a_error("IOError", "cannot replace '%s': %s", path, strerror(errno));   /* a crash never leaves half a file */
+    if (a_replace(tmp, path)) a_error("IOError", "cannot replace '%s': %s", path, strerror(errno));   /* a crash never leaves half a file */
     return A_NONE;
 }
 /* .npy (NumPy's format, version 1 / 2 / 3) */
@@ -613,7 +621,7 @@ BI(lb_gguf_save) {
     if (f) ok = fclose(f) == 0 && ok;
     free(head.p); free(data.p); free(infos.p); a_ntmp = sp;
     if (!ok) { remove(tmp); a_error("IOError", "writing '%s' failed", path); }
-    remove(path); if (rename(tmp, path)) a_error("IOError", "cannot replace '%s'", path);
+    if (a_replace(tmp, path)) a_error("IOError", "cannot replace '%s'", path);
     return A_NONE;
 }
 typedef struct { const unsigned char *b; size_t n, p; } GRd;

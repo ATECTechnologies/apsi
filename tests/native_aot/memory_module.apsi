@@ -3,7 +3,7 @@ use memory
 let s = memory.status()
 print(s.ram_total_gb > 0, s.cpus >= 1, s.pressure in ["ok", "moderate", "high", "critical"], str(s).startswith("RAM "))
 let l = memory.limits()
-print(l.ram_total_gb > 0, l.source)
+print(l.ram_total_gb > 0, l.source == "machine" or l.source.startswith("container (cgroup v"))   # which: the machine's
 print(memory.pressure().level in ["ok", "moderate", "high", "critical"])
 print(memory.budget(2), memory.best_device(), memory.devices()[0]["name"])
 let a = memory.array([1000, 10], "float64", fill=2.0)

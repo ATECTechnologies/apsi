@@ -1,5 +1,5 @@
 true true true true
-true container (cgroup v1)
+true true
 true
 2.0 cpu cpu
 (1000, 10) 20000.0 false true

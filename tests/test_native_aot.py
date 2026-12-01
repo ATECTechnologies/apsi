@@ -147,7 +147,7 @@ def test_websocket_native(tmp_path):
                    'fn echo(ws, msg):\n    ws.send("echo:" + msg)\n'
                    'fn chat(ws, msg):\n    ws.join("lobby")\n    app.room("lobby").send({"from": ws.params["name"], "text": msg})\n'
                    'app.websocket("/echo", echo)\n'
-                   'app.websocket("/chat/{name}", chat, on_close=fn(ws) => print("closed", ws.params["name"]))\n'
+                   'app.websocket("/chat/{name}", chat, on_close=fn(ws) => print("closed", ws.params["name"], flush=true))\n'
                    'app.run(port=int(getenv("PORT")))\n')
     cli = tmp_path / "wcli.apsi"
     cli.write_text('use web\nlet u = "ws://127.0.0.1:" + getenv("PORT")\n'
@@ -454,13 +454,13 @@ def test_native_permissions(tmp_path):
     from apsi.aot.build import build
     prog = tmp_path / "perm.apsi"
     prog.write_text('print(permissions(), args())\n'
-                    'try:\n    print(getenv("HOME") != none)\nexcept PermissionError as e:\n    print("refused:", e)\n'
+                    'try:\n    print(getenv("PATH") != none)\nexcept PermissionError as e:\n    print("refused:", e)\n'
                     'try:\n    http_get("http://127.0.0.1:9/")\nexcept PermissionError as e:\n    print("refused:", e)\n'
                     'except Exception as e:\n    print("network tried")\n')
     exe = build(str(prog), str(tmp_path / "perm"))
     out = subprocess.run([exe, "x"], capture_output=True, text=True, cwd=tmp_path).stdout.splitlines()
     assert out[0] == '["fs"] ["x"]'
-    assert out[1].startswith("refused: reading environment variable 'HOME' needs --allow-env")
+    assert out[1].startswith("refused: reading environment variable 'PATH' needs --allow-env")
     assert out[2].startswith("refused:") and "net" in out[2]
     out = subprocess.run([exe, "--allow-env", "--allow-net", "y"], capture_output=True, text=True,
                          cwd=tmp_path).stdout.splitlines()

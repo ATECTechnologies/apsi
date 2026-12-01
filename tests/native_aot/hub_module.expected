@@ -1,6 +1,6 @@
 <tokenizer BPE, 266 tokens> [264, 83, 257, 220, 66, 64, 83, 261, 64, 83, 220, 263] 39
 the cat sat on the mat. Ünïcode ไทย!
-decoder cpu
+decoder true
 "RRR��" 12 7
 [215, 163, 91, 45, 240, 45, 45, 45]
 none "be brief

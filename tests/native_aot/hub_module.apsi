@@ -60,7 +60,7 @@ let e = tok.encode("the cat sat on the mat. Ünïcode ไทย!")
 print(tok, e.ids[0:12], len(e.ids))
 print(tok.decode(e.ids))
 let lm = hub.model_from_folder("hub_llama")
-print(lm.kind, lm.device)
+print(lm.kind, lm.device == "cpu" or str(lm.device).startswith("cuda"))       # the card when there is one
 let out = lm.generate("the theory", max_new_tokens=12)
 print(repr(out), lm.last_tokens, lm.last_prompt_tokens)
 print(lm.net.generate([264, 10, 20, 30], max_new_tokens=8))

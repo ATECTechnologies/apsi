@@ -4,7 +4,8 @@ fn square(x) = x * x
 let t = parallel.spawn(square, 7)
 print(t.wait(), t.done(), t)
 print(parallel.wait_all([parallel.spawn(square, i) for i in range(5)]))
-print(parallel.wait_any([parallel.spawn(square, 3), parallel.spawn(square, 4)]))
+let w = parallel.wait_any([parallel.spawn(square, 3), parallel.spawn(square, 4)])
+print(list(w) == [0, 9] or list(w) == [1, 16])                  # whichever finished first
 print(parallel.parallel_reduce(range(10), square, fn(a, b) => a + b, 0))
 var hits = parallel.atomic(0)
 parallel.parallel_for(range(100), fn(i) => hits.add(i))
