@@ -147,7 +147,110 @@ def _quiet_numpy_warnings():
     warnings.showwarning = show
 
 
+_HOST_ONLY = ("watch", "venv", "env_file", "fp_check", "native", "engine", "no_check", "time")
+
+
+def _aot_wanted(args):
+    """--aot or APSI_RUN=aot: Apsi's own runtime (no Python), unless --python, APSI_RUN=python or an option only the
+    host has (--watch, --venv, --env-file, --fp-check, --native, --engine, --no-check, --time)."""
+    if getattr(args, "python", False) or not args.file or args.file == "-":
+        return False
+    mode = os.environ.get("APSI_RUN", "").strip().lower()
+    if mode in ("python", "host", "py"):
+        return False
+    if not (getattr(args, "aot", False) or mode == "aot"):
+        return False                     # 2.6.6: the Python host stays the default; --aot / APSI_RUN=aot opt in
+    if any(getattr(args, k, None) not in (None, False) for k in _HOST_ONLY if k != "engine"):
+        return False
+    return getattr(args, "engine", "compile") in (None, "compile")
+
+
+def _aot_key(args, entry, perms):
+    import hashlib
+    from . import __version__
+    h = hashlib.sha256(f"{__version__}|{perms}|{entry}".encode())
+    base = os.path.dirname(entry)
+    for root, dirs, files in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__"))
+        for f in sorted(files):
+            if f.endswith((".apsi", ".c", ".cpp", ".h")):
+                fp = os.path.join(root, f)
+                h.update(fp.encode())
+                with open(fp, "rb") as fh:
+                    h.update(fh.read())
+        if root.count(os.sep) - base.count(os.sep) >= 2:
+            dirs[:] = []
+    return h.hexdigest()[:24]
+
+
+def _run_aot(args):
+    """Compile the program to machine code with Apsi's own runtime and run that. The first run builds quickly (-O1)
+    and starts at once; a full -O3 build is made in the background and replaces it for the following runs. Programs
+    the native compiler cannot take (pyimport of a Python library, for example) run on the Python host instead
+    (None is returned), and that is remembered until the program changes."""
+    import subprocess
+    from .aot.build import build, perms_of_args, CheckError
+    from .aot.cgen import NativeError
+    from .compile_cache import cache_dir
+    entry = os.path.abspath(args.file)
+    if not os.path.isfile(entry):
+        return None
+    perms = perms_of_args(args)
+    try:
+        key = _aot_key(args, entry, perms)
+    except OSError:
+        return None
+    out_dir = os.path.join(cache_dir(), "aot", key)
+    exe = os.path.join(out_dir, "program" + (".exe" if os.name == "nt" else ""))
+    host = os.path.join(out_dir, "host")
+    if os.path.exists(host):
+        return None
+    if not os.path.exists(exe):
+        os.makedirs(out_dir, exist_ok=True)
+        quick = exe + ".quick" + (".exe" if os.name == "nt" else "")
+        try:
+            build(entry, quick, opt="-O1", perms=perms)
+        except CheckError as e:
+            _report(e.err, e.src, e.path)
+            return 1
+        except (NativeError, OSError) as e:
+            with open(host, "w", encoding="utf-8") as fh:            # the Python host runs it from now on
+                fh.write(str(e)[:4000])
+            if os.environ.get("APSI_RUN", "").lower() == "aot" or getattr(args, "aot", False):
+                print(f"apsi run: this program needs the Python host ({str(e).splitlines()[0][:200]})", file=sys.stderr)
+            return None
+        os.replace(quick, exe)
+        try:                                                       # the full build, for the runs after this one
+            subprocess.Popen([sys.executable, "-m", "apsi", "_aot_full", entry, exe, str(perms)],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True, close_fds=True,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+        except OSError:
+            pass
+    return subprocess.call([exe] + list(args.args or []))
+
+
+def _aot_full(argv):
+    """apsi _aot_full ENTRY EXE PERMS: the -O3 build that replaces the quick one (run in the background)."""
+    from .aot.build import build
+    entry, exe, perms = argv[0], argv[1], int(argv[2])
+    tmp = exe + ".full" + (".exe" if os.name == "nt" else "")
+    try:
+        build(entry, tmp, opt="-O3", perms=perms)
+        os.replace(tmp, exe)
+    except Exception:                                              # noqa: BLE001 - the quick build stays
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return 0
+
+
 def cmd_run(args):
+    if args.file and _aot_wanted(args):
+        rc = _run_aot(args)
+        if rc is not None:
+            return rc
     if not args.file:
         from .project import project_main
         root, main = project_main()
@@ -769,6 +872,12 @@ def _parser(light=False):
     p.add_argument("-w", "--watch", action="store_true", help="run again every time the file changes")
     p.add_argument("--native", action="store_true",
                    help="compile every function to machine code when possible (as if each had @native)")
+    p.add_argument("--aot", action="store_true",
+                   help="run on Apsi's own runtime, no Python: compiled to machine code once (cached; a quick build "
+                        "first, the full -O3 build in the background) and run directly; APSI_RUN=aot makes it the "
+                        "default. A program that needs Python itself (pyimport) runs on the host")
+    p.add_argument("--python", action="store_true",
+                   help="run on the Python host even when APSI_RUN=aot is set")
     p.add_argument("--threads", type=int, metavar="N", help="CPU threads for parallel for (default: all cores)")
     p.add_argument("--fp-check", action="store_true",
                    help="stop at the first floating-point overflow, division by zero or NaN in tensor maths "
@@ -968,6 +1077,8 @@ def main(argv=None):
     _utf8()
     _sigpipe()
     argv = _glue_flag_values(list(sys.argv[1:] if argv is None else argv))
+    if argv[:1] == ["_aot_full"]:                 # apsi run's background -O3 build
+        return _aot_full(argv[1:])
     light = bool(argv) and (argv[0] == "run" or (argv[0].endswith(".apsi") and os.path.isfile(argv[0]))) \
         and not any(a in ("-h", "--help") for a in argv[1:2])
     ap, sub = _parser(light=light)

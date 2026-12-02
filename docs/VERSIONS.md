@@ -22,7 +22,7 @@
 | Fewer AI tokens | as 2.6.2 | `use tokens`, plus `focus` / `fit_chat` (built on code and text graphs) | `use tokens` (exactly reversible) | — | — |
 | Tables, databases | as 2.6.2 | as 2.4.4 | `use dataframe`, `use db` (PostgreSQL, MySQL, MongoDB, Redis, SQLite) | — | — |
 | WebSocket, `.env`, debugger | as 2.6.2 | as 2.4.4 | yes | — | — |
-| Documentation | [2.6.6 docs](/docs) | [2.6.2 docs](/docs/2.6.2) | [2.4.4 docs](/docs/2.4.4) | [2.0.0 docs](/docs/2.0.0) | [1.10.0 docs](/docs/1.10.0) |
+| Documentation | [2.6.6 docs](/docs) | [2.6.2 docs](/docs/2.6.2) | withdrawn: [changelog](/changelog/2.4.4) | withdrawn: [changelog](/changelog/2.0.0) | withdrawn: [changelog](/changelog/1.10.0) |
 
 ## Which one should I use?
 
@@ -47,5 +47,5 @@ Install 2.4.4 (it replaces 2.0.0) and run `apsi test`. Python files you converte
 
 1. Install 2.0.0 (it replaces 1.10.0).
 2. Run your tests: `apsi test`.
-3. Add `@native` to the functions that do the heavy loops — see [maximum performance](/docs/2.0.0/best-performance).
+3. Add `@native` to the functions that do the heavy loops — see [maximum performance](/docs/best-performance).
 4. If you used `error()` for things you would like to recover from, switch to `raise` and `try / except`.

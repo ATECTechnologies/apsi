@@ -2627,3 +2627,30 @@ void *a_tensor_ptr(AV v, int kind, const char *what) {
     if (want >= 0 && t->dt != want) a_error("TypeError", "%s needs a %s tensor, not %s", what, dt_name[want], dt_name[t->dt]);
     return t->p;
 }
+
+/* x[i, j] and x[i, j] = v on a 2-d tensor in the computer's memory, without building the (i, j) tuple: the loops of
+   matrix code read and write elements this way millions of times. Anything else goes the general way. */
+AV a_getitem2(AV o, AV i, AV j) {
+    if (o.t == T_OBJ && o.o->kind == O_TENSOR && i.t == T_INT && j.t == T_INT) {
+        ATensor *a = (ATensor *)o.o;
+        if (a->nd == 2 && !a->dev) return t_scalar(a, idx_norm(i.i, a->sh[0]) * a->sh[1] + idx_norm(j.i, a->sh[1]));
+    }
+    AV ij[2] = {i, j};
+    int sp = a_ntmp; AV t = a_tuple(2, ij); A_PUSH(t);
+    AV r = a_getitem(o, t); a_ntmp = sp; return r;
+}
+void a_setitem2(AV o, AV i, AV j, AV v) {
+    if (o.t == T_OBJ && o.o->kind == O_TENSOR && i.t == T_INT && j.t == T_INT) {
+        ATensor *a = (ATensor *)o.o;
+        if (a->nd == 2 && !a->dev && (((a->dt == DT_F64 || a->dt == DT_F32) && (v.t == T_FLOAT || v.t == T_INT)) ||
+                                     (a->dt == DT_I64 && v.t == T_INT))) {
+            int64_t k = idx_norm(i.i, a->sh[0]) * a->sh[1] + idx_norm(j.i, a->sh[1]);
+            if (a->dt == DT_I64) ((int64_t *)a->p)[k] = v.i;
+            else t_set(a, k, v.t == T_FLOAT ? v.f : (double)v.i);
+            return;
+        }
+    }
+    AV ij[2] = {i, j};
+    int sp = a_ntmp; AV t = a_tuple(2, ij); A_PUSH(t);
+    a_setitem(o, t, v); a_ntmp = sp;
+}

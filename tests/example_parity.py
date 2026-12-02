@@ -96,7 +96,7 @@ def run_example(path, out_dir, py=sys.executable, timeout=300):
                PYTHONIOENCODING="utf-8")
     t0 = time.time()
     try:
-        r = subprocess.run([py, "-m", "apsi", "run", path] + flags, capture_output=True, text=True, encoding="utf-8",
+        r = subprocess.run([py, "-m", "apsi", "run", "--python", path] + flags, capture_output=True, text=True, encoding="utf-8",
                            errors="replace", cwd=EX, env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
         return "FAIL", f"apsi run took over {timeout} s", time.time() - t0

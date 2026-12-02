@@ -142,7 +142,8 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     from .toolchain import link_flags
     cmd[1:1] = link_flags(cc, target)             # llvm-mingw: compiler-rt, libunwind, libc++, lld
     flags = [x for x in cmd[1:] if x not in (cfile, "-o", out)]
-    objs_rt = runtime_objects(cc, flags, rt_src, target)
+    # the runtime is always built at -O3 (once, cached): a quick -O1 build of a program only changes the program
+    objs_rt = runtime_objects(cc, [("-O3" if x == opt else x) for x in flags], rt_src, target)
     windows = os.name == "nt" or "windows" in (target or "") or "mingw" in (target or "")
     if not windows:
         cmd += ["-lm", "-lpthread", "-ldl"]

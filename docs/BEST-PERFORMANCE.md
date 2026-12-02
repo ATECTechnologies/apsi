@@ -21,8 +21,8 @@ skipping them is the difference between C-like speed and Python-like speed — o
 With it, Apsi compiles the function through LLVM into machine code for your exact CPU (AVX2, AVX-512, FMA),
 specialised for the argument types it receives; the code is cached on disk, so later runs start instantly.
 
-**Difference:** the eight [benchmarks](/benchmarks) run about 500× faster than Apsi 1.10.0 (12× to 2,400× per program) and land next to C,
-C++ and Rust.
+**Difference:** the eight [benchmarks](/benchmarks) run 12× to 2,400× faster with `@native` than without it, and
+land next to C, C++ and Rust.
 
 **If it does not compile** (an unsupported construct), Apsi falls back to the bytecode engine and prints one note
 with the line — the program keeps working. `@native("strict")` turns that into an error so you notice;
@@ -73,7 +73,7 @@ SI numbers. You keep the safety and pay nothing in the inner loop.
 **Why:** half the bytes per number means half the memory traffic; most AI workloads are memory-bound.
 
 **Difference:** up to 2× for memory-bound work, and models that fit in memory at all. See
-[number formats](/docs/2.4.4/performance).
+[number formats](/docs/performance).
 
 ## 7. Measure instead of guessing
 

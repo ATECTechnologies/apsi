@@ -48,6 +48,7 @@ class Run:
         self.counts = {"PASS": 0, "FAIL": 0, "SKIP": 0}
         self.env = dict(os.environ, PYTHONPATH=ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""),
                         PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        self.env.setdefault("APSI_RUN", "python")      # "apsi run" in these tests is the Python host; native is built
 
     def line(self, text):
         print(text, flush=True)

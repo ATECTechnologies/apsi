@@ -154,6 +154,8 @@ A_CC uint64_t a_hash(AV v);
 A_CC int a_contains(AV container, AV item);
 A_CC AV a_getitem(AV o, AV i);
 A_CC void a_setitem(AV o, AV i, AV v);
+A_CC AV a_getitem2(AV o, AV i, AV j);          /* x[i, j]: 2-d tensors without a tuple */
+A_CC void a_setitem2(AV o, AV i, AV j, AV v);
 A_CC void a_delitem(AV o, AV i);
 A_CC AV a_getattr(AV o, const char *name);
 A_CC void a_setattr(AV o, const char *name, AV v);

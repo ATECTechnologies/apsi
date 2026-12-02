@@ -38,8 +38,8 @@ expire, and can be revoked in *Settings → Developer*.
 Create a token with the `release` permission, store it with `apsi lib login`, then:
 
 ```bash
-apsi release upload ApsiSetup-2.4.4-x64.exe apsi-2.4.4-linux.zip apsi-2.4.4-source.zip --version 2.4.4
-apsi release upload apsi-1.10.0-linux.zip --version 1.10.0 --date 2026-11-08T09:00:00Z   # an older version
+apsi release upload ApsiSetup-2.6.6-x64.exe ApsiSetup-2.6.6-linux.sh apsi-2.6.6-source.zip --version 2.6.6
+apsi release upload apsi-2.6.2-linux.zip --version 2.6.2 --date 2026-11-21T09:00:00Z   # an older version
 apsi release list               # ids, sizes, downloads
 apsi release hide 7             # / unhide 7
 apsi release delete 7           # removes the file for good
@@ -52,20 +52,20 @@ stable version is what `/download` shows; every version stays on `/download/all`
 On the server itself the same works without a token:
 
 ```bash
-node scripts/admin.js release add FILE... --version 2.4.4
+node scripts/admin.js release add FILE... --version 2.6.6
 node scripts/admin.js release list
 node scripts/admin.js release delete 7 8 9
-node scripts/admin.js release delete-version 1.10.0       # every file of a version
+node scripts/admin.js release delete-version 2.6.0        # every file of a version
 ```
 
 ## Benchmarks (administrators)
 
 ```bash
-python3 benchmarks/heavy/run.py --publish 2.4.4                       # numbers appear on /benchmarks live
-python3 benchmarks/heavy/run.py --apsi-root ../apsi-1.10.0 --only Apsi --label "Apsi 1.10.0" \
-        --merge benchmarks/heavy/results.json --publish 1.10.0        # measure an older version
-apsi release bench results.json --version 2.4.4                       # publish an existing results file
-apsi release bench --delete 1.10.0                                    # remove a version's results
+python3 benchmarks/heavy/run.py --publish 2.6.6                       # numbers appear on /benchmarks live
+python3 benchmarks/heavy/run.py --apsi-root ../apsi-2.6.2 --only Apsi --label "Apsi 2.6.2" \
+        --merge benchmarks/heavy/results.json --publish 2.6.2         # measure an older version
+apsi release bench results.json --version 2.6.6                       # publish an existing results file
+apsi release bench --delete 2.6.0                                     # remove a version's results
 ```
 
 The benchmarks page shows the newest version first and lets visitors pick any other version and compare two

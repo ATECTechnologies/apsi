@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.6.6 — a new architecture: native programs with Apsi's own runtime, C and C++ next to Apsi, Python habits that just work
+## 2.6.6 — a new architecture: native programs with Apsi's own runtime, C and C++ next to Apsi, Python habits that just work (2 December 2026)
 
 ### A new architecture: native programs
 - **`apsi build --native`:** a program compiled to C and machine code with Apsi's own runtime (values, collector,
@@ -135,6 +135,12 @@
   2.6.6 (Python habits, native programs), install and build pages for 2.6.6, the newer examples in the overview.
 
 ### Faster and measured more fairly
+- **`apsi run --aot`** (or `APSI_RUN=aot`): the program runs on Apsi's own runtime, with no Python: it is compiled
+  to machine code the first time (a quick build, then the full -O3 build in the background) and the cached program
+  runs from then on; a change to any `.apsi` file next to it rebuilds it. A program that needs Python itself
+  (`pyimport`) runs on the Python host. `apsi run` without it still uses the Python host in 2.6.6.
+- **Native programs: `x[i, j]` on 2-d tensors** reads and writes the element directly (no index tuple): element
+  loops such as a hand-written matrix product 35× faster.
 - **Struct fields:** reading `p.x` of a struct takes the fastest path first; 200k objects created and summed
   1.13× faster than 2.6.2 on the same machine.
 - **SQLite in servers:** the row type of a query and the `$1` → `?1` rewrite are made once per statement, not once

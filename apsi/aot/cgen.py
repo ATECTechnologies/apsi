@@ -1264,6 +1264,11 @@ class CGen:
         elif isinstance(t, A.Index):
             v = self.hold(val)
             o = self.hold(self.expr(t.obj))
+            if self._pair(t.index):
+                i = self.hold(self.expr(t.index.items[0]))
+                j = self.hold(self.expr(t.index.items[1]))
+                self.emit(f"a_setitem2({o}, {i}, {j}, {v});")
+                return
             i = self.index(t.index)
             self.emit(f"a_setitem({o}, {i}, {v});")
         else:
@@ -1305,6 +1310,14 @@ class CGen:
             self.emit(f"a_setattrk({o}, {k}, a_inplace({op}, {cur}, {v}));")
         elif isinstance(t, A.Index):
             o = self.hold(self.expr(t.obj))
+            if self._pair(t.index):
+                i = self.hold(self.expr(t.index.items[0]))
+                j = self.hold(self.expr(t.index.items[1]))
+                cur = self.hold(f"a_getitem2({o}, {i}, {j})")
+                v = self.expr(s.value)
+                r = self.hold(f"a_inplace({op}, {cur}, {v})")
+                self.emit(f"a_setitem2({o}, {i}, {j}, {r});")
+                return
             i = self.hold(self.index(t.index))
             cur = self.hold(f"a_getitem({o}, {i})")
             v = self.expr(s.value)
@@ -2159,8 +2172,18 @@ finally:
             return self.e_TupleLit(ix)
         return self.expr(ix)
 
+    @staticmethod
+    def _pair(ix):
+        """x[i, j] with two plain indices (no slices, no spreads): the runtime reads 2-d tensors without a tuple."""
+        return isinstance(ix, A.TupleLit) and len(ix.items) == 2 and \
+            not any(isinstance(x, (A.Slice, A.Spread)) for x in ix.items)
+
     def e_Index(self, e):
         o = self.hold(self.expr(e.obj))
+        if self._pair(e.index):
+            i = self.hold(self.expr(e.index.items[0]))
+            j = self.hold(self.expr(e.index.items[1]))
+            return self.hold(f"a_getitem2({o}, {i}, {j})")
         i = self.index(e.index)
         return self.hold(f"a_getitem({o}, {i})")
 

@@ -7,6 +7,17 @@ Apsi has two ways to turn a program into machine code:
 - **`@native` functions** inside `apsi run`: single numeric functions compiled with LLVM while the rest of the
   program runs on the Python host.
 
+**Run on Apsi's own runtime without building anything yourself:**
+
+```bash
+apsi run --aot app.apsi              # compiled once (cached), then the machine code runs; no Python
+set APSI_RUN=aot                     # Windows: make it the default (Linux: export APSI_RUN=aot)
+```
+
+The first run builds quickly and starts; the full -O3 build is made in the background for the runs after it. A
+change to any `.apsi` file next to the program rebuilds it. A program that calls Python itself (`pyimport`) runs on
+the Python host instead.
+
 ## Native programs
 
 ```bash
@@ -310,9 +321,8 @@ A second suite (`benchmarks/heavy/`) uses larger, harder programs: dense all-pai
 1024² matrix product, LU factorisation with pivoting, Ising Monte Carlo, a 100-million-cell dynamic program, a
 20-million-step Runge–Kutta integration and k-means clustering. Each is written the same way in Apsi (`@native`,
 strict IEEE), C, C++, Rust, Go and Mojo 1.2 (with raw pointers, as performance-oriented Mojo is written); the runner
-refuses to report times unless all of them produce the same checksum. Apsi 2.4.4 on a GitHub Actions runner
-(AMD EPYC 7763), single core, milliseconds, best of 5 rounds in which Apsi 2.4.4 and 2.0.0 ran in turn on the same
-runner (geometric mean: Apsi takes 0.81× the time of C):
+refuses to report times unless all of them produce the same checksum. Apsi on a GitHub Actions runner
+(AMD EPYC 7763), single core, milliseconds, best of 5 rounds (geometric mean: Apsi takes 0.81× the time of C):
 
 | Benchmark | Apsi | C | C++ | Rust | Go |
 |---|---:|---:|---:|---:|---:|
@@ -324,20 +334,6 @@ runner (geometric mean: Apsi takes 0.81× the time of C):
 | levenshtein 10k | **195.1** | 809.3 | 305.6 | 268.7 | 1,736 |
 | ode-rk4 20M | 354.9 | **288.7** | 288.8 | 354.9 | 355.2 |
 | kmeans 200k k16 x20 | **51.3** | 60.5 | 59 | 64.2 | 213.3 |
-
-The same runner, Apsi 2.0.0 against 2.4.4 (geometric mean: 2.4.4 is 1.29× faster; `@native` code was already at C
-speed in 2.0.0):
-
-| Benchmark | Apsi 2.0.0 | Apsi 2.4.4 | 2.4.4 against 2.0.0 |
-|---|---:|---:|---:|
-| nbody-dense 2000x10 | 182.7 | 46.5 | **3.93× faster** |
-| jacobi-2d 1024x200 | 150.5 | 151.4 | same (0.99×) |
-| matmul 1024 | 178.9 | 177.6 | same (1.01×) |
-| lu-pivot 800 | 40.3 | 40 | same (1.01×) |
-| ising 512x50 | 81.5 | 81.5 | same (1.00×) |
-| levenshtein 10k | 193.8 | 195.1 | same (0.99×) |
-| ode-rk4 20M | 533.3 | 354.9 | **1.50× faster** |
-| kmeans 200k k16 x20 | 65.3 | 51.3 | **1.27× faster** |
 
 jacobi-2d is limited by memory bandwidth, which other jobs on the shared runner also use, so one round can be much
 slower than the others (one of the five rounds took 261 ms); the best of several rounds is the reliable number.

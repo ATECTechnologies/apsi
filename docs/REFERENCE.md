@@ -2,9 +2,9 @@
 
 This page is the whole language in one place: every piece of syntax with a short example, then **every built-in
 function, every standard module and every member, and every command** of Apsi, generated from the runtime itself
-(the lists were generated for 2.4.4; what 2.6.6 adds is under [Added in 2.6.6](#added-in-266) at the end and in
+(the lists cover the language up to 2.6.2; what 2.6.6 adds is under [Added in 2.6.6](#added-in-266) at the end and in
 [What's new](WHATS-NEW.md)). Read it top to bottom once, then use it with your browser's search (Ctrl+F).
-The long-form explanations live in the [language reference](/docs/2.4.4/language).
+The long-form explanations live in the [language reference](/docs/language).
 
 ## How a program looks
 
