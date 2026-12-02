@@ -5,6 +5,41 @@ Apsi does not force a ready-made architecture on you. Every network is an ordina
 Whatever architecture you invent, you can write it down directly.
 
 
+## Start in a few lines
+
+Ready-made models from Hugging Face, run by Apsi itself (no PyTorch, no transformers). Run with
+`apsi run ai.apsi --allow-net=huggingface.co`:
+
+```apsi
+use hub
+
+let sentiment = hub.pipeline("sentiment-analysis", "distilbert/distilbert-base-uncased-finetuned-sst-2-english")
+print(sentiment("Apsi is a joy to use"))          # {"label": "POSITIVE", "score": 0.99…}
+
+let st = hub.model("sentence-transformers/all-MiniLM-L6-v2")
+print(st.similarity("A cat sits on the mat", "A kitten is on the rug"))
+
+let lm = hub.model("HuggingFaceTB/SmolLM2-135M")
+print(lm.generate("The three laws of motion are", max_new_tokens=40))
+```
+
+Train your own network (no downloads, `apsi run 05_train.apsi`):
+
+```apsi
+# a small network learns XOR
+use layers
+use nn
+let X = tensor([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]])
+let Y = tensor([[0.0], [1.0], [1.0], [0.0]])
+let model = layers.sequential([layers.dense(2, 16, act="tanh"), layers.dense(16, 1)])
+let r = layers.fit(model, model.init(seed=0), X, Y, loss="mse", opt=adam(lr=0.02), epochs=800, batch_size=4, verbose=false)
+print([round(float(v), 2) for v in layers.predict(model, r.params, X)[:, 0]])     # [0.0, 1.0, 1.0, 0.0]
+```
+
+Your own small language model from scratch — a tokenizer, a modern decoder, training and writing — is
+[cookbook program 06](COOKBOOK.md); more of [`use hub`](HUB.md).
+
+
 ## 1. Build any architecture with `use layers`
 
 Every layer is a pair of pure functions — `init(seed)` creates its parameters, `layer(params, x)` applies it — and

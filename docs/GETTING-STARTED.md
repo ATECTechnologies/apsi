@@ -37,6 +37,44 @@ print(f"a stone falls {0.5 * g * t ** 2} in {t}")
 
 Physical units are part of the language. Change `t` to `2kg` and run again: the checker reports the unit error before anything runs.
 
+### Ready-to-run programs
+
+Copy one into a file and `apsi run` it. All fifteen are in the [cookbook](COOKBOOK.md), tested on every release.
+
+A falling ball with air drag, step by step:
+
+```apsi
+# a falling ball with air drag, step by step (units are checked before the program runs)
+let m = 0.145[kg]
+let k = 0.0013[kg/m]
+let g = 9.81[m/s^2]
+var y = 100.0[m]
+var v = 0.0[m/s]
+let dt = 0.01[s]
+var t = 0.0[s]
+while y > 0.0[m]:
+    let a = -g + k * v * v / m
+    v = v + a * dt
+    y = y + v * dt
+    t = t + dt
+print(f"lands after {t}, at {v}")
+```
+
+Tensors and gradients:
+
+```apsi
+# tensors and gradients
+let x = tensor([[1.0, 2.0], [3.0, 4.0]])
+print(x @ x, mean(x), shape(x))
+fn loss(w):
+    return sum((x @ w - tensor([1.0, 2.0])) ** 2)
+let w = tensor([0.0, 0.0])
+print(grad(loss)(w))
+```
+
+AI models ready to call (`--allow-net=huggingface.co`): see [AI: start in a few lines](AI.md#start-in-a-few-lines).
+
+
 ## 3. Make it fast
 
 Mark a function `@native` and it is compiled to machine code for your processor the first time it is called. The machine code is cached on disk, so later runs start immediately.

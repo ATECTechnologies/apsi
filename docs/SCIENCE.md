@@ -19,6 +19,44 @@ lifelines, scikit-learn, pydicom and exact analytic solutions (`tests/test_scien
 The existing `use sci` (FFT, integration, roots, optimisation, curve fitting with uncertainties, stiff ODEs),
 `use linalg`, units, measurement uncertainty and automatic differentiation work together with all of them.
 
+## Start in a few lines
+
+Units are checked before the program runs:
+
+```apsi
+# physical units are checked before the program runs
+let g = 9.81[m/s^2]
+let t = 2.5[s]
+let fall = 0.5 * g * t ** 2
+print(fall)                       # 30.65625 m
+print(fall as [km])
+let v = 72[km/h]
+print(v as [m/s])                 # 20 m/s
+```
+
+A falling ball with air drag:
+
+```apsi
+# a falling ball with air drag, step by step (units are checked before the program runs)
+let m = 0.145[kg]
+let k = 0.0013[kg/m]
+let g = 9.81[m/s^2]
+var y = 100.0[m]
+var v = 0.0[m/s]
+let dt = 0.01[s]
+var t = 0.0[s]
+while y > 0.0[m]:
+    let a = -g + k * v * v / m
+    v = v + a * dt
+    y = y + v * dt
+    t = t + dt
+print(f"lands after {t}, at {v}")
+```
+
+A differential equation solved by a physics-informed network: [cookbook program 15](COOKBOOK.md) and
+[PINN](PINN.md).
+
+
 ## Special functions
 
 ```apsi
