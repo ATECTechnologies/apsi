@@ -895,7 +895,7 @@ def add_parser(sub):
     p.add_argument("--no-calibrate", action="store_true",
                    help="setup: do not measure the card now (training uses safe defaults; apsi gpu calibrate later)")
     p.add_argument("--precision", default="auto", help="bench: auto (bf16), fp32, fp8, fp4, ...")
-    p.add_argument("--steps", type=int, default=40, help="bench: training steps to time")
+    p.add_argument("--steps", type=int, default=0, help="bench: training steps a timed run takes (default: 160 for 11m, 40 otherwise)")
     p.add_argument("--gpu", type=int, default=None)
     p.add_argument("--out", default="apsi-gpu-test", help="test: the folder of the report")
     p.add_argument("--quick", action="store_true", help="test: the checks only, no speed runs")

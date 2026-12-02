@@ -1899,7 +1899,7 @@ class Interpreter:
 
     def get_attr(self, obj, name):
         c = obj.__class__
-        if c is Record:                                           # the commonest: a record's field
+        if c is StructInstance or c is Record:                    # the commonest: a struct's or record's field
             f = obj.fields
             if name in f:
                 return f[name]
@@ -1908,10 +1908,6 @@ class Interpreter:
                 return getattr(obj, name)
             except AttributeError:
                 raise _no_attr(obj, name) from None
-        if c is StructInstance:                                   # fast path for structs
-            f = obj.fields
-            if name in f:
-                return f[name]
         if isinstance(obj, StructInstance):
             if name in obj.fields:
                 return obj.fields[name]

@@ -51,7 +51,7 @@ def lines(out):
     return res
 
 
-def measure(root, home, progs, examples, quick, skip=()):
+def measure(root, home, progs, examples, quick, skip=(), first=True):
     out = {}
     for label, src in (("heavy", progs["heavy"]), ("programs", progs["programs"])):
         if label in skip:
@@ -68,7 +68,7 @@ def measure(root, home, progs, examples, quick, skip=()):
         out["start-up: apsi run hello.apsi"] = (min(run(root, ["-m", "apsi", "run", hello], home)[1]
                                                     for _ in range(5)), "")
         out["import apsi"] = (min(run(root, ["-c", "import apsi"], home)[1] for _ in range(5)), "")
-        if not quick and "heavy" not in skip:
+        if not quick and first and "heavy" not in skip:
             cold = os.path.join(d, "cold")
             os.makedirs(cold)
             r, ms = run(root, ["-m", "apsi", "run", progs["heavy"]], cold)
@@ -102,6 +102,11 @@ def main():
     ap.add_argument("--commits", nargs="*", default=[])
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--quick", action="store_true", help="skip the cold compile and check rows")
+    ap.add_argument("--pause", type=float, default=0.0, help="seconds to rest between rounds (a shared or warm "
+                    "machine settles; every round is then measured under the same conditions)")
+    ap.add_argument("--stat", choices=("median", "best"), default="median",
+                    help="the number of each row: the median of the rounds (default: steady on a busy machine) or "
+                         "the best round")
     ap.add_argument("--skip", nargs="*", default=[], help="heavy, programs, check")
     ap.add_argument("--tolerance", type=float, default=0.03)
     ap.add_argument("--out", default=".")
@@ -111,26 +116,41 @@ def main():
     trees = [(n, os.path.abspath(p)) for n, p in trees]
     progs = {"heavy": os.path.join(ROOT, "benchmarks", "heavy", "heavy.apsi"),
              "programs": os.path.join(ROOT, "benchmarks", "versions", "programs.apsi")}
+    try:                                          # no LLVM here: @native and compiled-loop rows would only measure
+        import llvmlite  # noqa: F401              # the fallback, and take minutes; leave them out
+    except ImportError:
+        src = open(progs["programs"], encoding="utf-8").read().splitlines()
+        keep = [ln for ln in src if not (ln.startswith("timeit(") and ("@native" in ln or "compiled engine" in ln))]
+        progs["programs"] = os.path.join(tmp, "programs.apsi")
+        open(progs["programs"], "w", encoding="utf-8").write("\n".join(keep) + "\n")
+        print("no llvmlite: the @native and compiled-loop rows are left out", flush=True)
     exdir = os.path.join(ROOT, "examples")
     examples = sorted(os.path.join(exdir, f) for f in os.listdir(exdir) if f.endswith(".apsi"))
     homes = {n: os.path.join(tmp, "home-" + n) for n, _ in trees}
     for h in homes.values():
         os.makedirs(h, exist_ok=True)
-    best, checks = {}, {}
+    best, checks, samples = {}, {}, {}
     for rnd in range(a.rounds):
         order = trees[rnd % len(trees):] + trees[:rnd % len(trees)]
         for name, path in order:
             t = time.perf_counter()
-            for row, (ms, check) in measure(path, homes[name], progs, examples, a.quick or rnd > 0, a.skip).items():
+            # the cold compile once; apsi check every round (one sample of a 9-second row is too noisy)
+            for row, (ms, check) in measure(path, homes[name], progs, examples, a.quick, a.skip,
+                                            first=rnd == 0).items():
                 key = (row, name)
-                best[key] = min(best.get(key, 1e18), ms)
+                samples.setdefault(key, []).append(ms)
                 checks.setdefault(row, {})[name] = check
             print(f"round {rnd + 1}/{a.rounds} {name}: {time.perf_counter() - t:.0f} s", flush=True)
+        if a.pause and rnd + 1 < a.rounds:
+            time.sleep(a.pause)
+    for key, v in samples.items():
+        v.sort()
+        best[key] = v[0] if a.stat == "best" else (v[len(v) // 2] if len(v) % 2 else (v[len(v) // 2 - 1] + v[len(v) // 2]) / 2)
     names = [n for n, _ in trees]
     rows = list(dict.fromkeys(r for r, _ in best))
     res = {"machine": f"{_cpu()}, {os.cpu_count()} threads, Python {sys.version.split()[0]}", "trees": names,
-           "rounds": a.rounds, "rows": []}
-    md = [f"Machine: {res['machine']}; best of {a.rounds} rounds; times in ms (lower is better); "
+           "rounds": a.rounds, "stat": a.stat, "pause_s": a.pause, "rows": []}
+    md = [f"Machine: {res['machine']}; {a.stat} of {a.rounds} rounds{f', {a.pause:.0f} s rest between rounds' if a.pause else ''}; times in ms (lower is better); "
           f"ratio = first tree / this tree.\n", "| Row | " + " | ".join(names) + " |", "|---|" + "---:|" * len(names)]
     worse = []
     for row in rows:
@@ -148,7 +168,8 @@ def main():
                 worse.append((row, ratio))
         same = len(set(c for c in checks[row].values() if c)) <= 1
         md.append(f"| {row}{'' if same else ' (checks differ)'} | " + " | ".join(cells) + " |")
-        res["rows"].append({"name": row, "ms": vals, "checks": checks[row]})
+        res["rows"].append({"name": row, "ms": vals, "checks": checks[row],
+                            "samples": {n: samples.get((row, n), []) for n in names}})
     md.append("")
     md.append("Slower in the last tree than in the first: " +
               (", ".join(f"{r} ({x:.2f}×)" for r, x in worse) if worse else "none") + "\n")

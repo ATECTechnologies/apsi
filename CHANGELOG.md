@@ -134,6 +134,22 @@
 - Documentation: an index of every page (`docs/README.md`), the language reference and the one-page reference for
   2.6.6 (Python habits, native programs), install and build pages for 2.6.6, the newer examples in the overview.
 
+### Faster and measured more fairly
+- **Struct fields:** reading `p.x` of a struct takes the fastest path first; 200k objects created and summed
+  1.13× faster than 2.6.2 on the same machine.
+- **SQLite in servers:** the row type of a query and the `$1` → `?1` rewrite are made once per statement, not once
+  per call: an item lookup through `use web` and `db.sqlite` 26 → 16 µs.
+- **`apsi gpu bench`:** every timed run is repeated three times and the median kept (one slow run no longer moves
+  the result); the 11m model trains 160 steps (about 5 s) instead of 40 (1.2 s); the output and the JSON line show
+  the time of a step and every run. The "steady" figure of 2.6.2's 1.2-second runs could come out above the card's
+  own kernel time; compare whole runs and step times instead.
+- **`benchmarks/commits/measure.py`:** the median of the rounds by default (`--stat best` for the old way),
+  `--pause` seconds of rest between rounds, `apsi check` measured every round; rows that need LLVM are left out on a
+  machine without llvmlite. Three more programs: sort, dict, list comprehensions.
+- **A realistic web server test** (`benchmarks/web/realistic`): SQLite lookups, a search, an HTML page and a static
+  file, at a normal rate (latency from when each request was due) and at full load, against the same server in
+  Node.js.
+
 ### Faster native programs on Windows
 - **Runtime calls in registers on Windows:** the Windows x64 convention passes Apsi's 16-byte values through memory
   and returns them through a hidden pointer; native programs built with clang for Windows now use the System V

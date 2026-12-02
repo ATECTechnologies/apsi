@@ -1,4 +1,4 @@
-# Programs that run unchanged on Apsi 2.0.0 and 2.4.4, used by compare.py to measure one version against another.
+# Programs that run unchanged on every Apsi since 2.0.0, used by compare.py and commits/measure.py to measure one version against another.
 # Each line of output: "name: <milliseconds> ms [check <value>]". Best of 3 runs (the first run also compiles).
 
 fn timeit(name, f):
@@ -91,6 +91,29 @@ fn loop_sum() -> Float:
         s += i % 7
     return float(s)
 
+fn sort_floats() -> Float:
+    var xs = []
+    var v = 12345
+    for i in 0..300000:
+        v = (v * 1103515245 + 12345) % 2147483648
+        xs.append(v / 2147483648.0)
+    let ys = sorted(xs)
+    return round(ys[150000] * 1000000.0)
+
+fn dict_ints() -> Float:
+    var d = {}
+    for i in 0..200000:
+        d[i * 7] = i
+    var s = 0
+    for i in 0..200000:
+        s += d.get(i * 7, 0) + d.get(i * 7 + 1, 0)
+    return float(s)
+
+fn comprehensions() -> Float:
+    let xs = [x * 3 for x in 0..1000000 if x % 3 == 0]
+    let ys = [x + 1 for x in xs]
+    return float(sum(ys))
+
 timeit("matmul 300, loops (compiled engine)", fn() => matmul_loops(300))
 timeit("matmul 512, @native loops", fn() => matmul_native(512))
 timeit("harmonic sum 50M, @native", fn() => harmonic(50000000))
@@ -99,3 +122,6 @@ timeit("200k objects: create and sum", fn() => objects())
 timeit("word count, 260k words", fn() => words())
 timeit("200k f-strings and join", fn() => strings())
 timeit("integer loop, 3M iterations", fn() => loop_sum())
+timeit("sort 300k floats", fn() => sort_floats())
+timeit("dict: 200k int keys, insert and look up", fn() => dict_ints())
+timeit("list comprehensions, 1M items", fn() => comprehensions())

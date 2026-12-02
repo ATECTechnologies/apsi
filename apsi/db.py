@@ -85,8 +85,34 @@ class Row(tuple):
         return "row(" + ", ".join(f"{c}={v!r}" for c, v in zip(self._cols, self)) + ")"
 
 
+_ROW_TYPES = {}
+
+
 def _row_type(cols):
-    return type("Row", (Row,), {"__slots__": (), "_cols": {c: i for i, c in enumerate(cols)}})
+    """The row class of these columns; made once per column list (a server runs the same queries again and again)."""
+    key = tuple(cols)
+    t = _ROW_TYPES.get(key)
+    if t is None:
+        t = type("Row", (Row,), {"__slots__": (), "_cols": {c: i for i, c in enumerate(key)}})
+        if len(_ROW_TYPES) < 512:
+            _ROW_TYPES[key] = t
+    return t
+
+
+_QMARK = {}
+
+
+def _qmark(sql):
+    """$1 placeholders as SQLite's ?1, remembered per statement."""
+    if "$" not in sql:
+        return sql
+    out = _QMARK.get(sql)
+    if out is None:
+        import re
+        out = re.sub(r"\$(\d+)", r"?\1", sql)
+        if len(_QMARK) < 1024:
+            _QMARK[sql] = out
+    return out
 
 
 class Result(list):
@@ -780,9 +806,8 @@ class SQLite:
         self._lock = threading.Lock()
 
     def _run(self, sql, params):
-        import re
         import sqlite3
-        sql = re.sub(r"\$(\d+)", r"?\1", sql)
+        sql = _qmark(sql)
         with self._lock:
             try:
                 cur = self.c.execute(sql, params)

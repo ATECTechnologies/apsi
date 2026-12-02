@@ -1,0 +1,45 @@
+# A small shop API, the kind of server people deploy: SQLite lookups, a search, an HTML page and a static file.
+# benchmarks/web/realistic/run.py loads it at a normal rate and at full load; node_app.js does the same in Node.js.
+use web
+use db
+
+let PORT = 58190
+let store = db.sqlite(":memory:")
+store.execute("create table item (id integer primary key, name text, category text, price real, stock integer, body text)")
+let cats = ["sensor", "motor", "board", "cable", "battery", "camera", "tool", "kit"]
+for i in 1..5001:
+    store.query("insert into item (id, name, category, price, stock, body) values (?, ?, ?, ?, ?, ?)",
+                i, f"item {i} {cats[i % 8]}", cats[i % 8], (i % 97) + 0.99, i % 50,
+                f"Description of item {i}. " * 8)
+store.execute("create index item_cat on item (category)")
+
+let app = web.server(log=false)
+app.static("/static", "static")
+
+@app.get("/api/item/{id:int}")
+fn item(req):
+    let rows = store.query("select id, name, category, price, stock from item where id = ?", req.params["id"]).dicts()
+    if len(rows) == 0:
+        abort(404, "no such item")
+    return rows[0]
+
+@app.get("/api/search")
+fn search(req):
+    let cat = req.query.get("cat", "sensor")
+    let rows = store.query("select id, name, price from item where category = ? and stock > 0 order by price limit 20", cat).dicts()
+    return {"category": cat, "count": len(rows), "items": rows}
+
+@app.get("/page/{id:int}")
+fn page(req):
+    let r = store.query("select id, name, category, price, body from item where id = ?", req.params["id"]).dicts()
+    if len(r) == 0:
+        abort(404, "no such item")
+    let it = r[0]
+    var parts = [f"<!doctype html><html><head><title>{it['name']}</title></head><body><h1>{it['name']}</h1>",
+                 f"<p class=\"price\">{it['price']}</p><p>{it['body']}</p><ul>"]
+    for k in 0..20:
+        parts.append(f"<li><a href=\"/page/{(it['id'] + k) % 5000 + 1}\">related {k}</a></li>")
+    parts.append("</ul></body></html>")
+    return response("".join(parts), 200, {}, "text/html")
+
+app.run(port=PORT)

@@ -74,10 +74,18 @@ def _data(cfg, steps, seed=0):
     return ids[:, :-1], ids[:, 1:]
 
 
-def bench(which="127m", steps=40, precision="auto", out=sys.stdout):
+# steps a timed run takes by default: about 5 seconds of training on a mid-range card, so the start and end of fit
+# and the odd slow step weigh little
+DEFAULT_STEPS = {"11m": 160}
+
+
+def bench(which="127m", steps=None, precision="auto", out=sys.stdout, repeats=3):
     from . import layers as L, gpu_train as GT
     from .stdlib import adamw
     cfg = dict(CONFIGS[which])
+    if not steps or steps == 40:
+        steps = DEFAULT_STEPS.get(which, 40)
+    repeats = max(1, int(repeats))
     ops, why = GT.device("cuda")
     if ops is None:
         print(f"no GPU: {why}", file=out)
@@ -91,29 +99,36 @@ def bench(which="127m", steps=40, precision="auto", out=sys.stdout):
                 if isinstance(a, np.ndarray))
     X, Y = _data(dict(cfg, batch=batch), steps)
     tokens = X.size
-    print(f"{which}: {count / 1e6:.1f} M parameters, batch {batch} x {cfg['context']}, {steps} steps, "
+    print(f"{which}: {count / 1e6:.1f} M parameters, batch {batch} x {cfg['context']}, {steps} steps x {repeats} runs, "
           f"precision {precision}, {getattr(ops, 'name', '?')}", file=out)
     warm = 3                                                  # first steps: the products are timed and chosen
     GT.fit(model, params, X[:warm * batch], Y[:warm * batch], loss="cross_entropy", opt=adamw(lr=1e-3), epochs=1,
            batch_size=batch, verbose=False, precision=precision, ops=ops)
-    # a short run first: its time against the long one's leaves fit's own start and end (the weights to the card
-    # and back) out of the steady speed, the number a long training run sees
-    short = max(1, steps // 3)
-    ops.sync()
-    t0 = time.perf_counter()
-    GT.fit(model, params, X[:short * batch], Y[:short * batch], loss="cross_entropy", opt=adamw(lr=1e-3), epochs=1,
-           batch_size=batch, verbose=False, precision=precision, ops=ops)
-    ops.sync()
-    wall_short = time.perf_counter() - t0
+    # Each run is timed whole (fit's start and end included) and repeated; the median is the result, so one slow
+    # run (another program, the card cooling) moves nothing. The steady speed - fit's own start and end left out -
+    # is the median long run against the median short run, the number a long training run sees.
+    short = max(1, steps // 4)
+
+    def timed(n):
+        ops.sync()
+        t = time.perf_counter()
+        res = GT.fit(model, params, X[:n * batch], Y[:n * batch], loss="cross_entropy", opt=adamw(lr=1e-3), epochs=1,
+                     batch_size=batch, verbose=False, precision=precision, ops=ops)
+        ops.sync()
+        return time.perf_counter() - t, res
+
+    walls, shorts = [], []
     with _Sampler() as smp:
-        ops.sync()
-        n0, c0 = getattr(ops, "launches", 0), time.thread_time()
-        t0 = time.perf_counter()
-        r = GT.fit(model, params, X, Y, loss="cross_entropy", opt=adamw(lr=1e-3), epochs=1, batch_size=batch,
-                   verbose=False, precision=precision, ops=ops)
-        ops.sync()
-        wall = time.perf_counter() - t0
-        cpu, nl = time.thread_time() - c0, getattr(ops, "launches", 0) - n0
+        for _ in range(repeats):
+            shorts.append(timed(short)[0])
+            n0, c0 = getattr(ops, "launches", 0), time.thread_time()
+            w, r = timed(steps)
+            cpu, nl = time.thread_time() - c0, getattr(ops, "launches", 0) - n0
+            walls.append(w)
+    walls.sort()
+    shorts.sort()
+    wall = walls[len(walls) // 2]
+    wall_short = shorts[len(shorts) // 2]
     tps = tokens / wall
     card = smp.summary()
     # the kernels of a few steps, timed on the card's own clock
@@ -129,9 +144,11 @@ def bench(which="127m", steps=40, precision="auto", out=sys.stdout):
     k_tps = 4 * batch * cfg["context"] / k_total if k_total else None
     steady = (steps - short) * batch * cfg["context"] / (wall - wall_short) if steps > short and wall > wall_short \
         else None
-    print(f"\n  {tps:,.0f} tokens/s over {wall:.1f} s (loss {r.history[0]:.3f})", file=out)
+    spread = f"; {repeats} runs {tokens / walls[-1]:,.0f} to {tokens / walls[0]:,.0f}" if repeats > 1 else ""
+    print(f"\n  {tps:,.0f} tokens/s over {wall:.1f} s, median run (loss {r.history[0]:.3f}{spread})", file=out)
     if steady:
         print(f"  {steady:,.0f} tokens/s steady (fit's own start and end left out: the speed of a long run)", file=out)
+    print(f"  {1000 * wall / steps:.1f} ms a step", file=out)
     if k_tps:
         print(f"  {k_tps:,.0f} tokens/s if the card did nothing but these kernels "
               f"(the rest is waiting: launches, the processor, cooling)", file=out)
@@ -179,7 +196,9 @@ def bench(which="127m", steps=40, precision="auto", out=sys.stdout):
             print("  product (build, M x N x K)                          launches  ms/step  TFLOPS", file=out)
             for t, name, c, tf in sorted(rows, reverse=True)[:30]:
                 print(f"  {name:<52} {c // 4:>5} {1000 * t / 4:8.2f}  {tf:6.1f}", file=out)
-    rec = {"bench": which, "params_m": round(count / 1e6, 1), "precision": precision, "tokens_per_s": round(tps),
+    rec = {"bench": which, "params_m": round(count / 1e6, 1), "precision": precision, "steps": steps, "runs": repeats,
+           "ms_per_step": round(1000 * wall / steps, 2), "tokens_per_s": round(tps),
+           "tokens_per_s_runs": [round(tokens / w) for w in walls],
            "steady_tokens_per_s": round(steady) if steady else None,
            "kernel_tokens_per_s": round(k_tps) if k_tps else None, "card": card,
            "kernels_ms_per_step": {g: round(1000 * t / 4, 3) for g, (t, _) in prof.items()} if prof else {},
@@ -582,7 +601,7 @@ def largest(out=sys.stdout, context=512, batch=4, steps=2, vocab=32000):
     return (0 if best else 1), best
 
 
-def main(what="127m", precision="auto", steps=40):
+def main(what="127m", precision="auto", steps=None):
     w = str(what or "127m").lower()
     if w == "check":
         return check()
@@ -595,4 +614,4 @@ def main(what="127m", precision="auto", steps=40):
     if w not in CONFIGS:
         print(f"apsi gpu bench {what}: {', '.join(CONFIGS)}, check, gemm, cards or max")
         return 2
-    return bench(w, int(steps), precision)
+    return bench(w, int(steps or 0), precision)
