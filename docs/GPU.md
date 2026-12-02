@@ -137,7 +137,7 @@ NumPy backend's (tests/test_gpu_train.py), on the Emulator and on the real card.
 
 | Extras | `ema=0.999` keeps a moving average of the weights (`r.ema_params`); `ewc=(anchor_params, fisher, strength)` pulls each weight toward an earlier task's value in proportion to its importance (continual learning without forgetting) |
 
-**Measured** (the GPT above, 10.9 M parameters; the same data.bin for both: 4,441 windows of 128 bytes of Apsi's
+**Measured with Apsi 2.4.4** (the GPT above, 10.9 M parameters; the same data.bin for both: 4,441 windows of 128 bytes of Apsi's
 documentation to train on, 234 held out; batch 32, AdamW 1e-3, 3 epochs; RTX 3060 12 GB; Apsi held the card near
 77 °C by its power limit, PyTorch 2.14 ran without temperature control and reached 79 °C at 121–132 W):
 
@@ -173,9 +173,20 @@ kernels (no cuBLAS), and the card never reaches 80 °C (the first rows: 20 and 1
 Against PyTorch's fp32 and tf32 (last row) Apsi is 2.6× and 1.8× as fast.
 Without administrator rights (cooling by pauses) the same model ran at 10,332 tokens/s: see the box at the top.
 
+**Apsi 2.6.6 on the same RTX 3060** (`apsi gpu bench`, 2 December 2026: the median of 3 whole runs, in turns with
+2.6.2 on the same Python, the card held at 79 °C or below by its fans and power limit, no pauses):
+
+| Model | Apsi 2.6.6 | Apsi 2.6.2 (mean of 2 runs) |
+|---|---:|---:|
+| GPT 10.9 M (160 steps a run) | **145,315 tokens/s**, 28.19 ms a step (runs 145,196–145,917) | 140,420 tokens/s |
+| GPT 127 M (40 steps a run) | **18,645 tokens/s**, 219.7 ms a step (runs 18,209–19,388) | 18,604 tokens/s |
+
+These runs are shorter than the 2-epoch runs in the tables above, so they are not compared with them. PyTorch was not
+run again for 2.6.6.
+
 Why the numbers differ: Apsi's bf16 kernels (tiled tensor-core products with the bias, activation and residual
 fused in, fused attention, a warp per row for the norms, one AdamW kernel over all parameters, the data resident on
-the card) are now faster than PyTorch's general kernels for this model. The RTX 3060 has no fp8 or fp4 hardware
+the card) were faster than PyTorch's general kernels for this model in those runs (Apsi 2.4.4 and 2.6.0). The RTX 3060 has no fp8 or fp4 hardware
 (that starts with the RTX 40 / Ada generation), so fp8 and fp4 there are *simulated* (rounded weights): they cost a
 little speed and serve to train models meant to run in those formats. True float32 is bounded by the card's float32
 rate; PyTorch's cuBLAS float32 is still faster than Apsi's three-pass float32. PyTorch uses less memory (its

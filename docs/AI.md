@@ -104,8 +104,8 @@ batch is gathered there, so the processor never makes the card wait inside an ep
 there is a card and the model is made of the layers it has: linear, activations, dropout, layer_norm, rms_norm,
 embedding, positional_encoding, residual, multi_head_attention, transformer_block (so `mlp`, `resnet_mlp`,
 `transformer_lm`, `transformer_encoder`), with `cross_entropy` or `mse`, Adam / AdamW / SGD, `clip=`, `schedule=`,
-`ema=` and `ewc=`. Several cards: `device="cuda:all"`. Measured on an RTX 3060: a 10.9 M-parameter GPT at 151,744
-tokens/s (PyTorch bf16 on the same data: 126,993), the card held at 77 °C — details in [`GPU.md`](GPU.md).
+`ema=` and `ewc=`. Several cards: `device="cuda:all"`. Measured with Apsi 2.6.6 on an RTX 3060 (`apsi gpu bench`, whole runs): a 10.9 M-parameter
+GPT at 145,315 tokens/s and a 127 M one at 18,645 tokens/s, the card at 78 °C at most — details in [`GPU.md`](GPU.md).
 
 ```apsi
 let r = fit(model, params, X, y, loss="cross_entropy", opt=adamw(lr=1e-3), epochs=3, batch_size=32,

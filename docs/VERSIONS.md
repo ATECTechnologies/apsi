@@ -2,7 +2,7 @@
 
 | | **2.6.6** (current) | **2.6.2** | **2.4.4** | **2.0.0** | **1.10.0** |
 |---|---|---|---|---|---|
-| AI training on the card | as 2.6.2 | exact on any number of cards, the same weights every run, `steps=`, checkpoints that resume bit for bit, a NaN guard, any optimizer / loss / layer, `gpu_tensor`, physics-informed networks | Apsi's own kernels, faster than PyTorch on the models it supports | — | — |
+| AI training on the card | as 2.6.2 | exact on any number of cards, the same weights every run, `steps=`, checkpoints that resume bit for bit, a NaN guard, any optimizer / loss / layer, `gpu_tensor`, physics-informed networks | Apsi's own kernels, no PyTorch or CUDA toolkit needed | — | — |
 | Heterogeneous graphs | as 2.6.2 | `hgt`, `typed_linear`, `typed_norm` | — | — | — |
 | Tokenizers | as 2.6.2 | `data.train_tokenizer` (byte-level BPE) | Hugging Face tokenizers (read) | — | — |
 | Engines | `apsi run` as 2.6.2, plus **native programs** (`apsi build --native`): Apsi → C → machine code with Apsi's own runtime, no Python inside | as 2.4.4 | bytecode engine + native compiler + Python-exact mode (`use pycompat`) | bytecode engine **+ native compiler** (`@native`, LLVM machine code), `parallel for`, NVIDIA GPU kernels | bytecode engine |
