@@ -44,6 +44,12 @@ def _clang_in(d):
     return p if os.path.isfile(p) else None
 
 
+def _is_mingw_clang(path):
+    """A clang that links for MinGW (llvm-mingw and the like): it has the x86-64 MinGW libraries next to it."""
+    root = os.path.dirname(os.path.dirname(os.path.realpath(path)))
+    return os.path.isdir(os.path.join(root, "x86_64-w64-mingw32"))
+
+
 def trim(tree):
     """Remove from an unpacked llvm-mingw what an x86-64 Windows build never uses."""
     for name in os.listdir(tree):
@@ -105,8 +111,8 @@ def find(auto_fetch=True):
             return c
     for cc in ("clang", "gcc", "cc"):
         p = shutil.which(cc)
-        if p:
-            return p
+        if p and (os.name != "nt" or (cc == "clang" and _is_mingw_clang(p))):
+            return p                  # on Windows only a MinGW clang: the link flags below are llvm-mingw's
     if os.name == "nt":
         if not auto_fetch:
             raise ToolchainError("Apsi's C toolchain is missing; run: apsi toolchain")
