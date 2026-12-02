@@ -88,7 +88,8 @@ def fetch(dest_parent, archive=None, quiet=False):
     trim(dest)
     if os.path.isfile(os.path.join(dest_parent, ZIP)):
         os.remove(os.path.join(dest_parent, ZIP))
-    if not _clang_in(dest):
+    # llvm-mingw is a Windows toolchain: its compiler is bin/clang.exe even when the installer is built on Linux
+    if not (_clang_in(dest) or os.path.isfile(os.path.join(dest, "bin", "clang.exe"))):
         raise ToolchainError(f"the toolchain in {dest} has no clang")
     return dest
 
