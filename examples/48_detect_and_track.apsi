@@ -4,7 +4,7 @@ use rt
 
 let bg = rt.background()            # learns the empty scene; lighting changes are taken out
 let tr = rt.tracker()               # the same id for the same thing, frame after frame
-let K = rt.intrinsics("hd", fov=70) # the camera's geometry
+let K = rt.intrinsics("hd", fov=70)  # the camera's geometry
 var last = [none]
 
 fn process(frame, info):

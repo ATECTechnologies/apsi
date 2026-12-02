@@ -241,7 +241,8 @@ fn add_todo(req):
 @app.get("/hello/{name}")
 fn hello(req) = {"hello": req.params["name"]}
 
-app.run(port=8000)
+if not testing():                  # apsi test: check the routes, do not start the server
+    app.run(port=8000)
 ```
 
 Run it: `apsi run 08_server.apsi --allow-net`, then `curl -X POST -d '{"text":"milk"}' localhost:8000/todos`.
@@ -363,7 +364,8 @@ async fn fetch(name, delay):
 async fn main():
     let results = await asyncio.gather(fetch("a", 0.02), fetch("b", 0.01))
     print(results)
-asyncio.run(main())
+if not testing():                  # apsi test --engine interp has no await
+    asyncio.run(main())
 ```
 
 Natively as is: `apsi build --native 13_async.apsi`. Under `apsi run` it uses Python's asyncio: `--allow-python=all`.

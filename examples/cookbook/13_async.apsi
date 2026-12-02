@@ -6,4 +6,5 @@ async fn fetch(name, delay):
 async fn main():
     let results = await asyncio.gather(fetch("a", 0.02), fetch("b", 0.01))
     print(results)
-asyncio.run(main())
+if not testing():                  # apsi test --engine interp has no await
+    asyncio.run(main())
