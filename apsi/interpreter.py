@@ -246,7 +246,9 @@ def _no_attr(obj, name, msg=None, names=None):
     from .errors import did_you_mean
     if names is None:
         try:
-            names = [n for n in dir(obj) if not n.startswith("_")]
+            # only names that Apsi lets a program use on this value (a suggestion must work where it is made)
+            names = [n for n in dir(obj) if not n.startswith("_") and n not in _FRAME_ATTRS
+                     and not (n in ("tofile", "dump") and isinstance(obj, np.ndarray))]
         except Exception:
             names = []
     err = RuntimeErr((msg or f"{type_name(obj)} has no attribute '{name}'") + did_you_mean(name, names))
@@ -1417,7 +1419,8 @@ class Interpreter:
         try:
             return self.py_import(f"{path}.{name}")
         except Exception:                                      # noqa: BLE001
-            raise NameErr(f"Python module '{path}' has no name '{name}'") from None
+            from .errors import did_you_mean
+            raise NameErr(f"Python module '{path}' has no name '{name}'" + did_you_mean(name, dir(mod))) from None
 
     def ex_Use(self, s, env):
         kind, where = self.import_target(s.path, self.dir_stack[-1], s.names, s.py)
@@ -1798,7 +1801,12 @@ class Interpreter:
             if name in v:
                 return v[name]
             e = e.parent
-        raise NameErr(f"'{name}' is not defined", n.line, n.col)
+        from .errors import did_you_mean
+        known, e = set(), env
+        while e is not None:
+            known.update(e.vars)
+            e = e.parent
+        raise NameErr(f"'{name}' is not defined" + did_you_mean(name, known), n.line, n.col)
 
     def ev_Unary(self, n, env):
         v = self.eval(n.operand, env)
@@ -2066,7 +2074,7 @@ class Interpreter:
             return self.get_attr(obj, n.name)
         except ApsiError as e:
             if e.line is None:
-                e.line, e.col = n.line, n.col
+                e.line, e.col = A.err_pos(n)                # at the attribute's name
             raise
 
     def get_attr(self, obj, name):
@@ -2086,8 +2094,9 @@ class Interpreter:
             m = obj.type.methods.get(name)
             if m is not None:
                 return BoundMethod(m, obj)
-            raise _no_attr(obj, name, f"{obj.type.name} has no field or method '{name}'",
-                           list(obj.fields) + list(obj.type.methods))
+            have = list(obj.fields) + [m for m in obj.type.methods if not m.startswith("_")]
+            raise _no_attr(obj, name, f"{obj.type.name} has no field or method '{name}' (it has: "
+                                      f"{', '.join(have) or 'nothing'})", have)
         if isinstance(obj, Record):
             if name in obj.fields:
                 return obj.fields[name]

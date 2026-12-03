@@ -404,7 +404,10 @@ class Repl:
     def command(self, name, rest):
         fn = COMMANDS.get(name) or COMMANDS.get(ALIASES.get(name, ""))
         if fn is None:
-            close = [c for c in COMMANDS if c.startswith(name[:2])] if name else []
+            import difflib                         # only commands that exist (and the aliases' commands)
+            close = difflib.get_close_matches(name, sorted(COMMANDS), n=3, cutoff=0.6) if name else []
+            if not close and name:
+                close = [c for c in sorted(COMMANDS) if c.startswith(name[:2])][:3]
             self.error(f"unknown command ':{name}'" + (f" — did you mean {', '.join(':' + c for c in close)}?"
                                                       if close else " — type :help"))
             return

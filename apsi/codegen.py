@@ -2294,6 +2294,11 @@ class Compiled:
         elif isinstance(e, TypeError) and ("positional argument" in msg or "unexpected keyword" in msg
                                            or "required positional" in msg):
             err = RuntimeErr(msg.replace("()", "()"))
+        elif type(e) is NameError and getattr(e, "name", None):
+            from .errors import NameErr, did_you_mean          # the same words as the checker's, names that exist
+            known = set(self.module_scope.names) | set(self.interp.globals.vars)
+            err = NameErr(f"'{e.name}' is not defined" + did_you_mean(e.name, known))
+            err.original = e
         else:
             err = wrap_python_error(e)
         self._locate(err, tb)
