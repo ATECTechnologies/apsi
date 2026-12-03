@@ -879,7 +879,7 @@ class CGen:
         from ..parser import parse, static_public
         with open(path, encoding="utf-8-sig") as fh:
             text = fh.read()
-            prog = exact_rewrite(ffi_rewrite(parse(text)))
+            prog = exact_rewrite(ffi_rewrite(_own_parse(text)))
         self.n_mods += 1
         mid = self.n_mods
         cname = f"mod{mid}_body"
@@ -1410,7 +1410,7 @@ class CGen:
             self.fn.scope.bind(nm)
         self.store(src, self.hold(self.expr(s.iter)))
         from ..parser import parse
-        tmpl = parse(f"""{ait} = {src}.__aiter__()
+        tmpl = _own_parse(f"""{ait} = {src}.__aiter__()
 {done} = false
 while true:
     try:
@@ -1898,7 +1898,7 @@ if {done}:
         if target is not None:
             self.assign_pattern(target, val) if not isinstance(target, A.AST) else self.assign_target(target, val)
         from ..parser import parse
-        tmpl = parse(f"""{ok} = true
+        tmpl = _own_parse(f"""{ok} = true
 try:
     pass
 except BaseException as {ex}:
@@ -2410,9 +2410,16 @@ finally:
         raise NativeError("*x is only allowed in calls and literals", e)
 
 
-def compile_c(src, filename="<program>", sources_out=None):
+def _own_parse(text):
+    """A parsed tree this compiler may change (comprehension names are renamed in place): a copy, so the tree the
+    parser keeps for others (apsi run in this process, the on-disk compile cache) never sees those changes."""
+    import copy
     from ..parser import parse
-    prog = parse(src)
+    return copy.deepcopy(parse(text))
+
+
+def compile_c(src, filename="<program>", sources_out=None):
+    prog = _own_parse(src)
     g = CGen(filename, src)
     c = g.program(prog)
     if sources_out is not None:
