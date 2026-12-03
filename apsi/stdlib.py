@@ -10,6 +10,7 @@ from fractions import Fraction
 import numpy as np
 
 from . import ops
+from . import device as _device_mod
 from . import autodiff as ad
 from .autodiff import Node
 from .errors import RuntimeErr, ShapeError, UnitError
@@ -1755,6 +1756,8 @@ def core_builtins():
         "grad": grad, "value_and_grad": value_and_grad, "derivative": derivative,
         "jacobian": jacobian, "hessian": hessian, "laplace": laplace, "stop_gradient": stop_gradient,
         "tree_map": _tree_map, "param_count": _param_count, "__destructure": destructure,
+        "device": _device_mod.device_builtin, "precision_of": _device_mod.precision_builtin,
+        "cpu_peak": _device_mod.cpu_peak_builtin,
         # precision & decorators
         "f16": F16, "f32": F32, "f64": F64, "i32": I32, "i64": I64,
         "precision": precision, "memo": memo, "timed": timed,

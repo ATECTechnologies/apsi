@@ -1614,15 +1614,19 @@ def _np_ckpt_load(path, params, opt, model=None):
     return params, step, ep, bi
 
 
-def _pinn_fit(model, params, points, loss, epochs=2000, opt=None, backend="auto", device="cuda", verbose=True,
-              schedule=None, clip=None, every=None, compensated=True, graph=None):
-    """Train a physics-informed network: loss(x, u, du, d2u) with u [N, m], du / d2u [N, d, m] (see apsi.pinn)."""
+def _pinn_fit(model, params, points, loss, epochs=2000, opt=None, backend="auto", device="auto", verbose=True,
+              schedule=None, clip=None, every=None, compensated=True, graph=None, precision="auto"):
+    """Train a physics-informed network: loss(x, u, du, d2u) with u [N, m], du / d2u [N, d, m] (see apsi.pinn).
+    device="gpu" / "cpu" / "auto" and precision="auto" / "fp32" / "fp64" as in every module."""
     from . import pinn
     try:
         return pinn.fit(model, params, points, loss, epochs, opt, backend, device, verbose, schedule, clip, every,
-                        compensated=compensated, graph=graph)
+                        compensated=compensated, graph=graph, precision=precision)
     except pinn.PinnError as e:
-        raise RuntimeErr(str(e)) from None
+        err = RuntimeErr(str(e))
+        if "precision=" in str(e):
+            err.kind = "ValueError"                  # an unsuitable precision is a ValueError, as natively
+        raise err from None
 
 
 def _pinn_derivatives(model, params, points, graph=None):
@@ -2236,7 +2240,30 @@ def fit(model, params, X, y=None, loss="mse", opt=None, epochs=10, batch_size=No
     freeze= / train_only=: parts of the model by name ("enc", "layers[0]", "w*", or a function of the path) that
     stay as they are / the only parts that learn (fine-tuning, training one part of a model at a time).
     """
+    from . import device as _devmod
+    if backend in (None, "numpy", "auto") and str(device).lower() in ("auto", "gpu", "cuda", "cpu") \
+            or str(device).lower().startswith("cuda:"):
+        # device="gpu" / "cpu" / "auto" (or APSI_DEVICE / apsi.toml) chooses the trainer, as in every module
+        placed = _devmod.resolve(None if str(device).lower() == "auto" and backend in (None, "auto") else device)
+        if str(device).lower() == "auto" and backend == "numpy":
+            placed = "cpu"                     # an explicit backend="numpy" stays on the processor
+        backend = "gpu" if placed == "gpu" else "numpy"
     which = _backend(backend, model, loss if isinstance(loss, str) else None, True)
+    prec_used = _devmod.resolve_precision(None if str(precision).lower() == "auto" else precision,
+                                          "gpu" if which == "gpu" else "cpu", False) \
+        if str(precision).lower() in _devmod.PRECISIONS else str(precision)
+    res = _fit_on(which, model, params, X, y, loss, opt, epochs, batch_size, seed, verbose, clip, schedule, val,
+                  backend, graph, mask, device, precision, ema, ewc, parallel, stages, micro_batches, compensated,
+                  freeze, train_only, compile, workers)
+    if isinstance(res, Record):
+        res.fields["device"] = "gpu" if which == "gpu" else ("cpu" if which in ("numpy", "native") else which)
+        res.fields["precision"] = prec_used
+    return res
+
+
+def _fit_on(which, model, params, X, y, loss, opt, epochs, batch_size, seed, verbose, clip, schedule, val, backend,
+            graph, mask, device, precision, ema, ewc, parallel, stages, micro_batches, compensated, freeze, train_only,
+            compile, workers):
     if which == "gpu":
         from . import gpu_train
         dev = "cuda" if str(device).lower() in ("auto", "gpu", "cuda") else device

@@ -22,8 +22,14 @@
 
 use data
 use models
+use precision as _lp
 
 let _set_seed = seed
+
+# where a model trains and in what number format: the same device= / precision= values as every module
+fn _dev(want) = device(want)
+fn _prec_of(want, dev, training) = precision_of(want, dev, training)
+let _ROUND = {"bf16": "bf16", "fp16": "f16", "fp8": "fp8_e4m3"}     # stored in this format after every step
 
 fn _now() = float(clock() / 1[s])
 
@@ -814,6 +820,8 @@ fn fit_turns(tok, turns, system, budget):
 # =============================================================================== the model object
 class LLM:
     var cfg = none
+    var device = "cpu"
+    var precision = "fp32"
     var tok = none
     var params = none
     var records = []
@@ -844,8 +852,9 @@ class LLM:
 
     fn train(self, steps=500, batch=8, lr=3e-3, warmup=none, accumulate=1, clip=1.0, weight_decay=0.1,
              eval_every=none, val_fraction=0.05, log_every=50, seed=0, label_smoothing=0.0, checkpoint=none,
-             verbose=true, data=none):
-        # every parameter learns; log_every=0 prints only the last step
+             verbose=true, data=none, device=none, precision=none):
+        # every parameter learns; log_every=0 prints only the last step. device= / precision=: as llm.create
+        self._place(device, precision)
         if data is not none:
             self.add_data(data)
         if len(self.records) == 0:
@@ -863,11 +872,12 @@ class LLM:
 
     fn finetune(self, data=none, steps=200, rank=8, alpha=none, lr=1e-3, targets=none, batch=8, warmup=none,
                 accumulate=1, clip=1.0, log_every=50, seed=0, label_smoothing=0.0, verbose=true, weight=1.0, merge=true,
-                replay=0.3):
+                replay=0.3, device=none, precision=none):
         # low-rank adaptation: the weights stay frozen and learn W + (A @ B) · alpha / rank, a small fraction of the
         # parameters (fast, little memory, hard to forget what the model knew). merge=true folds the adapters in,
         # so the model runs as fast as before; merge=false keeps them in m.adapters (apply with lora_merge).
         # replay: the share of batches drawn from what the model learned before, so new data does not overwrite it
+        self._place(device, precision)
         var recs = self.records
         var ws = self.weights
         if data is not none:
@@ -903,6 +913,24 @@ class LLM:
         res["frozen"] = count_params(base)
         return record(**res)
 
+    fn _place(self, want_device, want_precision):
+        # the device and number format of this training (given here, or as at llm.create, or the program's setting)
+        let dev = _dev(want_device if want_device is not none else self.device)
+        let prec = _prec_of(want_precision if want_precision is not none else self.precision, dev, true)
+        if dev == "gpu":
+            raise RuntimeError("use llm does not train on the GPU in this build; train with device=\"cpu\" (layers.fit(device=\"gpu\") and apsi gpu train use the card)")
+        if prec == "fp64" and self.cfg.dtype != "float64":
+            self.params = tree_map(fn(x) => tensor(x, "float64"), self.params)
+            self.cfg.dtype = "float64"
+        self.device = dev
+        self.precision = prec
+
+    fn _report(self):
+        # the first line of a training log: where it runs and in what format
+        let c = cpu_peak()
+        let pk = f", peak {c.peak_gflops:.0f} GFLOP/s" if c.peak_gflops is not none else ""
+        return f"training on the {'GPU' if self.device == 'gpu' else 'CPU'} ({c.threads} threads, {c.simd}{pk}), precision {self.precision}"
+
     fn _loop(self, train_ds, val_ds, p0, build, opt, steps, batch, lr, warmup, accumulate, clip, eval_every, log_every,
              seed, label_smoothing, checkpoint, verbose):
         # the training loop shared by train and finetune: p are the trained values, build(p) the model's parameters
@@ -915,6 +943,11 @@ class LLM:
         let t0 = _now()
         var tokens = 0
         var last = 0.0
+        let flops_tok = 6.0 * active_params(cfg, self.params)        # forward + backward, per token trained
+        let peak = cpu_peak().peak_gflops
+        let rnd = _ROUND.get(self.precision)
+        if verbose:
+            print(self._report())
         for st in range(int(steps)):
             var gsum = none
             var lsum = 0.0
@@ -930,11 +963,16 @@ class LLM:
             let cg = clip_grads(g, clip)
             let rate = lr_at(self.steps_done + st, self.steps_done + int(steps), lr, wu)
             p = opt.step(p, cg[0], rate)
+            if rnd is not none:
+                p = tree_map(fn(x) => _lp.round_to(x, rnd), p)
             last = lsum / accumulate
             self.history.append(last)
             if verbose and ((every > 0 and st % every == 0) or st == int(steps) - 1):
                 let el = _now() - t0
-                print(f"step {self.steps_done + st + 1}: loss {last:.4f}  lr {rate:.2e}  grad-norm {cg[1]:.2f}  {tokens / max(el, 1e-9):,.0f} tokens/s")
+                let tps = tokens / max(el, 1e-9)
+                let gf = tps * flops_tok / 1e9
+                let share = f" ({100.0 * gf / peak:.1f} % of the processor's peak)" if peak is not none and self.device == "cpu" else ""
+                print(f"step {self.steps_done + st + 1}: loss {last:.4f}  lr {rate:.2e}  grad-norm {cg[1]:.2f}  {tps:,.0f} tokens/s  {gf:.2f} GFLOP/s{share}")
             if eval_every and val_ds is not none and (st + 1) % int(eval_every) == 0:
                 let vl = self._eval(build(p), val_ds)
                 if verbose:
@@ -1019,7 +1057,7 @@ class LLM:
         return self.cfg.context
 
     fn save(self, path):
-        models.save_model(path, self._live(), metadata={"llm_config": json_str(_rec_to_dict(self.cfg)), "llm_tokenizer": json_str(self.tok.to_dict()), "llm_steps": str(self.steps_done)})
+        models.save_model(path, self._live(), metadata={"llm_config": json_str(_rec_to_dict(self.cfg)), "llm_tokenizer": json_str(self.tok.to_dict()), "llm_steps": str(self.steps_done), "llm_precision": self.precision})
         return path
 
 class Conversation:
@@ -1115,7 +1153,7 @@ fn _sources(data, default_weight):
 
 fn create(data=none, tokenizer="bpe", vocab=1024, layers=4, d=128, heads=4, kv_heads=none, ff=none, context=128,
           experts=0, top_k=2, moe_every=1, dropout=0.0, tie=true, seed=0, system=none, data_weight=1.0, forward=none,
-          init=none, **extra):
+          init=none, device="auto", precision="auto", **extra):
     # a new model: the tokenizer is learned from data (bpe or chars), or bytes. forward(cfg, params, ids, caches,
     # offset, train, seed) and init(cfg, seed) replace the built-in transformer with a model of your own.
     let src = _sources(data, data_weight)
@@ -1129,8 +1167,14 @@ fn create(data=none, tokenizer="bpe", vocab=1024, layers=4, d=128, heads=4, kv_h
         tok = char_tokenizer(_texts_of(records))
     else:
         tok = bpe_tokenizer(_texts_of(records), vocab)
+    let dev = _dev(device)
+    let prec = _prec_of(precision, dev, false)
+    if prec == "fp64" and "dtype" not in extra:
+        extra["dtype"] = "float64"
     let cfg = config(tok.size, d, layers, heads, kv_heads, ff, context, experts, top_k, moe_every, dropout=dropout, tie=tie, **extra)
     var m = _make(cfg, tok, init_params(cfg, seed) if init is none else init(cfg, seed))
+    m.device = dev
+    m.precision = prec
     m.system = system
     m.fwd = forward
     m.records = records
@@ -1146,5 +1190,7 @@ fn load(path0, forward=none):
     let cfg = config(c["vocab"], c["d"], c["layers"], c["heads"], c["kv_heads"], c["ff"], c["context"], c["experts"], c["top_k"], c["moe_every"], c["rope_base"], c["norm_eps"], c["tie"], c["aux_weight"], c["z_weight"], c["dropout"], c["init_std"], c["dtype"] if "dtype" in ks else "float32", c["rope_scale"] if "rope_scale" in ks else 1.0)
     var m = _make(cfg, tokenizer_from(json_parse(meta["llm_tokenizer"])), models.load_model(path))
     m.steps_done = int(meta["llm_steps"]) if "llm_steps" in keys(meta) else 0
+    m.precision = meta["llm_precision"] if "llm_precision" in keys(meta) else ("fp64" if cfg.dtype == "float64" else "fp32")
+    m.device = _dev(none)
     m.fwd = forward
     return m

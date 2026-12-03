@@ -633,6 +633,12 @@ fn _loss_fn(loss):
 
 fn fit(model, params, X, y=none, loss="mse", opt=none, epochs=10, batch_size=none, seed=0, verbose=true, clip=none, schedule=none, val=none, backend="numpy", graph=none, mask=none, **more):
     # graph / mask: node-level graph tasks — the whole graph every step, only the nodes where mask is true count
+    # device= / precision=: the same values as every module ("gpu", "cpu", "auto"; "fp32", "bf16" …)
+    let want_dev = more.get("device", "auto")
+    let dev = "cpu" if backend == "numpy" and want_dev == "auto" else _which_device(want_dev)
+    if dev == "gpu":
+        raise RuntimeError("native layers.fit trains on the processor in this build; device=\"gpu\" trains on the card under apsi run")
+    let prec = precision_of(none if more.get("precision", "auto") == "auto" else more.get("precision"), dev, false)
     let lf0 = loss if callable(loss) else _loss_fn(loss)
     let o = opt if opt != none else adam(1e-3)
     let target = X if y == none else y
@@ -680,7 +686,7 @@ fn fit(model, params, X, y=none, loss="mse", opt=none, epochs=10, batch_size=non
         if verbose and (ep % max(1, epochs // 10) == 0 or ep == epochs - 1):
             print(f"epoch {ep + 1}/{epochs}  loss {total:.6g}" + (f"  val {val_hist[len(val_hist) - 1]:.6g}" if val != none else ""))
     seed_pop()
-    return record(params=p, history=history, val_history=val_hist, device="native")
+    return record(params=p, history=history, val_history=val_hist, device="cpu", precision=prec)
 
 # ---- physics-informed networks (the processor path of apsi run's pinn module: autodiff of any order)
 # u [N, m], du [N, d, m] (du[:, i, k] = du_k / dx_i), d2u [N, d, m] (d2u[:, i, k] = d2u_k / dx_i^2)
@@ -713,7 +719,36 @@ fn pinn_derivatives(model, params, points, graph=none):
     let j = _pinn_jets(model, params, _pinn_points(points), graph)
     return record(u=stop_gradient(j[0]), du=stop_gradient(j[1]), d2u=stop_gradient(j[2]))
 
-fn pinn_fit(model, params, points, loss, epochs=2000, opt=none, backend="auto", device="cuda", verbose=true, schedule=none,
+fn _which_device(want) = device(want)
+
+fn _pinn_precision(want, dev):
+    let w = str(want if want != none else "auto").lower()
+    if w == "auto":
+        return "fp32" if dev == "gpu" else "fp64"
+    if w == "fp32" or w == "fp64" or w == "tf32":
+        if w == "fp64" and dev == "gpu":
+            raise ValueError("precision=\"fp64\": the GPU trains PINNs in fp32; use device=\"cpu\" for fp64")
+        return "fp32" if w == "tf32" else w
+    raise ValueError(f"precision=\"{w}\" is not suitable for PINN training: the first and second derivatives in the residual lose their accuracy in it; use \"fp32\" or \"fp64\" (or \"auto\")")
+
+fn pinn_fit(model, params, points, loss, epochs=2000, opt=none, backend="auto", device="auto", verbose=true, schedule=none,
+            clip=none, every=none, compensated=true, graph=none, precision="auto"):
+    # device="gpu" / "cpu" / "auto" and precision= ("auto", "fp32", "fp64") as in every module
+    var b0 = backend
+    let d = str(device).lower()
+    if (d == "gpu" or d == "cpu" or d == "auto") and str(backend).lower() == "auto":
+        b0 = "gpu" if _which_device(none if d == "auto" else d) == "gpu" else "numpy"
+    let env_p0 = getenv("APSI_PRECISION")
+    _pinn_precision(precision if precision != "auto" else (env_p0 if env_p0 != none and env_p0 != "" else "auto"),
+                    "gpu" if b0 == "gpu" or b0 == "cuda" else "cpu")              # an unsuitable format: before training
+    let r = _pinn_fit(model, params, points, loss, epochs, opt, b0, "cuda" if d == "auto" or d == "gpu" or d == "cpu" else device,
+                      verbose, schedule, clip, every, compensated, graph)
+    let dev = "gpu" if r.backend == "gpu" else "cpu"
+    let env_p = getenv("APSI_PRECISION")
+    let prec = _pinn_precision(precision if precision != "auto" else (env_p if env_p != none and env_p != "" else "auto"), dev)
+    return record(params=r.params, history=r.history, backend=r.backend, seconds=r.seconds, device=dev, precision=prec)
+
+fn _pinn_fit(model, params, points, loss, epochs=2000, opt=none, backend="auto", device="cuda", verbose=true, schedule=none,
             clip=none, every=none, compensated=true, graph=none):
     # backend "gpu" (or "auto" with a card): the weights, the points and every derivative stay on the card, in float32;
     # "numpy" / "cpu": the processor in float64, as apsi run without a card

@@ -996,3 +996,55 @@ fn __destructure_walk(v, sp, out):
     return out
 
 fn __destructure(value, spec) = __destructure_walk(value, spec, [])
+
+
+fn _env_setting(name):
+    let v = getenv(name)
+    return none if v == none or v == "" else str(v)
+
+fn device(want=none):
+    # "gpu" or "cpu": want, or APSI_DEVICE, resolved ("auto": the GPU when there is one)
+    let w = str(want if want != none else (_env_setting("APSI_DEVICE") ?? "auto")).lower()
+    if w == "gpu" or w == "cuda" or w.startswith("cuda:"):
+        if not __builtin("gpu_available")():
+            raise RuntimeError(f"device=\"{w}\": no GPU was found (an NVIDIA card with its driver); use device=\"cpu\" or device=\"auto\"")
+        return "gpu"
+    if w == "cpu" or w == "processor":
+        return "cpu"
+    if w == "auto":
+        return "gpu" if __builtin("gpu_available")() else "cpu"
+    raise RuntimeError(f"device must be \"gpu\", \"cpu\" or \"auto\" (got \"{want}\")")
+
+fn precision_of(want=none, on=none, training=false):
+    let all = ["auto", "fp64", "fp32", "tf32", "bf16", "fp16", "fp8", "fp6", "fp4", "int8", "int4"]
+    let trainable = ["fp64", "fp32", "tf32", "bf16", "fp16", "fp8"]
+    var w = str(want if want != none else (_env_setting("APSI_PRECISION") ?? "auto")).lower()
+    if w not in all:
+        raise RuntimeError(f"precision must be one of {', '.join(all)} (got \"{want}\")")
+    let dev = on if on != none else device(none)
+    if w == "auto":
+        w = "bf16" if dev == "gpu" else "fp32"
+    if training and w not in trainable:
+        raise RuntimeError(f"precision=\"{w}\" stores finished weights (inference); training needs one of {', '.join(trainable)}")
+    if w == "tf32" and dev != "gpu":
+        w = "fp32"
+    return w
+
+fn cpu_peak():
+    # the processor: threads, vector unit, clock and its theoretical fp32 peak in GFLOP/s (none: clock unknown)
+    let i = __builtin("_native_info")()
+    let simd = [str(s) for s in i["simd"]]
+    let lanes = 16 if "avx512f" in simd or "avx512" in simd else (8 if "avx2" in simd else 4)
+    let name = "AVX-512" if lanes == 16 else ("AVX2/FMA" if lanes == 8 else "SSE/NEON")
+    var ghz = none
+    if exists("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq"):
+        ghz = int(read_text("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq").strip()) / 1e6
+    elif exists("/proc/cpuinfo"):
+        var best = 0.0
+        for line in read_text("/proc/cpuinfo").splitlines():
+            if line.startswith("cpu MHz"):
+                best = max(best, float(line.split(":")[1]))
+        ghz = best / 1000 if best > 0 else none
+    let threads = int(i["threads"])
+    let cores = max(1, threads // 2) if exists("/proc/cpuinfo") and " ht " in read_text("/proc/cpuinfo") else threads
+    return record(threads=threads, cores=cores, simd=name, ghz=ghz, peak_gflops=cores * lanes * 4 * ghz if ghz != none else none)

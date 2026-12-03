@@ -16,6 +16,7 @@ activations' first three derivatives). Only u, du, d2u and their gradients cross
 evaluated with Apsi's autodiff. On the processor ("numpy") the derivatives come from Apsi's autodiff of any order, for
 any model. The two give the same training (tested to float32 precision)."""
 import math
+import os
 import time
 
 import numpy as np
@@ -227,9 +228,42 @@ def _linear_params(model, params):
 
 
 # ============================================================================== training
-def fit(model, params, points, loss, epochs=2000, opt=None, backend="auto", device="cuda", verbose=True,
-        schedule=None, clip=None, every=None, ops_=None, compensated=True, graph=None):
-    """Train so that loss(x, u, du, d2u) gets small; see the module's description."""
+def _pinn_precision(want, dev):
+    w = str(want or "auto").lower()
+    if w == "auto":
+        return "fp32" if dev == "gpu" else "fp64"
+    if w in ("fp32", "fp64", "tf32"):
+        if w == "fp64" and dev == "gpu":
+            raise PinnError('precision="fp64": the GPU trains PINNs in fp32; use device="cpu" for fp64')
+        return "fp32" if w == "tf32" else w
+    raise PinnError(f'precision="{w}" is not suitable for PINN training: the first and second derivatives in the '
+                    f'residual lose their accuracy in it; use "fp32" or "fp64" (or "auto")')
+
+
+def fit(model, params, points, loss, epochs=2000, opt=None, backend="auto", device="auto", verbose=True,
+        schedule=None, clip=None, every=None, ops_=None, compensated=True, graph=None, precision="auto"):
+    """Train so that loss(x, u, du, d2u) gets small; see the module's description. device="gpu" / "cpu" / "auto"
+    and precision= ("auto", "fp32", "fp64") as in every module; the result says which were used."""
+    from . import device as _devmod
+    d = str(device).lower()
+    if d in ("gpu", "cpu", "auto") and str(backend).lower() == "auto":
+        dev = _devmod.resolve(None if d == "auto" else d)
+        backend, device = ("gpu", "cuda") if dev == "gpu" else ("numpy", "cuda")
+    elif d == "auto":
+        device = "cuda"
+    prec = _pinn_precision(precision if str(precision).lower() != "auto" else
+                           os.environ.get("APSI_PRECISION") or "auto",
+                           "gpu" if str(backend).lower() in ("gpu", "auto") and ops_ is not None else
+                           ("gpu" if str(backend).lower() == "gpu" else "cpu"))
+    r = _fit(model, params, points, loss, epochs, opt, backend, device, verbose, schedule, clip, every, ops_,
+             compensated, graph)
+    r.fields["device"] = "gpu" if r.fields.get("backend") == "gpu" else "cpu"
+    r.fields["precision"] = "fp32" if r.fields["device"] == "gpu" else prec
+    return r
+
+
+def _fit(model, params, points, loss, epochs=2000, opt=None, backend="auto", device="cuda", verbose=True,
+         schedule=None, clip=None, every=None, ops_=None, compensated=True, graph=None):
     from .stdlib import Adam, value_and_grad
     X = np.ascontiguousarray(np.asarray(ops.raw(points), np.float64))
     if X.ndim == 1:

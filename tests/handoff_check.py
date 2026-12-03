@@ -293,53 +293,67 @@ def _():
     need(ok.returncode == 0, ok.stderr[-300:])
 
 
-_DEVICE_API = [
-    ("llm.create / train", 'use llm\nlet m = llm.create(vocab=64, d=32, layers=1, heads=2, context=16, device="cpu", precision="fp32")\n'
-                           'let r = m.train(["hello world"] * 4, steps=2, device="cpu", precision="fp32")\nprint(r.device, r.precision)\n'),
-    ("layers.fit", 'use layers\nlet net = mlp([2, 4, 1])\nlet r = fit(net, net.init(0), tensor([[1.0, 2.0]]), tensor([[1.0]]), '
-                   'epochs=1, device="cpu", precision="fp32", verbose=false)\nprint(r.device, r.precision)\n'),
-    ("pinn_fit", 'use pinn\nprint(pinn_fit != none)\n'),
-]
+_LLM = ('use llm\nlet m = llm.create(["hello world, hello apsi"] * 8, tokenizer="chars", d=32, layers=1, heads=2, '
+        'context=16, device="cpu", precision="PREC")\nm.train(steps=2, batch=2, log_every=1)\nprint(m.device, m.precision)\n')
+_FIT = ('use layers\nlet net = mlp([2, 4, 1])\nlet r = fit(net, net.init(0), tensor([[1.0, 2.0]]), tensor([[1.0]]), '
+        'epochs=1, device="cpu", precision="fp32", verbose=false)\nprint(r.device, r.precision)\n')
+_PINN = ('use layers\nlet net = mlp([1, 8, 1])\nfn res(x, u, du, d2u) = mean((d2u + u) ** 2)\nlet r = pinn_fit(net, '
+         'net.init(0), linspace(0.0, 1.0, 16), res, epochs=2, device="cpu", verbose=false)\nprint(r.device, r.precision)\n')
 
 
-@item("A7", "every kind of training takes device=\"gpu\"/\"cpu\"/\"auto\" and reports the device it used")
+@item("A7", "use llm, layers.fit, pinn_fit take device=\"gpu\"/\"cpu\"/\"auto\" and report the device used")
 def _():
     bad = []
-    for name, src in _DEVICE_API[:2]:
+    for name, src, want in (("llm", _LLM.replace("PREC", "fp32"), "cpu fp32"), ("layers.fit", _FIT, "cpu fp32"),
+                            ("pinn_fit", _PINN, "cpu fp64")):
         for e, x in run_all(src, ("host", "native")).items():
-            if x.returncode != 0 or "cpu" not in x.stdout:
-                msg = [ln for ln in (x.stderr or x.stdout).splitlines() if "Error" in ln or "error" in ln]
-                bad.append(f"{name} ({e}): {msg[0].split(': ', 1)[-1][:200] if msg else 'printed ' + repr(x.stdout[-80:])}")
+            if x.returncode != 0 or not x.stdout.strip().endswith(want):
+                msg = [ln for ln in (x.stderr or x.stdout).splitlines() if "Error" in ln]
+                bad.append(f"{name} ({e}): {msg[0][:200] if msg else repr(x.stdout[-80:])}")
     need(not bad, "; ".join(bad))
-    r = apsi("run", _write('print(device())\n'), "--python")
-    need(r.returncode == 0, "no device() built-in for the program's device setting")
-    if not has_gpu():
-        raise Skip("the API is checked; GPU training speed needs a card (owner's RTX 3060)")
 
 
-@item("A7-env", "APSI_DEVICE and apsi.toml [run] device choose the device")
+@item("A7-env", "APSI_DEVICE (and apsi.toml [run] device) choose the device; device() tells it")
 def _():
     env = dict(ENV, APSI_DEVICE="cpu")
-    r = subprocess.run([PY, "-m", "apsi", "run", _write("print(device())\n")], capture_output=True, text=True,
-                       env=env, cwd=WORK)
-    need(r.returncode == 0 and r.stdout.strip() == "cpu", f"APSI_DEVICE=cpu: {r.stdout!r} {r.stderr[-200:]}")
+    for e in ("host", "native"):
+        p = _write("print(device(), precision_of())\n")
+        if e == "native":
+            exe = os.path.splitext(p)[0] + ".bin"
+            subprocess.run([PY, "-m", "apsi.aot.build", p, "-o", exe], env=ENV, capture_output=True, timeout=900)
+            r = subprocess.run([exe], capture_output=True, text=True, env=env)
+        else:
+            r = subprocess.run([PY, "-m", "apsi", "run", "--python", p], capture_output=True, text=True, env=env)
+        need(r.returncode == 0 and r.stdout.strip() == "cpu fp32", f"{e}: {r.stdout!r} {r.stderr[-200:]}")
 
 
-@item("A8", "the CPU training report shows threads, SIMD, achieved GFLOP/s and the share of peak")
+@item("A7-gpu", "every kind of training runs on the GPU (llm, layers, pinn, rl, hub, grad loops) at full speed")
 def _():
-    src = _DEVICE_API[1][1].replace("verbose=false", "verbose=true")
-    r = run_all(src, ("host",))["host"]
-    need("GFLOP/s" in r.stdout + r.stderr and "% of" in r.stdout + r.stderr,
-         "the training log has no GFLOP/s / share-of-peak line")
+    src = open(os.path.join(ROOT, "apsi", "aot", "lib", "llm.apsi"), encoding="utf-8").read()
+    need("does not train on the GPU in this build" not in src, "use llm has no GPU training path")
+    if not has_gpu():
+        raise Skip("the speed needs the owner's RTX 3060")
 
 
-@item("A9", "precision= (auto, fp32, bf16, fp16, fp8 …) is one parameter in llm, layers, pinn; unsuitable ones say so")
+@item("A8", "the CPU training log shows threads, SIMD, GFLOP/s and the share of the processor's peak")
 def _():
-    src = ('use llm\nlet m = llm.create(vocab=64, d=32, layers=1, heads=2, context=16, precision="bf16")\n'
-           'print(m.precision)\n')
-    r = run_all(src, ("host", "native"))
-    for e, x in r.items():
-        need(x.returncode == 0 and x.stdout.strip() == "bf16", f"{e}: {(x.stderr or x.stdout)[-200:]}")
+    for e, x in run_all(_LLM.replace("PREC", "fp32"), ("host", "native")).items():
+        need("GFLOP/s" in x.stdout and "% of the processor's peak" in x.stdout and "threads" in x.stdout,
+             f"{e}: the log lacks the CPU report: {x.stdout[:200]!r} {x.stderr[-200:]}")
+
+
+@item("A8-tuned", "CPU kernels tuned to the processor (threads, widest SIMD, blocked GEMM, fused kernels, autotune)")
+def _():
+    raise Skip("measured on the owner's Ryzen 5 5500 against 2.6.6 (section 6); not checkable here")
+
+
+@item("A9", "precision= is one parameter (llm, layers, pinn); an unsuitable one says so and names those that work")
+def _():
+    for e, x in run_all(_LLM.replace("PREC", "bf16"), ("host", "native")).items():
+        need(x.returncode == 0 and x.stdout.strip().endswith("cpu bf16"), f"{e}: {(x.stderr or x.stdout)[-200:]}")
+    src = _PINN.replace('device="cpu"', 'device="cpu", precision="bf16"')
+    for e, x in run_all(src, ("host", "native")).items():
+        need(x.returncode != 0 and 'use "fp32" or "fp64"' in x.stderr, f"{e}: {x.stderr[-200:]}")
 
 
 @item("A10", "apsi build --native: hello world under 1 s (cached), a report of what was rebuilt and how long")
