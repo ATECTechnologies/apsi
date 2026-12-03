@@ -1,0 +1,15 @@
+use models
+use layers
+# an .apsim keeps empty records and lists (layers without parameters), also when it is sharded
+let tree = [record(W=ones(2, 3), b=zeros(3)), record(), record(W=ones(3, 1)), [], {"x": []}]
+let p1 = save_model("out_empty/e.apsim", tree)
+let back = load_model(p1)
+print(len(back), back[1], back[3], back[4].x, shape(back[2].W))
+let p2 = save_model("out_empty/sh.apsim", tree, shard="20B")
+let back2 = load_model(p2)
+print(len(back2), back2[1], back2[3], back2[4].x, shape(back2[0].W))
+let net = mlp([2, 4, 1])
+let params = net.init(1)
+save_model("out_empty/net.apsim", params)
+let x = tensor([[1.0, 2.0]])
+print(max(abs(net(load_model("out_empty/net.apsim"), x) - net(params, x))))

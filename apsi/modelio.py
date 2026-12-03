@@ -379,7 +379,27 @@ def _entries(params):
         if a.dtype not in _DT:
             a = a.astype(np.float32)
         out[name] = np.ascontiguousarray(a)
+    meta["empty"] = _empty_paths(params)
     return out, meta
+
+
+def _empty_paths(tree, prefix=""):
+    """Paths of empty records, dicts and lists (a layer without parameters): they hold no tensor, so they are kept
+    by name and put back on loading; otherwise the tree would come back with fewer entries."""
+    if isinstance(tree, (Record, dict)) or (hasattr(tree, "fields") and hasattr(tree, "type")):
+        items = list((tree.fields if not isinstance(tree, dict) else tree).items())
+        kind = "dict" if isinstance(tree, dict) else "record"
+    elif isinstance(tree, (list, tuple)):
+        items = [(str(i), v) for i, v in enumerate(tree)]
+        kind = "list"
+    else:
+        return {}
+    if not items:
+        return {prefix.rstrip("."): kind} if prefix else {}
+    out = {}
+    for k, v in items:
+        out.update(_empty_paths(v, f"{prefix}{k}."))
+    return out
 
 
 def _layout(header):
@@ -429,6 +449,7 @@ def save_model(path, params, metadata=None, shard="4GB", sign=False, check=None)
     user = metadata.fields if isinstance(metadata, Record) else dict(metadata or {})
     base = {"format": FORMAT, "version": VERSION, "apsi": __version__,
             "units": json.dumps(meta["units"]), "qtensors": json.dumps(meta["qtensors"]),
+            "empty": json.dumps(meta["empty"]),
             "metadata": json.dumps({str(k): v for k, v in user.items()}, default=str)}
     limit = _size(shard)
     shards, cur, size = [], {}, 0
@@ -616,6 +637,8 @@ def load_model(path, verify=True, key=None, check=None):
                                 info["shape"], info["axis"], dim, info["packed"])
         for name, a in flat.items():
             out[name] = Quantity(a, Dim(units[name])) if name in units else a
+        for name, kind in json.loads(meta.get("empty", "{}")).items():
+            out[name] = [] if kind == "list" else ({} if kind == "dict" else Record())
         return _nest(out)
     except RuntimeErr:
         raise

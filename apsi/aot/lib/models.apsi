@@ -19,8 +19,41 @@ fn _flatten(tree, prefix, out):
     out[prefix.rstrip(".")] = tensor(tree) if not (ndim(tree) > 0) else tree
     return out
 
-fn _nest(flat):
+fn _empty_paths(tree, prefix, out):
+    # paths of empty records, dicts and lists (a layer without parameters): they hold no tensor, so they are kept
+    # by name in the header and put back on loading; otherwise the tree would come back with fewer entries
+    if isinstance(tree, _prec.QTensor) or __unit_str(tree) != none:
+        return out
+    var items = []
+    var kind = ""
+    if isinstance(tree, dict):
+        kind = "dict"
+        for k in tree:
+            items.append([str(k), tree[k]])
+    elif isinstance(tree, list) or isinstance(tree, tuple):
+        kind = "list"
+        for i in range(len(tree)):
+            items.append([str(i), tree[i]])
+    elif __is_rec(tree):
+        kind = "record"
+        let d = __rec_dict(tree)
+        for k in d:
+            items.append([str(k), d[k]])
+    else:
+        return out
+    if len(items) == 0:
+        if prefix != "":
+            out[prefix.rstrip(".")] = kind
+        return out
+    for it in items:
+        _empty_paths(it[1], prefix + it[0] + ".", out)
+    return out
+
+fn _nest(flat, empty=none):
     var root = {}
+    if empty != none:
+        for name in empty:
+            flat[name] = "__apsi_empty__" + empty[name]
     for name in flat:
         let parts = name.split(".")
         var node = root
@@ -32,6 +65,8 @@ fn _nest(flat):
     return _build(root)
 
 fn _build(d):
+    if isinstance(d, str) and d.startswith("__apsi_empty__"):
+        return [] if d == "__apsi_empty__list" else ({} if d == "__apsi_empty__dict" else record())
     if not isinstance(d, dict):
         if isinstance(d, _prec.QTensor):
             return d
@@ -181,7 +216,8 @@ fn save_model(path, params, metadata=none, shard="4GB", sign=false):
     let ent = _entries(params)
     let tensors = ent[0]
     let base = {"format": "apsi-model", "version": "1", "apsi": __apsi_version(), "units": _pyjson(ent[1]),
-                "qtensors": _pyjson(ent[2]), "metadata": _pyjson(user)}
+                "qtensors": _pyjson(ent[2]), "empty": _pyjson(_empty_paths(params, "", {})),
+                "metadata": _pyjson(user)}
     let dir = p.rsplit("/", 1)[0] if "/" in p else ""
     if dir != "":
         __fs("mkdir", dir, none)
@@ -412,7 +448,7 @@ fn load_model(path, verify=true, key=none):
                 raise RuntimeError(f"{_base_name(p)} is not signed")
             if sig != _signature(idx["metadata"].get("shards", {}), base, key):
                 raise RuntimeError(f"the signature of {_base_name(p)} does not match: the file was not written with this key, or it was changed")
-        return _nest(_restore(flat, base))
+        return _nest(_restore(flat, base), json_parse(base.get("empty", "{}")))
     let r = __st_load(p, none, check)
     let meta = r[1]
     if signed:
@@ -427,7 +463,7 @@ fn load_model(path, verify=true, key=none):
         let sig = json_parse(read_text(p + ".sig")).get("signature", "")
         if sig != _signature(d, base, key):
             raise RuntimeError(f"the signature of {_base_name(p)} does not match: the file was not written with this key, or it was changed")
-    return _nest(_restore(r[0], meta))
+    return _nest(_restore(r[0], meta), json_parse(meta.get("empty", "{}")))
 
 fn model_info(path):
     # what a checkpoint holds, from its headers only

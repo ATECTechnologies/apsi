@@ -100,6 +100,33 @@ class ModelFiles(unittest.TestCase):
         plain = load_safetensors(path)                       # a plain safetensors reader opens it too
         self.assertTrue(np.array_equal(plain.layers[0].W, t.layers[0].W))
 
+    def test_apsim_keeps_empty_records_and_lists(self):
+        # a layer without parameters (an activation) is an empty record: it must come back, or the model's
+        # layers and its parameter entries no longer line up
+        tree = [Record(W=np.ones((2, 3)), b=np.zeros(3)), Record(), Record(W=np.ones((3, 1))), [], {"x": []}]
+        path = M.save_model(self.p("e.apsim"), tree)
+        back = M.load_model(path)
+        self.assertEqual(len(back), 5)
+        self.assertIsInstance(back[1], Record)
+        self.assertEqual(back[1].fields, {})
+        self.assertEqual(back[3], [])
+        self.assertEqual(back[4].fields["x"], [])
+        np.testing.assert_array_equal(back[2].fields["W"], np.ones((3, 1)))
+        idx = M.save_model(self.p("es.apsim"), tree, shard="20B")      # sharded: the layout is in the index
+        back = M.load_model(idx)
+        self.assertEqual(len(back), 5)
+        self.assertEqual(back[1].fields, {})
+        self.assertEqual(back[3], [])
+
+    def test_apsipkg_keeps_empty_records_and_lists(self):
+        from apsi import modelpack as P
+        tree = [Record(W=np.ones((2, 3))), Record(), [], {"x": []}]
+        P.pack_model(self.p("e.apsipkg"), None, tree, password="pw")
+        back = P.load_package(self.p("e.apsipkg"), password="pw").params
+        self.assertEqual(len(back), 4)
+        self.assertEqual(back[1].fields, {})
+        self.assertEqual(back[2], [])
+
     def test_apsim_sharding(self):
         t = tree()
         idx = M.save_model(self.p("big.apsim"), t, shard="20KB")
