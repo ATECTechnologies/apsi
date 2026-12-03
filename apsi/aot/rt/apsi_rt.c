@@ -2003,8 +2003,12 @@ void a_unpack(AV v, int n, AV *out) {
         if (LIST(v)->len != n) a_error("ValueError", "expected %d values to unpack, got %lld", n, (long long)LIST(v)->len);
         memcpy(out, LIST(v)->v, sizeof(AV) * (size_t)n); return;
     }
+    if (a_is(v, O_STR) || a_is(v, O_DICT) || a_is(v, O_SET) || a_is(v, O_BYTES) || a_is(v, O_TENSOR)) {
+        int64_t len = a_len(v);                          /* a sized value: both counts in the error */
+        if (len != n) a_error("ValueError", "expected %d values to unpack, got %lld", n, (long long)len);
+    }
     int sp = a_ntmp; AV it = a_iter(v); A_PUSH(it); int k = 0; AV x;
-    while (a_next(it, &x)) { if (k >= n) a_error("ValueError", "too many values to unpack (expected %d)", n); out[k++] = x; }
+    while (a_next(it, &x)) { if (k >= n) a_error("ValueError", "expected %d values to unpack, got more than %d", n, n); out[k++] = x; }
     a_ntmp = sp;
     if (k != n) a_error("ValueError", "expected %d values to unpack, got %d", n, k);
 }
@@ -3328,6 +3332,14 @@ static A_CC AV b_read_text(int n, AV *a, ADict *kw, AV self) {
     }
     return sb_done(&b);
 }
+/* __at(line, col): the place the program's own code is at (an error raised by the library about that place) */
+static A_CC AV b_at(int n, AV *a, ADict *kw, AV self) {
+    (void)n; (void)kw; (void)self;
+    AFrame *at = a_frame;
+    while (at && frame_internal(at) && at->prev) at = at->prev;
+    if (at && !frame_internal(at) && a[0].t == T_INT && a[1].t == T_INT) at->pos = (int)((a[0].i << 12) | (a[1].i < 4095 ? a[1].i : 4095));
+    return A_NONE;
+}
 static A_CC AV b_read_bytes(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
     const char *p = STR(a_to_str(a[0]))->s; FILE *f = fopen(p, "rb");
@@ -3649,7 +3661,7 @@ static const BEnt a_builtins[] = {
     {"cbrt", b_cbrt}, {"erf", b_erf}, {"erfc", b_erfc}, {"expm1", b_expm1}, {"log1p", b_log1p}, {"lgamma", b_lgamma},
     {"gamma", b_gamma}, {"beta", b_beta}, {"factorial", b_factorial}, {"comb", b_comb}, {"seed", b_seed},
     {"rand", b_rand}, {"randn", b_randn}, {"randint", b_randint}, {"permutation", b_permutation}, {"seed_push", b_seed_push}, {"seed_pop", b_seed_pop}, {"__rng_get", b_rng_get}, {"__rng_put", b_rng_put},
-    {"exists", b_exists}, {"read_text", b_read_text}, {"write_text", b_write_text}, {"read_bytes", b_read_bytes}, {"write_bytes", b_write_bytes}, {"json_str", b_json_str},
+    {"exists", b_exists}, {"read_text", b_read_text}, {"write_text", b_write_text}, {"read_bytes", b_read_bytes}, {"__at", b_at}, {"write_bytes", b_write_bytes}, {"json_str", b_json_str},
     {"json_parse", b_json_parse}, {"__unit_str", b_unit_str}, {"load_json", b_load_json}, {"save_json", b_save_json},
     {"cpu_threads", b_cpu_threads}, {"clock", b_clock}, {"getenv", b_getenv}, {"__getenv", b_getenv_lib}, {"__program_dir", b_program_dir}, {"__unit_one", b_unit_one}, {"__dim_strs", b_dim_strs}, {"__unit_from_text", b_unit_from_text}, {"__with_dims", b_with_dims}, {"__with_unit_of", b_with_unit_of}, {"__qty_dim", b_qty_dim}, {"permissions", b_permissions}, {"slice", b_slice_new}, {"write_out", b_write_out},
     {"write_err", b_write_err}, {"flush_out", b_flush_out}, {"isnan", b_isnan}, {"isfinite", b_isfinite},
@@ -3858,7 +3870,7 @@ AV a_range_val(AV start, AV end, int inclusive) {
 void a_unpack_star(AV v, int before, int after, AV *out) {
     int sp = a_ntmp; AV l = collect(v); A_PUSH(l);
     int64_t n = LIST(l)->len;
-    if (n < before + after) a_error("ValueError", "not enough values to unpack (expected at least %d, got %lld)", before + after, (long long)n);
+    if (n < before + after) a_error("ValueError", "expected at least %d values to unpack, got %lld", before + after, (long long)n);
     for (int i = 0; i < before; i++) out[i] = LIST(l)->v[i];
     out[before] = a_list(n - before - after, LIST(l)->v + before);
     for (int i = 0; i < after; i++) out[before + 1 + i] = LIST(l)->v[n - after + i];

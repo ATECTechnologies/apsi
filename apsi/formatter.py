@@ -30,7 +30,12 @@ SPACED = ["**=", "//=", "<<=", ">>=", "==", "!=", "<=", ">=", "+=", "-=", "*=", 
 
 
 def _tree(src):
+    import re
+    hidden = {}                       # the parser's hidden names (__d3, __p4, __q5) differ between two parses
+
     def norm(n):
+        if isinstance(n, str) and re.fullmatch(r"__[dpq]\d+", n):
+            return hidden.setdefault(n, f"__hidden{len(hidden)}")
         if isinstance(n, list):
             return [norm(x) for x in n]
         if isinstance(n, tuple):

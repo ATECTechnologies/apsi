@@ -1141,6 +1141,77 @@ def load_params(path, like):
     return tree_map(lambda x: next(it), like)
 
 
+def _unpack_error(msg, line, col):
+    err = RuntimeErr(msg, line, col)
+    err.kind = "ValueError"                  # `except ValueError` catches it, as Python's unpacking error
+    return err
+
+
+def destructure(value, spec):
+    """The values a destructuring pattern binds, in the order of its names (the parser turns record patterns and
+    `_` into a call of this). spec: ["n"] a name, ["_"] ignored, ["*", keep] the rest, ["seq", line, col, items],
+    ["rec", line, col, [[field, spec], ...]]."""
+    out = []
+
+    def walk(v, sp):
+        k = sp[0]
+        if k == "n":
+            out.append(v)
+        elif k == "seq":
+            line, col, items = sp[1], sp[2], sp[3]
+            if isinstance(v, (str, bytes)) or not hasattr(v, "__iter__"):
+                raise _unpack_error(f"cannot unpack {type_name(v)}: a sequence pattern needs a list, tuple or "
+                                    f"other sequence", line, col)
+            vals = list(v)
+            star = next((i for i, x in enumerate(items) if x[0] == "*"), None)
+            if star is None:
+                if len(vals) != len(items):
+                    raise _unpack_error(f"expected {len(items)} values to unpack, got {len(vals)}", line, col)
+                for x, y in zip(items, vals):
+                    walk(y, x)
+                return
+            after = len(items) - star - 1
+            if len(vals) < len(items) - 1:
+                raise _unpack_error(f"expected at least {len(items) - 1} values to unpack, got {len(vals)}",
+                                    line, col)
+            for x, y in zip(items[:star], vals[:star]):
+                walk(y, x)
+            if items[star][1]:
+                out.append(vals[star:len(vals) - after])
+            for x, y in zip(items[star + 1:], vals[len(vals) - after:]):
+                walk(y, x)
+        elif k == "rec":
+            line, col = sp[1], sp[2]
+            for field, sub in sp[3]:
+                walk(_field_of(v, field, line, col), sub)
+
+    walk(value, spec)
+    return out
+
+
+def _field_of(v, field, line, col):
+    if isinstance(v, Record):
+        if field in v.fields:
+            return v.fields[field]
+        have = ", ".join(v.fields) or "none"
+        raise _unpack_error(f"record has no field '{field}' to unpack (fields: {have})", line, col)
+    if isinstance(v, StructInstance):
+        if field in v.fields:
+            return v.fields[field]
+        have = ", ".join(v.fields) or "none"
+        raise _unpack_error(f"{v.type.name} has no field '{field}' to unpack (fields: {have})", line, col)
+    if isinstance(v, dict):
+        if field in v:
+            return v[field]
+        raise _unpack_error(f"dict has no key '{field}' to unpack", line, col)
+    if field.startswith("_"):
+        raise _unpack_error(f"cannot unpack the private field '{field}'", line, col)
+    try:
+        return getattr(v, field)
+    except AttributeError:
+        raise _unpack_error(f"{type_name(v)} has no field '{field}' to unpack", line, col) from None
+
+
 def numeric_grad(f, x, eps=1e-6):
     """Finite-difference gradient (for checking autodiff)."""
     x = np.asarray(ops.raw(x), dtype=float)
@@ -1539,7 +1610,7 @@ def core_builtins():
         "log_softmax": ops.log_softmax, "gelu": ops.gelu, "softplus": ops.softplus,
         "grad": grad, "value_and_grad": value_and_grad, "derivative": derivative,
         "jacobian": jacobian, "hessian": hessian, "laplace": laplace, "stop_gradient": stop_gradient,
-        "tree_map": _tree_map, "param_count": _param_count,
+        "tree_map": _tree_map, "param_count": _param_count, "__destructure": destructure,
         # precision & decorators
         "f16": F16, "f32": F32, "f64": F64, "i32": I32, "i64": I64,
         "precision": precision, "memo": memo, "timed": timed,

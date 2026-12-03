@@ -1,0 +1,33 @@
+1 2
+3 4 5
+1.5 2.5
+ann 31
+v 7 8
+2 [3, 4]
+9
+bo 5
+cy 7
+0 0.5
+1 1.5
+5.0
+(2, 1)
+6
+5.0 [2., 4.]
+1 2 3
+20
+5.0 6.0
+7.0 8.0
+1
+[3.0, 7.0]
+{"b": 2}
+14
+point 1.0 2.0
+on the y axis at 9.0
+z 1
+other 5
+ValueError: expected 2 values to unpack, got 3
+ValueError: expected at least 2 values to unpack, got 1
+ValueError: record has no field 'zz' to unpack (fields: a)
+1 2
+ValueError: expected 2 values to unpack, got 3
+ValueError: expected 2 values to unpack, got 3

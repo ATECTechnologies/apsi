@@ -184,17 +184,21 @@ def bind_pattern(pat, value, define):
     if isinstance(pat, tuple):
         define(pat[1], list(value))
         return
-    vals = list(value)
+    from .stdlib import _unpack_error
+    try:
+        vals = list(value)
+    except TypeError:
+        raise _unpack_error(f"cannot unpack {type_name(value)} into {len(pat)} names", None, None) from None
     star = next((i for i, p in enumerate(pat) if isinstance(p, tuple)), None)
     if star is None:
         if len(vals) != len(pat):
-            raise ValueError(f"expected {len(pat)} values to unpack, got {len(vals)}")
+            raise _unpack_error(f"expected {len(pat)} values to unpack, got {len(vals)}", None, None)
         for p, v in zip(pat, vals):
             bind_pattern(p, v, define)
         return
     after = len(pat) - star - 1
     if len(vals) < len(pat) - 1:
-        raise ValueError(f"expected at least {len(pat) - 1} values to unpack, got {len(vals)}")
+        raise _unpack_error(f"expected at least {len(pat) - 1} values to unpack, got {len(vals)}", None, None)
     for p, v in zip(pat[:star], vals[:star]):
         bind_pattern(p, v, define)
     define(pat[star][1], vals[star:len(vals) - after])
@@ -388,8 +392,17 @@ def _wrap_python_error(e):
             err.focus = "["
         return err
     if isinstance(e, ValueError) and ("values to unpack" in msg):
-        return RuntimeErr(f"{msg} (the number of names must match the items; for a dict's keys and values "
-                          f"write: for k, v in d.items())")
+        from .stdlib import _unpack_error                 # the same words on every engine
+        m = re.match(r"not enough values to unpack \(expected (at least )?(\d+), got (\d+)\)", msg)
+        if m:
+            return _unpack_error(f"expected {m.group(1) or ''}{m.group(2)} values to unpack, got {m.group(3)}",
+                                 None, None)
+        m = re.match(r"too many values to unpack \(expected (\d+)(?:, got (\d+))?\)", msg)
+        if m:
+            got = m.group(2)
+            return _unpack_error(f"expected {m.group(1)} values to unpack, got "
+                                 f"{got if got else 'more than ' + m.group(1)}", None, None)
+        return _unpack_error(msg, None, None)
     if isinstance(e, ValueError):
         m = re.match(r"invalid literal for (int|float)\(\)(?: with base \d+)?: (.*)", msg)
         if m:
@@ -800,12 +813,13 @@ class Interpreter:
                 env.define(n, x, const=not s.mutable)
 
     def _unpack(self, v, n):
+        from .stdlib import _unpack_error
         try:
             vals = list(v)
         except TypeError:
-            raise RuntimeErr(f"cannot unpack {type_name(v)} into {n} names")
+            raise _unpack_error(f"cannot unpack {type_name(v)} into {n} names", None, None) from None
         if len(vals) != n:
-            raise RuntimeErr(f"expected {n} values to unpack, got {len(vals)}")
+            raise _unpack_error(f"expected {n} values to unpack, got {len(vals)}", None, None)
         return vals
 
     def ex_Assign(self, s, env):
@@ -822,7 +836,9 @@ class Interpreter:
             star = next(i for i, x in enumerate(t.items) if isinstance(x, A.Spread))
             after = len(t.items) - star - 1
             if len(vals) < len(t.items) - 1:
-                raise RuntimeErr(f"expected at least {len(t.items) - 1} values to unpack, got {len(vals)}")
+                from .stdlib import _unpack_error
+                raise _unpack_error(f"expected at least {len(t.items) - 1} values to unpack, got {len(vals)}",
+                                    None, None)
             for sub, x in zip(t.items[:star], vals[:star]):
                 self.assign(sub, x, env)
             self.assign(t.items[star].value, vals[star:len(vals) - after], env)
@@ -1257,7 +1273,12 @@ class Interpreter:
         pat = s.targets[0] if len(s.targets) == 1 else list(s.targets)
         for item in it:
             loop_env = Env(env)
-            bind_pattern(pat, item, lambda n, x: loop_env.define(n, x, const=True))
+            try:
+                bind_pattern(pat, item, lambda n, x: loop_env.define(n, x, const=True))
+            except ApsiError as e:
+                if e.line is None and getattr(s, "tpos", None):
+                    e.line, e.col = s.tpos                  # an item of another size: at the loop's targets
+                raise
             try:
                 self.exec_block(s.body, loop_env)
             except BreakSignal:

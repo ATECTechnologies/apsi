@@ -64,6 +64,61 @@ SCALAR_DTYPES = {"float64": "f64", "float32": "f32", "float16": "f16", "bfloat16
 TENSOR_TYPE_NAMES = {"Tensor", "Vec", "Mat", "Matrix", "Vec2", "Vec3", "Vec4"}
 
 
+class PList(list):
+    """A sequence pattern ((a, b), [x, *rest]) that knows where it was written."""
+
+    def __init__(self, items=(), line=0, col=0):
+        super().__init__(items)
+        self.line, self.col = line, col
+
+    def __reduce__(self):
+        return (PList, (list(self), self.line, self.col))
+
+
+_DESTR_IDS = itertools.count(1)
+
+
+def _destr_complex(p, wild=True):
+    """True when pattern p needs __destructure: a record pattern {x, y}, or `_` (ignored) when wild."""
+    if isinstance(p, str):
+        return wild and p == "_"
+    if isinstance(p, tuple):
+        if p[0] == "rec":
+            return True
+        if p[0] == "*":
+            return wild and p[1] == "_"
+        return False
+    return any(_destr_complex(x, wild) for x in p)
+
+
+def _destr_spec(p, names, line, col):
+    """The data that describes pattern p to __destructure (a literal list), and the names it binds, in order."""
+    def lit(v):
+        if isinstance(v, str):
+            return A.Str(v, line=line, col=col)
+        if isinstance(v, int):
+            return A.Num(v, str(v), None, line=line, col=col)
+        return A.ListLit([lit(x) for x in v], line=line, col=col)
+
+    def walk(q):
+        if isinstance(q, str):
+            if q == "_":
+                return ["_"]
+            names.append(q)
+            return ["n"]
+        if isinstance(q, tuple) and q[0] == "*":
+            if q[1] != "_":
+                names.append(q[1])
+            return ["*", 0 if q[1] == "_" else 1]
+        if isinstance(q, tuple) and q[0] == "rec":
+            return ["rec", q[2], q[3], [[f, walk(sub)] for f, sub in q[1]]]
+        if isinstance(q, tuple) and q[0] == "expr":
+            names.append(q[1])                                   # an attribute or index (in an assignment)
+            return ["n"]
+        return ["seq", getattr(q, "line", line), getattr(q, "col", col), [walk(x) for x in q]]
+    return lit(walk(p))
+
+
 def _target_names(t, out):
     if isinstance(t, A.Name):
         out.append(t.id)
@@ -193,6 +248,7 @@ class Parser:
         self.i = 0
         self.pyc = False             # after `use pycompat`: `^` is Python's exclusive or
         self.queued = []             # more statements from one line (`import a, b`)
+        self.param_patterns = []     # (hidden name, pattern, token) of destructured parameters being parsed
         _python_def(self.t)
 
     # -- token helpers ---------------------------------------------------
@@ -563,9 +619,57 @@ class Parser:
             return A.YieldExpr(val, frm, **self.pos(tok))
         return self.tuple_expr()
 
+    def _expr_pattern(self, e):
+        """An assignment's left side as a pattern: (a, [b, *c]), {x, y: q}, _ (see target_pattern)."""
+        if isinstance(e, A.Name):
+            return e.id
+        if isinstance(e, (A.TupleLit, A.ListLit)):
+            return PList([self._expr_pattern(x) for x in e.items], e.line, e.col)
+        if isinstance(e, A.Spread) and not e.double and isinstance(e.value, A.Name):
+            return ("*", e.value.id)
+        if isinstance(e, A.SetLit) and all(isinstance(x, A.Name) for x in e.items):
+            return ("rec", [(x.id, x.id) for x in e.items], e.line, e.col)
+        if isinstance(e, A.DictLit) and e.pairs and all(isinstance(k, A.Name) for k, _ in e.pairs):
+            return ("rec", [(k.id, self._expr_pattern(v)) for k, v in e.pairs], e.line, e.col)
+        if isinstance(e, (A.Attr, A.Index)):
+            return ("expr", e)
+        raise ParseError("cannot assign to this expression", e.line, e.col)
+
+    def _assign_destructures(self, lhs):
+        """True when an assignment's left side needs __destructure: a record pattern, `_`, or nesting."""
+        if isinstance(lhs, (A.SetLit, A.DictLit)):
+            return True
+        if not isinstance(lhs, (A.TupleLit, A.ListLit)):
+            return False
+        for x in lhs.items:
+            if isinstance(x, (A.TupleLit, A.ListLit, A.SetLit, A.DictLit)) or (isinstance(x, A.Name) and x.id == "_") \
+                    or (isinstance(x, A.Spread) and isinstance(x.value, A.Name) and x.value.id == "_"):
+                return True
+        return False
+
     def simple_stmt(self):
         tok = self.peek()
         lhs = self.tuple_expr()
+        if self.at_op("=") and self._assign_destructures(lhs) and not self.pyc:
+            self.next()                                         # (a, [b, c]) = …, {x, y} = p, _, b = …
+            pat = self._expr_pattern(lhs)
+            val = self.rhs()
+            self.expect_eol()
+            names = []
+            spec = _destr_spec(pat, names, lhs.line, lhs.col)
+            p = self.pos(tok)
+            tmp = f"__d{next(_DESTR_IDS)}"
+            call = A.Call(A.Name("__destructure", **p), [A.Name(tmp, **p), spec], [], **p)
+            targets = [A.Name(n, **p) if isinstance(n, str) else n for n in names]
+            out = [A.Let([tmp], None, val, False, **p)]
+            if not targets:
+                out.append(A.ExprStmt(call, **p))
+            elif len(targets) == 1:
+                out.append(A.Assign(targets[0], A.Index(call, A.Num(0, "0", None, **p), **p), None, **p))
+            else:
+                out.append(A.Assign(A.TupleLit(targets, **p), call, None, **p))
+            self.queued.extend(out[1:])
+            return out[0]
         if self.at_op("="):
             self.next()
             targets = [self._target(lhs)]
@@ -688,6 +792,19 @@ class Parser:
             if close == ")" and len(items) == 1 and not trailing:
                 return items[0]                                  # a group
             return ("seq", items)
+        if tok.type == OP and tok.value == "{" and self.peek(1).type == NAME and \
+                (self.at_op(",", 2) or self.at_op("}", 2) or (self.at_op(":", 2) and not self.at_op(".", 1))):
+            # case {x, y: 0}: the fields of a record, struct or object, as object(x=x, y=0)
+            self.next()
+            kws = []
+            while not self.at_op("}"):
+                f = self.expect_name(" (a field name) in a field pattern {x, y}")
+                kws.append((f.value, self.pattern_as() if self.accept_op(":") else
+                            (("wild",) if f.value == "_" else ("capture", f.value))))
+                if not self.accept_op(","):
+                    break
+            self.expect_op("}", " to close the field pattern")
+            return ("class", "object", [], kws)
         if tok.type == OP and tok.value == "{":
             self.next()
             pairs, rest = [], None
@@ -750,15 +867,21 @@ class Parser:
     def with_stmt(self):
         tok = self.next()
         items = []
+        pre_with = []
         while True:
             e = self.expr()
             target = None
             if self.accept_kw("as"):
+                ttok = self.peek()
                 target = self.target_pattern()
+                if _destr_complex(target, wild=False):        # with open_db() as {conn, name}: …
+                    tmp = f"__d{next(_DESTR_IDS)}"
+                    pre_with.extend(self._destructure_into(target, A.Name(tmp, **self.pos(ttok)), False, ttok))
+                    target = tmp
             items.append((e, target))
             if not self.accept_op(","):
                 break
-        return A.With(items, self.block(), None, **self.pos(tok))
+        return A.With(items, pre_with + self.block(), None, **self.pos(tok))
 
     def target_pattern(self):
         """A name, `*name`, or a (possibly nested) tuple of them — the targets of for/with/comprehensions."""
@@ -766,20 +889,57 @@ class Parser:
             self.next()
             return ("*", self.expect_name(" after '*'").value)
         if self.at_op("(") or self.at_op("["):
-            close = ")" if self.next().value == "(" else "]"
-            items = [self.target_pattern()]
+            open_ = self.next()
+            close = ")" if open_.value == "(" else "]"
+            items = PList([self.target_pattern()], open_.line, open_.col)
             while self.accept_op(","):
                 if self.at_op(close):
                     break
                 items.append(self.target_pattern())
             self.expect_op(close)
             return items
+        if self.at_op("{"):
+            return self.record_pattern()
         if self.peek().type == NAME and (self.at_op(".", 1) or self.at_op("[", 1)):
             t = self.postfix()                                   # for self.x in …, for a[i] in …
             if not isinstance(t, (A.Attr, A.Index)):
                 self.error("expected a name, an attribute or an index as a target")
             return ("expr", t)
         return self.expect_name(" as a target").value
+
+    def record_pattern(self):
+        """{x, y: (a, b), z: zz}: the fields of a record, struct or object (or the keys of a dict), each into a
+        name or a further pattern."""
+        open_ = self.next()                                      # '{'
+        fields = []
+        while not self.at_op("}"):
+            f = self.expect_name(" (a field name) in a record pattern {x, y}")
+            sub = self.target_pattern() if self.accept_op(":") else f.value
+            if any(f.value == g for g, _ in fields):
+                self.error(f"field '{f.value}' appears twice in this pattern", f)
+            fields.append((f.value, sub))
+            if not self.accept_op(","):
+                break
+        self.expect_op("}", " to close the record pattern")
+        if not fields:
+            self.error("a record pattern names at least one field: {x, y}", open_)
+        return ("rec", fields, open_.line, open_.col)
+
+    def _destructure_into(self, pattern, value, mutable, tok, type_=None):
+        """Statements that bind `pattern` from `value` through __destructure (record patterns, `_`)."""
+        names = []
+        spec = _destr_spec(pattern, names, tok.line, tok.col)
+        tmp = f"__d{next(_DESTR_IDS)}"
+        p = self.pos(tok)
+        out = [A.Let([tmp], None, value, False, **p)]
+        call = A.Call(A.Name("__destructure", **p), [A.Name(tmp, **p), spec], [], **p)
+        if not names:
+            out.append(A.ExprStmt(call, **p))
+        elif len(names) == 1:
+            out.append(A.Let(names, type_, A.Index(call, A.Num(0, "0", None, **p), **p), mutable, **p))
+        else:
+            out.append(A.Let(names, None, call, mutable, **p))
+        return out
 
     def class_def(self, decos):
         tok = self.next()                                       # 'class'
@@ -839,13 +999,20 @@ class Parser:
         def one():
             if self.accept_op("*"):
                 return ("*", self.expect_name(" after '*'").value)
+            if self.at_op("(") or self.at_op("[") or self.at_op("{"):
+                return self.target_pattern()                 # let (a, b) = …, let {x, y} = …, nested
             return self.expect_name(f" after '{tok.value}'").value
+        first = self.peek()
         names = [one()]
         while self.accept_op(","):
             names.append(one())
+        if len(names) > 1 or isinstance(names[0], (list, tuple)):
+            tok = Token(tok.type, tok.value, first.line, first.col)   # errors in unpacking: at the pattern
+        if len(names) == 1 and isinstance(names[0], list):
+            names = list(names[0])                           # let (a, b) = v is let a, b = v
         type_ = None
         if self.accept_op(":"):
-            if len(names) > 1:
+            if len(names) > 1 or not isinstance(names[0], str):
                 self.error("a type annotation needs a single variable")
             type_ = self.type_expr()
         if self.pyc and mutable and type_ is None and self.at(NEWLINE) or self.pyc and mutable and self.at(EOF):
@@ -854,6 +1021,11 @@ class Parser:
         self.expect_op("=", f" in '{tok.value}' declaration")
         val = self.rhs()
         self.expect_eol()
+        if _destr_complex(names if len(names) > 1 else names[0]) or any(isinstance(t, list) for t in names):
+            nodes = self._destructure_into(names[0] if len(names) == 1 else PList(names, tok.line, tok.col), val,
+                                           mutable, tok, type_)
+            self.queued.extend(nodes[1:])
+            return nodes[0]
         return A.Let(names, type_, val, mutable, **self.pos(tok))
 
     def decorated(self):
@@ -897,6 +1069,17 @@ class Parser:
                 star = self.next().value
                 if any(p.star == star or p.star == "**" for p in ps if p.name is not None):
                     self.error(f"only one '{star}' parameter is allowed, after the others")
+            if star is None and (self.at_op("(") or self.at_op("[") or self.at_op("{")):
+                ptok = self.peek()                              # fn f((a, b), {x, y}): destructured parameters
+                pat = self.target_pattern()
+                pname = f"__p{next(_DESTR_IDS)}"
+                self.param_patterns.append((pname, pat, ptok))
+                t = self.type_expr() if self.accept_op(":") else None
+                d = self.expr() if self.accept_op("=") else None
+                ps.append(A.Param(pname, t, d, None, **self.pos(ptok)))
+                if not self.accept_op(","):
+                    break
+                continue
             tok = self.expect_name(" for parameter")
             t = self.type_expr() if self.accept_op(":") else None
             d = None if star else (self.expr() if self.accept_op("=") else None)
@@ -922,7 +1105,28 @@ class Parser:
                 if not self.accept_op(","):
                     break
             self.expect_op("]")
+        saved, self.param_patterns = self.param_patterns, []
         ps = self.params()
+        mine, self.param_patterns = self.param_patterns, saved
+        if mine:
+            f = self._fn_def_rest(tok, name, shape_params, ps, decos)
+            pre = []
+            for pname, pat, ptok in mine:
+                pre += self._destructure_param(pname, pat, ptok)
+            if f.is_expr:
+                f.body, f.is_expr = pre + [A.Return(f.body, line=f.body.line, col=f.body.col)], False
+            else:
+                f.body = pre + f.body
+            return f
+        return self._fn_def_rest(tok, name, shape_params, ps, decos)
+
+    def _destructure_param(self, pname, pat, ptok):
+        """The statements a destructured parameter becomes at the top of its function's body."""
+        if isinstance(pat, list) and not _destr_complex(pat):
+            return [A.Let(list(pat), None, A.Name(pname, **self.pos(ptok)), False, **self.pos(ptok))]
+        return self._destructure_into(pat, A.Name(pname, **self.pos(ptok)), False, ptok)
+
+    def _fn_def_rest(self, tok, name, shape_params, ps, decos):
         ret = self.type_expr() if self.accept_op("->") else None
         if self.accept_op("="):
             if self.peek().type == NEWLINE and self.peek(1).type == INDENT:
@@ -1047,11 +1251,18 @@ class Parser:
 
     def for_stmt(self):
         tok = self.next()
+        ttok = self.peek()
         names = self.targets()
         self.expect_kw("in", " in for loop")
         it = self.tuple_expr()
         body = self.block()
-        return A.For(names, it, body, None, self.loop_else(), **self.pos(tok))
+        pat = names[0] if len(names) == 1 else PList(names, tok.line, tok.col)
+        nested = isinstance(pat, list) and any(isinstance(x, list) for x in pat)
+        if _destr_complex(pat, wild=False) or (nested and not self.pyc):   # for {name, age} in people: …
+            tmp = f"__d{next(_DESTR_IDS)}"
+            pre = self._destructure_into(pat, A.Name(tmp, **self.pos(tok)), False, ttok)
+            return A.For([tmp], it, pre + body, None, self.loop_else(), **self.pos(tok))
+        return A.For(names, it, body, None, self.loop_else(), None, (ttok.line, ttok.col), **self.pos(tok))
 
     def use_stmt(self):
         tok = self.next()
@@ -1252,9 +1463,22 @@ class Parser:
     def expr(self):
         if self.at_kw("fn") and self.at_op("(", 1):
             tok = self.next()
+            saved, self.param_patterns = self.param_patterns, []
             ps = self.params()
+            mine, self.param_patterns = self.param_patterns, saved
             self.expect_op("=>", " in lambda (fn(x) => expr)")
-            return A.Lambda(ps, self.expr(), **self.pos(tok))
+            body = self.expr()
+            if mine:                                   # fn((a, b)) => a + b: an inner lambda over the parts
+                inner, args = [], []
+                p = self.pos(tok)
+                for pname, pat, ptok in mine:
+                    names = []
+                    spec = _destr_spec(pat, names, ptok.line, ptok.col)
+                    inner += [A.Param(n, None, None, None, **p) for n in names]
+                    args.append(A.Spread(A.Call(A.Name("__destructure", **p), [A.Name(pname, **p), spec], [], **p),
+                                         False, **p))
+                body = A.Call(A.Lambda(inner, body, **p), args, [], **p)
+            return A.Lambda(ps, body, **self.pos(tok))
         if self.peek().type == NAME and self.peek().value == "lambda" and \
                 (self.at_op(":", 1) or self.at(NAME, k=1) or self.at_op("*", 1) or self.at_op("**", 1)):
             return self.python_lambda()                 # lambda x, y=1: expr  (the same as fn(x, y=1) => expr)
@@ -1557,6 +1781,20 @@ class Parser:
                 tok = self.next()
                 c = self.or_expr()
                 cond = c if cond is None else A.Logic("and", cond, c, **self.pos(tok))
+            pat = names[0] if len(names) == 1 else PList(names, it.line, it.col)
+            if _destr_complex(pat, wild=False):
+                # [x for {x, y} in pts]: for each item, one more clause over its destructured parts
+                p = {"line": it.line, "col": it.col}
+                tmp = f"__d{next(_DESTR_IDS)}"
+                flat = []
+                spec = _destr_spec(pat, flat, it.line, it.col)
+                call = A.Call(A.Name("__destructure", **p), [A.Name(tmp, **p), spec], [], **p)
+                out.append(([tmp], it, None))
+                if len(flat) == 1:
+                    out.append((flat, A.ListLit([A.Index(call, A.Num(0, "0", None, **p), **p)], **p), cond))
+                else:
+                    out.append((flat or [f"__d{next(_DESTR_IDS)}"], A.ListLit([call], **p), cond))
+                continue
             out.append((names, it, cond))
         return out
 

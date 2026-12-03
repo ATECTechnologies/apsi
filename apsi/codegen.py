@@ -269,6 +269,17 @@ class CodeGen:
             if len(s.targets) == 1 and s.type is not None:
                 val = f"{self.checker(s.type)}({val}, None, {s.targets[0]!r})"
             names = [self.pattern(n, scope) for n in s.targets]
+            if not self.pyc and len(names) > 1:             # a, *rest = …: Apsi's error with both counts
+                tmp = self.fresh("t")
+                self.emit(f"{tmp} = {val}")
+                self.emit("try:")
+                self.emit(f"    {', '.join(names)}, = {tmp}")
+                self.emit("except ValueError:")
+                self.emit(f"    {HELPER_PREFIX}e = {HELPER_PREFIX}unpack_failed({tmp}, {len(names)}, True, "
+                          f"{s.line}, {s.col})")
+                self.emit(f"    if {HELPER_PREFIX}e is None: raise")
+                self.emit(f"    raise {HELPER_PREFIX}e from None")
+                return
             self.emit(f"{', '.join(names)}, = {val}" if len(names) > 1 else f"{names[0]} = {val}")
             return
         if len(s.targets) == 1:
@@ -331,7 +342,18 @@ class CodeGen:
         elif isinstance(t, A.Index):
             self.emit(self._setidx(t.obj, t.index, val, scope))
         elif isinstance(t, (A.TupleLit, A.ListLit)) and any(isinstance(x, A.Spread) for x in t.items):
-            self.emit(f"{self.pytarget(t, scope)} = {val}")          # a, *rest = xs
+            if self.pyc:
+                self.emit(f"{self.pytarget(t, scope)} = {val}")      # a, *rest = xs
+            else:
+                tmp = self.fresh("t")
+                self.emit(f"{tmp} = {val}")
+                self.emit("try:")
+                self.emit(f"    {self.pytarget(t, scope)} = {tmp}")
+                self.emit("except ValueError:")
+                self.emit(f"    {HELPER_PREFIX}e = {HELPER_PREFIX}unpack_failed({tmp}, {len(t.items)}, True, "
+                          f"{t.line}, {t.col})")
+                self.emit(f"    if {HELPER_PREFIX}e is None: raise")
+                self.emit(f"    raise {HELPER_PREFIX}e from None")
         elif isinstance(t, A.TupleLit) and any(not isinstance(x, A.Name) for x in t.items):
             tmp = self.fresh("t")
             self.emit(f"{tmp} = {HELPER_PREFIX}unpack({val}, {len(t.items)})")
@@ -585,6 +607,26 @@ class CodeGen:
             lb = inner.lookup(pats[0])
             if lb is not None:
                 scope.ctx.ints.add(id(lb))
+        flat = pats[0] if len(pats) == 1 else list(pats)
+        if isinstance(flat, list) and not self.pyc and all(isinstance(x, str) or (isinstance(x, tuple) and x[0] == "*")
+                                                            for x in flat):
+            # for a, b in items: Python unpacks; an item of another size gets Apsi's error with both counts
+            self.uid += 1
+            item = f"{HELPER_PREFIX}it{self.uid}"
+            star = any(isinstance(x, tuple) for x in flat)
+            self.emit(f"{'async ' if s.is_async else ''}for {item} in {src}:")
+            self.indent += 1
+            self.emit("try:")
+            self.emit(f"    {tgt} = {item}")
+            self.emit("except ValueError:")
+            tl, tc = getattr(s, "tpos", None) or (s.line, s.col)
+            self.emit(f"    {HELPER_PREFIX}e = {HELPER_PREFIX}unpack_failed({item}, {len(flat)}, {star}, {tl}, {tc})")
+            self.emit(f"    if {HELPER_PREFIX}e is None: raise")
+            self.emit(f"    raise {HELPER_PREFIX}e from None")
+            self.block(s.body, inner)
+            self.indent -= 1
+            self._loop_else(s.else_body, scope)
+            return
         self.emit(f"{'async ' if s.is_async else ''}for {tgt} in {src}:")
         self.indent += 1
         self.block(s.body, inner)
@@ -2041,13 +2083,28 @@ def _idx(v):
 
 
 def _unpack(v, n):
+    from .stdlib import _unpack_error
     try:
         vals = tuple(v)
     except TypeError:
-        raise RuntimeErr(f"cannot unpack {type_name(v)} into {n} names")
+        raise _unpack_error(f"cannot unpack {type_name(v)} into {n} names", None, None) from None
     if len(vals) != n:
-        raise RuntimeErr(f"expected {n} values to unpack, got {len(vals)}")
+        raise _unpack_error(f"expected {n} values to unpack, got {len(vals)}", None, None)
     return vals
+
+
+def _unpack_failed(v, n, star, line=None, col=None):
+    """A loop's `for a, b in …` met an item of another size: the error with both counts (None: not that)."""
+    from .stdlib import _unpack_error
+    try:
+        k = len(v)
+    except TypeError:
+        return None
+    if star and k < n - 1:
+        return _unpack_error(f"expected at least {n - 1} values to unpack, got {k}", line, col)
+    if not star and k != n:
+        return _unpack_error(f"expected {n} values to unpack, got {k}", line, col)
+    return None
 
 
 def _iterable(it):
@@ -2166,6 +2223,7 @@ class Compiled:
             f"{HELPER_PREFIX}irange": _irange, f"{HELPER_PREFIX}gemm": _gemm,
             f"{HELPER_PREFIX}int": int, f"{HELPER_PREFIX}float": float, f"{HELPER_PREFIX}bool": bool, f"{HELPER_PREFIX}iterable": _iterable,
             f"{HELPER_PREFIX}idx": _idx, f"{HELPER_PREFIX}unpack": _unpack,
+            f"{HELPER_PREFIX}unpack_failed": _unpack_failed,
             f"{HELPER_PREFIX}Range": RangeVal, f"{HELPER_PREFIX}as_unit": _as_unit,
             f"{HELPER_PREFIX}fmt": fmt, f"{HELPER_PREFIX}str": str, f"{HELPER_PREFIX}range": range,
             f"{HELPER_PREFIX}approx": ops.approx, f"{HELPER_PREFIX}pm": ops.plusminus,

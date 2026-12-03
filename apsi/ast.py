@@ -73,7 +73,7 @@ FnDef = _node("FnDef", "name", "shape_params", "params", "ret", "body", "is_expr
 StructDef = _node("StructDef", "name", "fields", "methods")
 If = _node("If", "branches", "else_body")
 While = _node("While", "cond", "body", "else_body")
-For = _node("For", "targets", "iter", "body", "parallel", "else_body", "is_async")
+For = _node("For", "targets", "iter", "body", "parallel", "else_body", "is_async", "tpos")   # tpos: the targets
 # For/comprehension targets: a list of patterns; a pattern is a name (str), a list of patterns (nested
 # unpacking) or ("*", name) for a starred name
 Return = _node("Return", "value")

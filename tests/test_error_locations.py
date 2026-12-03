@@ -21,6 +21,12 @@ CASES = [
      None, (3, 36)),
     ("let a = [1]\nlet b = 7\nprint(len(a), len(a), len(b))\n", None, (3, 23)),
     ("let s = \"abc\"\nlet n = 3\nprint(f\"\"\"x\n{s.upper()} {n.upper()}\"\"\")\n", None, (4, 16)),
+    # destructuring: a wrong number of elements at the pattern that does not fit
+    ("let q = 1\nlet (u, [v, w]) = (1, [2, 3, 4])\n", None, (2, 9)),
+    ("let a = 1\nlet {zz} = record(a=1)\n", None, (2, 5)),
+    ("for (i, x) in [(1, 2, 3)]:\n    print(i)\n", None, (1, 5)),
+    ("let a, b = [1, 2, 3]\n", None, (1, 5)),
+    ("let h, *t, z = [1]\n", None, (1, 5)),
 ]
 
 

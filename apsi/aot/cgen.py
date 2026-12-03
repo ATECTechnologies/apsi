@@ -137,7 +137,7 @@ PRELUDE = os.path.join(os.path.dirname(__file__), "prelude.apsi")
 def _prelude_names():
     from ..parser import parse, static_public
     with open(PRELUDE, encoding="utf-8") as fh:
-        return set(static_public(parse(fh.read()))) - BUILTINS
+        return (set(static_public(parse(fh.read()))) | {"__destructure"}) - BUILTINS   # + what the parser calls
 
 
 _PRELUDE_NAMES = None
@@ -1439,6 +1439,7 @@ if {done}:
     def s_For(self, s):
         if getattr(s, "is_async", False):
             return self._async_for(s)
+        self.for_tpos = getattr(s, "tpos", None)
         if s.parallel:
             pass                                  # a parallel for runs in order natively
         targets = s.targets
@@ -1493,10 +1494,16 @@ if {done}:
         self.loop(["for (;;) {", "    a_gc_safe();"], s.body, s.else_body, pre)
 
     def bind_for(self, targets, cur):
-        if len(targets) == 1:
-            self.assign_pattern(targets[0], cur)
+        pat = targets[0] if len(targets) == 1 else list(targets)
+        tpos = getattr(self, "for_tpos", None)
+        stmt = getattr(self, "stmt_pos", None)
+        here = (tpos[0] << 12) | min(tpos[1], 4095) if tpos else None
+        if isinstance(pat, list) and here is not None and stmt is not None and here != stmt:
+            self.emit(f"fr.pos = {here};")              # an item of another size: the error is at the targets
+            self.assign_pattern(pat, cur)
+            self.emit(f"fr.pos = {stmt};")
         else:
-            self.assign_pattern(list(targets), cur)
+            self.assign_pattern(pat, cur)
 
     def unwind(self, depth):
         """Leave the try blocks above depth (innermost first): pop handlers, run finally bodies."""
@@ -1727,8 +1734,11 @@ if {done}:
                 if p[2]:
                     self.pmatch(p[2][0], v, fail)
                 return
-            cls = self.dotted(name)
-            self.emit(f"if (!a_isinstance({v}, {cls})) goto {fail};")
+            if name == "object" and "object" not in self.mod_scope.bound:
+                pass                                           # object(x=…) / {x, y}: any value with these fields
+            else:
+                cls = self.dotted(name)
+                self.emit(f"if (!a_isinstance({v}, {cls})) goto {fail};")
             for i, sub in enumerate(p[2]):
                 el = self.hold(f"a_match_field({v}, {i})")
                 self.pmatch(sub, el, fail)

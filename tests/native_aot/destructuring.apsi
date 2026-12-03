@@ -1,0 +1,84 @@
+# destructuring: tuples and lists (nested), records / structs / dicts by field, _ to ignore, *rest; in let,
+# assignment, for, comprehensions, function parameters and match; a wrong count names both counts
+struct Point:
+    x: Float
+    y: Float
+let (a, b) = (1, 2)
+print(a, b)
+var [c, [d, e]] = [3, [4, 5]]
+print(c, d, e)
+let {x, y} = Point(1.5, 2.5)
+print(x, y)
+let {name, age: years} = record(name="ann", age=31)
+print(name, years)
+let {k1, k2: [m, n]} = {"k1": "v", "k2": [7, 8]}
+print(k1, m, n)
+let _, keep, *tail = [1, 2, 3, 4]
+print(keep, tail)
+let head, *_ = [9, 8, 7]
+print(head)
+for {name: who, age} in [record(name="bo", age=5), record(name="cy", age=7)]:
+    print(who, age)
+for (i, {x: px}) in enumerate([Point(0.5, 0.0), Point(1.5, 0.0)]):
+    print(i, px)
+fn dist((x1, y1), {x: x2, y: y2}) -> Float:
+    return sqrt((x2 - x1) ** 2 + (y2 - y1) ** 2)
+print(dist((0.0, 0.0), Point(3.0, 4.0)))
+fn swap((p, q)) = (q, p)
+print(swap((1, 2)))
+let add = fn((u, v), w) => u + v + w
+print(add((1, 2), 3))
+fn loss(w) = sum(w * w)
+let (val, g) = value_and_grad(loss)(tensor([1.0, 2.0]))
+print(val, g)
+var s1 = 0
+var s2 = 0
+var s3 = 0
+(s1, [s2, s3]) = (1, [2, 3])
+print(s1, s2, s3)
+_, s2 = (10, 20)
+print(s2)
+var fx = 0.0
+var fy = 0.0
+{x: fx, y: fy} = Point(5.0, 6.0)
+print(fx, fy)
+var pt = Point(0.0, 0.0)
+{x: pt.x, y: pt.y} = record(x=7.0, y=8.0)
+print(pt.x, pt.y)
+s1, *_ = [1, 2, 3]
+print(s1)
+let pts = [Point(1.0, 2.0), Point(3.0, 4.0)]
+print([x + y for {x, y} in pts])
+print({nm: ag for {name: nm, age: ag} in [record(name="a", age=1), record(name="b", age=2)] if ag > 1})
+print(sum(p * q for (p, [q, _]) in [(1, [2, 0]), (3, [4, 0])]))
+for v in [Point(1.0, 2.0), record(x=0.0, y=9.0), record(z=1), 5]:
+    match v:
+        case {x: 0.0, y}:
+            print("on the y axis at", y)
+        case {x, y}:
+            print("point", x, y)
+        case object(z=zz):
+            print("z", zz)
+        case _:
+            print("other", v)
+try:
+    let (p1, p2) = [1, 2, 3]
+except ValueError as err:
+    print("ValueError:", err)
+try:
+    let (p1, *p2, p3) = [1]
+except ValueError as err:
+    print("ValueError:", err)
+try:
+    let {zz} = record(a=1)
+except ValueError as err:
+    print("ValueError:", err)
+try:
+    for (r1, r2) in [(1, 2), (3, 4, 5)]:
+        print(r1, r2)
+except ValueError as err:
+    print("ValueError:", err)
+try:
+    let ((t1, t2), t3) = ((1, 2, 3), 4)
+except ValueError as err:
+    print("ValueError:", err)

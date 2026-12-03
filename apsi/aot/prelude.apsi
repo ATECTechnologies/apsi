@@ -942,3 +942,57 @@ fn einsum(spec, *ops):
     if kept != list(out):
         res = transpose(res, [kept.index(ch) for ch in out])
     return res
+
+fn __destructure_field(v, field):
+    if __is_rec(v):
+        let d = __rec_dict(v)
+        if field in d:
+            return d[field]
+        let have = ", ".join([str(k) for k in d]) if len(d) > 0 else "none"
+        raise ValueError(f"{'record' if str(type(v)) == 'Record' else str(type(v))} has no field '{field}' to unpack (fields: {have})")
+    if isinstance(v, dict):
+        if field in v:
+            return v[field]
+        raise ValueError(f"dict has no key '{field}' to unpack")
+    if field.startswith("_"):
+        raise ValueError(f"cannot unpack the private field '{field}'")
+    if not hasattr(v, field):
+        raise ValueError(f"{type(v)} has no field '{field}' to unpack")
+    return getattr(v, field)
+
+fn __destructure_walk(v, sp, out):
+    let k = sp[0]
+    if k == "n":
+        out.append(v)
+    elif k == "seq":
+        let items = sp[3]
+        __at(sp[1], sp[2])
+        if isinstance(v, str) or isinstance(v, bytes) or isinstance(v, int) or isinstance(v, float) or isinstance(v, bool) or v == none:
+            raise ValueError(f"cannot unpack {type(v)}: a sequence pattern needs a list, tuple or other sequence")
+        let vals = list(v)
+        var star = -1
+        for i in range(len(items)):
+            if items[i][0] == "*":
+                star = i
+        if star < 0:
+            if len(vals) != len(items):
+                raise ValueError(f"expected {len(items)} values to unpack, got {len(vals)}")
+            for i in range(len(items)):
+                __destructure_walk(vals[i], items[i], out)
+            return out
+        let after = len(items) - star - 1
+        if len(vals) < len(items) - 1:
+            raise ValueError(f"expected at least {len(items) - 1} values to unpack, got {len(vals)}")
+        for i in range(star):
+            __destructure_walk(vals[i], items[i], out)
+        if items[star][1]:
+            out.append(vals[star:len(vals) - after])
+        for i in range(after):
+            __destructure_walk(vals[len(vals) - after + i], items[star + 1 + i], out)
+    elif k == "rec":
+        __at(sp[1], sp[2])
+        for fs in sp[3]:
+            __destructure_walk(__destructure_field(v, fs[0]), fs[1], out)
+    return out
+
+fn __destructure(value, spec) = __destructure_walk(value, spec, [])
