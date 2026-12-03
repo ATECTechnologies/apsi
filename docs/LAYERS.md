@@ -376,5 +376,5 @@ let r = fit(net, net.init(seed=0), node_features, graph_labels, loss="cross_entr
 | `multi_head_attention: d=30 must be divisible by heads=4` | choose `d` as a multiple of `heads` |
 | `unknown activation 'reLU'` | names are lower case; the message lists every valid name |
 | `fit(): unknown loss` | use one of the listed names or pass a function |
-| `fit(backend="torch") needs permission 'python'` | the torch backend runs PyTorch: `apsi run --allow-python app.apsi` |
+| `fit(backend="torch") uses Python and needs --allow-python` | the torch backend runs PyTorch: `apsi run --allow-python app.apsi` |
 | `backend="torch" needs PyTorch` | `apsi pkg install torch-cuda` (NVIDIA) or `apsi pkg install torch` (CPU) — see [`BACKENDS.md`](BACKENDS.md#1-setup) |

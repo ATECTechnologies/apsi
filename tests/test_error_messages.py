@@ -32,7 +32,7 @@ CASES = [
     ("let v = 3[m]\nprint(v + 1)\n", ["give the number a unit too, e.g. 1[m]"], None),
     ("fn f(a, b=1, c):\n    return a\n", ["parameter 'c' needs a default value"], None),
     ('let d = {"a": 1}\nfor k, v in d:\n    print(k)\n', ["d.items()"], None),
-    ("import os\n", ["needs permission 'python'"], None),
+    ("import os\n", ["uses Python and needs --allow-python=all"], None),
     ("try:\n    print(1 / 0)\nexcept e:\n    print(e)\n",
      ["'except e:' catches only errors of the type named e", "write 'except Exception as e:'"], 8),
     ("let err = 5\ntry:\n    print(1 / 0)\nexcept err:\n    print(1)\n", ["'except err:' catches only errors", "not an error type"], 8),

@@ -215,7 +215,7 @@ installed).
 
 | Message | Fix |
 |---|---|
-| `fit(backend="torch") needs permission 'python'` | run with `--allow-python` (or `[run] allow = ["python"]` in `apsi.toml`) |
+| `fit(backend="torch") uses Python and needs --allow-python` | run with `--allow-python` (or `[run] allow = ["python"]` in `apsi.toml`) |
 | `backend="torch" needs PyTorch` | `pip install torch` into the Python that runs Apsi (`apsi doctor` shows its version) |
 | `device="cuda": PyTorch sees no CUDA/ROCm GPU` | install the GPU build of PyTorch and a current driver, or use `device="auto"` |
 | `precision="fp64" is not supported on Apple MPS` | use `fp32` on MPS |

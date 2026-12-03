@@ -22,7 +22,12 @@ from .security import PermissionErr, need as _need, check_path, check_net, check
 
 # ------------------------------------------------------------------ values <-> Python
 def to_py(x):
-    """Apsi value -> plain Python/JSON-friendly value (units become {value, unit})."""
+    """to_py(x) -> Python value
+    An Apsi value as plain Python data that Python libraries and JSON understand: tensors become lists,
+    records become dicts, and a quantity with a unit becomes {"value": …, "unit": "…"}.
+
+    Module: built-in, and python.to_py (use python)
+    See also: from_py"""
     if isinstance(x, Quantity):
         v = x.magnitude
         v = v.tolist() if isinstance(v, np.ndarray) else float(v)
@@ -46,7 +51,12 @@ def to_py(x):
 
 
 def from_py(x):
-    """Python/JSON value -> Apsi value ({value, unit} dicts become Quantities)."""
+    """from_py(x) -> Apsi value
+    Python data (or parsed JSON) as Apsi values: lists, dicts and numbers as they are, and a dict
+    {"value": …, "unit": "…"} as a quantity with that unit (the reverse of to_py).
+
+    Module: built-in, and python.from_py (use python)
+    See also: to_py"""
     if isinstance(x, dict):
         if set(x) == {"value", "unit"}:
             scale, dim = parse_unit(x["unit"])
@@ -239,13 +249,37 @@ def pure_module(name):
 def install(interp):
     g = interp.globals.vars
 
+    def _python_flag(name):
+        from .guard import ESCAPE_MODULES, SAFE_SUBMODULES
+        root = str(name).split(".")[0]
+        return "--allow-python=all" if (root in ESCAPE_MODULES or root.startswith("_")) \
+            and str(name) not in SAFE_SUBMODULES else "--allow-python"
+
+    def _need_python(what, flag="--allow-python"):
+        if not interp.policy.python:
+            raise PermissionErr(f"{what} uses Python and needs {flag} (or --allow-all)")
+        if flag.endswith("=all") and interp.policy.python != "all":
+            raise PermissionErr(f"{what} would bypass Apsi's permissions; it needs {flag} (or the developer "
+                                f"profile)")
+
     def pyimport(name):
+        """pyimport(name) -> Module
+    A Python module, by its dotted name. Modules that only compute (math, json, re, collections, datetime …)
+    need no permission; any other needs --allow-python, and modules that reach the rest of the computer
+    (os, sys, subprocess, socket, pathlib …) need --allow-python=all. asyncio gives Apsi's own event loop.
+
+    Example
+      let j = pyimport("json")
+      print(j.dumps([1, 2]))                   # [1, 2]
+
+    Module: built-in, and python.pyimport / python.import_ (use python)
+    See also: pyfrom, python.eval, python.call"""
         if str(name) in PURE_MODULES:
             return pure_module(str(name))
         if str(name) == "asyncio":                 # Apsi's own asyncio (as in native programs), never Python's
             from .asyncio_host import module as _own_asyncio
             return _own_asyncio()
-        _need(interp, "python", f"pyimport(\"{name}\")")
+        _need_python(f"pyimport(\"{name}\")", _python_flag(name))
         from .guard import check_pyimport
         check_pyimport(interp.policy, str(name))
         import importlib, sys as _sys
@@ -470,8 +504,81 @@ def install(interp):
                              "ptr_i32": g["ptr_i32"], "ptr_i64": g["ptr_i64"], "ptr_u8": g["ptr_u8"],
                              "ptr_void": g["ptr_void"], "void": g["void"],
                              **{t: Dtype(t, None) for t in ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64")}}
-    interp.modules["python"] = {"pyimport": pyimport, "pymodule": pymodule, "to_torch": to_torch, "from_torch": from_torch,
-                                "to_py": to_py, "from_py": from_py}
+    def pyfrom(module, name):
+        """pyfrom(module, name) -> value
+    One name from a Python module (Python's `from module import name`), with pyimport's permission rules.
+
+    Example
+      let Counter = pyfrom("collections", "Counter")
+      print(Counter("abca")["a"])              # 2
+
+    Module: built-in, and python.get (use python)
+    See also: pyimport"""
+        mod = pyimport(module)
+        try:
+            return getattr(mod, str(name))
+        except AttributeError:
+            raise RuntimeErr(f"Python module '{module}' has no name '{name}'") from None
+
+    def py_call(module, name, *args, **kwargs):
+        """python.call(module, name, *args, **kwargs) -> value
+    Call the function `name` of a Python module with the arguments given (Apsi values are passed as they
+    are; to_py / from_py convert units and records). Permissions as pyimport.
+
+    Example
+      use python
+      print(python.call("math", "gcd", 12, 18))   # 6
+
+    Module: python (use python)
+    See also: pyimport, python.get"""
+        f = pyfrom(module, name)
+        if not callable(f):
+            raise RuntimeErr(f"python.call: '{module}.{name}' is {type(f).__name__}, not a function")
+        return f(*args, **kwargs)
+
+    def py_eval(source):
+        """python.eval(source) -> value
+    Evaluate one Python expression and return its value. The expression can do anything Python can, so it
+    needs --allow-python=all.
+
+    Example (run with --allow-python=all)
+      use python
+      print(python.eval("2 ** 10"))            # 1024
+
+    Module: python (use python)
+    See also: pymodule, pyimport"""
+        _need_python("python.eval()", "--allow-python=all")
+        import builtins as _b
+        return eval(compile(str(source), "<python.eval>", "eval"), {"__builtins__": _b})
+
+    import sys as _sysv
+    py_version = ".".join(str(x) for x in _sysv.version_info[:3])
+    pymodule.__doc__ = """pymodule(name, source) -> Module
+    A Python module made from source text kept in the program (for example a raw string r#"..."#),
+    registered under `name` so pyimport(name) finds it. Needs --allow-python.
+
+    Module: built-in, and python.pymodule (use python)
+    See also: pyimport, python.eval"""
+    to_torch.__doc__ = """to_torch(x, device=none) -> torch.Tensor
+    An Apsi tensor as a PyTorch tensor (PyTorch must be installed; needs --allow-python). device: "cpu",
+    "cuda" … (none: the CPU).
+
+    Module: built-in, and python.to_torch (use python)
+    See also: from_torch"""
+    from_torch.__doc__ = """from_torch(t) -> Tensor
+    A PyTorch tensor as an Apsi tensor (copied to the CPU). Needs --allow-python.
+
+    Module: built-in, and python.from_torch (use python)
+    See also: to_torch"""
+    interp.modules["python"] = {"pyimport": pyimport, "import_": pyimport, "pyfrom": pyfrom, "get": pyfrom,
+                                "call": py_call, "eval": py_eval, "pymodule": pymodule, "version": py_version,
+                                "to_torch": to_torch, "from_torch": from_torch, "to_py": to_py, "from_py": from_py}
+    interp.module_docs = getattr(interp, "module_docs", {})
+    interp.module_docs["python"] = (
+        "Python from Apsi: import Python modules, call their functions and convert values. Modules that only "
+        "compute need no permission; others need --allow-python, and those that reach the rest of the computer "
+        "(os, subprocess, socket …) and python.eval need --allow-python=all. "
+        "Import it with `use python` (or `import python`).")
     interp.modules["net"] = {"http_get": http_get, "http_post_json": http_post_json}
     from .asyncio_host import MEMBERS as _asyncio_members
     interp.modules["asyncio"] = dict(_asyncio_members)          # use asyncio / import asyncio: Apsi's own

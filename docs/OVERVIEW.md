@@ -211,7 +211,7 @@ Apsi is designed and developed by ATEC, with the assistance of Claude, the AI mo
 - [`LIBRARIES.md`](LIBRARIES.md) — `.apsil` libraries: install, create, pack, publish, the registry API
 - [`RL.md`](RL.md) — reinforcement learning and learning from preferences
 - [`SCALE.md`](SCALE.md) — planning 21B–2T-parameter training runs (`apsi plan`, `use scale`)
-- [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) — `apsi` not recognized, VS Code without colours, `needs permission 'python'`
+- [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) — `apsi` not recognized, VS Code without colours, `uses Python and needs --allow-python`
 - [`LANGUAGE.md`](LANGUAGE.md) — **the complete language reference**: syntax, types, units, functions, structs, modules, every built-in, the REPL and the command line
 - [`AI.md`](AI.md) — building AI with Apsi: any architecture, smaller RAM/VRAM, pretrained models, serving
 - [`LAYERS.md`](LAYERS.md) — **`use layers` reference**: every layer with shapes and parameters, `dag`, graph neural networks, the model zoo, `fit`, recipes

@@ -662,9 +662,32 @@ class Repl:
                 self.error(f"'{name}' is not defined")
             return
         self.print(f"{self.style.accent(name)} : {type_name(v)}")
+        from .values import Namespace
+        if isinstance(v, Namespace):                   # a module: what it is for, then every member
+            mdoc = getattr(self.it, "module_docs", {}).get(getattr(v, "name", name))
+            if mdoc:
+                import textwrap
+                for line in textwrap.wrap(mdoc, 100):
+                    self.print("  " + line)
+            members = {k: m for k, m in v.members.items() if isinstance(k, str) and not k.startswith("_")}
+            if members:
+                self.print("  Members:")
+                w = max(len(k) for k in members)
+                for k in sorted(members):
+                    m = members[k]
+                    d = _docstring(m) if callable(m) else None
+                    first = ""
+                    if d:
+                        first = _summary(d)
+                    elif not callable(m):
+                        from .fmt import fmt as _fmt
+                        first = f"{type_name(m)} = {_fmt(m, top=False)}"[:90]
+                    self.print(f"    {k.ljust(w)}  {first}")
+            return
         doc = _docstring(v)
         sig = _signature(v, name.split(".")[-1])
-        if sig and not (doc and doc.lstrip().startswith(sig.split("(")[0] + "(")):
+        first = doc.strip().splitlines()[0] if doc and doc.strip() else ""
+        if sig and not ("(" in first and "->" in first):  # a docstring that starts with its own signature
             self.print(f"  {sig}")
         if doc:
             import textwrap
@@ -920,6 +943,18 @@ def _dur(s):
     if s < 1:
         return f"{s * 1e3:.2f} ms"
     return f"{s:.3f} s"
+
+
+def _summary(doc):
+    """The first sentence of a docstring (after its signature line, when it starts with one)."""
+    import re
+    paras = [p.strip() for p in re.split(r"\n\s*\n", doc.strip()) if p.strip()]
+    lines = paras[0].splitlines() if paras else [""]
+    if "(" in lines[0] and "->" in lines[0]:
+        lines = lines[1:] or (paras[1].splitlines() if len(paras) > 1 else [""])
+    text = " ".join(ln.strip() for ln in lines)
+    m = re.match(r"(.+?[.!?])(\s|$)", text)
+    return m.group(1) if m else text
 
 
 def _signature(v, public=None):

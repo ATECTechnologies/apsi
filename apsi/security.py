@@ -310,7 +310,9 @@ def need(interp, perm, what):
     if not ok:
         if perm == "fs":
             raise PermissionErr(f"{what} is not allowed in sandbox mode")
-        flag = {"net": "--allow-net", "env": "--allow-env", "python": "--allow-python", "ffi": "--allow-ffi"}[perm]
+        if perm == "python":
+            raise PermissionErr(f"{what} uses Python and needs --allow-python (or --allow-all)")
+        flag = {"net": "--allow-net", "env": "--allow-env", "ffi": "--allow-ffi"}[perm]
         raise PermissionErr(f"{what} needs permission '{perm}'; run with {flag} or --allow-all")
 
 

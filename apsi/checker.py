@@ -98,7 +98,12 @@ class Checker:
                 s_ = s_.parent
             lit = {"True": "true", "False": "false", "None": "none", "null": "none", "nil": "none", "NULL": "none",
                    "undefined": "none", "this": "self"}.get(name)
-            hint = f" (Apsi writes '{lit}')" if lit else did_you_mean(name, known)
+            if lit:
+                hint = f" (Apsi writes '{lit}')"
+            elif name in self.modules:
+                hint = f" ('{name}' is a module: write `use {name}` (or `import {name}`) first)"
+            else:
+                hint = did_you_mean(name, known)
             self.err(node, f"'{name}' is not defined" + hint, NameErr)
         return None
 

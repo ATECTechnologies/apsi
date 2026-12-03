@@ -178,7 +178,7 @@ Put this line at the top of a file and `chmod +x` it to run `.apsi` files like a
 
 ## Problems after installing
 
-`apsi` not recognized, no colours in VS Code, `needs permission 'python'`: see [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
+`apsi` not recognized, no colours in VS Code, `uses Python and needs --allow-python`: see [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
 
 ## Checking the installation
 

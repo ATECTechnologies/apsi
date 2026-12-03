@@ -4,7 +4,7 @@ This page covers the problems people most often hit right after installing Apsi,
 
 - [`apsi` is not recognized / `command not found`](#apsi-is-not-recognized--command-not-found)
 - [VS Code shows no syntax colours, or Ctrl+F5 does nothing](#vs-code-shows-no-syntax-colours-or-ctrlf5-does-nothing)
-- [`needs permission 'python'`](#needs-permission-python)
+- [`uses Python and needs --allow-python`](#uses-python-and-needs---allow-python)
 - [A function prints "runs on the bytecode engine"](#a-function-prints-runs-on-the-bytecode-engine)
 - [`Apsi 2.6.6 needs Python 3.12 or newer`](#apsi-266-needs-python-312-or-newer)
 - [A converted PyTorch program reports notes](#a-converted-pytorch-program-reports-notes)
@@ -134,19 +134,20 @@ Command Palette and as `Ctrl+Alt+N`.
 
 ---
 
-## `needs permission 'python'`
+## `uses Python and needs --allow-python`
 
 **Typical message**
 
 ```text
-app.apsi:3:1: PermissionError: pyimport('pandas') needs permission 'python'; run with --allow-python or --allow-all
+app.apsi:3:9: PermissionError: pyimport("pandas") uses Python and needs --allow-python (or --allow-all)
 ```
 
 **Why it happens.** Apsi programs cannot use Python libraries (`pyimport`, `use models`, the PyTorch backend,
 `to_torch`, ...) unless you allow it, because Python code can do things that Apsi's permission system cannot check.
 The error means your program uses Python and the permission was not given.
 
-**The fix.** Add `--allow-python` to the command:
+**The fix.** Add the flag the message names to the command (a module that reaches the rest of the computer,
+such as `os` or `subprocess`, and `python.eval` name `--allow-python=all`):
 
 ```bash
 apsi run app.apsi --allow-python

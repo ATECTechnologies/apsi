@@ -108,7 +108,7 @@ code --install-extension apsi-language-2.6.6.vsix
 
 ## Problems after installing
 
-`apsi: command not found`, no colours in VS Code, `needs permission 'python'`: see
+`apsi: command not found`, no colours in VS Code, `uses Python and needs --allow-python`: see
 [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
 
 ## Checking downloads

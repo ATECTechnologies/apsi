@@ -847,11 +847,15 @@ class CGen:
         libs = sorted(f[:-5] for f in os.listdir(os.path.join(os.path.dirname(__file__), "lib"))
                       if f.endswith(".apsi") and not f.startswith("_"))
         have = sorted(set(NATIVE_MODULES) | set(libs))
+        if s.path == "python" or getattr(s, "py", None) and s.path not in have:
+            raise NativeError(f"module '{s.path}' runs Python code, so this program runs on the Python host (`apsi "
+                              f"run` does that by itself); a native executable (apsi build --native) cannot contain "
+                              f"Python", s)
         import difflib
         near = difflib.get_close_matches(s.path, have, n=1)
         hint = f" Did you mean '{near[0]}'?" if near else ""
-        raise NativeError(f"module '{s.path}' is not in native programs yet.{hint} Native modules: {', '.join(have)}, "
-                          f"and the program's own files. `apsi run` has every module.", s)
+        raise NativeError(f"module '{s.path}' is not available in native programs.{hint} Native modules: "
+                          f"{', '.join(have)}, and the program's own files. `apsi run` has every module.", s)
 
     def use_names(self, s):
         if s.path == "ffi" and not s.py:
