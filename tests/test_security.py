@@ -122,6 +122,13 @@ class Scanner(unittest.TestCase):
         found = guard.scan_program(parse('let e = [".env", ".env", ".env"]\n'), "")
         self.assertEqual(1, len([f for f in found if f.rule == "credential-access"]))     # one finding per line
 
+    def test_use_env_load_is_not_credential_access(self):
+        self.assertEqual(set(), self.scan('use env\nenv.load(".env")\nprint(env.get("A"))\n'))
+        self.assertEqual(set(), self.scan('use env as E\nE.load(".env")\nfrom env import load\nload(path="cfg/.env")\n'))
+        self.assertIn("credential-access", self.scan('use env\nenv.load("/home/u/.ssh/id_rsa")\n'))
+        self.assertIn("credential-access", self.scan('let s = read_text("/home/u/.aws/credentials")\n'))
+        self.assertIn("credential-access", self.scan('fn load(p) = read_text(p)\nload("/srv/app/.env")\n'))
+
     def test_examples_have_no_high_findings(self):
         res, _ = guard.scan_paths([os.path.join(ROOT, "examples")])
         bad = [(f, x) for f, _, fs in res for x in fs if guard.SEVERITY[x.severity] >= 3]

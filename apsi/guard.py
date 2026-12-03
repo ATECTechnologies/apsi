@@ -194,6 +194,8 @@ def scan_program(prog, src="", file=None):
     out = scan_text(src, file) if src else []
     calls = {}           # name -> first line
     strings = []         # (line, value)
+    env_files = set()    # (line, value): the .env file given to `use env`'s load(), which exists to read it
+    env_names = set()    # names that are `use env` (env, or its alias) and its imported load
     pyimports = []       # (line, module or None when computed)
     cloads = []          # (line, name or None)
     loops_with = []      # sets of call names inside each loop body
@@ -231,6 +233,12 @@ def scan_program(prog, src="", file=None):
                     strings.append((line, p))
         elif isinstance(n, A.Call):
             nm = callname(n.func)
+            f = n.func
+            if (isinstance(f, A.Attr) and f.name == "load" and isinstance(f.obj, A.Name) and f.obj.id in env_names) \
+                    or (isinstance(f, A.Name) and f.id in env_names and f.id != "env"):
+                for a in list(n.args[:1]) + [v for k, v in n.kwargs if k == "path"]:
+                    if isinstance(a, A.Str):
+                        env_files.add((a.line or line, a.value))
             if nm:
                 calls.setdefault(nm, line)
                 first = n.args[0] if n.args else None
@@ -249,6 +257,11 @@ def scan_program(prog, src="", file=None):
             loops_with.append((line, s))
         elif isinstance(n, A.Use):
             calls.setdefault(f"use {n.path}", line)
+            if n.path == "env" and not getattr(n, "py", None):
+                if n.names is None:
+                    env_names.add(n.alias or "env")
+                else:
+                    env_names.update(a or nm_ for nm_, a in n.names if nm_ == "load")
             if getattr(n, "py", None) or (n.names is not None and n.path.split(".")[0] in ESCAPE_MODULES
                                           and n.path.split(".")[0] not in ("sys", "io")):
                 pyimports.append((line, n.path))              # Python's import M: as pyimport("M")
@@ -270,6 +283,8 @@ def scan_program(prog, src="", file=None):
         if "\n" in s or len(s) >= 160:
             text = "\n".join(w for w in re.findall(r"[^\s'\"`]+", s) if "/" in w or "\\" in w)
         for pat in SECRET_HINTS:
+            if pat == r"\.env$" and (line, s) in env_files:
+                continue                   # use env's load() reading the program's .env file is what it is for
             if re.search(pat, text, re.I | re.M):
                 reads_secret.append(line)
                 out.append(Finding("high", "credential-access", line,
