@@ -1,0 +1,29 @@
+["a", "b", "c"]
+shape: (3, 3)
+┌─────┬─────┬───────┐
+│ a   │   b │     c │
+│ int │ int │ float │
+├─────┼─────┼───────┤
+│ 1   │   2 │     3 │
+│ 4   │   5 │  null │
+│ 6   │   7 │     8 │
+└─────┴─────┴───────┘
+["name", "city", "age"] (3, 3)
+shape: (3, 3)
+┌──────┬──────┬───────┐
+│ name │ city │   age │
+│ str  │  str │ float │
+├──────┼──────┼───────┤
+│ ann  │ rome │    31 │
+│ bob  │ null │  null │
+│ cid  │ oslo │  null │
+└──────┴──────┴───────┘
+shape: (2, 2)
+┌─────┬───────┐
+│ x   │     y │
+│ int │ float │
+├─────┼───────┤
+│ 1   │     2 │
+│ 3   │  null │
+└─────┴───────┘
+ValueError: CSV row 2 has 3 fields but the header has 2 (the header names every column)

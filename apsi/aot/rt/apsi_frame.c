@@ -302,12 +302,17 @@ static AV fr_read(AV textv, const char *sepstr, AV want) {
     if (nr == 0) { free(cells); free(rows); AV pair[2] = {header, cols}; AV r = a_tuple(2, pair); a_ntmp = sp; return r; }
     int64_t width = rows[1] - rows[0];
     for (int64_t j = 0; j < width; j++) { int64_t L; const char *t = fr_cell_text(base, &cells[rows[0] + j], &tmp, &L); a_list_append((AList *)header.o, a_strn(t, L)); }
-    for (int64_t r = 1; r < nr; r++) if (rows[r + 1] - rows[r] < width) width = rows[r + 1] - rows[r];   /* ragged rows: the shortest, as zip */
+    for (int64_t r = 1; r < nr; r++)       /* a short row: its missing fields are null; a long one is an error */
+        if (rows[r + 1] - rows[r] > width) {
+            int64_t k = rows[r + 1] - rows[r]; free(cells); free(rows); free(tmp.p); a_ntmp = sp;
+            a_error("ValueError", "CSV row %lld has %lld fields but the header has %lld (the header names every column)", (long long)r, (long long)k, (long long)width);
+        }
+    static FrCell fr_missing = {0, 0, 0};
     int64_t n = nr - 1, look = n < 1000 ? n : 1000;
     for (int64_t j = 0; j < width; j++) {
         AV name = FR_LIST(header)->v[j];
         if (want.t != T_NONE && !a_contains(want, name)) continue;
-        #define CELL(r) (&cells[rows[(r) + 1] + j])
+        #define CELL(r) (rows[(r) + 2] - rows[(r) + 1] > j ? &cells[rows[(r) + 1] + j] : &fr_missing)
         int allint = n > 0;
         for (int64_t r = 0; r < look && allint; r++) { int64_t L; const char *t = fr_cell_text(base, CELL(r), &tmp, &L); if (!L || !fr_is_int(t, L)) allint = 0; }
         AV col = A_NONE;

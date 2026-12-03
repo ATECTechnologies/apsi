@@ -1,0 +1,14 @@
+# a CSV row with fewer fields gives null for the missing ones; the table keeps all its columns
+use dataframe as df
+let t = df.from_csv_text("a,b,c\n1,2,3\n4,5\n6,7,8")
+print(t.columns)
+print(t)
+let u = df.from_csv_text("name,city,age\nann,rome,31\nbob\n\ncid,oslo,\n")
+print(u.columns, u.shape)
+print(u)
+write_text("out_csv/s.csv", "x,y\n1,2\n3\n")
+print(df.read_csv("out_csv/s.csv"))
+try:
+    df.from_csv_text("a,b\n1,2\n3,4,5\n")
+except ValueError as e:
+    print("ValueError:", e)

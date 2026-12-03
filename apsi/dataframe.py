@@ -1184,8 +1184,16 @@ def from_csv_text(text, sep=",", columns=None):
         if fast is not None:
             return fast
     rows = csv.reader(io.StringIO(text), delimiter=sep)
-    header = next(rows)
-    cols = list(zip(*rows)) if text else []
+    header = next(rows, [])
+    body = []
+    for r in rows:
+        if not r:
+            continue                                   # a blank line
+        if len(r) > len(header):
+            raise ValueError(f"CSV row {len(body) + 1} has {len(r)} fields but the header has {len(header)} "
+                             f"(the header names every column)")
+        body.append(r + [""] * (len(header) - len(r)))  # a short row: its missing fields are null
+    cols = list(zip(*body))
     if not cols:
         return DataFrame({h: [] for h in header})
     out = {}
