@@ -430,13 +430,31 @@ class Checker:
     def c_Try(self, s, sc, top):
         from .exceptions import KINDS, ALIASES
         self.block(s.body, Scope(sc))
-        for kinds, name, body in s.handlers:
-            for k in kinds:
+        kpos = getattr(s, "kpos", None) or []
+        for hi, (kinds, name, body) in enumerate(s.handlers):
+            for ki, k in enumerate(kinds):
+                at = s
+                if hi < len(kpos) and ki < len(kpos[hi]):
+                    at = A.Name(k, line=kpos[hi][ki][0], col=kpos[hi][ki][1])
                 base = ALIASES.get(k, k)
-                if base not in KINDS and self.lookup(base.split(".")[0], sc, None) is None \
-                        and not (self.pyc and base in _PY_EXC):
-                    self.err(s, f"unknown error kind '{k}' (use a kind such as ValueError, KeyError, IndexError, "
+                if base in KINDS or (self.pyc and base in _PY_EXC):
+                    continue
+                root = base.split(".")[0]
+                info = sc.lookup(root)
+                not_type = False
+                if info is not None:
+                    not_type = "." not in base and info.kind in ("var", "fn", "param")
+                elif root in self.builtins:
+                    v = self.builtins[root]
+                    not_type = "." not in base and not (isinstance(v, type) and issubclass(v, BaseException))
+                elif root not in ("__name__", "__file__", "__doc__"):
+                    self.err(at, f"unknown error kind '{k}' (use a kind such as ValueError, KeyError, IndexError, "
                                 f"ZeroDivisionError, UnitError, OSError, or `except as e` for every error)", NameErr)
+                    continue
+                if not_type:
+                    self.err(at, f"'except {k}:' catches only errors of the type named {k}, and '{k}' is not an "
+                                f"error type; to catch every error and name it {k}, write 'except Exception as {k}:' "
+                                f"(or 'except as {k}:')", TypeCheckError)
             hs = Scope(sc)
             if name:
                 self._decl(hs, name, Info(None, False), s)

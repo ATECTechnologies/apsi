@@ -497,16 +497,19 @@ class Parser:
                 self.next()
         skip_nl()
         star = False
+        kpos = []
         while self.peek().type == NAME and self.peek().value == "except":
             self.next()
             if self.accept_op("*"):                             # except* (exception groups)
                 star = True
-            kinds, name = [], None
+            kinds, name, where = [], None, []
             if not self.at_op(":"):
                 if not self.at_kw("as"):
                     paren = self.accept_op("(")
                     while True:
-                        part = self.expect_name(" (an error kind such as ValueError)").value
+                        ktok = self.expect_name(" (an error kind such as ValueError)")
+                        where.append((ktok.line, ktok.col))
+                        part = ktok.value
                         while self.accept_op("."):
                             part += "." + self.expect_name().value
                         kinds.append(part)
@@ -519,6 +522,7 @@ class Parser:
                 if self.accept_kw("as"):
                     name = self.expect_name(" after 'as'").value
             handlers.append((kinds, name, self.block()))
+            kpos.append(where)
             skip_nl()
         else_body = final_body = None
         if handlers and self.at_kw("else"):
@@ -530,7 +534,7 @@ class Parser:
             final_body = self.block()
         if not handlers and final_body is None:
             self.error("'try' needs at least one 'except' or a 'finally' block", tok)
-        return A.Try(body, handlers, else_body, final_body, star or None, **self.pos(tok))
+        return A.Try(body, handlers, else_body, final_body, star or None, kpos, **self.pos(tok))
 
     def rhs(self):
         """The right side of an assignment: a tuple expression, or `yield …` used as a value."""
