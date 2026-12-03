@@ -64,6 +64,30 @@ class StructInstance:
     def _m(self, name):
         return self.type.methods.get(name) if hasattr(self.type, "methods") else None
 
+    # Python-side library code (rl, layers callbacks, web handlers, db rows …) reads and writes a struct's fields
+    # and calls its methods with plain attribute access, the same as for a class instance
+    def __getattr__(self, k):
+        if k.startswith("__") and k.endswith("__"):
+            raise AttributeError(k)
+        try:
+            fields = object.__getattribute__(self, "fields")
+        except AttributeError:
+            raise AttributeError(k) from None
+        if k in fields:
+            return fields[k]
+        m = self._m(k)
+        if m is not None:
+            return BoundMethod(m, self)
+        raise AttributeError(f"{getattr(self.type, 'name', 'struct')} has no attribute '{k}'")
+
+    def __setattr__(self, k, v):
+        if k in StructInstance.__slots__:
+            object.__setattr__(self, k, v)
+        elif k in self.fields:
+            self.fields[k] = v
+        else:
+            raise AttributeError(f"{getattr(self.type, 'name', 'struct')} has no field '{k}'")
+
     def _call(self, name, *args):
         m = self._m(name)
         if m is None:

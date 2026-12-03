@@ -1,0 +1,37 @@
+# rl works with an environment written as a struct (the Python side reads and appends to its fields)
+use rl
+struct Room:
+    n: Int
+    pos: Tensor
+    t: Tensor
+    acc: Tensor
+    episode_returns: List
+
+    fn reset(self, seed=0):
+        self.pos = zeros(self.n)
+        self.t = zeros(self.n)
+        self.acc = zeros(self.n)
+        return reshape(self.pos, self.n, 1)
+
+    fn step(self, actions):
+        let a = tensor(actions) * 2.0 - 1.0
+        self.pos = self.pos + a
+        self.t = self.t + 1.0
+        let reward = -abs(self.pos)
+        self.acc = self.acc + reward
+        let done = self.t >= 5.0
+        let final = reshape(self.pos, self.n, 1)
+        for i in range(self.n):
+            if done[i]:
+                self.episode_returns.append(float(self.acc[i]))
+        self.pos = where(done, 0.0, self.pos)
+        self.t = where(done, 0.0, self.t)
+        self.acc = where(done, 0.0, self.acc)
+        return record(obs=reshape(self.pos, self.n, 1), reward=reward, done=done, truncated=done * 0.0 > 1.0, final_obs=final)
+
+let env = Room(2, zeros(2), zeros(2), zeros(2), [])
+let r = rl.evaluate(env, fn(obs) => [0 for i in range(len(obs))], episodes=3)
+print(r.mean)
+print(len(env.episode_returns), r.returns)
+let res = rl.reinforce(Room(1, zeros(1), zeros(1), zeros(1), []), fn(p, obs) => obs @ p.W, record(W=zeros(1, 2)), episodes=2, lr=0.01)
+print(len(res.episode_returns))
