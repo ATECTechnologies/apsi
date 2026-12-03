@@ -2,7 +2,39 @@
 
 ## 3.07.2 — (in development)
 
-### Fixed
+### Fixed (found in 2.6.6)
+- **Model files keep empty layers:** `.apsim` (also sharded) and `.apsipkg` keep empty records and lists, so a model
+  with activation layers loads back with all its entries (host and own runtime).
+- **`load_params` refuses the file of another model**, naming the first parameter whose path or shape differs;
+  `save_params` / `load_params` work on the own runtime (.npz, readable by NumPy).
+- **Structs wherever library code takes user objects** (rl environments, callbacks, handlers): fields and methods
+  are plain attributes on the Python side.
+- **Errors at the exact place:** an expression inside an f-string reports its real line and column; with several
+  calls on a line, the call that failed (host, interpreter and own runtime).
+- **`--env-file` errors** are Apsi errors with an exit code, never a Python traceback.
+- **CSV:** a short row gives null for its missing fields and never changes the table's columns; a row longer than
+  the header is an error naming the row.
+- **Async without Python:** `import asyncio` gives Apsi's own event loop under `apsi run` too (no `--allow-python`,
+  no Guard finding); `await`, `async with` and `async for` work in the interpreter engine; `async with` / `async for`
+  in native programs.
+- **Apsi Guard:** loading a `.env` file through `use env` is not credential access.
+- **`except NAME`** where NAME is not an error type is a TypeError at the `except` with the right form
+  (`except Exception as NAME:`), the same on every engine.
+- **`read_bytes` / `write_bytes`, `save_npy` / `load_npy`** are built in (host and own runtime).
+- **Types:** every dtype name Apsi prints (`float64`, `int64`, `bool` …) and every printed type
+  (`Tensor[2x2, float64]`, `None`, `Range`, `Module` …) is accepted in every type position; type aliases
+  (`type Vec3f = Tensor[3, float32]`).
+- **Destructuring everywhere:** tuples and lists (nested), records / structs / dicts by field (`{x, y: q}`), `_`,
+  `*rest`, in `let`, assignment, `for`, comprehensions, `with`, function parameters, lambdas and `match`; a wrong
+  count is a ValueError at the pattern naming both counts.
+- **`:doc value_and_grad`** and every autodiff function document themselves fully (returned shapes, errors, tested
+  examples); `:doc` shows public names only and lists a module's members.
+- **The `python` module** is real and documented (`pyimport`/`import_`, `pyfrom`/`get`, `call`, `eval`,
+  `pymodule`, `version`, `to_py`, `from_py`, `to_torch`, `from_torch`); every Python permission error names the
+  exact flag.
+- **"Did you mean"** only names something that exists in that place and works there.
+- **`apsi audit`** prints the exact flags: constant arguments are evaluated, `--allow-python=all` where a module needs
+  it, hosts and variable names; values known only at run time are named with their line.
 
 ## 2.6.6 — a new architecture: native programs with Apsi's own runtime, C and C++ next to Apsi, Python habits that just work (2 December 2026)
 
