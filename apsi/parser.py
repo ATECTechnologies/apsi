@@ -91,7 +91,7 @@ def _destr_complex(p, wild=True):
     return any(_destr_complex(x, wild) for x in p)
 
 
-def _destr_spec(p, names, line, col):
+def _destr_spec(p, names, line, col, wild=True):
     """The data that describes pattern p to __destructure (a literal list), and the names it binds, in order."""
     def lit(v):
         if isinstance(v, str):
@@ -102,14 +102,14 @@ def _destr_spec(p, names, line, col):
 
     def walk(q):
         if isinstance(q, str):
-            if q == "_":
+            if q == "_" and wild:
                 return ["_"]
             names.append(q)
             return ["n"]
         if isinstance(q, tuple) and q[0] == "*":
-            if q[1] != "_":
+            if q[1] != "_" or not wild:
                 names.append(q[1])
-            return ["*", 0 if q[1] == "_" else 1]
+            return ["*", 0 if q[1] == "_" and wild else 1]
         if isinstance(q, tuple) and q[0] == "rec":
             return ["rec", q[2], q[3], [[f, walk(sub)] for f, sub in q[1]]]
         if isinstance(q, tuple) and q[0] == "expr":
@@ -650,7 +650,7 @@ class Parser:
     def simple_stmt(self):
         tok = self.peek()
         lhs = self.tuple_expr()
-        if self.at_op("=") and self._assign_destructures(lhs) and not self.pyc:
+        if self.at_op("=") and not self.pyc and self._assign_destructures(lhs):
             self.next()                                         # (a, [b, c]) = …, {x, y} = p, _, b = …
             pat = self._expr_pattern(lhs)
             val = self.rhs()
@@ -928,7 +928,7 @@ class Parser:
     def _destructure_into(self, pattern, value, mutable, tok, type_=None):
         """Statements that bind `pattern` from `value` through __destructure (record patterns, `_`)."""
         names = []
-        spec = _destr_spec(pattern, names, tok.line, tok.col)
+        spec = _destr_spec(pattern, names, tok.line, tok.col, wild=not self.pyc)
         tmp = f"__d{next(_DESTR_IDS)}"
         p = self.pos(tok)
         out = [A.Let([tmp], None, value, False, **p)]
@@ -1021,7 +1021,8 @@ class Parser:
         self.expect_op("=", f" in '{tok.value}' declaration")
         val = self.rhs()
         self.expect_eol()
-        if _destr_complex(names if len(names) > 1 else names[0]) or any(isinstance(t, list) for t in names):
+        if _destr_complex(names if len(names) > 1 else names[0], wild=not self.pyc) \
+                or any(isinstance(t, list) for t in names):
             nodes = self._destructure_into(names[0] if len(names) == 1 else PList(names, tok.line, tok.col), val,
                                            mutable, tok, type_)
             self.queued.extend(nodes[1:])
