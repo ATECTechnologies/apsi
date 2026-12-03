@@ -622,30 +622,30 @@ def cmd_scan(args):
 
 
 def cmd_audit(args):
+    """What each program uses and the exact flags it needs to run (beyond the standard profile, which already
+    allows reading and writing files); values only known when the program runs are named with their line."""
     from .parser import parse
-    from .security import audit
+    from .security import audit_report
+    from .interpreter import Interpreter
+    apsi_modules = set(Interpreter().modules)
     status = 0
     for f in _collect(args.files):
         src = _read(f)
         try:
-            found = audit(parse(src))
+            uses, flags, unknown = audit_report(parse(src), apsi_modules)
         except ApsiError as e:
             _report(e, src, f)
             status = 1
             continue
         print(f"● {f}")
-        if not found:
+        if not uses and not unknown:
             print("  pure computation: runs fine with --sandbox")
             continue
-        perms = {}
-        for line, name, perm, desc in found:
-            print(f"  line {line:4}: {name:18} {perm:7} {desc}")
-            perms.setdefault(perm, True)
-        flags = []
-        for perm in ("read", "write", "net", "env", "python", "ffi"):
-            if perm in perms:
-                flags.append(f"--allow-{perm}")
-        print("  minimal flags: " + " ".join(flags))
+        for line, name, perm, desc in uses:
+            print(f"  line {line:4}: {name:28} {perm:24} {desc}")
+        for line, text in unknown:
+            print(f"  line {line:4}: not known before running: {text}")
+        print("  minimal flags: " + (" ".join(flags) if flags else "none (the standard profile is enough)"))
     return status
 
 

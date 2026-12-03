@@ -523,6 +523,208 @@ def audit(prog):
     return found
 
 
+# ------------------------------------------------------------------ the exact flags a program needs (apsi audit)
+_NET_URL_FNS = {"http_get", "http_post_json", "websocket_connect", "fetch", "download"}
+_DB_URL_FNS = {"postgres", "mysql", "mongo", "redis"}
+_PY_MODULE_FNS = {"pyimport", "pyfrom", "import_", "get", "call"}
+
+
+def _const_env(prog):
+    """Top-level names bound once to a constant (let NAME = "text" / 8080 / "a" + "b")."""
+    from . import ast as A
+    env = {}
+    for st in prog.body:
+        if isinstance(st, A.Let) and len(st.targets) == 1 and isinstance(st.targets[0], str) and not st.mutable:
+            v = _const(st.value, env)
+            if v is not None:
+                env[st.targets[0]] = v
+    return env
+
+
+def _const(e, env):
+    """The value of a constant expression (a literal, a constant name, + of texts, an f-string of constants), or
+    None when it is only known when the program runs."""
+    from . import ast as A
+    if isinstance(e, A.Str):
+        return e.value
+    if isinstance(e, A.Num) and e.unit is None:
+        return e.value
+    if isinstance(e, A.Name):
+        return env.get(e.id)
+    if isinstance(e, A.Binary) and e.op == "+":
+        a, b = _const(e.left, env), _const(e.right, env)
+        if isinstance(a, str) and isinstance(b, str):
+            return a + b
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
+            return a + b
+        return None
+    if isinstance(e, A.FStr):
+        out = []
+        for p in e.parts:
+            if isinstance(p, str):
+                out.append(p)
+                continue
+            if p[1] is not None or len(p) > 2:
+                return None
+            v = _const(p[0], env)
+            if v is None:
+                return None
+            out.append(str(v))
+        return "".join(out)
+    return None
+
+
+def python_need(module):
+    """The permission a Python module needs: None (it only computes, or it is Apsi's own), "python" or "all"."""
+    from .interop import PURE_MODULES
+    from .guard import ESCAPE_MODULES, SAFE_SUBMODULES
+    module = str(module)
+    if module in PURE_MODULES or module == "asyncio":
+        return None
+    root = module.split(".")[0]
+    if (root in ESCAPE_MODULES or root.startswith("_")) and module not in SAFE_SUBMODULES:
+        return "all"
+    return "python"
+
+
+def audit_report(prog, apsi_modules=()):
+    """What a program uses and the exact flags it needs beyond the standard profile (which already allows reading
+    and writing files). Returns (uses, flags, unknown): uses [(line, what, need, description)], flags the command
+    line options, unknown [(line, text)] for values known only when the program runs (with the flag that covers
+    them, already included in flags)."""
+    from . import ast as A
+    from urllib.parse import urlparse
+    env = _const_env(prog)
+    uses, unknown, notes = [], [], []
+    py = [None]                           # None, "python" or "all"
+    net, envs, ffi = [], [], [False]
+    py_alias, env_alias, loads_env = set(), set(), [False]
+
+    def need_py(level):
+        if level == "all" or (level == "python" and py[0] is None):
+            py[0] = level
+
+    def add_net(host, line, what):
+        if host is None:
+            unknown.append((line, f"{what}: the host is only known when the program runs; --allow-net covers it"))
+            net.append("*")
+        elif host not in net:
+            net.append(host)
+
+    def call_name(f):
+        if isinstance(f, A.Name):
+            return f.id, None
+        if isinstance(f, A.Attr):
+            return f.name, (f.obj.id if isinstance(f.obj, A.Name) else None)
+        return None, None
+
+    def walk(n):
+        if isinstance(n, (list, tuple)):
+            for x in n:
+                walk(x)
+            return
+        if not isinstance(n, A.AST):
+            return
+        line = n.line
+        if isinstance(n, A.Use):
+            py_stmt = bool(getattr(n, "py", None))
+            root = n.path.split(".")[0]
+            if n.path == "python":
+                py_alias.add(n.alias or "python")
+            elif n.path == "env" and not py_stmt:
+                env_alias.add(n.alias or "env")
+            elif py_stmt or (n.names is not None and root not in apsi_modules):
+                from .interpreter import _py_exists        # Python's import M: a Python module when there is one
+                lvl = python_need(n.path) if (root not in apsi_modules or py_stmt) and _py_exists(root) else None
+                if lvl:
+                    need_py(lvl)
+                    uses.append((line, f"import {n.path}", "python=all" if lvl == "all" else "python",
+                                 "imports a Python module" + (" that reaches the computer" if lvl == "all" else "")))
+        elif isinstance(n, A.Call):
+            name, owner = call_name(n.func)
+            args = n.args
+            a0 = _const(args[0], env) if args else None
+            kw = {k: v for k, v in n.kwargs if k}
+            if name in ("pyimport", "pyfrom") and owner is None or (owner in py_alias and name in _PY_MODULE_FNS):
+                if args and a0 is not None:
+                    lvl = python_need(a0)
+                    if lvl:
+                        need_py(lvl)
+                        uses.append((line, f'{name}("{a0}")', "python=all" if lvl == "all" else "python",
+                                     "imports a Python module" + (" that reaches the computer" if lvl == "all" else "")))
+                elif args:
+                    need_py("all")
+                    unknown.append((line, f"{name}(…): the module's name is only known when the program runs; "
+                                          f"--allow-python=all covers it"))
+            elif owner in py_alias and name == "eval":
+                need_py("all")
+                uses.append((line, "python.eval", "python=all", "runs Python code"))
+            elif (name == "pymodule" and owner is None) or (owner in py_alias and name == "pymodule"):
+                need_py("python")
+                uses.append((line, "pymodule", "python", "runs Python source kept in the program"))
+            elif name in ("to_torch", "from_torch", "onnx_model", "hf_pipeline", "torch_load"):
+                need_py("python")
+                uses.append((line, name, "python", CAPABILITIES[name][1] if name in CAPABILITIES else "uses Python"))
+            elif name == "cload" and (owner is None or owner == "ffi"):
+                ffi[0] = True
+                uses.append((line, "cload", "ffi", "loads native code"))
+            elif name in _NET_URL_FNS:
+                url = a0 if args else _const(kw.get("url"), env) if "url" in kw else None
+                host = urlparse(url).hostname if isinstance(url, str) else None
+                add_net(host, line, f"line {line}: {name}(…)")
+                uses.append((line, name, f"net={host or '?'}", "network access"))
+            elif name in _DB_URL_FNS and owner is not None:
+                url = a0 if args else (_const(kw["url"], env) if "url" in kw else None)
+                host = urlparse(url).hostname if isinstance(url, str) else None
+                add_net(host, line, f"line {line}: {owner}.{name}(…)")
+                uses.append((line, f"{owner}.{name}", f"net={host or '?'}", "connects to a database"))
+            elif name in ("run", "serve") and owner is not None:
+                host = _const(kw["host"], env) if "host" in kw else (a0 if args and isinstance(a0, str) else "127.0.0.1")
+                if host is None:
+                    add_net(None, line, f"line {line}: {owner}.{name}(…)")
+                else:
+                    add_net(str(host), line, "")
+                uses.append((line, f"{owner}.{name}", f"net={host or '?'}", "listens for connections"))
+            elif name == "getenv" and owner is None:
+                if a0 is not None:
+                    if not str(a0).startswith("APSI_") and a0 not in envs:
+                        envs.append(str(a0))
+                    uses.append((line, f'getenv("{a0}")', f"env={a0}", "reads an environment variable"))
+                else:
+                    envs.append("*")
+                    unknown.append((line, "getenv(…): the variable's name is only known when the program runs; "
+                                          "--allow-env covers it"))
+            elif owner in env_alias and name == "load":
+                loads_env[0] = True
+            elif owner in env_alias and name in ("get", "secret", "int", "float", "bool", "require"):
+                if a0 is not None:
+                    uses.append((line, f'{owner}.{name}("{a0}")', f"env={a0}", "reads a setting"))
+                    notes.append((line, str(a0)))
+            elif name in CAPABILITIES and CAPABILITIES[name][0] in ("read", "write"):
+                uses.append((line, name, CAPABILITIES[name][0], CAPABILITIES[name][1] +
+                             " (allowed by the standard profile)"))
+        for fld in n._fields:
+            walk(getattr(n, fld))
+
+    walk(prog.body)
+    for line, var in notes:                   # env.get: from the .env file when the program loads one
+        if loads_env[0]:
+            unknown.append((line, f"{var}: read from the .env file when it is there; if not, add "
+                                  f"--allow-env={var}"))
+        elif var not in envs:
+            envs.append(var)
+    flags = []
+    if py[0]:
+        flags.append("--allow-python=all" if py[0] == "all" else "--allow-python")
+    if net:
+        flags.append("--allow-net" if "*" in net else "--allow-net=" + ",".join(net))
+    if envs:
+        flags.append("--allow-env" if "*" in envs else "--allow-env=" + ",".join(envs))
+    if ffi[0]:
+        flags.append("--allow-ffi")
+    return sorted(uses), flags, sorted(unknown)
+
+
 # ------------------------------------------------------------------ installation integrity
 def package_dir():
     return os.path.dirname(os.path.abspath(__file__))
