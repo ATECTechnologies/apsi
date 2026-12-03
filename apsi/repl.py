@@ -662,13 +662,14 @@ class Repl:
                 self.error(f"'{name}' is not defined")
             return
         self.print(f"{self.style.accent(name)} : {type_name(v)}")
-        sig = _signature(v)
-        if sig:
-            self.print(f"  {sig}")
         doc = _docstring(v)
+        sig = _signature(v, name.split(".")[-1])
+        if sig and not (doc and doc.lstrip().startswith(sig.split("(")[0] + "(")):
+            self.print(f"  {sig}")
         if doc:
-            for line in doc.strip().splitlines():
-                self.print("  " + line.strip())
+            import textwrap
+            for line in textwrap.dedent(doc.strip("\n")).splitlines():
+                self.print("  " + line.rstrip())
 
     def c_ast(self, rest):
         from .parser import parse
@@ -921,7 +922,8 @@ def _dur(s):
     return f"{s:.3f} s"
 
 
-def _signature(v):
+def _signature(v, public=None):
+    """The signature under the name the user wrote (never an internal name such as _len)."""
     import inspect
     p = getattr(v, "params", None)
     if p is not None and hasattr(v, "name"):
@@ -932,7 +934,7 @@ def _signature(v):
             return None
     if callable(v):
         try:
-            return f"{getattr(v, '__name__', 'fn')}{inspect.signature(v)}"
+            return f"{public or getattr(v, '__name__', 'fn')}{inspect.signature(v)}"
         except (TypeError, ValueError):
             return None
     return None

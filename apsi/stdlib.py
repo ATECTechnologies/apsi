@@ -84,7 +84,36 @@ def _value_and_grad(f, args, kwargs, wrt):
 
 
 def grad(f, wrt=0):
-    """grad(f) -> function returning df/dx (reverse mode, unit-aware, any order)."""
+    """grad(f, wrt=0) -> Fn
+    The gradient of f: a new function that returns df/dx instead of f(x) (reverse-mode automatic
+    differentiation; works with units, any parameter tree, and any order: grad(grad(f))).
+
+    Parameters
+      f     a function whose result is a single number (a scalar, or a tensor with one element), with or
+            without a unit
+      wrt   which argument to differentiate: an index (default 0, the first) or a tuple of indices; then
+            the result is a tuple of gradients in the same order
+
+    Returns
+      a function taking the same arguments as f; it returns the gradient with the shape and the tree layout of
+      the argument it is taken with respect to (a Float for a Float, a Tensor of the same shape for a Tensor, a
+      record of gradients for a record of parameters). Its unit is f's unit divided by the argument's unit.
+
+    Errors
+      ShapeError    f returns more than one value: "grad() needs a function returning a scalar, got shape (2,)";
+                    reduce it first (sum, mean)
+      RuntimeError  wrt names an argument that was not given
+
+    Example
+      fn f(x) = x ** 3
+      print(grad(f)(2.0))                      # 12.0
+      print(grad(grad(f))(2.0))                # 12.0  (6x at x = 2)
+      print(grad(fn(x) => x * x)(3.0m))        # 6.0 m
+      let p = record(a=tensor([1.0, 2.0]), b=3.0)
+      print(grad(fn(p) => sum(p.a * p.a) + p.b)(p))   # record(a=[2., 4.], b=1.0)
+
+    Module: built-in (no `use` needed); the same in native programs
+    See also: value_and_grad, derivative, jacobian, hessian, laplace, stop_gradient"""
     def g(*args, **kwargs):
         return _value_and_grad(f, args, kwargs, wrt)[1]
     g.__name__ = f"grad({getattr(f, 'name', getattr(f, '__name__', 'f'))})"
@@ -92,6 +121,40 @@ def grad(f, wrt=0):
 
 
 def value_and_grad(f, wrt=0):
+    """value_and_grad(f, wrt=0) -> Fn
+    f's value and its gradient in one pass: a new function returning (value, gradient). Cheaper than calling
+    f and grad(f) separately, because the function runs once (reverse-mode automatic differentiation; units,
+    parameter trees and higher orders work as in grad).
+
+    Parameters
+      f     a function whose result is a single number (a scalar, or a tensor with one element), with or
+            without a unit
+      wrt   which argument to differentiate: an index (default 0) or a tuple of indices; then the gradient part
+            is a tuple of gradients in the same order
+
+    Returns
+      a function taking f's arguments and returning the tuple (value, gradient):
+        value     exactly what f returns, with f's own shape and unit: a Float for a scalar loss; for a loss of
+                  shape [1] (e.g. w[0] of a [1, 1] tensor) it is the 1-D tensor [1.]
+        gradient  the shape and tree layout of the argument it is taken with respect to: [[-2.]] for a w of
+                  shape [1, 1]; a record for a record of parameters; its unit is f's unit divided by the
+                  argument's
+      Destructure it: let (loss, g) = value_and_grad(loss_fn)(params)
+
+    Errors
+      ShapeError    f returns more than one value ("grad() needs a function returning a scalar, got shape (2,)")
+      RuntimeError  wrt names an argument that was not given
+
+    Example
+      let w = tensor([[1.0]])
+      fn loss(w) = (w[0] - 2.0) ** 2
+      let (v, g) = value_and_grad(loss)(w)
+      print(v, g, shape(v), shape(g))          # [1.] [[-2.]] (1,) (1, 1)
+      fn f(x, y) = x * x * y
+      print(value_and_grad(f, wrt=(0, 1))(3.0, 2.0))   # (18.0, (12.0, 9.0))
+
+    Module: built-in (no `use` needed); the same in native programs
+    See also: grad, derivative, jacobian, hessian, stop_gradient"""
     def g(*args, **kwargs):
         return _value_and_grad(f, args, kwargs, wrt)
     g.__name__ = f"value_and_grad({getattr(f, 'name', 'f')})"
@@ -99,11 +162,43 @@ def value_and_grad(f, wrt=0):
 
 
 def derivative(f, x):
+    """derivative(f, x) -> Float | Tensor
+    The derivative of f at the point x, as a value (grad(f)(x) in one call).
+
+    Parameters
+      f   a function whose result is a single number (with or without a unit)
+      x   the point: a Float, a quantity with a unit, or a Tensor
+
+    Returns
+      df/dx at x, with the shape of x and the unit of f divided by the unit of x
+
+    Errors
+      ShapeError   f returns more than one value
+
+    Example
+      print(derivative(fn(x) => x ** 3, 2.0))  # 12.0
+
+    Module: built-in (no `use` needed)
+    See also: grad, value_and_grad"""
     return grad(f)(x)
 
 
 def jacobian(f):
-    """jacobian(f)(x) -> d f_i / d x_j  (f: Tensor[M] -> Tensor[M], x: Tensor[N]) as Tensor[M, N]."""
+    """jacobian(f) -> Fn
+    The Jacobian of f: a function returning every partial derivative d f_i / d x_j.
+
+    Parameters
+      f   a function from a Tensor of shape S_in to a Tensor of shape S_out (or a Float)
+
+    Returns
+      a function of x returning a Tensor of shape S_out + S_in: for f: [M] -> [M] and x of shape [N], shape
+      [M, N]
+
+    Example
+      print(jacobian(fn(x) => x * x)(tensor([1.0, 2.0])))   # [[2., 0.], [0., 4.]]
+
+    Module: built-in (no `use` needed)
+    See also: grad, hessian"""
     def j(x):
         y = f(x)
         m = int(np.size(ops.raw(y)))
@@ -114,12 +209,46 @@ def jacobian(f):
 
 
 def hessian(f):
-    """hessian(f)(x) -> matrix of second derivatives of a scalar f."""
+    """hessian(f) -> Fn
+    The Hessian of a scalar f: a function returning the matrix of second derivatives d2f / dx_i dx_j
+    (jacobian(grad(f))).
+
+    Parameters
+      f   a function from a Tensor of shape [N] to a single number
+
+    Returns
+      a function of x returning a Tensor of shape [N, N]
+
+    Errors
+      ShapeError   f returns more than one value
+
+    Example
+      print(hessian(fn(x) => sum(x * x * x))(tensor([1.0, 2.0])))   # [[6., 0.], [0., 12.]]
+
+    Module: built-in (no `use` needed)
+    See also: jacobian, laplace, grad"""
     return jacobian(grad(f))
 
 
 def laplace(f):
-    """laplace(f)(x) -> Σ ∂²f/∂x_i²  (trace of the Hessian), e.g. for PDE residuals."""
+    """laplace(f) -> Fn
+    The Laplacian of a scalar f: a function returning the sum of the second derivatives d2f / dx_i2 (the trace
+    of the Hessian), as used in the residuals of PDEs and physics-informed networks.
+
+    Parameters
+      f   a function from a Float or a Tensor of shape [N] to a single number
+
+    Returns
+      a function of x returning a Float
+
+    Errors
+      ShapeError   f returns more than one value
+
+    Example
+      print(laplace(fn(x) => sum(x * x))(tensor([1.0, 2.0, 3.0])))  # 6.0
+
+    Module: built-in (no `use` needed)
+    See also: hessian, grad"""
     def lap(x):
         if np.ndim(ops.raw(x)) == 0:
             return grad(grad(f))(x)
@@ -134,6 +263,21 @@ def laplace(f):
 
 
 def stop_gradient(x):
+    """stop_gradient(x) -> the same value
+    x, treated as a constant by grad and value_and_grad: no gradient flows through it (a target network, a
+    detached baseline, a value that must not be trained). Works on numbers, tensors, quantities and trees.
+
+    Parameters
+      x   any value (a number, a Tensor, a quantity, or a tree of them)
+
+    Returns
+      the same value, without its link to the gradient
+
+    Example
+      print(grad(fn(x) => x * stop_gradient(x))(3.0))   # 3.0 (only the first x is differentiated)
+
+    Module: built-in (no `use` needed)
+    See also: grad, value_and_grad"""
     if isinstance(x, Quantity):
         return Quantity(ad.const(x.v), x.dim, x.disp)
     return tree_map(lambda v: ad.const(v) if isinstance(v, Node) else v, x)
