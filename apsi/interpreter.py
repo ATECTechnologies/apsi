@@ -203,7 +203,8 @@ def bind_pattern(pat, value, define):
 
 TENSOR_TYPES = {"Tensor", "Vec", "Mat", "Matrix", "Vec2", "Vec3", "Vec4"}
 DTYPE_NAMES = {"f16", "f32", "f64", "i32", "i64", "bool", "bf16", "fp8_e4m3", "fp8_e5m2", "fp6_e3m2",
-               "fp6_e2m3", "fp4_e2m1", "int8", "int4", "fp8", "bf8", "fp4", "fp6"}
+               "fp6_e2m3", "fp4_e2m1", "int8", "int4", "fp8", "bf8", "fp4", "fp6", "i16", "u8", "u16", "u32", "u64",
+               "c64", "c128"}
 
 
 _PLAIN_GET = set()       # classes whose public attributes are read with plain getattr (learned on first use)
@@ -2205,6 +2206,32 @@ class Interpreter:
             if isinstance(v, str):
                 return v
             raise TypeCheckError(f"{what} must be a Str, got {type_name(v)}")
+        if name == "None":
+            if v is None:
+                return v
+            raise TypeCheckError(f"{what} must be none, got {type_name(v)}")
+        if name == "Range":
+            if isinstance(v, (RangeVal, range)):
+                return v
+            raise TypeCheckError(f"{what} must be a Range, got {type_name(v)}")
+        if name == "Module":
+            import types as _types
+            if isinstance(v, (Namespace, _types.ModuleType)):
+                return v
+            raise TypeCheckError(f"{what} must be a Module, got {type_name(v)}")
+        if name == "Traced":                                   # a value being differentiated (inside grad)
+            if t.args:
+                self.check_type(v.value if isinstance(v, Node) else v, t.args[0], bindings, what, env)
+            return v
+        if name == "Exact":
+            if isinstance(v, Fraction):
+                return v
+            raise TypeCheckError(f"{what} must be an Exact number, got {type_name(v)}")
+        if name == "Uncertain":
+            from .uncertain import Uncertain as _U
+            if isinstance(v, _U):
+                return v
+            raise TypeCheckError(f"{what} must be an Uncertain value, got {type_name(v)}")
         simple = {"List": list, "Tuple": tuple, "Dict": dict, "Record": Record}
         if name in simple:
             if isinstance(v, simple[name]):
@@ -2235,7 +2262,7 @@ class Interpreter:
             if isinstance(v, st):
                 return v
             raise TypeCheckError(f"{what} must be a {name}, got {type_name(v)}")
-        if st is not None or name in ("set", "frozenset", "bytes", "object", "complex", "Set", "Callable",
+        if st is not None or name in ("set", "frozenset", "bytes", "bytearray", "object", "complex", "Set", "Callable",
                                       "Optional", "Union", "Iterable", "Iterator", "Sequence", "Mapping",
                                       "type", "Type"):
             return v                                           # typing constructs: documentation only
@@ -2296,12 +2323,21 @@ class Interpreter:
         return v
 
 
+_NP_DTYPES = {"f16": np.float16, "f32": np.float32, "f64": np.float64, "i16": np.int16, "i32": np.int32,
+              "i64": np.int64, "u8": np.uint8, "u16": np.uint16, "u32": np.uint32, "u64": np.uint64,
+              "c64": np.complex64, "c128": np.complex128, "bool": np.bool_}
+
+
 def _cast(v, prec):
-    if prec not in ("f16", "f32", "f64", "i32", "i64", "bool"):
+    r = ops.raw(v)
+    if prec == "int8" and isinstance(r, np.ndarray) and r.dtype == np.int8:
+        return v                                       # an int8 tensor is already int8 (Tensor[3, int8] as printed)
+    if prec == "bf16" and isinstance(r, np.ndarray) and r.dtype.name == "bfloat16":
+        return v
+    if prec not in _NP_DTYPES:
         from .precision import round_to
-        return round_to(v, prec) if np.ndim(ops.raw(v)) else v
-    npd = {"f16": np.float16, "f32": np.float32, "f64": np.float64,
-           "i32": np.int32, "i64": np.int64, "bool": np.bool_}[prec]
+        return round_to(v, prec) if np.ndim(r) else v
+    npd = _NP_DTYPES[prec]
     if isinstance(v, np.ndarray):
         return v.astype(npd) if v.dtype != npd else v
     if isinstance(v, Quantity) and isinstance(v.v, np.ndarray):

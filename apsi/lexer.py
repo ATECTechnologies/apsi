@@ -100,6 +100,9 @@ def tokenize(src):
     return list(toks)
 
 
+_SHAPE_SUFFIX = re.compile(r"(x\d+)+")
+
+
 def _tokenize(src):
     if src.startswith("\ufeff"):
         src = src[1:]                       # UTF-8 BOM written by Windows Notepad
@@ -228,7 +231,10 @@ def _tokenize(src):
                 try:
                     parse_unit(unit)
                 except UnitError as e:
-                    raise LexError(e.msg, line, start_col)
+                    # 2x3: a tensor shape as Apsi prints it (Tensor[2x3, float64]); the parser accepts it only in
+                    # a type and reports the unknown unit anywhere else
+                    if not _SHAPE_SUFFIX.fullmatch(unit):
+                        raise LexError(e.msg, line, start_col)
             add(NUMBER, text, unit, start_col)
             continue
         # raw strings: r#"..."# (any number of #): no escapes, may span lines, end at the quote + the same #s

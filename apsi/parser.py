@@ -1,5 +1,6 @@
 """Recursive-descent parser for Apsi."""
 import itertools
+import re
 
 from . import ast as A
 from .errors import ParseError, UnitError
@@ -49,6 +50,18 @@ def _python_def(toks):
 
 _PY_TYPES = {"int": "Int", "float": "Float", "str": "Str", "bool": "Bool", "list": "List", "dict": "Dict",
              "tuple": "Tuple"}
+# the element types as Apsi prints them (Tensor[2x2, float64]) and their short names, inside a tensor type
+TENSOR_DTYPES = {"float64": "f64", "float32": "f32", "float16": "f16", "bfloat16": "bf16", "int64": "i64",
+                 "int32": "i32", "int16": "i16", "uint8": "u8", "uint16": "u16", "uint32": "u32", "uint64": "u64",
+                 "complex64": "c64", "complex128": "c128", "bool": "bool", "Bool": "bool", "fp64": "f64",
+                 "fp32": "f32", "fp16": "f16"}
+# the same names as the type of a single number
+SCALAR_DTYPES = {"float64": "f64", "float32": "f32", "float16": "f16", "bfloat16": "bf16", "fp64": "f64",
+                 "fp32": "f32", "fp16": "f16", "int64": "Int", "int32": "Int", "int16": "Int", "int8": "Int",
+                 "uint8": "Int", "uint16": "Int", "uint32": "Int", "uint64": "Int", "i64": "Int", "i32": "Int",
+                 "i16": "Int", "u8": "Int", "u16": "Int", "u32": "Int", "u64": "Int", "complex64": "complex",
+                 "complex128": "complex"}
+TENSOR_TYPE_NAMES = {"Tensor", "Vec", "Mat", "Matrix", "Vec2", "Vec3", "Vec4"}
 
 
 def _target_names(t, out):
@@ -365,6 +378,8 @@ class Parser:
             st = self.statement()
             st.is_async = True
             return st
+        if tok.type == NAME and tok.value == "type" and self.at(NAME, k=1) and self.at_op("=", 2):
+            return self.type_alias()                           # type Vec3f = Tensor[3, float32]
         if self._soft("class") and self.at(NAME, k=1):
             return self.class_def([])
         if self._soft("with"):
@@ -1163,7 +1178,20 @@ class Parser:
         return A.Evolve(states, tvar, rng, step, method, every, into, body, tol, **self.pos(tok))
 
     # -- types -----------------------------------------------------------
-    def type_expr(self):
+    def type_alias(self):
+        """type Name = T: Name means T in every type written after it in this file (parameters, return types,
+        let, fields, other aliases)."""
+        tok = self.next()                                      # 'type'
+        name = self.expect_name(" after 'type'")
+        self.expect_op("=")
+        t = self.type_expr()
+        if name.value in _PY_TYPES or name.value in TENSOR_TYPE_NAMES:
+            self.error(f"'{name.value}' is a built-in type and cannot be given another meaning", name)
+        self.__dict__.setdefault("aliases", {})[name.value] = t
+        self.expect_eol()
+        return A.Pass(**self.pos(tok))
+
+    def type_expr(self, in_tensor=False):
         tok = self.peek()
         if self.at_op("["):
             self.next()
@@ -1177,18 +1205,35 @@ class Parser:
             text = " ".join(parts)
             u = _unit_info(text, tok.line, tok.col)
             return A.TUnit(text, u[1], u[2], **self.pos(tok))
+        if self.at_kw("none"):                          # None / none: the type of none
+            self.next()
+            return A.TName("None", [], **self.pos(tok))
         name = self.expect_name(" for type").value
         args = []
         if self.accept_op("["):
             while not self.at_op("]"):
                 if self.peek().type == NUMBER:
-                    args.append(int(self.next().value))
+                    nt = self.next()
+                    if not nt.value.isdigit():
+                        self.error("a size in a type is a whole number (Tensor[3, float64], Tensor[2x3])", nt)
+                    args.append(int(nt.value))
+                    if nt.unit:                                  # 2x3x4: the shape as Apsi prints it
+                        if not re.fullmatch(r"(x\d+)+", nt.unit):
+                            self.error(f"'{nt.value}{nt.unit}' is not a size: write sizes as 3, 2x3 or [2, 3]", nt)
+                        args.extend(int(d) for d in nt.unit[1:].split("x"))
                 else:
-                    args.append(self.type_expr())
+                    args.append(self.type_expr(in_tensor=name in TENSOR_TYPE_NAMES))
                 if not self.accept_op(","):
                     break
             self.expect_op("]")
-        return A.TName(_PY_TYPES.get(name, name), args, **self.pos(tok))
+        alias = self.__dict__.get("aliases", {}).get(name)
+        if alias is not None and not args:
+            return alias
+        if in_tensor and not args and name in TENSOR_DTYPES:
+            return A.TName(TENSOR_DTYPES[name], [], **self.pos(tok))     # the element type of a tensor
+        if name in TENSOR_TYPE_NAMES:
+            return A.TName(name, args, **self.pos(tok))
+        return A.TName(SCALAR_DTYPES.get(name, _PY_TYPES.get(name, name)), args, **self.pos(tok))
 
     # -- expressions -----------------------------------------------------
     def tuple_expr(self):

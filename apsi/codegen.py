@@ -1720,10 +1720,10 @@ class Runtime:
         b = {}
         for v, t in pairs:
             if isinstance(t, A.TName) and t.name in ("Tensor", "Vec", "Mat", "Matrix"):
-                specs = [a.name for a in t.args if isinstance(a, A.TName) and a.name not in DIM_NAMES
-                         and a.name not in ("f16", "f32", "f64", "i32", "i64", "bool", "bf16", "fp8_e4m3",
-                                            "fp8_e5m2", "fp6_e3m2", "fp6_e2m3", "fp4_e2m1", "int8", "int4",
-                                            "fp8", "bf8", "fp4", "fp6")]
+                from .interpreter import DTYPE_NAMES as _DT
+                specs = [a.name if isinstance(a, A.TName) else a for a in t.args
+                         if (isinstance(a, A.TName) and a.name not in DIM_NAMES and a.name not in _DT)
+                         or isinstance(a, int)]
                 shape = np.shape(ops.raw(v))
                 for s, n in zip(specs, shape):
                     if s != "_":

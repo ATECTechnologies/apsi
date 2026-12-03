@@ -46,7 +46,7 @@ def parse(text):
                 val = val.encode("latin-1", "backslashreplace").decode("unicode_escape") if "\\" in val else val
                 val = _expand(val, out)
         else:
-            val = re.split(r"\s+#", v, 1)[0].strip()
+            val = re.split(r"\s+#", v, maxsplit=1)[0].strip()
             val = _expand(val, out)
         out[k] = val
     return out

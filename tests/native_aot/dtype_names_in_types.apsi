@@ -1,0 +1,30 @@
+# every dtype name Apsi prints (Tensor[2x2, float64], int64, bool …) is accepted in every type position; type aliases
+fn f(w: Tensor[1, float64]) -> Tensor[1, float64]:
+    return w * 2.0
+print(f(tensor([1.0])))
+fn g(m: Tensor[2x2, float64], v: Tensor[3, int64], b: Tensor[2, bool], z: Tensor[float64]) -> Tensor[2x2, float32]:
+    return tensor(m, "float32")
+let t: Tensor[2x2, float64] = tensor([[1.0, 2.0], [3.0, 4.0]])
+print(g(t, tensor([1, 2, 3]), tensor([true, false]), tensor(1.0)))
+let x: float64 = 1.5
+let y: float32 = 2.5
+let k: int64 = 3
+let ok: bool = true
+print(x, y, k, ok)
+struct P:
+    pos: Tensor[3, float64]
+    n: int32
+let p = P(tensor([1.0, 2.0, 3.0]), 4)
+print(p.n, shape(p.pos))
+let q: Tensor[2x3x4, float32] = zeros(2, 3, 4, dtype="float32")
+print(shape(q))
+type Vec3f = Tensor[3, float32]
+type Weights = Tensor[2x2, float64]
+type Count = int64
+fn scale(v: Vec3f, k: Count) -> Vec3f:
+    return v * k
+struct Body:
+    pos: Vec3f
+let w: Weights = tensor([[1.0, 0.0], [0.0, 1.0]])
+let b = Body(tensor([1.0, 2.0, 3.0]))
+print(scale(b.pos, 2), w)
