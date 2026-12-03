@@ -1,0 +1,19 @@
+# read_bytes / write_bytes and save_npy / load_npy: the same on the host and the own runtime
+let raw = b"\x00\x01\xffAB\r\n"
+print(write_bytes("out_bytes/a.bin", raw))
+let back = read_bytes("out_bytes/a.bin")
+print(back == raw, len(back), back[2])
+print(write_bytes("out_bytes/b.bin", [0, 255, 10]), list(read_bytes("out_bytes/b.bin")))
+print(write_bytes("out_bytes/c.bin", bytearray(b"xyz")), read_bytes("out_bytes/c.bin"))
+let t = tensor([[1.5, 2.0], [3.0, -4.25]])
+print(save_npy("out_bytes/t", t))
+let u = load_npy("out_bytes/t.npy")
+print(u, shape(u))
+print(load_npy("out_bytes/t") == t)
+let iv = tensor([1, 2, 3])
+save_npy("out_bytes/i.npy", iv)
+print(load_npy("out_bytes/i.npy"))
+try:
+    write_bytes("out_bytes/d.bin", "text")
+except TypeError as e:
+    print("TypeError:", e)

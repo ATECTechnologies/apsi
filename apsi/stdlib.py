@@ -1,6 +1,8 @@
 """Apsi standard library: global builtins and the importable modules
 (math, physics.*, nn, linalg, random)."""
+import json
 import math
+import os
 import sys
 import time as _time
 from fractions import Fraction
@@ -13,7 +15,7 @@ from .autodiff import Node
 from .errors import RuntimeErr, ShapeError, UnitError
 from .fmt import fmt, type_name
 from .units import Quantity, make, DIMLESS, dim_name, parse_unit
-from .values import (Record, Dtype, UnitNamespace, tree_map, tree_leaves)
+from .values import (Record, Dtype, UnitNamespace, StructInstance, tree_map, tree_leaves)
 
 # =============================================================== autodiff API
 _TRACE_DEPTH = [0]
@@ -1083,14 +1085,59 @@ def set_lr(opt, lr):
     return opt
 
 
+def _param_paths(tree, prefix=""):
+    """(path, leaf) of every leaf in tree_leaves order: "0.W", "layers.1.b" …"""
+    if isinstance(tree, (list, tuple)):
+        return [x for i, v in enumerate(tree) for x in _param_paths(v, f"{prefix}{i}.")]
+    if isinstance(tree, dict):
+        return [x for k, v in tree.items() for x in _param_paths(v, f"{prefix}{k}.")]
+    if isinstance(tree, (Record, StructInstance)):
+        return [x for k, v in tree.fields.items() for x in _param_paths(v, f"{prefix}{k}.")]
+    return [(prefix.rstrip(".") or "(the whole tree)", tree)]
+
+
+def _npz_path(path):
+    return str(path) if str(path).endswith(".npz") else str(path) + ".npz"
+
+
 def save_params(path, params):
-    leaves = [np.asarray(ops.raw(x)) for x in tree_leaves(params)]
-    np.savez(path, *leaves)
+    """Save a parameter tree as a NumPy .npz (arr_0, arr_1 … in tree order, plus the path of each parameter, so
+    load_params can tell a file of another model). Returns the path written."""
+    items = _param_paths(params)
+    arrays = {f"arr_{i}": np.asarray(ops.raw(x)) for i, (_, x) in enumerate(items)}
+    names = json.dumps([n for n, _ in items]).encode()
+    os.makedirs(os.path.dirname(_npz_path(path)) or ".", exist_ok=True)
+    np.savez(_npz_path(path), **arrays, __paths__=np.frombuffer(names, np.uint8))
+    return _npz_path(path)
 
 
 def load_params(path, like):
-    data = np.load(path if str(path).endswith(".npz") else str(path) + ".npz")
-    it = iter([data[f"arr_{i}"] for i in range(len(data.files))])
+    """Load a file of save_params into the layout of `like` (the template, e.g. net.init()). The file must hold
+    exactly the template's parameters: the same number, the same paths and the same shapes; otherwise an error
+    names the first parameter that differs."""
+    full = _npz_path(path)
+    with np.load(full, allow_pickle=False) as data:
+        n = sum(1 for f in data.files if f.startswith("arr_"))
+        arrays = [data[f"arr_{i}"] for i in range(n)]
+        names = json.loads(bytes(data["__paths__"].astype(np.uint8)).decode()) if "__paths__" in data.files else None
+    want = _param_paths(like)
+    base = os.path.basename(full)
+    for i, (pth, leaf) in enumerate(want):
+        if i >= n:
+            raise ShapeError(f"load_params: '{base}' does not fit the template: it holds {n} parameters, the "
+                             f"template {len(want)}; parameter {pth} is missing from the file")
+        if names is not None and names[i] != pth:
+            raise ShapeError(f"load_params: '{base}' does not fit the template: parameter {i + 1} is {names[i]} in "
+                             f"the file but {pth} in the template")
+        got, need = tuple(arrays[i].shape), tuple(np.shape(ops.raw(leaf)))
+        if got != need:
+            raise ShapeError(f"load_params: '{base}' does not fit the template: parameter {pth} has shape "
+                             f"{list(got)} in the file but {list(need)} in the template")
+    if n > len(want):
+        extra = names[len(want)] if names is not None else f"arr_{len(want)}"
+        raise ShapeError(f"load_params: '{base}' does not fit the template: it holds {n} parameters, the "
+                         f"template {len(want)}; the file has {extra} that the template does not")
+    it = iter(arrays)
     return tree_map(lambda x: next(it), like)
 
 

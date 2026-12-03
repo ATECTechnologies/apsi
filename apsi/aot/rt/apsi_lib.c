@@ -382,25 +382,31 @@ BI(lb_st_save) {
     return A_NONE;
 }
 /* .npy (NumPy's format, version 1 / 2 / 3) */
+/* a .npy image in memory -> a tensor; `what` names it in errors (a file, or a member of an .npz) */
+static AV npy_parse(const unsigned char *b, size_t len, const char *what) {
+    if (len < 12 || memcmp(b, "\x93NUMPY", 6)) a_error("ValueError", "'%s' is not a .npy file", what);
+    size_t hl, ho; if (b[6] == 1) { hl = (size_t)b[8] | (size_t)b[9] << 8; ho = 10; } else { hl = le32(b + 8); ho = 12; }
+    if (ho + hl > len) a_error("ValueError", "'%s': a broken .npy header", what);
+    char head[4096]; size_t cp = hl < sizeof head - 1 ? hl : sizeof head - 1; memcpy(head, b + ho, cp); head[cp] = 0;
+    char *d = strstr(head, "descr"), *fo = strstr(head, "fortran_order"), *sh = strstr(head, "shape");
+    if (!d || !fo || !sh) a_error("ValueError", "'%s': a broken .npy header", what);
+    char descr[16] = ""; { char *q = strchr(d + 6, '\''); if (q) { char *e = strchr(q + 1, '\''); if (e && e - q - 1 < 15) { memcpy(descr, q + 1, (size_t)(e - q - 1)); descr[e - q - 1] = 0; } } }
+    if (strstr(fo, "True")) a_error("ValueError", "'%s': Fortran-ordered arrays are not read natively; save with np.ascontiguousarray", what);
+    int64_t shp[MAXD]; int nd = 0; char *q = strchr(sh, '(');
+    for (q = q ? q + 1 : sh; *q && *q != ')'; ) { while (*q == ' ' || *q == ',') q++; if (*q == ')' || !*q) break; if (nd == MAXD) a_error("ValueError", "too many dimensions"); shp[nd++] = strtoll(q, &q, 10); }
+    static const struct { const char *d, *code; } m[] = {{"<f8", "F64"}, {"<f4", "F32"}, {"<f2", "F16"}, {"<i8", "I64"}, {"<i4", "I32"}, {"<i2", "I16"}, {"|i1", "I8"}, {"|u1", "U8"}, {"|b1", "BOOL"}};
+    const char *code = NULL; for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) if (!strcmp(m[i].d, descr)) code = m[i].code;
+    if (!code) a_error("ValueError", "'%s': the type %s is not read natively (float64/32/16, int64/32/16/8, uint8, bool are)", what, descr);
+    int esz; int dt = st_dtype(code, &esz); ATensor *t = t_new(dt, nd, shp);
+    if ((uint64_t)t->n * (uint64_t)esz > len - ho - hl) a_error("ValueError", "'%s': the file is shorter than its shape says", what);
+    put_tensor_bytes(t, b + ho + hl, code, t->n);
+    return a_obj(t);
+}
 BI(lb_npy_load) {
     (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "load_tensor")->s; size_t len; unsigned char *b = read_all(path, &len);
     if (len < 12 || memcmp(b, "\x93NUMPY", 6)) { free(b); a_error("ValueError", "'%s' is not a .npy file", path); }
-    size_t hl, ho; if (b[6] == 1) { hl = (size_t)b[8] | (size_t)b[9] << 8; ho = 10; } else { hl = le32(b + 8); ho = 12; }
-    if (ho + hl > len) { free(b); a_error("ValueError", "'%s': a broken .npy header", path); }
-    char head[4096]; size_t cp = hl < sizeof head - 1 ? hl : sizeof head - 1; memcpy(head, b + ho, cp); head[cp] = 0;
-    char *d = strstr(head, "descr"), *fo = strstr(head, "fortran_order"), *sh = strstr(head, "shape");
-    if (!d || !fo || !sh) { free(b); a_error("ValueError", "'%s': a broken .npy header", path); }
-    char descr[16] = ""; { char *q = strchr(d + 6, '\''); if (q) { char *e = strchr(q + 1, '\''); if (e && e - q - 1 < 15) { memcpy(descr, q + 1, (size_t)(e - q - 1)); descr[e - q - 1] = 0; } } }
-    if (strstr(fo, "True")) { free(b); a_error("ValueError", "'%s': Fortran-ordered arrays are not read natively; save with np.ascontiguousarray", path); }
-    int64_t shp[MAXD]; int nd = 0; char *q = strchr(sh, '(');
-    for (q = q ? q + 1 : sh; *q && *q != ')'; ) { while (*q == ' ' || *q == ',') q++; if (*q == ')' || !*q) break; if (nd == MAXD) { free(b); a_error("ValueError", "too many dimensions"); } shp[nd++] = strtoll(q, &q, 10); }
-    static const struct { const char *d, *code; } m[] = {{"<f8", "F64"}, {"<f4", "F32"}, {"<f2", "F16"}, {"<i8", "I64"}, {"<i4", "I32"}, {"<i2", "I16"}, {"|i1", "I8"}, {"|u1", "U8"}, {"|b1", "BOOL"}};
-    const char *code = NULL; for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) if (!strcmp(m[i].d, descr)) code = m[i].code;
-    if (!code) { free(b); a_error("ValueError", "'%s': the type %s is not read natively (float64/32/16, int64/32/16/8, uint8, bool are)", path, descr); }
-    int esz; int dt = st_dtype(code, &esz); ATensor *t = t_new(dt, nd, shp);
-    if ((uint64_t)t->n * (uint64_t)esz > len - ho - hl) { free(b); a_error("ValueError", "'%s': the file is shorter than its shape says", path); }
-    put_tensor_bytes(t, b + ho + hl, code, t->n); free(b);
-    return a_obj(t);
+    int sp = a_ntmp; AV r = npy_parse(b, len, path); free(b); a_ntmp = sp;
+    return r;
 }
 /* ---- a .npy file mapped into memory: a tensor bigger than RAM, read and written in place (open_tensor) */
 #ifdef _WIN32
@@ -707,21 +713,96 @@ BI(lb_gguf_tensor) {
     }
     free(b); return a_obj(o);
 }
-BI(lb_npy_save) {
-    (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "save_tensor")->s; AV v = deepval(a[1]); if (!is_t(v)) v = as_tensor(v); if (TT(v)->dev) v = to_host(v);
-    ATensor *t = TT(v); static const char *descr[] = {"<f8", "<f4", "<i8", "|b1"};
+/* a tensor as a .npy image in memory (malloc'd; *len its size) */
+static unsigned char *npy_image(ATensor *t, size_t *len) {
+    static const char *descr[] = {"<f8", "<f4", "<i8", "|b1"};
     char head[512]; int k = snprintf(head, sizeof head, "{'descr': '%s', 'fortran_order': False, 'shape': (", descr[t->dt]);
     for (int i = 0; i < t->nd; i++) k += snprintf(head + k, sizeof head - (size_t)k, "%lld,%s", (long long)t->sh[i], t->nd > 1 && i < t->nd - 1 ? " " : "");
     if (t->nd > 1) k--;
     k += snprintf(head + k, sizeof head - (size_t)k, "), }");
-    int total = 10 + k + 1; int pad = (64 - total % 64) % 64;
-    FILE *f = a_fopen_w(path, "wb"); if (!f) a_error("IOError", "cannot write '%s': %s", path, strerror(errno));
-    unsigned char pre[10] = {0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0, 0, 0}; int hl = k + pad + 1; pre[8] = (unsigned char)hl; pre[9] = (unsigned char)(hl >> 8);
-    int ok = fwrite(pre, 1, 10, f) == 10 && fwrite(head, 1, (size_t)k, f) == (size_t)k;
-    for (int i = 0; i < pad; i++) ok = ok && fputc(' ', f) != EOF;
-    ok = ok && fputc('\n', f) != EOF && fwrite(t->p, (size_t)dt_size[t->dt], (size_t)t->n, f) == (size_t)t->n;
+    int total = 10 + k + 1; int pad = (64 - total % 64) % 64; int hl = k + pad + 1;
+    size_t data = (size_t)dt_size[t->dt] * (size_t)t->n, n = 10 + (size_t)hl + data;
+    unsigned char *o = (unsigned char *)malloc(n ? n : 1); if (!o) a_error("MemoryError", "out of memory");
+    unsigned char pre[10] = {0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0, 0, 0}; pre[8] = (unsigned char)hl; pre[9] = (unsigned char)(hl >> 8);
+    memcpy(o, pre, 10); memcpy(o + 10, head, (size_t)k); memset(o + 10 + k, ' ', (size_t)pad); o[10 + k + pad] = '\n';
+    if (data) memcpy(o + 10 + hl, t->p, data);
+    *len = n; return o;
+}
+static ATensor *host_tensor(AV v) { v = deepval(v); if (!is_t(v)) v = as_tensor(v); if (TT(v)->dev) v = to_host(v); return TT(v); }
+BI(lb_npy_save) {
+    (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "save_tensor")->s; ATensor *t = host_tensor(a[1]);
+    size_t len; unsigned char *img = npy_image(t, &len);
+    FILE *f = a_fopen_w(path, "wb"); if (!f) { free(img); a_error("IOError", "cannot write '%s': %s", path, strerror(errno)); }
+    int ok = fwrite(img, 1, len, f) == len; free(img);
     ok = fclose(f) == 0 && ok; if (!ok) a_error("IOError", "writing '%s' failed", path);
     return A_NONE;
+}
+/* ---- .npz: a zip of .npy files (stored, as np.savez writes them) */
+static uint32_t npz_crc(const unsigned char *p, size_t n) {
+    static uint32_t tab[256]; static int ready = 0;
+    if (!ready) { for (uint32_t i = 0; i < 256; i++) { uint32_t c = i; for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1; tab[i] = c; } ready = 1; }
+    uint32_t c = 0xFFFFFFFFu; for (size_t i = 0; i < n; i++) c = tab[(c ^ p[i]) & 0xFF] ^ (c >> 8); return c ^ 0xFFFFFFFFu;
+}
+static void put16(FILE *f, unsigned v) { fputc((int)(v & 255), f); fputc((int)((v >> 8) & 255), f); }
+static void put32(FILE *f, uint32_t v) { put16(f, v & 0xFFFF); put16(f, v >> 16); }
+static unsigned le16(const unsigned char *p) { return (unsigned)p[0] | (unsigned)p[1] << 8; }
+/* __npz_save(path, names, tensors) */
+BI(lb_npz_save) {
+    (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "save_params")->s;
+    if (!a_is(a[1], O_LIST) || !a_is(a[2], O_LIST)) a_error("TypeError", "__npz_save: names and tensors are lists");
+    AList *names = (AList *)a[1].o, *vals = (AList *)a[2].o; int64_t cnt = vals->len;
+    if (cnt > 65535) a_error("ValueError", "save_params: at most 65535 tensors in one .npz");
+    FILE *f = a_fopen_w(path, "wb"); if (!f) a_error("IOError", "cannot write '%s': %s", path, strerror(errno));
+    uint32_t *offs = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(cnt ? cnt : 1) * 3);
+    long pos = 0; int ok = 1;
+    for (int64_t i = 0; i < cnt; i++) {
+        size_t len; unsigned char *img = npy_image(host_tensor(vals->v[i]), &len);
+        if (len > 0xFFFFFFF0u) { free(img); free(offs); fclose(f); a_error("ValueError", "save_params: a tensor over 4 GB does not fit an .npz; use save_model (.apsim)"); }
+        const char *nm = STR(a_to_str(names->v[i]))->s; char fn[512]; snprintf(fn, sizeof fn, "%s.npy", nm); unsigned fl = (unsigned)strlen(fn);
+        uint32_t crc = npz_crc(img, len); offs[3 * i] = (uint32_t)pos; offs[3 * i + 1] = crc; offs[3 * i + 2] = (uint32_t)len;
+        put32(f, 0x04034b50); put16(f, 20); put16(f, 0); put16(f, 0); put16(f, 0); put16(f, 0x21);
+        put32(f, crc); put32(f, (uint32_t)len); put32(f, (uint32_t)len); put16(f, fl); put16(f, 0);
+        ok = ok && fwrite(fn, 1, fl, f) == fl && fwrite(img, 1, len, f) == len; free(img);
+        pos += 30 + (long)fl + (long)len;
+    }
+    long cd = pos;
+    for (int64_t i = 0; i < cnt; i++) {
+        const char *nm = STR(a_to_str(names->v[i]))->s; char fn[512]; snprintf(fn, sizeof fn, "%s.npy", nm); unsigned fl = (unsigned)strlen(fn);
+        put32(f, 0x02014b50); put16(f, 20); put16(f, 20); put16(f, 0); put16(f, 0); put16(f, 0); put16(f, 0x21);
+        put32(f, offs[3 * i + 1]); put32(f, offs[3 * i + 2]); put32(f, offs[3 * i + 2]); put16(f, fl); put16(f, 0); put16(f, 0);
+        put16(f, 0); put16(f, 0); put32(f, 0); put32(f, offs[3 * i]);
+        ok = ok && fwrite(fn, 1, fl, f) == fl; pos += 46 + (long)fl;
+    }
+    put32(f, 0x06054b50); put16(f, 0); put16(f, 0); put16(f, (unsigned)cnt); put16(f, (unsigned)cnt);
+    put32(f, (uint32_t)(pos - cd)); put32(f, (uint32_t)cd); put16(f, 0);
+    free(offs); ok = fclose(f) == 0 && ok; if (!ok) a_error("IOError", "writing '%s' failed", path);
+    return A_NONE;
+}
+/* __npz_load(path) -> [[name, tensor], ...] in the order of the archive */
+BI(lb_npz_load) {
+    (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "load_params")->s; size_t len; unsigned char *b = read_all(path, &len);
+    long e = -1; for (long i = (long)len - 22; i >= 0 && i >= (long)len - 22 - 65535; i--) if (le32(b + i) == 0x06054b50) { e = i; break; }
+    if (e < 0) { free(b); a_error("ValueError", "'%s' is not an .npz file", path); }
+    unsigned cnt = le16(b + e + 10); uint32_t cd = le32(b + e + 16);
+    int sp = a_ntmp; AV out = a_list(0, NULL); A_PUSH(out);
+    size_t q = cd;
+    for (unsigned i = 0; i < cnt; i++) {
+        if (q + 46 > len || le32(b + q) != 0x02014b50) { free(b); a_error("ValueError", "'%s': a broken .npz directory", path); }
+        unsigned method = le16(b + q + 10), fl = le16(b + q + 28), xl = le16(b + q + 30), cl = le16(b + q + 32);
+        uint32_t csize = le32(b + q + 20), lo = le32(b + q + 42);
+        char nm[512]; unsigned k = fl < sizeof nm - 1 ? fl : sizeof nm - 1; memcpy(nm, b + q + 46, k); nm[k] = 0;
+        if (method != 0) { free(b); a_error("ValueError", "'%s': '%s' is compressed (np.savez_compressed); the own runtime reads .npz files written by np.savez or save_params", path, nm); }
+        if ((size_t)lo + 30 > len) { free(b); a_error("ValueError", "'%s': a broken .npz entry", path); }
+        size_t data = lo + 30 + le16(b + lo + 26) + le16(b + lo + 28);
+        if (data + csize > len) { free(b); a_error("ValueError", "'%s': '%s' is cut short", path, nm); }
+        if (k > 4 && !strcmp(nm + k - 4, ".npy")) nm[k - 4] = 0;
+        AV t = npy_parse(b + data, csize, nm); A_PUSH(t);
+        AV pair = a_list(0, NULL); A_PUSH(pair); a_list_append((AList *)pair.o, a_str(nm)); a_list_append((AList *)pair.o, t);
+        a_list_append((AList *)out.o, pair);
+        q += 46 + fl + xl + cl;
+    }
+    free(b); a_ntmp = sp;
+    return out;
 }
 
 /* ------------------------------------------------------------------ the HTTP server */
@@ -1492,5 +1573,5 @@ static const TEnt lib_builtins[] = {
     {"__password_hash", lb_password_hash}, {"__password_verify", lb_password_verify},
     {"__la", lb_la}, {"__fft", lb_fft}, {"__special", lb_special}, {"__conv2d", lb_conv2d}, {"__maxpool2d", lb_maxpool2d},
     {"__time", lb_time}, {"__sleep", lb_sleep}, {"__fs", lb_fs}, {"__st_load", lb_st_load}, {"__st_save", lb_st_save},
-    {"__npy_load", lb_npy_load}, {"__gguf_save", lb_gguf_save}, {"__gguf_read", lb_gguf_read}, {"__gguf_tensor", lb_gguf_tensor}, {"__user_key", lb_user_key}, {"__st_header", lb_st_header}, {"__npy_map", lb_npy_map}, {"__npy_flush", lb_npy_flush}, {"__npy_save", lb_npy_save}, {"__http_serve", lb_http_serve}, {"__is_dev", lb_is_dev}, {"__frombuffer", lb_frombuffer}, {"__pk", lb_pk}, {"__dec", lb_dec}, {"__re", lb_re}, {"__mt", lb_mt}, {"__pymode", lb_pymode}, {"__subclass", lb_subclass}, {"__task", lb_task}, {"__in_task", lb_in_task}, {"__suspend", lb_suspend}, {"__cpu_count", lb_cpu_count}, {"__set_threads", lb_set_threads}, {"__setraw", lb_setraw}, {"__upk", lb_upk}, {"__frame", lb_frame}, {"__sqlite", lb_sqlite}, {"__net", lb_net}, {"__ct", lb_ct}, {"__is_cplx", lb_is_cplx}, {"__ckron", lb_ckron}, {"__is_traced", lb_is_traced}, {"__qfmt", lb_qfmt}, {"__apsi_version", lb_apsi_version}, {"__arity", lb_arity}, {"__localtime", lb_localtime}, {"__isatty", lb_isatty}, {"__rec_dict", lb_rec_dict}, {"__is_rec", lb_is_rec}, {"__argv", lb_argv}, {"__environ_names", lb_environ_names}, {"__builtin", lb_builtin}, {"__setenv", lb_setenv}, {"__gen_step", lb_gen_step}, {"__is_coro", lb_is_coro}, {"__meminfo", lb_meminfo}, {"__mono_ns", lb_mono_ns}, {"__wait_until_ns", lb_wait_until_ns}, {"__rt_mode", lb_rt_mode}, {"__ws_send", lb_ws_send}, {"__ws_close", lb_ws_close}, {"__disk_free", lb_disk_free},
+    {"__npy_load", lb_npy_load}, {"__gguf_save", lb_gguf_save}, {"__gguf_read", lb_gguf_read}, {"__gguf_tensor", lb_gguf_tensor}, {"__user_key", lb_user_key}, {"__st_header", lb_st_header}, {"__npy_map", lb_npy_map}, {"__npy_flush", lb_npy_flush}, {"__npy_save", lb_npy_save}, {"__npz_save", lb_npz_save}, {"__npz_load", lb_npz_load}, {"__http_serve", lb_http_serve}, {"__is_dev", lb_is_dev}, {"__frombuffer", lb_frombuffer}, {"__pk", lb_pk}, {"__dec", lb_dec}, {"__re", lb_re}, {"__mt", lb_mt}, {"__pymode", lb_pymode}, {"__subclass", lb_subclass}, {"__task", lb_task}, {"__in_task", lb_in_task}, {"__suspend", lb_suspend}, {"__cpu_count", lb_cpu_count}, {"__set_threads", lb_set_threads}, {"__setraw", lb_setraw}, {"__upk", lb_upk}, {"__frame", lb_frame}, {"__sqlite", lb_sqlite}, {"__net", lb_net}, {"__ct", lb_ct}, {"__is_cplx", lb_is_cplx}, {"__ckron", lb_ckron}, {"__is_traced", lb_is_traced}, {"__qfmt", lb_qfmt}, {"__apsi_version", lb_apsi_version}, {"__arity", lb_arity}, {"__localtime", lb_localtime}, {"__isatty", lb_isatty}, {"__rec_dict", lb_rec_dict}, {"__is_rec", lb_is_rec}, {"__argv", lb_argv}, {"__environ_names", lb_environ_names}, {"__builtin", lb_builtin}, {"__setenv", lb_setenv}, {"__gen_step", lb_gen_step}, {"__is_coro", lb_is_coro}, {"__meminfo", lb_meminfo}, {"__mono_ns", lb_mono_ns}, {"__wait_until_ns", lb_wait_until_ns}, {"__rt_mode", lb_rt_mode}, {"__ws_send", lb_ws_send}, {"__ws_close", lb_ws_close}, {"__disk_free", lb_disk_free},
     {NULL, NULL}};

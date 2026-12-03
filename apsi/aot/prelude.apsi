@@ -612,6 +612,17 @@ class File:
 
 fn open(path, mode="r", encoding="utf-8") = File(path, mode)
 
+fn save_npy(path, x):
+    # a tensor as a NumPy .npy file (.npy added when missing); the path written
+    let p = str(path) if str(path).endswith(".npy") else str(path) + ".npy"
+    __npy_save(p, x)
+    return p
+
+fn load_npy(path):
+    # a NumPy .npy file as a tensor (.npy added when missing)
+    let p = str(path) if str(path).endswith(".npy") else str(path) + ".npy"
+    return __npy_load(p)
+
 fn op_approx(a, b):
     # a ~= b: the same within a relative 1e-6 (and 1e-12 absolute); quantities must share their unit
     let d = a - b

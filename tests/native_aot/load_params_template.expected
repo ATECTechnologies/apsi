@@ -1,0 +1,6 @@
+out_lp/big.npz
+0.0 0.0 5
+ShapeError: load_params: 'big.npz' does not fit the template: parameter 0.W has shape [2, 64] in the file but [2, 32] in the template
+ShapeError: load_params: 'big.npz' does not fit the template: it holds 6 parameters, the template 8; parameter 6.W is missing from the file
+ShapeError: load_params: 'big.npz' does not fit the template: it holds 6 parameters, the template 4; the file has 4.W that the template does not
+ShapeError: load_params: 'big.npz' does not fit the template: parameter 1 is 0.W in the file but a.W in the template

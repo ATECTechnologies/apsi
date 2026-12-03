@@ -3328,6 +3328,16 @@ static A_CC AV b_read_text(int n, AV *a, ADict *kw, AV self) {
     }
     return sb_done(&b);
 }
+static A_CC AV b_read_bytes(int n, AV *a, ADict *kw, AV self) {
+    (void)n; (void)kw; (void)self;
+    const char *p = STR(a_to_str(a[0]))->s; FILE *f = fopen(p, "rb");
+    if (!f) a_error("FileNotFoundError", "no such file: '%s'", p);
+    SB b = {0}; char buf[65536]; size_t k;
+    while ((k = fread(buf, 1, sizeof buf, f)) > 0) sb_put(&b, buf, (int64_t)k);
+    fclose(f);
+    AV r = a_bytes(b.p ? b.p : "", b.n); free(b.p);
+    return r;
+}
 /* open for writing; a missing parent folder is made first (as apsi run does) */
 #ifdef _WIN32
 #include <direct.h>
@@ -3343,6 +3353,24 @@ FILE *a_fopen_w(const char *path, const char *mode) {
     memcpy(buf, path, n + 1);
     for (size_t i = 1; i < n; i++) if (buf[i] == '/' || buf[i] == '\\') { char c = buf[i]; buf[i] = 0; A_MKDIR(buf); buf[i] = c; }
     return fopen(path, mode);
+}
+static A_CC AV b_write_bytes(int n, AV *a, ADict *kw, AV self) {
+    (void)n; (void)kw; (void)self;
+    const char *p = STR(a_to_str(a[0]))->s; AV d = a[1]; const char *src; int64_t len; char *tmp = NULL;
+    if (a_is(d, O_BYTES) || a_is(d, O_BYTEARRAY)) { AV bb = ba_bytes(d); src = STR(bb)->s; len = STR(bb)->len; }
+    else if (a_is(d, O_LIST) || a_is(d, O_TUPLE)) {
+        AList *l = (AList *)d.o; len = l->len; tmp = malloc((size_t)(len ? len : 1));
+        for (int64_t i = 0; i < len; i++) {
+            if (l->v[i].t != T_INT || l->v[i].i < 0 || l->v[i].i > 255) { free(tmp); a_error("ValueError", "write_bytes(): item %lld of the list is not an integer 0..255", (long long)i); }
+            tmp[i] = (char)l->v[i].i;
+        }
+        src = tmp;
+    } else a_error("TypeError", "write_bytes() takes bytes, a bytearray or a list of integers 0..255, not %s (use write_text for text, or encode it: s.encode())", a_tname(d));
+    FILE *f = a_fopen_w(p, "wb");
+    if (!f) { free(tmp); a_error("OSError", "cannot write '%s'", p); }
+    size_t w = fwrite(src, 1, (size_t)len, f); fclose(f); free(tmp);
+    if ((int64_t)w != len) a_error("OSError", "cannot write '%s': the disk may be full", p);
+    return a_int(len);
 }
 static A_CC AV b_write_text(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
@@ -3621,7 +3649,7 @@ static const BEnt a_builtins[] = {
     {"cbrt", b_cbrt}, {"erf", b_erf}, {"erfc", b_erfc}, {"expm1", b_expm1}, {"log1p", b_log1p}, {"lgamma", b_lgamma},
     {"gamma", b_gamma}, {"beta", b_beta}, {"factorial", b_factorial}, {"comb", b_comb}, {"seed", b_seed},
     {"rand", b_rand}, {"randn", b_randn}, {"randint", b_randint}, {"permutation", b_permutation}, {"seed_push", b_seed_push}, {"seed_pop", b_seed_pop}, {"__rng_get", b_rng_get}, {"__rng_put", b_rng_put},
-    {"exists", b_exists}, {"read_text", b_read_text}, {"write_text", b_write_text}, {"json_str", b_json_str},
+    {"exists", b_exists}, {"read_text", b_read_text}, {"write_text", b_write_text}, {"read_bytes", b_read_bytes}, {"write_bytes", b_write_bytes}, {"json_str", b_json_str},
     {"json_parse", b_json_parse}, {"__unit_str", b_unit_str}, {"load_json", b_load_json}, {"save_json", b_save_json},
     {"cpu_threads", b_cpu_threads}, {"clock", b_clock}, {"getenv", b_getenv}, {"__getenv", b_getenv_lib}, {"__program_dir", b_program_dir}, {"__unit_one", b_unit_one}, {"__dim_strs", b_dim_strs}, {"__unit_from_text", b_unit_from_text}, {"__with_dims", b_with_dims}, {"__with_unit_of", b_with_unit_of}, {"__qty_dim", b_qty_dim}, {"permissions", b_permissions}, {"slice", b_slice_new}, {"write_out", b_write_out},
     {"write_err", b_write_err}, {"flush_out", b_flush_out}, {"isnan", b_isnan}, {"isfinite", b_isfinite},

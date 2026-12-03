@@ -1,0 +1,11 @@
+7
+true 7 255
+3 [0, 255, 10]
+3 b'xyz'
+out_bytes/t.npy
+[[1.5, 2.],
+ [3., -4.25]] (2, 2)
+[[true, true],
+ [true, true]]
+[1, 2, 3]
+TypeError: write_bytes() takes bytes, a bytearray or a list of integers 0..255, not str (use write_text for text, or encode it: s.encode())

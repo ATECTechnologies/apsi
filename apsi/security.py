@@ -475,6 +475,8 @@ CAPABILITIES = {
     "open_tensor": ("write", "creates memory-mapped files"), "save_safetensors": ("write", "writes model files"),
     "disk_cache": ("write", "writes a disk cache"), "cache": ("write", "may write a disk cache"),
     "save_params": ("write", "writes files"), "read_text": ("read", "reads files"),
+    "write_bytes": ("write", "writes files"), "save_npy": ("write", "writes files"),
+    "read_bytes": ("read", "reads files"), "load_npy": ("read", "reads files"),
     "load_json": ("read", "reads files"), "load_csv": ("read", "reads files"),
     "load_tensor": ("read", "reads files"), "from_csv": ("read", "reads files"),
     "from_npy": ("read", "reads files"), "from_files": ("read", "lists files"),

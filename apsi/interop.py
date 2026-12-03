@@ -336,6 +336,40 @@ def install(interp):
         with open(_wpath(path), "w", encoding="utf-8") as fh:
             fh.write(str(text))
 
+    def read_bytes(path):
+        """The whole file as bytes (no decoding, no newline translation)."""
+        with open(_rpath(path), "rb") as fh:
+            return fh.read()
+
+    def write_bytes(path, data):
+        """Write bytes (or a bytearray, or a list of integers 0..255) to a file exactly as given; returns the
+        number of bytes written."""
+        if isinstance(data, str):
+            raise TypeError("write_bytes() takes bytes, a bytearray or a list of integers 0..255, not str "
+                          "(use write_text for text, or encode it: s.encode())")
+        try:
+            raw = bytes(data)
+        except (TypeError, ValueError) as e:
+            raise TypeError(f"write_bytes() takes bytes, a bytearray or a list of integers 0..255 ({e})") from None
+        with open(_wpath(path), "wb") as fh:
+            fh.write(raw)
+        return len(raw)
+
+    def _npy(path):
+        p = str(path)
+        return p if p.endswith(".npy") else p + ".npy"
+
+    def save_npy(path, x):
+        """Save a tensor as a NumPy .npy file (.npy is added when missing); returns the path written."""
+        full = _wpath(_npy(path))
+        np.save(full, np.asarray(ops.raw(x)))
+        return _npy(path)
+
+    def load_npy(path):
+        """Load a NumPy .npy file as a tensor (.npy is added when missing)."""
+        with open(_rpath(_npy(path)), "rb") as fh:
+            return np.load(fh, allow_pickle=False)
+
     def load_json(path):
         with open(_rpath(path), encoding="utf-8-sig") as fh:
             return from_py(json.load(fh))
@@ -417,6 +451,7 @@ def install(interp):
 
     funcs = dict(exists=exists, library_path=library_path, pyimport=pyimport, pymodule=pymodule, to_torch=to_torch, from_torch=from_torch, to_py=to_py,
                  from_py=from_py, cload=cload, read_text=read_text, write_text=write_text,
+                 read_bytes=read_bytes, write_bytes=write_bytes, save_npy=save_npy, load_npy=load_npy,
                  load_json=load_json, save_json=save_json, load_csv=load_csv, save_csv=save_csv,
                  http_get=http_get, http_post_json=http_post_json, json_parse=json_parse,
                  json_str=json_str, permissions=permissions, getenv=getenv,
@@ -425,7 +460,8 @@ def install(interp):
     for t in ("ptr_f64", "ptr_f32", "ptr_i32", "ptr_i64", "ptr_u8", "ptr_void", "void"):
         g[t] = Dtype(t, None)
     g["cstr"] = Dtype("str", None)
-    interp.modules["io"] = {k: funcs[k] for k in ("exists", "read_text", "write_text", "load_json", "save_json",
+    interp.modules["io"] = {k: funcs[k] for k in ("exists", "read_text", "write_text", "read_bytes", "write_bytes",
+                                                 "save_npy", "load_npy", "load_json", "save_json",
                                                  "load_csv", "save_csv", "json_parse", "json_str")}
     interp.modules["ffi"] = {"cload": cload, "ptr_f64": g["ptr_f64"], "ptr_f32": g["ptr_f32"],
                              "ptr_i32": g["ptr_i32"], "ptr_i64": g["ptr_i64"], "ptr_u8": g["ptr_u8"],

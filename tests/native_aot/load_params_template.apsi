@@ -1,0 +1,26 @@
+# load_params refuses the file of a different model, naming the first parameter that differs
+use nn
+use layers
+let big = mlp([2, 64, 64, 2])
+let pb = big.init(1)
+print(save_params("out_lp/big.npz", pb))
+let back = load_params("out_lp/big.npz", big.init(2))
+print(max(abs(back[0].W - pb[0].W)), max(abs(back[4].b - pb[4].b)), len(back))
+let small = mlp([2, 32, 2])
+try:
+    load_params("out_lp/big.npz", small.init(1))
+    print("loaded silently")
+except ShapeError as e:
+    print("ShapeError:", e)
+try:
+    load_params("out_lp/big", mlp([2, 64, 64, 2, 2]).init(1))
+except ShapeError as e:
+    print("ShapeError:", e)
+try:
+    load_params("out_lp/big", mlp([2, 64, 64]).init(1))
+except ShapeError as e:
+    print("ShapeError:", e)
+try:
+    load_params("out_lp/big", record(a=pb[0], b=pb[2], c=pb[4], d=pb[1], e=pb[3]))
+except ShapeError as e:
+    print("ShapeError:", e)

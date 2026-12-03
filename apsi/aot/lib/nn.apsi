@@ -460,3 +460,76 @@ fn batch_norm(x, gamma=none, beta=none, eps=1e-5, axis=0):
     if beta != none:
         y = y + beta
     return y
+
+fn _param_paths(tree, prefix, out):
+    # [path, leaf] of every leaf in tree_leaves order: "0.W", "layers.1.b" …
+    if isinstance(tree, list) or isinstance(tree, tuple):
+        for i in range(len(tree)):
+            _param_paths(tree[i], prefix + str(i) + ".", out)
+        return out
+    if isinstance(tree, dict):
+        for k in tree:
+            _param_paths(tree[k], prefix + str(k) + ".", out)
+        return out
+    if __is_rec(tree):
+        let d = __rec_dict(tree)
+        for k in d:
+            _param_paths(d[k], prefix + str(k) + ".", out)
+        return out
+    out.append([prefix.rstrip(".") if prefix != "" else "(the whole tree)", tree])
+    return out
+
+fn _npz_path(path) = str(path) if str(path).endswith(".npz") else str(path) + ".npz"
+
+fn save_params(path, params):
+    # a parameter tree as a NumPy .npz (arr_0, arr_1 … in tree order, plus the path of each parameter, so
+    # load_params can tell a file of another model); the path written
+    let items = _param_paths(params, "", [])
+    var names = []
+    var vals = []
+    var paths = []
+    for i in range(len(items)):
+        names.append(f"arr_{i}")
+        vals.append(items[i][1])
+        paths.append(items[i][0])
+    names.append("__paths__")
+    vals.append(tensor(list(json_str(paths).encode()), "int64"))
+    let p = _npz_path(path)
+    __npz_save(p, names, vals)
+    return p
+
+fn load_params(path, like):
+    # a file of save_params in the layout of `like` (the template): the same number of parameters, the same paths
+    # and shapes, or an error naming the first parameter that differs
+    let full = _npz_path(path)
+    let base = full.rsplit("/", 1)[-1]
+    var arrays = {}
+    var names = none
+    for e in __npz_load(full):
+        if e[0] == "__paths__":
+            names = json_parse(bytes([int(x) for x in list(e[1])]).decode())
+        else:
+            arrays[e[0]] = e[1]
+    var n = 0
+    while f"arr_{n}" in arrays:
+        n = n + 1
+    let want = _param_paths(like, "", [])
+    for i in range(len(want)):
+        let pth = want[i][0]
+        if i >= n:
+            raise ShapeError(f"load_params: '{base}' does not fit the template: it holds {n} parameters, the template {len(want)}; parameter {pth} is missing from the file")
+        if names != none and names[i] != pth:
+            raise ShapeError(f"load_params: '{base}' does not fit the template: parameter {i + 1} is {names[i]} in the file but {pth} in the template")
+        let got = list(shape(arrays[f"arr_{i}"]))
+        let need = list(shape(want[i][1]))
+        if got != need:
+            raise ShapeError(f"load_params: '{base}' does not fit the template: parameter {pth} has shape {got} in the file but {need} in the template")
+    if n > len(want):
+        let extra = names[len(want)] if names != none else f"arr_{len(want)}"
+        raise ShapeError(f"load_params: '{base}' does not fit the template: it holds {n} parameters, the template {len(want)}; the file has {extra} that the template does not")
+    var k = [0]
+    fn take(x):
+        let v = arrays[f"arr_{k[0]}"]
+        k[0] = k[0] + 1
+        return v
+    return tree_map(take, like)
