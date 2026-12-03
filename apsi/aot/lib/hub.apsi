@@ -330,8 +330,9 @@ fn _zs(c):
     let o = ord(c)
     return o == 32 or o == 0xA0 or o == 0x1680 or (o >= 0x2000 and o <= 0x200A) or o == 0x202F or o == 0x205F or o == 0x3000
 
-let _LETTERS = "a-zA-ZªµºÀ-ÖØ-öø-ʯͰ-ϿЀ-ԯԱ-ևא-תؠ-يٱ-ۓऀ-हก-ะเ-ๆᄀ-ᇿぁ-ゖァ-ヺ㐀-䶿一-鿿가-힣"
-let _NUMBERS = "0-9٠-٩۰-۹०-९๐-๙０-９"
+# the letter and digit ranges of the scripts a byte-level tokenizer splits words in (written as \u escapes)
+let _LETTERS = "a-zA-Z\u00aa\u00b5\u00ba\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u02af\u0370-\u03ff\u0400-\u052f\u0531-\u0587\u05d0-\u05ea\u0620-\u064a\u0671-\u06d3\u0900-\u0939\u0e01-\u0e30\u0e40-\u0e46\u1100-\u11ff\u3041-\u3096\u30a1-\u30fa\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3"
+let _NUMBERS = "0-9\u0660-\u0669\u06f0-\u06f9\u0966-\u096f\u0e50-\u0e59\uff10-\uff19"
 
 fn _py_regex(pat):
     # \p{L} / \p{N} / \p{M} (as in tokenizer.json) for Apsi's regular expressions

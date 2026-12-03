@@ -103,6 +103,22 @@ def tokenize(src):
 _SHAPE_SUFFIX = re.compile(r"(x\d+)+")
 
 
+def _foreign_letter(word):
+    """The first letter of `word` from a script other than Latin or Greek (None: the name is fine). Math marks
+    (primes, sub- and superscripts, combining accents, ħ, µ) are allowed."""
+    import unicodedata
+    for ch in word:
+        o = ord(ch)
+        if o < 128 or 0x0370 <= o <= 0x03FF or 0x1F00 <= o <= 0x1FFF or 0x0300 <= o <= 0x036F \
+                or 0x2070 <= o <= 0x209F or 0x2100 <= o <= 0x214F or 0x1D400 <= o <= 0x1D7FF or ch in "µ²³¹′″‴ħƛ":
+            continue
+        if 0x00C0 <= o <= 0x024F:                     # accented Latin (é, ö): not English
+            return ch
+        if unicodedata.category(ch).startswith("L"):
+            return ch
+    return None
+
+
 def _tokenize(src):
     if src.startswith("\ufeff"):
         src = src[1:]                       # UTF-8 BOM written by Windows Notepad
@@ -375,6 +391,12 @@ def _tokenize(src):
             while i < n and not src[i].isascii() and _ident_char(src[i]):
                 i = _ASCII_WORD.match(src, i + 1).end()
             word = src[s:i]
+            if not word.isascii():
+                bad = _foreign_letter(word)
+                if bad is not None:
+                    raise LexError(f"names are written in English (Latin letters; Greek letters and math marks are "
+                                   f"allowed as math symbols): '{word}' has '{bad}'; other languages belong in "
+                                   f"comments, docstrings and strings", line, start_col)
             if word in KEYWORDS:
                 add(KW, word, c=start_col)
                 if word == "as":     # 'as [unit]' -> raw UNIT token

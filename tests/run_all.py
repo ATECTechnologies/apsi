@@ -4,6 +4,7 @@ Stages (in this order; each one runs even when an earlier one failed):
 
   env        Python, NumPy, the operating system, the processor, the card (nvidia-smi)
   toolchain  the C toolchain for native programs (fetched once when missing)
+  handoff    every point of the 3.07.2 work list, one PASS / FAIL / SKIP line each (tests/handoff_check.py)
   host       every test file of apsi run, one pytest per file
   native     every native test: each program built to an executable must print what apsi run prints
   examples   every example under apsi run and as a native program: the same output
@@ -30,7 +31,7 @@ PY = sys.executable
 WIN = os.name == "nt"
 EXE = ".exe" if WIN else ""
 
-STAGES = ["env", "toolchain", "host", "native", "examples", "stress", "speed", "security", "gpu"]
+STAGES = ["env", "toolchain", "handoff", "host", "native", "examples", "stress", "speed", "security", "gpu"]
 SECURITY = ["test_security.py", "test_modelpack.py", "test_ai_server.py", "test_web.py", "test_websocket.py",
             "test_native_fuzz.py", "test_venv.py"]
 OWN_STAGE = {"test_native_aot.py", "test_stress.py"} | set(SECURITY)
@@ -141,6 +142,19 @@ def stage_toolchain(r):
 
 def _test_files():
     return sorted(f for f in os.listdir(HERE) if f.startswith("test_") and f.endswith(".py"))
+
+
+def stage_handoff(r):
+    """Every point of the 3.07.2 work list, one line each (tests/handoff_check.py)."""
+    log = r.log_path("handoff")
+    rc, sec = r.sh([PY, os.path.join(HERE, "handoff_check.py"), "--out", r.out], log, timeout=10800)
+    for line in open(os.path.join(r.out, "HANDOFF_CHECK.txt"), encoding="utf-8") if os.path.exists(
+            os.path.join(r.out, "HANDOFF_CHECK.txt")) else []:
+        m = re.match(r"(PASS|FAIL|SKIP)\s+(\S+)\s+(.*)", line.rstrip())
+        if m:
+            r.item("handoff", m.group(2), m.group(1), 0.0, m.group(3)[:300])
+    if rc is None:
+        r.item("handoff", "all", "FAIL", sec, "timed out")
 
 
 def stage_host(r):
