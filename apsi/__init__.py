@@ -1,5 +1,5 @@
 """Apsi — a language for AI and physics with units, shapes and autodiff built in."""
-__version__ = "2.6.6"
+__version__ = "3.07.2"
 __label__ = ""                                   # shown after the number when set: Apsi X.Y.Z (label)
 
 import sys as _sys

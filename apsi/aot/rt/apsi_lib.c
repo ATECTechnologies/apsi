@@ -1412,7 +1412,7 @@ BI(lb_cpu_count) {
 #endif
 }
 BI(lb_setraw) { (void)self; (void)kw; (void)n; if (!a_is(a[0], O_INST)) a_error("TypeError", "__setraw: an object"); a_dict_set(((AInst *)a[0].o)->attrs, a[1], a[2]); return A_NONE; }
-#define APSI_VERSION "2.6.6"                                  /* kept equal to apsi.__version__ by the tests */
+#define APSI_VERSION "3.07.2"                                  /* kept equal to apsi.__version__ by the tests */
 BI(lb_apsi_version) { (void)n; (void)a; (void)kw; (void)self; return a_str(APSI_VERSION); }
 BI(lb_frame);
 BI(lb_sqlite);

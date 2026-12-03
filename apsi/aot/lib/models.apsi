@@ -180,7 +180,7 @@ fn save_model(path, params, metadata=none, shard="4GB", sign=false):
             user[str(k)] = m[k]
     let ent = _entries(params)
     let tensors = ent[0]
-    let base = {"format": "apsi-model", "version": "1", "apsi": "2.6.6", "units": _pyjson(ent[1]),
+    let base = {"format": "apsi-model", "version": "1", "apsi": __apsi_version(), "units": _pyjson(ent[1]),
                 "qtensors": _pyjson(ent[2]), "metadata": _pyjson(user)}
     let dir = p.rsplit("/", 1)[0] if "/" in p else ""
     if dir != "":
@@ -492,7 +492,7 @@ fn save_gguf(path, params, metadata=none, dtype="f16", name=none, architecture="
     var keys = ["general.architecture", "general.name", "general.alignment", "general.file_type", "apsi.version"]
     let base = _base_name(str(path))
     let stem = base[:base.rfind(".")] if "." in base else base
-    var vals = [architecture, name if name != none else stem, 32, {0: 0, 1: 1, 2: 2, 8: 7, 30: 32}[want], "2.6.6"]
+    var vals = [architecture, name if name != none else stem, 32, {0: 0, 1: 1, 2: 2, 8: 7, 30: 32}[want], __apsi_version()]
     for k in flat:
         var v = flat[k]
         if isinstance(v, _prec.QTensor):

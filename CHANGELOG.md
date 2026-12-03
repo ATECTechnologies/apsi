@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.07.2 — (in development)
+
+### Fixed
+
 ## 2.6.6 — a new architecture: native programs with Apsi's own runtime, C and C++ next to Apsi, Python habits that just work (2 December 2026)
 
 ### A new architecture: native programs

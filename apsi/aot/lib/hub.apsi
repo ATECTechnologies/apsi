@@ -98,7 +98,7 @@ fn _request(method, url, tok=none, follow=true):
     var u = url
     var hops = 0
     while true:
-        var hs = [["User-Agent", "apsi-hub/2.6.6"]]
+        var hs = [["User-Agent", "apsi-hub/3.07.2"]]
         let t = _token(tok)
         if t is not none and _host(u) == _host(ENDPOINT):
             hs.append(["Authorization", f"Bearer {t}"])
