@@ -49,6 +49,24 @@ folds the adapters into the weights, so the tuned model runs as fast as before.
 
 `m.loss(text)`, `m.loss(question, answer)` and `m.perplexity(text)` measure it.
 
+**Where it trains and in what number format.** `llm.create(…, device="auto", precision="auto")`, and the same two
+parameters on `m.train` and `m.finetune`, take the values every module takes: `device="cpu"`, `"gpu"` or `"auto"`
+(the GPU when there is one); `precision="fp32"`, `"bf16"`, `"fp16"`, `"fp8"` or `"fp64"` for training (`"auto"`:
+bf16 on a GPU, fp32 on the processor). With nothing given, `APSI_DEVICE` / `APSI_PRECISION` or `apsi.toml`
+(`[run] device = "cpu"`) decide. `m.device` and `m.precision` say what was used, the first line of the training log
+says it too, with the processor's threads, vector unit, GFLOP/s reached and the share of the processor's peak, and
+`m.save` keeps the precision. A low-bit format (`"int8"`, `"int4"`, `"fp6"`, `"fp4"`) is for finished weights:
+training with it is an error that names the formats that train. `use llm` trains on the processor in this build;
+`device="gpu"` says so.
+
+```apsi
+use llm
+let m = llm.create(["hello world, hello apsi"] * 8, tokenizer="chars", d=32, layers=1, heads=2, context=16,
+                   device="cpu", precision="bf16")
+m.train(steps=2, batch=2, log_every=1)
+print(m.device, m.precision)       # cpu bf16
+```
+
 ## Talking to it
 
 - `m.chat(message, history, system)`: the most likely answer (greedy); give `temperature`, `top_k`, `top_p` and
