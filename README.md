@@ -22,7 +22,7 @@
 <p align="center">
   <a href="https://apsi.dev">Website</a> ·
   <a href="https://apsi.dev/docs">Documentation</a> ·
-  <a href="docs/WHATS-NEW.md">What's new in 2.6.6</a> ·
+  <a href="docs/WHATS-NEW.md">What's new in 3.07.2</a> ·
   <a href="https://apsi.dev/download">Download</a>
 </p>
 
@@ -82,7 +82,7 @@ ground up for it:
 
 `apsi run` stays as it was, so existing programs, Python libraries and tools keep working. Both ways share one
 checker, so a program that passes it behaves the same either way. The full list is in
-[What's new in 2.6.6](docs/WHATS-NEW.md), and the native compiler is covered in [docs/NATIVE.md](docs/NATIVE.md).
+[What's new in 2.6.6](docs/WHATS-NEW-2.6.6.md), and the native compiler is covered in [docs/NATIVE.md](docs/NATIVE.md).
 
 ## How Apsi is different
 

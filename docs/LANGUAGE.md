@@ -485,6 +485,34 @@ x |= flags                      # |= &= <<= >>= update in place where the value 
 `global name` / `nonlocal name` say that a function assigns a variable of the module / of the enclosing function.
 In Apsi files they are optional (an outer `var` is assigned without them); converted Python keeps them.
 
+### 7.6b Destructuring
+
+A pattern takes a value apart and binds its pieces in one step. Patterns work the same in `let` / `var`, plain
+assignment, `for`, comprehensions, `with … as`, function parameters, lambdas and `match`.
+
+```apsi
+struct Point:
+    x: Float
+    y: Float
+fn loss(w) = sum(w * w)
+let (value, g) = value_and_grad(loss)(tensor([1.0, 2.0]))   # tuples and lists
+var [c, [d, e]] = [3, [4, 5]]                               # nested
+let {x, y} = Point(1.5, 2.5)                                # a struct, a record or an object, by field
+let {name, age: years} = record(name="ann", age=31)         # field: pattern binds it under another name
+let {k1, k2: [m, n]} = {"k1": "v", "k2": [7, 8]}            # a dict by key
+let _, keep, *tail = [1, 2, 3, 4]                           # _ ignores a piece, *rest takes the rest
+for (i, {x: px}) in enumerate([Point(0.5, 0.0)]):
+    print(i, px)
+fn dist((x1, y1), {x: x2, y: y2}) = sqrt((x2 - x1) ** 2 + (y2 - y1) ** 2)
+let add = fn((u, v), w) => u + v + w
+print([p.x + p.y for p in [Point(1.0, 2.0)]], [x + y for {x, y} in [Point(1.0, 2.0)]])
+```
+
+In `match`, `{x, y}` matches any value that has the fields `x` and `y` (`object(x=…, y=…)` is the same);
+`{x: 0.0, y}` also requires `x == 0.0`. A wrong number of pieces is a `ValueError` at the pattern that does not
+fit, naming both counts: `expected 2 values to unpack, got 3`; a missing field names the fields there are. In a
+`use pycompat` file `_` keeps Python's meaning (an ordinary name).
+
 ### 7.7 Generators are lazy
 
 `(f(x) for x in xs)` is a generator: values are made one at a time, so `any(slow(x) for x in xs)` stops at the
@@ -586,6 +614,14 @@ Annotations on parameters, results and variables are **checked by the checker an
 | `Tensor[_, 10, f32]` | `_` = any size; a dtype converts the tensor (see 13) |
 | `Vec3[Velocity]` | same as `Tensor[3, Velocity]` (`Vec`, `Vec2`, `Vec4`, `Mat`, `Matrix` exist too) |
 | a struct name | an instance of that struct |
+| `Tensor[2x3, float64]`, `float32`, `int64`, `bool`, `None`, `Range`, `Module` … | every type Apsi prints (`:type`, `:vars`) means the same type here; `float64`, `float32`, `int64` … are the element types `f64`, `f32`, `i64` … and, for one number, `Float` in that precision / `Int` |
+
+`type Name = T` gives a type a name for the rest of the file:
+
+```apsi
+type Vec3f = Tensor[3, float32]
+fn scale(v: Vec3f, k: Int) -> Vec3f = v * k
+```
 
 ### 8.3 Shape generics
 

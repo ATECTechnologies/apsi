@@ -205,7 +205,7 @@ Apsi is designed and developed by ATEC, with the assistance of Claude, the AI mo
 
 ## Documentation
 
-- [`WHATS-NEW.md`](WHATS-NEW.md) — **everything new in 2.6.6**: native programs, C and C++, the language ([2.6.2](WHATS-NEW-2.6.2.md), [2.4.4](WHATS-NEW-2.4.4.md))
+- [`WHATS-NEW.md`](WHATS-NEW.md) — **what is new in 3.07.2** ([2.6.6](WHATS-NEW-2.6.6.md): native programs, C and C++; [2.6.2](WHATS-NEW-2.6.2.md), [2.4.4](WHATS-NEW-2.4.4.md))
 - [`GETTING-STARTED.md`](GETTING-STARTED.md) — install, first program, first model, first library
 - [`NATIVE.md`](NATIVE.md) — **native code**: native programs (`apsi build --native`), `@native`, `parallel for`, `@gpu`, benchmarks against C, C++, Rust, Go, Java, JavaScript, C#, Julia and Mojo
 - [`LIBRARIES.md`](LIBRARIES.md) — `.apsil` libraries: install, create, pack, publish, the registry API
