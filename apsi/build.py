@@ -285,7 +285,11 @@ def cmd_build_native(args):
         print(f"apsi build: {e}", file=sys.stderr)
         return 1
     if not args.quiet:
+        from .aot.build import build_report
         print(f"built {exe} (native)")
+        rep = build_report()
+        if rep:
+            print(rep)
     return 0
 
 

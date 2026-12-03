@@ -372,6 +372,13 @@ def _():
     need("from the cache" in r.stdout + r.stderr, "the build prints no report (rebuilt / from the cache / times)")
 
 
+@item("A10-parallel", "large builds: all cores, only changed functions/modules rebuilt, faster than the same C/C++")
+def _():
+    src = open(os.path.join(ROOT, "apsi", "aot", "build.py"), encoding="utf-8").read()
+    need("prelude.o" in src or "module_objects" in src,
+         "the prelude and stdlib are compiled into every program (no cached per-module objects, no parallel build)")
+
+
 # ============================================================================ B: every change
 @item("B1", "Apsi's own messages and docs are English only")
 def _():

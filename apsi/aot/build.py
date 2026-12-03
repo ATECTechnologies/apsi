@@ -110,11 +110,28 @@ def perms_of_args(args):
     return bits
 
 
+LAST_REPORT = []       # what the last build did: [(part, "rebuilt" | "from the cache", seconds)]
+
+
+def build_report():
+    """The last build in a few lines: what was rebuilt, what came from the cache, how long each part took."""
+    if not LAST_REPORT:
+        return ""
+    w = max(len(p) for p, _, _ in LAST_REPORT)
+    return "\n".join(f"  {p.ljust(w)}  {how:15} {sec:6.2f} s" for p, how, sec in LAST_REPORT)
+
+
 def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
+    import time as _t
+    LAST_REPORT.clear()
+    t0 = _t.perf_counter()
     src = open(path, encoding="utf-8").read()
     check(src, path)
+    LAST_REPORT.append(("check", "rebuilt", _t.perf_counter() - t0))
+    t0 = _t.perf_counter()
     extra = []
     c = compile_c(src, path, extra)
+    LAST_REPORT.append(("C code", "rebuilt", _t.perf_counter() - t0))
     if perms is not None:                       # the permissions the program starts with
         c = c.replace("    a_init(argc, argv);", f"    a_perm = {int(perms)};\n    a_init(argc, argv);", 1)
     if out is None:
@@ -143,7 +160,11 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     cmd[1:1] = link_flags(cc, target)             # llvm-mingw: compiler-rt, libunwind, libc++, lld
     flags = [x for x in cmd[1:] if x not in (cfile, "-o", out)]
     # the runtime is always built at -O3 (once, cached): a quick -O1 build of a program only changes the program
+    t0 = _t.perf_counter()
+    had = _runtime_cached(cc, [("-O3" if x == opt else x) for x in flags], rt_src, target)
     objs_rt = runtime_objects(cc, [("-O3" if x == opt else x) for x in flags], rt_src, target)
+    LAST_REPORT.append((f"runtime ({len(objs_rt)} objects)", "from the cache" if had else "rebuilt",
+                        _t.perf_counter() - t0))
     windows = os.name == "nt" or "windows" in (target or "") or "mingw" in (target or "")
     if not windows:
         cmd += ["-lm", "-lpthread", "-ldl"]
@@ -178,11 +199,49 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     at = cmd.index("-o")                       # the runtime's objects: after any `-x c` (read as objects, not as C)
     cmd[at:at] = (["-x", "none"] if "-x" in cmd[:at] and cmd[:at][::-1][cmd[:at][::-1].index("-x") - 1] != "none"
                   else []) + objs_rt
+    # the same program, flags, compiler and runtime as a build before: its executable comes from the cache
+    import hashlib
+    key = hashlib.sha256(repr(cmd).replace(work, "").encode() + c.encode()
+                         + b"".join(open(x, "rb").read() for x in extra if os.path.isfile(x))
+                         + "|".join(objs_rt).encode()).hexdigest()[:24]
+    cached = os.path.join(_cache_root(), "programs", key + (".exe" if out.lower().endswith(".exe") else ""))
+    t0 = _t.perf_counter()
+    if os.path.isfile(cached):
+        shutil.copy2(cached, out)
+        shutil.rmtree(work, ignore_errors=True)
+        LAST_REPORT.append((f"program ({opt}) and link", "from the cache", _t.perf_counter() - t0))
+        return out
     r = subprocess.run(cmd, capture_output=True, text=True)
     shutil.rmtree(work, ignore_errors=True)
     if r.returncode != 0:
         raise NativeError("C compiler failed:\n" + r.stderr[-4000:])
+    LAST_REPORT.append((f"program ({opt}) and link", "rebuilt", _t.perf_counter() - t0))
+    try:
+        os.makedirs(os.path.dirname(cached), exist_ok=True)
+        tmp = cached + f".{os.getpid()}.tmp"
+        shutil.copy2(out, tmp)
+        os.replace(tmp, cached)                     # whole or not at all: safe with builds running side by side
+    except OSError:
+        pass
     return out
+
+
+def _runtime_cached(cc, flags, names, target):
+    """True when runtime_objects would take every object from the cache (for the build report)."""
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        st = os.stat(shutil.which(cc) or cc)
+        h.update(f"{cc}|{st.st_size}|{st.st_mtime_ns}".encode())
+    except OSError:
+        h.update(cc.encode())
+    h.update(repr((flags, names, target)).encode())
+    for f in sorted(os.listdir(RT)):
+        if f.endswith((".c", ".h")):
+            with open(os.path.join(RT, f), "rb") as fh:
+                h.update(f.encode() + b"\0" + fh.read())
+    final = os.path.join(_cache_root(), h.hexdigest()[:24])
+    return all(os.path.isfile(os.path.join(final, n[:-2] + ".o")) for n in names)
 
 
 def main(argv=None):
