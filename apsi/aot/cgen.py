@@ -1065,9 +1065,13 @@ class CGen:
                     self.emit(f"S[{fn.local(nm)}] = a_obj(a_cell(A_NONE));")
         self.emit("a_gc_safe();")
         if expr_body is not None:
+            saved = getattr(self, "stmt_pos", None)
+            self.stmt_pos = None
             if getattr(expr_body, "line", 0):
-                self.emit(f"fr.pos = {(expr_body.line << 12) | min(getattr(expr_body, 'col', 0) or 0, 4095)};")
+                self.stmt_pos = (expr_body.line << 12) | min(getattr(expr_body, 'col', 0) or 0, 4095)
+                self.emit(f"fr.pos = {self.stmt_pos};")
             v = self.expr(expr_body)
+            self.stmt_pos = saved
             self.ret(v)
         else:
             self.block(body)
@@ -1177,9 +1181,12 @@ class CGen:
 
     def stmt(self, s):
         t0 = self.fn.t
+        saved = getattr(self, "stmt_pos", None)
         if getattr(s, "line", 0):
-            self.emit(f"fr.pos = {(s.line << 12) | min(getattr(s, 'col', 0) or 0, 4095)};")
+            self.stmt_pos = (s.line << 12) | min(getattr(s, 'col', 0) or 0, 4095)
+            self.emit(f"fr.pos = {self.stmt_pos};")
         getattr(self, "s_" + type(s).__name__, self.s_unknown)(s)
+        self.stmt_pos = saved
         self.fn.t = t0
 
     def s_unknown(self, s):
@@ -2195,6 +2202,23 @@ finally:
             and node.id not in self.mod_scope.bound
 
     def e_Call(self, e):
+        """A call; when it is not where its statement starts, the frame's position is set to the call just before
+        it runs (after its arguments) and back to the statement after it, so an error inside it points at the call
+        itself (several calls on one line: the one that failed)."""
+        ln, cl = A.err_pos(e)
+        pos = (ln << 12) | min(cl or 0, 4095) if ln else None
+        stmt = getattr(self, "stmt_pos", None)
+        n0 = len(self.fn.lines)
+        r = self._e_call(e)
+        if pos is not None and stmt is not None and pos != stmt and len(self.fn.lines) > n0:
+            last = self.fn.lines.pop()
+            ind = "    " * self.fn.ind
+            self.fn.lines.append(f"{ind}fr.pos = {pos};")
+            self.fn.lines.append(last)
+            self.fn.lines.append(f"{ind}fr.pos = {stmt};")
+        return r
+
+    def _e_call(self, e):
         f = e.func
         # pyimport("asyncio") / pyimport("math") / pyfrom("collections", "Counter"): the native stand-ins (lib/_py)
         if isinstance(f, A.Name) and f.id in ("pyimport", "pyfrom") and f.id not in self.mod_scope.bound \

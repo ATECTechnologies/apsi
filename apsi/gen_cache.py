@@ -177,7 +177,7 @@ def store(k, prog, gen, code, used, scope_names):
             else:
                 pickle.dumps(obj)
                 consts[name] = ("val", obj)
-        rec = {"source": gen.source(), "linemap": gen.linemap(), "fn_names": gen.fn_names, "pyc": gen.pyc,
+        rec = {"source": gen.source(), "linemap": gen.linemap(), "spans": gen.spans(), "fn_names": gen.fn_names, "pyc": gen.pyc,
                "used": set(used), "names": scope_names, "consts": consts, "code": marshal.dumps(code)}
         body = pickle.dumps(rec, protocol=pickle.HIGHEST_PROTOCOL)
         sig = hmac.new(_secret(), body, hashlib.sha256).digest()

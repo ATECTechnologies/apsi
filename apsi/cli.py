@@ -286,8 +286,18 @@ def cmd_run(args):
     if getattr(args, "env_file", None):
         from .envfile import parse as _parse_env
         from .security import check_path as _cp
-        with open(_cp(it, args.env_file, "read", "--env-file"), encoding="utf-8-sig") as fh:
-            vals = _parse_env(fh.read())
+        try:
+            with open(_cp(it, args.env_file, "read", "--env-file"), encoding="utf-8-sig") as fh:
+                vals = _parse_env(fh.read())
+        except ApsiError as e:                             # a normal Apsi error and exit code, never a traceback
+            print(_red(f"apsi: {e.kind}: {e.msg}"), file=sys.stderr)
+            return 1
+        except FileNotFoundError:
+            print(_red(f"apsi: --env-file: no such file '{args.env_file}'"), file=sys.stderr)
+            return 1
+        except (OSError, UnicodeDecodeError) as e:
+            print(_red(f"apsi: --env-file: cannot read '{args.env_file}': {e}"), file=sys.stderr)
+            return 1
         it.env_file_values = vals
         it.modules["env"]["values"].update(vals)
     # a .venv next to the program is not used by itself: `apsi convert` turns the libraries written in Python into

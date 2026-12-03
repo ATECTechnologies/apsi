@@ -108,6 +108,23 @@ class ReplSession(TempDir):
 
 
 class CommandLine(TempDir):
+    def test_env_file_errors_are_apsi_errors(self):
+        os.makedirs(os.path.join(self.dir, "sub"))
+        with open(os.path.join(self.dir, ".env"), "w", encoding="utf-8") as fh:
+            fh.write("A=1\n")
+        with open(os.path.join(self.dir, "sub", "app.apsi"), "w", encoding="utf-8") as fh:
+            fh.write('print("hi")\n')
+        rc, out, err = apsi("run", "--profile", "sandbox", "--env-file", ".env", "sub/app.apsi", cwd=self.dir)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("apsi: PermissionError: --env-file ('.env') needs read permission", err)
+        rc, out, err = apsi("run", "--env-file", "missing.env", "sub/app.apsi", cwd=self.dir)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("no such file 'missing.env'", err)
+        rc, out, err = apsi("run", "--env-file", ".env", "sub/app.apsi", cwd=self.dir)
+        self.assertEqual((rc, out), (0, "hi\n"))
+
     def test_shortcuts(self):
         p = os.path.join(self.dir, "a.apsi")
         with open(p, "w", encoding="utf-8") as fh:

@@ -24,10 +24,11 @@ _HEX_ESC = {"x": 2, "u": 4, "U": 8}
 
 
 class Token:
-    __slots__ = ("type", "value", "line", "col", "unit")
+    __slots__ = ("type", "value", "line", "col", "unit", "pos")
 
-    def __init__(self, type_, value, line, col, unit=None):
+    def __init__(self, type_, value, line, col, unit=None, pos=None):
         self.type, self.value, self.line, self.col, self.unit = type_, value, line, col, unit
+        self.pos = pos               # f-strings: the (line, col) in the source of every character of value
 
     def __repr__(self):
         u = f" [{self.unit}]" if self.unit else ""
@@ -288,6 +289,8 @@ def _tokenize(src):
             q = qc * 3 if triple else qc
             i += len(q)
             buf = []
+            fpos = [] if is_f else None                    # f-strings: where each character of buf is in the source
+            str_line = line
             fdepth = 0                                      # f-strings: inside {…}, quotes belong to the expression
             while True:
                 if i >= n:
@@ -297,6 +300,8 @@ def _tokenize(src):
                     if k < 0:
                         raise LexError("unterminated string", line, start_col)
                     buf.append(src[i:k])
+                    if fpos is not None:
+                        fpos.extend((line, i + d - line_start + 1) for d in range(k - i))
                     i = k
                     continue
                 if fdepth == 0 and src.startswith(q, i):
@@ -307,11 +312,13 @@ def _tokenize(src):
                     if ch == "{":
                         if fdepth == 0 and src.startswith("{{", i):
                             buf.append("{{")
+                            fpos.extend(((line, i - line_start + 1), (line, i - line_start + 2)))
                             i += 2
                             continue
                         fdepth += 1
                     elif ch == "}" and fdepth > 0:
                         fdepth -= 1
+                prev_start = line_start
                 if ch == "\n":
                     if not triple:
                         raise LexError("unterminated string", line, start_col)
@@ -321,6 +328,8 @@ def _tokenize(src):
                     e = src[i + 1]
                     if e in ESCAPES and not (is_f and e in "{}"):
                         buf.append(ESCAPES[e])
+                        if fpos is not None:
+                            fpos.append((line, i - line_start + 1))
                         i += 2
                         continue
                     if e in _HEX_ESC and not (is_b and e != "x"):
@@ -328,6 +337,8 @@ def _tokenize(src):
                         digits = src[i + 2:i + 2 + k]
                         if len(digits) == k and all(d in "0123456789abcdefABCDEF" for d in digits):
                             buf.append(chr(int(digits, 16)))
+                            if fpos is not None:
+                                fpos.append((line, i - line_start + 1))
                             i += 2 + k
                             continue
                     if e == "\n":                      # backslash-newline: line continuation inside a string
@@ -336,6 +347,9 @@ def _tokenize(src):
                         i += 2
                         continue
                 buf.append(ch)
+                if fpos is not None:
+                    fpos.append((line if ch != "\n" else line - 1, i - (line_start if ch != "\n" else prev_start) + 1))
+                prev_start = line_start
                 i += 1
             if is_b:
                 try:
@@ -343,7 +357,10 @@ def _tokenize(src):
                 except UnicodeEncodeError:
                     raise LexError("bytes literals hold only characters up to \\xff", line, start_col)
                 continue
-            add(FSTRING if is_f else STRING, "".join(buf), c=start_col)
+            if is_f:
+                toks.append(Token(FSTRING, "".join(buf), str_line, start_col, None, fpos))
+            else:
+                add(STRING, "".join(buf), c=start_col)
             continue
         # identifiers ---------------------------------------------------
         if (c in _ASCII_START or not c.isascii() and _ident_char(c)) and not c.isdigit():

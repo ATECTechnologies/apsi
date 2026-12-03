@@ -1412,7 +1412,7 @@ class Parser:
                     self.next()
                     if tok.value == "?.":
                         nt = self.next()
-                        e = A.Attr(e, nt.value, **self.pos(tok))
+                        e = A.Attr(e, nt.value, nt.col, **self.pos(tok))
                     else:
                         e = self._index_after_bracket(e, tok)
                     continue
@@ -1463,7 +1463,7 @@ class Parser:
                 if nt.type not in (NAME, KW):
                     self.error("expected attribute name after '.'")
                 self.next()
-                e = A.Attr(e, nt.value, **self.pos(tok))
+                e = A.Attr(e, nt.value, nt.col, **self.pos(tok))
             else:
                 return e
 
@@ -1547,7 +1547,7 @@ class Parser:
             return A.Bytes(tok.value, **p)
         if tok.type == FSTRING:
             self.next()
-            return A.FStr(parse_fstring(tok.value, tok.line, tok.col), **p)
+            return A.FStr(parse_fstring(tok.value, tok.line, tok.col, tok.pos), **p)
         if tok.type == NAME:
             self.next()
             return A.Name(tok.value, **p)
@@ -1652,7 +1652,25 @@ class Parser:
         self.error(f"unexpected {self._desc(tok)}")
 
 
-def parse_fstring(raw, line, col):
+def _fstr_place(toks, text, base, pos):
+    """Tokens of an f-string expression (lexed from `text` alone, so they start at line 1) moved to where that text
+    is in the source: pos[base + k] is the source (line, col) of character k of the text."""
+    starts = [0] + [k + 1 for k, c in enumerate(text) if c == "\n"]
+    for t in toks:
+        ln = min(max(t.line, 1), len(starts))
+        k = base + starts[ln - 1] + max(t.col, 1) - 1
+        if 0 <= k < len(pos):
+            t.line, t.col = pos[k]
+        elif pos:
+            t.line, t.col = pos[-1][0], pos[-1][1] + 1
+    return toks
+
+
+def parse_fstring(raw, line, col, pos=None):
+    """The parts of an f-string: text, and (expression, spec[, conversion]). pos: the source (line, col) of every
+    character of raw (from the lexer), so an expression inside {…} reports its real line and column."""
+    if pos is not None and len(pos) != len(raw):
+        pos = None
     parts, buf, i = [], [], 0
     while i < len(raw):
         ch = raw[i]
@@ -1690,13 +1708,20 @@ def parse_fstring(raw, line, col):
                 expr_text = expr_text.rstrip()[:-1]
                 if conv is None and spec is None:
                     conv = "r"
+            at = pos[i + 1] if pos is not None and i + 1 < len(pos) else (line, col)
             if spec is not None and "{" in spec:          # a nested format spec: f"{x:{width}.{prec}f}"
-                spec = A.FStr(parse_fstring(spec, line, col), line=line, col=col)
+                sp = pos[colon + 1:j] if pos is not None else None
+                spec = A.FStr(parse_fstring(spec, line, col, sp), line=at[0], col=at[1])
             try:
-                sub = Parser(tokenize(expr_text))
+                toks = tokenize(expr_text)
+                if pos is not None:
+                    toks = _fstr_place([_copy_tok(t) for t in toks], expr_text, i + 1, pos)
+                sub = Parser(toks)
                 e = sub.expr()
             except ParseError as err:
-                raise ParseError(f"in f-string expression '{expr_text}': {err.msg}", line, col)
+                if pos is not None and err.line is not None:
+                    raise ParseError(f"in f-string expression '{expr_text}': {err.msg}", err.line, err.col)
+                raise ParseError(f"in f-string expression '{expr_text}': {err.msg}", *at)
             if buf:
                 parts.append("".join(buf))
                 buf = []
@@ -1711,6 +1736,10 @@ def parse_fstring(raw, line, col):
     if buf:
         parts.append("".join(buf))
     return parts
+
+
+def _copy_tok(t):
+    return Token(t.type, t.value, t.line, t.col, t.unit, t.pos)
 
 
 def _tokens_text(toks):

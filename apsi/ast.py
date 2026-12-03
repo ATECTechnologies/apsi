@@ -40,7 +40,7 @@ IfExpr = _node("IfExpr", "cond", "a", "b")
 Call = _node("Call", "func", "args", "kwargs")       # kwargs: list[(name, expr)]
 Index = _node("Index", "obj", "index")
 Slice = _node("Slice", "lo", "hi", "step")
-Attr = _node("Attr", "obj", "name")
+Attr = _node("Attr", "obj", "name", "ncol")          # ncol: the column of the name (col: the dot)
 ListLit = _node("ListLit", "items")
 TupleLit = _node("TupleLit", "items")
 DictLit = _node("DictLit", "pairs")
@@ -133,3 +133,13 @@ def _short(v):
     if isinstance(v, tuple) and len(v) == 3 and isinstance(v[0], str):
         return f"[{v[0]}]"
     return repr(v)
+
+
+def err_pos(e):
+    """Where an error in expression e is reported: a call at the name called (len(…), obj.method(…)), an attribute
+    at its name, anything else at its own position."""
+    if type(e).__name__ == "Call" and type(e.func).__name__ in ("Name", "Attr"):
+        e = e.func
+    if type(e).__name__ == "Attr" and getattr(e, "ncol", None):
+        return e.line, e.ncol
+    return e.line, e.col

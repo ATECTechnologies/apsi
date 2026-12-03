@@ -26,8 +26,8 @@ class ApsiError(Exception):
                 col = self.col or 1
                 if self.focus:                    # the line is known, the expression not: point at what failed
                     at = src.find(self.focus, max(col - 1, 0))
-                    if at < 0:
-                        at = src.find(self.focus)
+                    if at >= 0 and src.find(self.focus, at + 1) >= 0:
+                        at = -1                   # more than one place it could be: keep the known column
                     if at >= 0:
                         col = at + 1 + (1 if self.focus[0] == "." and len(self.focus) > 1 else 0)
                         out = f"{filename}:{self.line}:{col}: {self.kind}: {self.msg}"

@@ -1700,11 +1700,11 @@ class Interpreter:
             raise
         except ApsiError as e:
             if e.line is None:
-                e.line, e.col = n.line, n.col
+                e.line, e.col = A.err_pos(n)
             raise
         except Exception as e:
             err = wrap_python_error(e)
-            err.line, err.col = n.line, n.col
+            err.line, err.col = A.err_pos(n)
             raise err from None
 
     def call_value(self, f, args, kwargs):

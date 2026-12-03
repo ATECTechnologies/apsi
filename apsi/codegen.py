@@ -108,8 +108,20 @@ class CodeGen:
         self.uid = 0
         self.fn_names = {}       # py fn name -> apsi name (for tracebacks)
         self.const_src = {}      # checker constant name -> the type AST it checks (gen_cache rebuilds it)
+        self.marks = []          # (line, col) of expressions marked in the generated text (see _mark)
+        self._clean = None       # (source, spans) once the markers are taken out
 
     # ------------------------------------------------------------- helpers
+    _MARKED = ("Call", "Index", "Binary", "Attr", "Unary")
+
+    def _mark(self, e, code):
+        """Wrap the Python text of an expression in invisible markers, so the exact Apsi line and column of the
+        Python instruction that failed is known (source() takes them out and keeps their byte spans)."""
+        if not getattr(e, "line", None):
+            return code
+        line, col = A.err_pos(e)
+        self.marks.append((line, col))
+        return f"\x01{len(self.marks) - 1}\x02{code}\x03"
     def emit(self, text):
         self.lines.append(("    " * self.indent + text, self.cur_line))
 
@@ -1164,7 +1176,10 @@ class CodeGen:
         raise RuntimeErr(f"unknown operator {op}")
 
     def expr(self, e, scope):
-        return getattr(self, "e_" + type(e).__name__)(e, scope)
+        code = getattr(self, "e_" + type(e).__name__)(e, scope)
+        if type(e).__name__ in self._MARKED:
+            return self._mark(e, code)
+        return code
 
     def e_Num(self, e, scope):
         ctx = scope.ctx
@@ -1248,7 +1263,7 @@ class CodeGen:
                 continue
             ex, spec = p[0], p[1]
             conv = p[2] if len(p) > 2 else None
-            v = self.expr(ex, scope)
+            v = self._mark(ex, self.expr(ex, scope))
             if conv:
                 v = {"r": "repr", "s": "str", "a": "ascii"}[conv] + f"({v})" if self.pyc else \
                     f"{HELPER_PREFIX}conv({v}, {conv!r})"
@@ -1472,8 +1487,45 @@ class CodeGen:
         return name
 
     # ------------------------------------------------------------- output
+    def _strip(self):
+        """The generated text without the expression markers, and per line the byte spans of the marked
+        expressions: [(start, end, apsi line, apsi col), ...] (bytes of the UTF-8 line, as Python's own
+        column offsets count them)."""
+        if self._clean is not None and self._clean[2] == len(self.lines):
+            return self._clean
+        out, spans = [], []
+        for text, _ in self.lines:
+            if "\x01" not in text:
+                out.append(text)
+                spans.append(None)
+                continue
+            clean, stack, sp, k, nbytes = [], [], [], 0, 0
+            while k < len(text):
+                c = text[k]
+                if c == "\x01":
+                    j = text.index("\x02", k)
+                    stack.append((int(text[k + 1:j]), nbytes))
+                    k = j + 1
+                    continue
+                if c == "\x03":
+                    mid, start = stack.pop()
+                    ln, cl = self.marks[mid]
+                    sp.append((start, nbytes, ln, cl))
+                    k += 1
+                    continue
+                clean.append(c)
+                nbytes += len(c.encode("utf-8")) if c >= "\x80" else 1
+                k += 1
+            out.append("".join(clean))
+            spans.append(sp)
+        self._clean = ("\n".join(out) + "\n", spans, len(self.lines))
+        return self._clean
+
     def source(self):
-        return "\n".join(text for text, _ in self.lines) + "\n"
+        return self._strip()[0]
+
+    def spans(self):
+        return self._strip()[1]
 
     def linemap(self):
         return [line for _, line in self.lines]
@@ -2023,6 +2075,7 @@ class _CachedGen:
 
     def __init__(self, rec):
         self._source, self._linemap = rec["source"], rec["linemap"]
+        self._spans = rec.get("spans") or []
         self.fn_names, self.pyc, self.consts = rec["fn_names"], rec["pyc"], rec["consts"]
         self.trusted = False
 
@@ -2031,6 +2084,9 @@ class _CachedGen:
 
     def linemap(self):
         return self._linemap
+
+    def spans(self):
+        return self._spans
 
 
 class Compiled:
@@ -2181,9 +2237,13 @@ class Compiled:
         if not frames:
             return
         if err.line is None:
-            ln = frames[-1].lineno
+            f = frames[-1]
+            ln = f.lineno
             if 0 < ln <= len(self.linemap):
                 err.line, err.col = self.linemap[ln - 1]
+                at = _span_at(self.gen.spans(), ln, f)
+                if at is not None:
+                    err.line, err.col = at
         if not err.trace:
             for f in reversed(frames[1:]):
                 name = self.gen.fn_names.get(f.name)
@@ -2196,6 +2256,21 @@ class Compiled:
             if not name.startswith("_") and b.py in self.globals:
                 out[name] = self.globals[b.py]
         return out
+
+
+def _span_at(spans, ln, frame):
+    """The Apsi (line, col) of the innermost marked expression that holds the failing Python instruction (its
+    column range on the generated line), or None when that is not known."""
+    if ln > len(spans) or not spans[ln - 1]:
+        return None
+    c0, c1 = getattr(frame, "colno", None), getattr(frame, "end_colno", None)
+    if c0 is None or c1 is None or getattr(frame, "end_lineno", ln) != ln:
+        return None
+    best = None
+    for a, b, line, col in spans[ln - 1]:
+        if a <= c0 and c1 <= b and (best is None or b - a < best[0]):
+            best = (b - a, line, col)
+    return (best[1], best[2]) if best is not None else None
 
 
 def _tune_gc():
