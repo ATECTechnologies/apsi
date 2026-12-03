@@ -8,4 +8,4 @@ bf16 5096 0.0 QTensor
 uint8 2728 0.0 QTensor
 2 0.0
 refused: the signature of sh.apsim.index.json doe
-record(format="apsi-model", apsi="2.6.6", files=1, tensors=5, bytes=19296, units=1, compressed=0, metadata=record(arch="mlp", step=7))
+record(format="apsi-model", apsi="3.07.2", files=1, tensors=5, bytes=19296, units=1, compressed=0, metadata=record(arch="mlp", step=7))

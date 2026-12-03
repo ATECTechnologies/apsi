@@ -2,17 +2,16 @@
  "metadata": {
   "format": "apsi-model",
   "version": "1",
-  "apsi": "3.07.2",
+  "apsi": "2.6.6",
   "units": "{\"mass\": [\"0\", \"1\", \"0\", \"0\", \"0\", \"0\", \"0\"]}",
   "qtensors": "{}",
-  "empty": "{}",
   "metadata": "{}",
   "total_size": 19296,
   "shards": {
    "sh-00001-of-00002.apsim": "0d0b9b0f3495ec0ae70cad105f8ebcd79b262d3d2f71ee7e6003073dc1b2e669",
    "sh-00002-of-00002.apsim": "ed5a72c24c75b9766d06bd212cba0444bf5611e70287fe022626b2b5e6b0eaf6"
   },
-  "signature": "b8be0aba9ffb45e6fb5274be86a9a96796bd0997589c9c0125c9588f7d2445ac"
+  "signature": "29c6a6e0a25cc4f8cfeeb24859595efbc93d367ef07c379fe1ca87fa42e0b974"
  },
  "weight_map": {
   "layers.0.W": "sh-00001-of-00002.apsim",
