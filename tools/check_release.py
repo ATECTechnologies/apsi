@@ -36,6 +36,17 @@ def _members(path):
         z = zipfile.ZipFile(path)
         for n in z.namelist():
             yield n, (lambda n=n: z.read(n))
+    elif path.endswith(".sh"):                              # the Linux installer: a script, then a tar.gz
+        import io
+        raw = open(path, "rb").read()
+        at = raw.find(b"\n__APSI_ARCHIVE__\n")
+        if at < 0:
+            raise RuntimeError("not an Apsi installer script (no __APSI_ARCHIVE__ line)")
+        lines = [raw[at + len(b"\n__APSI_ARCHIVE__\n"):]]
+        t = tarfile.open(fileobj=io.BytesIO(lines[-1]), mode="r:gz")
+        for mm in t.getmembers():
+            if mm.isfile():
+                yield mm.name, (lambda mm=mm: t.extractfile(mm).read())
     elif path.endswith((".tar.gz", ".tgz")):
         t = tarfile.open(path)
         for m in t.getmembers():
@@ -66,7 +77,7 @@ def _members(path):
                     if m.isfile():
                         yield m.name, (lambda m=m, t=t: t.extractfile(m).read())
     else:
-        raise RuntimeError(f"{path}: not a wheel, .deb, .tar.gz, .zip or folder")
+        raise RuntimeError(f"{path}: not a wheel, .deb, .tar.gz, .zip, .sh installer or folder")
 
 
 def _native_files():
