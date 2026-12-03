@@ -1,0 +1,65 @@
+# Apsi's own asyncio: async fn, await, async with, async for, tasks, queues, events, wait_for, gather (no Python needed)
+import asyncio
+class Res:
+    fn __init__(self, name):
+        self.name = name
+    async fn __aenter__(self):
+        print("open", self.name)
+        return self
+    async fn __aexit__(self, a, b, c):
+        print("close", self.name)
+        return false
+class Count:
+    fn __init__(self, n):
+        self.n = n
+        self.i = 0
+    fn __aiter__(self) = self
+    async fn __anext__(self):
+        await asyncio.sleep(0)
+        if self.i >= self.n:
+            raise StopAsyncIteration()
+        self.i += 1
+        return self.i
+async fn work(q, n):
+    for i in range(n):
+        await q.put(i)
+    await q.put(none)
+async fn slow():
+    await asyncio.sleep(5)
+    return 1
+async fn main():
+    async with Res("db") as r:
+        print("inside", r.name)
+    var total = 0
+    async for k in Count(3):
+        total += k
+    print("total", total)
+    let q = asyncio.Queue()
+    let t = asyncio.create_task(work(q, 3))
+    var got = []
+    while true:
+        let v = await q.get()
+        if v == none:
+            break
+        got.append(v)
+    await t
+    print(got, t.done())
+    try:
+        await asyncio.wait_for(slow(), 0.05)
+    except asyncio.TimeoutError as e:
+        print("timeout:", e)
+    let ev = asyncio.Event()
+    async fn setter():
+        await asyncio.sleep(0.01)
+        ev.set()
+    let s = asyncio.create_task(setter())
+    await ev.wait()
+    print("event", ev.is_set())
+    try:
+        await asyncio.gather(slow(), fail())
+    except ValueError as e:
+        print("error:", e)
+async fn fail():
+    await asyncio.sleep(0.01)
+    raise ValueError("boom")
+asyncio.run(main())

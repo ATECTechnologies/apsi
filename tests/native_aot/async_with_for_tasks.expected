@@ -1,0 +1,8 @@
+open db
+inside db
+close db
+total 6
+[0, 1, 2] true
+timeout: timed out after 0.05 s
+event true
+error: boom

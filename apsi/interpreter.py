@@ -272,6 +272,72 @@ def _type_hint(msg):
     return ""
 
 
+class _Coroutine:
+    """What calling an `async fn` gives under the interpreter: a Python awaitable. Its body runs on a thread of its
+    own; each `await v` there hands v to the event loop (this object's __await__, run by asyncio or any other loop),
+    which awaits it and sends the result back. Cancelling the task raises CancelledError at that await."""
+
+    def __init__(self, interp, fn, args, kwargs):
+        self.interp, self.fn, self.args, self.kwargs = interp, fn, args, kwargs
+        self.name = fn.name
+
+    def __repr__(self):
+        return f"<coroutine {self.name}>"
+
+    def __await__(self):
+        import queue
+        import threading
+        to_loop, from_loop = queue.Queue(), queue.Queue()
+        interp = self.interp
+
+        def body():
+            ctx = interp.__dict__.setdefault("_await_ctx", {})
+            ctx[threading.get_ident()] = (to_loop, from_loop)
+            try:
+                to_loop.put(("done", interp._call_function(self.fn, self.args, self.kwargs)))
+            except BaseException as e:                  # noqa: BLE001 - raised again in the awaiting task
+                to_loop.put(("raise", e))
+            finally:
+                ctx.pop(threading.get_ident(), None)
+
+        import asyncio
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        def body_on_loop():
+            # the body runs only while the loop waits for it (the two take turns), so asyncio functions called in
+            # the body (gather, create_task …) see the loop as running, as they would in a compiled coroutine
+            if loop is not None:
+                asyncio.events._set_running_loop(loop)
+            try:
+                body()
+            finally:
+                if loop is not None:
+                    asyncio.events._set_running_loop(None)
+
+        threading.Thread(target=body_on_loop, daemon=True, name=f"async {self.name}").start()
+        while True:
+            kind, v = to_loop.get()
+            if kind == "done":
+                return v
+            if kind == "raise":
+                raise v
+            try:
+                aw = v.__await__() if hasattr(v, "__await__") else None
+                if aw is None:
+                    raise RuntimeErr(f"cannot await {type_name(v)}: await takes a coroutine, a task or a future")
+                r = yield from aw
+            except GeneratorExit:                       # the task was closed: the body stops at its await
+                from_loop.put(("error", GeneratorExit()))
+                raise
+            except BaseException as e:                  # noqa: BLE001 - raised at the await in the body
+                from_loop.put(("error", e))
+            else:
+                from_loop.put(("value", r))
+
+
 def wrap_python_error(e):
     err = _wrap_python_error(e)
     err.original = e                     # `except ValueError` still recognises the error after wrapping
@@ -848,6 +914,7 @@ class Interpreter:
 
     def ex_FnDef(self, s, env):
         f = Function(self, s.name, s.params, s.ret, s.body, s.is_expr, env, s.shape_params)
+        f.is_async = bool(s.is_async)
         for d in reversed(s.decorators):
             deco = self.eval(d, env)
             f = self.call_value(deco, [f], {})
@@ -858,6 +925,7 @@ class Interpreter:
         env.define(s.name, st)
         for m in s.methods:
             f = Function(self, m.name, m.params, m.ret, m.body, m.is_expr, env, m.shape_params)
+            f.is_async = bool(m.is_async)
             for d in reversed(m.decorators):
                 f = self.call_value(self.eval(d, env), [f], {})
             st.methods[m.name] = f
@@ -943,6 +1011,8 @@ class Interpreter:
                 self.exec_block(s.else_body, Env(env))
 
     def ex_With(self, s, env):
+        if s.is_async:
+            return self._async_with(s, env, 0, Env(env))
         from contextlib import ExitStack
         from .codegen import _ctx
         wenv = Env(env)
@@ -952,6 +1022,27 @@ class Interpreter:
                 if target is not None:
                     bind_pattern(target, v, lambda n, x: wenv.define(n, x))
             self.exec_block(s.body, wenv)
+
+    def _async_with(self, s, env, k, wenv):
+        """`async with a as x, b as y:` — each __aenter__ / __aexit__ awaited, as Python does."""
+        if k == len(s.items):
+            return self.exec_block(s.body, wenv)
+        e, target = s.items[k]
+        cm = self.eval(e, env)
+        enter, leave = getattr(cm, "__aenter__", None), getattr(cm, "__aexit__", None)
+        if enter is None or leave is None:
+            raise RuntimeErr(f"{type_name(cm)} cannot be used with 'async with' (it needs __aenter__ and __aexit__)",
+                             e.line, e.col)
+        v = self.await_value(enter(), e)
+        if target is not None:
+            bind_pattern(target, v, lambda n, x: wenv.define(n, x))
+        try:
+            self._async_with(s, env, k + 1, wenv)
+        except BaseException as exc:                   # noqa: BLE001 - __aexit__ decides
+            if not self.truthy(self.await_value(leave(type(exc), exc, exc.__traceback__), e)):
+                raise
+        else:
+            self.await_value(leave(None, None, None), e)
 
     def ex_Del(self, s, env):
         for t in s.targets:
@@ -1114,6 +1205,7 @@ class Interpreter:
                     menv.vars["__selfname__"] = item.params[0].name
                 menv_all.append(menv)
                 f = Function(self, item.name, item.params, item.ret, item.body, item.is_expr, menv, item.shape_params)
+                f.is_async = bool(item.is_async)
 
                 def method(*a, _f=f, **k):
                     try:
@@ -1155,6 +1247,8 @@ class Interpreter:
 
     def ex_For(self, s, env):
         it = self.eval(s.iter, env)
+        if s.is_async:
+            return self._async_for(s, it, env)
         if isinstance(it, (int, float)) and not isinstance(it, bool):
             raise RuntimeErr("cannot iterate over a number; use 0..n or range(n)")
         if isinstance(it, Record):
@@ -1172,6 +1266,32 @@ class Interpreter:
         else:
             if s.else_body:
                 self.exec_block(s.else_body, Env(env))
+
+    def _async_for(self, s, it, env):
+        """`async for x in it:` — __aiter__, then __anext__ awaited until StopAsyncIteration."""
+        if not hasattr(it, "__aiter__"):
+            raise RuntimeErr(f"{type_name(it)} cannot be used with 'async for' (it needs __aiter__)", s.line, s.col)
+        ait = it.__aiter__()
+        pat = s.targets[0] if len(s.targets) == 1 else list(s.targets)
+        while True:
+            try:
+                item = self.await_value(ait.__anext__(), s)
+            except StopAsyncIteration:
+                break
+            except ApsiError as e:                     # raise StopAsyncIteration() in an Apsi __anext__
+                if isinstance(getattr(e, "original", None), StopAsyncIteration):
+                    break
+                raise
+            loop_env = Env(env)
+            bind_pattern(pat, item, lambda n, x: loop_env.define(n, x, const=True))
+            try:
+                self.exec_block(s.body, loop_env)
+            except BreakSignal:
+                return
+            except ContinueSignal:
+                continue
+        if s.else_body:
+            self.exec_block(s.else_body, Env(env))
 
     def ex_Return(self, s, env):
         raise ReturnSignal(self.eval(s.value, env) if s.value is not None else None)
@@ -1228,6 +1348,8 @@ class Interpreter:
         if py:
             if local is not None:
                 return "local", local
+            if path == "asyncio" and path in self.modules:
+                return "module", path                          # Apsi's own asyncio, not Python's
             if path in self._libraries or (path not in self.modules and self.ensure_module(path, base)):
                 return "module", path
             if _py_exists(path):
@@ -1544,6 +1666,24 @@ class Interpreter:
     def eval(self, node, env):
         return self._ev[node.__class__](node, env)
 
+    def ev_Await(self, n, env):
+        return self.await_value(self.eval(n.value, env), n)
+
+    def await_value(self, v, node=None):
+        """`await v` inside an async fn: the coroutine's own thread hands v to the event loop that drives it (see
+        _Coroutine) and waits for the result."""
+        import threading
+        ctx = getattr(self, "_await_ctx", {}).get(threading.get_ident())
+        if ctx is None:
+            raise RuntimeErr("'await' works only inside an async fn (start one with asyncio.run(main()))",
+                             getattr(node, "line", None), getattr(node, "col", None))
+        to_loop, from_loop = ctx
+        to_loop.put(("await", v))
+        kind, val = from_loop.get()
+        if kind == "error":
+            raise val
+        return val
+
     def ev_Num(self, n, env):
         if n.unit is not None:
             text, scale, dim = n.unit
@@ -1715,6 +1855,8 @@ class Interpreter:
         raise RuntimeErr(f"{type_name(f)} is not callable")
 
     def call_function(self, fn, args, kwargs):
+        if getattr(fn, "is_async", False):
+            return _Coroutine(self, fn, args, kwargs)        # `async fn`: a coroutine, run when awaited
         if not fn.is_expr and is_generator(fn.body):
             return self._generator(fn, args, kwargs)
         return self._call_function(fn, args, kwargs)

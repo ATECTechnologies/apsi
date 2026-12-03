@@ -70,7 +70,7 @@ void a_root(AV *slots, int n) {
 }
 
 /* the class objects of the built-in exceptions (kept alive as roots) */
-#define A_NEXC 45
+#define A_NEXC 46
 static AV a_exc_classes[A_NEXC];
 static const char *a_exc_names[A_NEXC] = {
     "BaseException", "Exception", "ArithmeticError", "ZeroDivisionError", "OverflowError", "ValueError", "TypeError",
@@ -79,9 +79,9 @@ static const char *a_exc_names[A_NEXC] = {
     "FloatingPointError", "FileNotFoundError", "FileExistsError", "PermissionError", "TimeoutError", "ConnectionError",
     "UnicodeError", "MemoryError", "EOFError", "ImportError", "ShapeError", "UserError", "IsADirectoryError",
     "ModuleNotFoundError", "UnicodeDecodeError", "UnicodeEncodeError", "ConnectionRefusedError", "ConnectionResetError",
-    "ConnectionAbortedError", "BrokenPipeError", "NotADirectoryError", "SystemExit", "GeneratorExit", "InvalidOperation", "DivisionByZero"};
+    "ConnectionAbortedError", "BrokenPipeError", "NotADirectoryError", "SystemExit", "GeneratorExit", "InvalidOperation", "DivisionByZero", "StopAsyncIteration"};
 static const int a_exc_base[A_NEXC] = {-1, 0, 1, 2, 2, 1, 1, 1, 7, 7, 1, 1, 1, 12, 1, 1, 5, 1, 12, 0,
-    2, 17, 17, 17, 17, 17, 5, 1, 1, 1, 5, 12, 17, 29, 26, 26, 25, 25, 25, 25, 17, 0, 0, 2, 3};
+    2, 17, 17, 17, 17, 17, 5, 1, 1, 1, 5, 12, 17, 29, 26, 26, 25, 25, 25, 25, 17, 0, 0, 2, 3, 1};
 
 static void mark(AV v);
 struct AGen; static void gen_mark(struct AGen *g); static void gen_free(struct AGen *g); static void gen_mark_callers(void); static const char *gen_name(AObj *o);

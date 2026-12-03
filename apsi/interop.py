@@ -242,6 +242,9 @@ def install(interp):
     def pyimport(name):
         if str(name) in PURE_MODULES:
             return pure_module(str(name))
+        if str(name) == "asyncio":                 # Apsi's own asyncio (as in native programs), never Python's
+            from .asyncio_host import module as _own_asyncio
+            return _own_asyncio()
         _need(interp, "python", f"pyimport(\"{name}\")")
         from .guard import check_pyimport
         check_pyimport(interp.policy, str(name))
@@ -470,3 +473,5 @@ def install(interp):
     interp.modules["python"] = {"pyimport": pyimport, "pymodule": pymodule, "to_torch": to_torch, "from_torch": from_torch,
                                 "to_py": to_py, "from_py": from_py}
     interp.modules["net"] = {"http_get": http_get, "http_post_json": http_post_json}
+    from .asyncio_host import MEMBERS as _asyncio_members
+    interp.modules["asyncio"] = dict(_asyncio_members)          # use asyncio / import asyncio: Apsi's own

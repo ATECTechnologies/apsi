@@ -86,8 +86,10 @@ ESCAPE_MODULES = {"subprocess", "os", "sys", "ctypes", "cffi", "socket", "shutil
                   "runpy", "code", "codeop", "marshal", "pickle", "shelve", "dill", "multiprocessing", "pty",
                   "signal", "winreg", "_winreg", "msvcrt", "posix", "nt", "pathlib", "tempfile", "glob",
                   "webbrowser", "http", "urllib", "requests", "ftplib", "smtplib", "telnetlib", "paramiko",
-                  "pexpect", "asyncio", "threading", "_thread", "gc", "inspect", "types", "io", "mmap",
+                  "pexpect", "threading", "_thread", "gc", "inspect", "types", "io", "mmap",
                   "zipimport", "pkgutil", "site", "sysconfig", "platform"}
+# asyncio is not here: `import asyncio` / pyimport("asyncio") give Apsi's own event loop (apsi/asyncio_host.py and
+# apsi/aot/lib/asyncio.apsi), which has no subprocesses, sockets or files; Python's asyncio is never handed out
 PYCOMPAT_STANDINS = {"sys", "os", "os.path", "pathlib", "threading", "time", "urllib.parse", "html.parser", "numpy",
                      "numpy.linalg", "numpy.fft", "numpy.random", "numpy.polynomial", "numpy.ma"}
 SYSTEM_LIBS = re.compile(r"(kernel32|ntdll|advapi32|user32|ws2_32|wininet|urlmon|shell32|crypt32|"

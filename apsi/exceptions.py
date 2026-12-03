@@ -33,7 +33,7 @@ KINDS = {
     "FloatingPointError": (_B.FloatingPointError,), "AttributeError": (_B.AttributeError,),
     "NameError": (_B.NameError,), "RuntimeError": (_B.RuntimeError,), "RecursionError": (_B.RecursionError,),
     "NotImplementedError": (_B.NotImplementedError,), "AssertionError": (_B.AssertionError,),
-    "StopIteration": (_B.StopIteration,), "OSError": (_B.OSError,), "IOError": (_B.OSError,),
+    "StopIteration": (_B.StopIteration,), "StopAsyncIteration": (_B.StopAsyncIteration,), "OSError": (_B.OSError,), "IOError": (_B.OSError,),
     "EnvironmentError": (_B.OSError,), "FileNotFoundError": (_B.FileNotFoundError,),
     "FileExistsError": (_B.FileExistsError,), "IsADirectoryError": (_B.IsADirectoryError,),
     "PermissionError": (_B.PermissionError,), "TimeoutError": (_B.TimeoutError,),

@@ -12,6 +12,13 @@ import re
 from .. import ast as A
 
 
+class _BindPattern:
+    """Inside the code made for `async for`: bind the loop's targets to the item just awaited."""
+
+    def __init__(self, pattern, item, line, col):
+        self.pattern, self.item, self.line, self.col = pattern, item, line, col
+
+
 class NativeError(Exception):
     def __init__(self, msg, node=None):
         line = getattr(node, "line", 0) or 0
@@ -1389,7 +1396,49 @@ class CGen:
             self.fn.t = t0
         self.loop(["for (;;) {", "    a_gc_safe();"], s.body, s.else_body, pre)
 
+    def _async_for(self, s):
+        """async for x in it: body  ==  ait = it.__aiter__(); loop: x = await ait.__anext__() until
+        StopAsyncIteration; else_body when the loop ran out (not after a break), as Python."""
+        self.n_with = getattr(self, "n_with", 0) + 1
+        k = self.n_with
+        src, ait, item, done = f"__afor_src{k}", f"__afor_it{k}", f"__afor_item{k}", f"__afor_done{k}"
+        for nm in (src, ait, item, done):
+            self.fn.scope.bind(nm)
+        self.store(src, self.hold(self.expr(s.iter)))
+        from ..parser import parse
+        tmpl = parse(f"""{ait} = {src}.__aiter__()
+{done} = false
+while true:
+    try:
+        {item} = await {ait}.__anext__()
+    except StopAsyncIteration:
+        {done} = true
+        break
+    pass
+if {done}:
+    pass
+""").body
+        tmpl = [t for t in tmpl if not isinstance(t, A.Declare)]
+        bind = _BindPattern(s.targets[0] if len(s.targets) == 1 else list(s.targets), item, s.line, s.col)
+        loop = tmpl[2]
+        loop.body = [loop.body[0], bind] + list(s.body)
+        if s.else_body:
+            tmpl[3].branches = [(tmpl[3].branches[0][0], list(s.else_body))]
+        else:
+            tmpl = tmpl[:3]
+        for st in tmpl:
+            if not getattr(st, "line", 0):
+                st.line, st.col = s.line, s.col
+            self.stmt(st)
+
+    def s__BindPattern(self, s):
+        v = self.hold(self.load(s.item))
+        p = s.pattern
+        self.assign_pattern(p, v) if not isinstance(p, A.AST) else self.assign_target(p, v)
+
     def s_For(self, s):
+        if getattr(s, "is_async", False):
+            return self._async_for(s)
         if s.parallel:
             pass                                  # a parallel for runs in order natively
         targets = s.targets
@@ -1815,7 +1864,10 @@ class CGen:
         mgr = self.hold(self.expr(e))
         self.store(m, mgr)
         val = self.tmp()
-        self.emit(f"{val} = a_call(a_attrk({mgr}, {self.k_str('__enter__')}), 0, NULL, NULL);")
+        aw = "await " if s.is_async else ""            # async with: __aenter__ / __aexit__, each awaited
+        enter, leave = ("__aenter__", "__aexit__") if s.is_async else ("__enter__", "__exit__")
+        call = f"a_call(a_attrk({mgr}, {self.k_str(enter)}), 0, NULL, NULL)"
+        self.emit(f"{val} = {f'a_await({call})' if s.is_async else call};")
         if target is not None:
             self.assign_pattern(target, val) if not isinstance(target, A.AST) else self.assign_target(target, val)
         from ..parser import parse
@@ -1824,11 +1876,11 @@ try:
     pass
 except BaseException as {ex}:
     {ok} = false
-    if not {m}.__exit__({ex}.__class__, {ex}, none):
+    if not ({aw}{m}.{leave}({ex}.__class__, {ex}, none)):
         raise
 finally:
     if {ok}:
-        {m}.__exit__(none, none, none)
+        {aw}{m}.{leave}(none, none, none)
 """).body
         tmpl = [t for t in tmpl if not isinstance(t, A.Declare)]
         tmpl[1].body = s.body

@@ -356,7 +356,7 @@ Run it: `apsi run 12_native_c.apsi --allow-ffi`; natively `apsi build --native 1
 `async fn` and `await` with `asyncio.run`, `gather`, `create_task`, `wait_for`, `sleep`, `Event`, `Lock` and `Queue`.
 
 ```apsi
-# async functions and tasks: natively as is; under apsi run with --allow-python=all (Python's asyncio)
+# async functions and tasks: Apsi's own asyncio (no Python needed), the same under apsi run and in native programs
 import asyncio
 async fn fetch(name, delay):
     await asyncio.sleep(delay)
@@ -364,11 +364,11 @@ async fn fetch(name, delay):
 async fn main():
     let results = await asyncio.gather(fetch("a", 0.02), fetch("b", 0.01))
     print(results)
-if not testing():                  # apsi test --engine interp has no await
-    asyncio.run(main())
+asyncio.run(main())
 ```
 
-Natively as is: `apsi build --native 13_async.apsi`. Under `apsi run` it uses Python's asyncio: `--allow-python=all`.
+`import asyncio` gives Apsi's own event loop, the same under `apsi run`, `apsi run --engine interp` and in native
+programs (`apsi build --native 13_async.apsi`); it needs no `--allow-python`.
 
 **Adapt it**
 

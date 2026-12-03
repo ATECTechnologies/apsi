@@ -1,4 +1,4 @@
-# async functions and tasks: natively as is; under apsi run with --allow-python=all (Python's asyncio)
+# async functions and tasks: Apsi's own asyncio (no Python needed), the same under apsi run and in native programs
 import asyncio
 async fn fetch(name, delay):
     await asyncio.sleep(delay)
@@ -6,5 +6,4 @@ async fn fetch(name, delay):
 async fn main():
     let results = await asyncio.gather(fetch("a", 0.02), fetch("b", 0.01))
     print(results)
-if not testing():                  # apsi test --engine interp has no await
-    asyncio.run(main())
+asyncio.run(main())
