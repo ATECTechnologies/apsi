@@ -28,3 +28,4 @@ tests/native_aot/llm_*.jsonl
 tests/native_aot/llm_chat_model.apsim
 tests/native_aot/hub_llama/
 tests/native_aot/hub_bert/
+tests/native_aot/out_*/
