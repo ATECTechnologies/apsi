@@ -1,0 +1,2 @@
+TypeError: 'except err:' catches only errors of the type named err, and 'err' is Int, not an error type; to catch every error and name it err, write 'except Exception as err:' (or 'except as err:')
+MyError: mine

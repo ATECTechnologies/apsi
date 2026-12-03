@@ -1487,10 +1487,18 @@ if {done}:
         itv = self.tmp()
         self.emit(f"{itv} = a_iter({src});")
         cur = self.tmp()
+        unpacks = len(targets) > 1 or isinstance(targets[0], list)
+        if unpacks:
+            flag = self.label("fromdict")
+            self.emit(f"int {flag} = a_is({src}, O_DICT);")
 
         def pre():
             self.emit(f"if (!a_next({itv}, &{cur})) break;")
+            if unpacks:
+                self.emit(f"a_unpack_from_dict = {flag};")    # an error then says how to get keys and values
             self.bind_for(targets, cur)
+            if unpacks:
+                self.emit("a_unpack_from_dict = 0;")
         self.loop(["for (;;) {", "    a_gc_safe();"], s.body, s.else_body, pre)
 
     def bind_for(self, targets, cur):
@@ -1825,13 +1833,14 @@ if {done}:
         exc = self.tmp()
         self.emit(f"{exc} = a_exc;")
         first = True
-        for kinds, name, body in s.handlers:
+        kpos = getattr(s, "kpos", None) or []
+        for hi, (kinds, name, body) in enumerate(s.handlers):
             if not kinds:
                 cond = "1"
             else:
                 ks = kinds if isinstance(kinds, list) else [kinds]
                 parts = []
-                for k in ks:
+                for ki, k in enumerate(ks):
                     if isinstance(k, str) and "." in k:          # except db.DatabaseError: a module's class
                         obj, *attrs = k.split(".")
                         node = A.Name(obj)
@@ -1840,7 +1849,11 @@ if {done}:
                         kv = self.hold(self.expr(node))
                     else:
                         kv = self.load(k) if isinstance(k, str) else self.expr(k)
-                    parts.append(f"a_exc_matches({exc}, {kv})")
+                    if isinstance(k, str) and self.where(k.split(".")[0])[0] != "builtin":
+                        at = kpos[hi][ki] if hi < len(kpos) and ki < len(kpos[hi]) else (0, 0)
+                        parts.append(f"a_exc_matches_named({exc}, {kv}, {cstr(k)}, {(at[0] << 12) | min(at[1], 4095)})")
+                    else:
+                        parts.append(f"a_exc_matches({exc}, {kv})")
                 cond = " || ".join(parts)
             self.emit(f"{'if' if first else '} else if'} ({cond}) {{")
             f.ind += 1

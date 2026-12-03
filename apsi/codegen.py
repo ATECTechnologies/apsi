@@ -493,12 +493,15 @@ class CodeGen:
             self.emit(f"except {HELPER_PREFIX}Exception as {ev}:")
             self.indent += 1
             first, catch_all = True, False
-            for kinds, name, body in s.handlers:
+            kpos = getattr(s, "kpos", None) or []
+            for hi, (kinds, name, body) in enumerate(s.handlers):
                 if kinds and not catch_all:
                     from .exceptions import KINDS, ALIASES
-                    own = [self._exc_class(k, scope) for k in kinds
+                    sel = [i for i, k in enumerate(kinds)
                            if ALIASES.get(k, k).split(".")[-1] not in KINDS and scope.lookup(k.split(".")[0]) is not None]
-                    extra = f", ({', '.join(own)},)" if own else ""
+                    own = [self._exc_class(kinds[i], scope) for i in sel]
+                    where = [tuple(kpos[hi][i]) for i in sel] if hi < len(kpos) and len(kpos[hi]) == len(kinds) else []
+                    extra = f", ({', '.join(own)},), {tuple(where)!r}" if own else ""
                     self.emit(f"{'if' if first else 'elif'} {HELPER_PREFIX}exm({ev}, {tuple(kinds)!r}{extra}):")
                 else:
                     self.emit("if True:" if first else "else:")
@@ -613,14 +616,17 @@ class CodeGen:
             # for a, b in items: Python unpacks; an item of another size gets Apsi's error with both counts
             self.uid += 1
             item = f"{HELPER_PREFIX}it{self.uid}"
+            whole = f"{HELPER_PREFIX}src{self.uid}"
             star = any(isinstance(x, tuple) for x in flat)
-            self.emit(f"{'async ' if s.is_async else ''}for {item} in {src}:")
+            self.emit(f"{whole} = {src}")
+            self.emit(f"{'async ' if s.is_async else ''}for {item} in {whole}:")
             self.indent += 1
             self.emit("try:")
             self.emit(f"    {tgt} = {item}")
             self.emit("except ValueError:")
             tl, tc = getattr(s, "tpos", None) or (s.line, s.col)
-            self.emit(f"    {HELPER_PREFIX}e = {HELPER_PREFIX}unpack_failed({item}, {len(flat)}, {star}, {tl}, {tc})")
+            self.emit(f"    {HELPER_PREFIX}e = {HELPER_PREFIX}unpack_failed({item}, {len(flat)}, {star}, {tl}, {tc}, "
+                      f"{whole})")
             self.emit(f"    if {HELPER_PREFIX}e is None: raise")
             self.emit(f"    raise {HELPER_PREFIX}e from None")
             self.block(s.body, inner)
@@ -2021,9 +2027,9 @@ def _twin(f, fe, name, node=None, free=None):
 _AUTO = None
 
 
-def _exm(ex, kinds, classes=()):
+def _exm(ex, kinds, classes=(), where=None):
     from .exceptions import matches
-    return matches(ex, kinds, classes)
+    return matches(ex, kinds, classes, where)
 
 
 def _exv(ex):
@@ -2093,17 +2099,21 @@ def _unpack(v, n):
     return vals
 
 
-def _unpack_failed(v, n, star, line=None, col=None):
+_DICT_HINT = " (a dict gives its keys; for its keys and values write: for k, v in d.items())"
+
+
+def _unpack_failed(v, n, star, line=None, col=None, src=None):
     """A loop's `for a, b in …` met an item of another size: the error with both counts (None: not that)."""
     from .stdlib import _unpack_error
+    hint = _DICT_HINT if isinstance(src, dict) else ""
     try:
         k = len(v)
     except TypeError:
         return None
     if star and k < n - 1:
-        return _unpack_error(f"expected at least {n - 1} values to unpack, got {k}", line, col)
+        return _unpack_error(f"expected at least {n - 1} values to unpack, got {k}{hint}", line, col)
     if not star and k != n:
-        return _unpack_error(f"expected {n} values to unpack, got {k}", line, col)
+        return _unpack_error(f"expected {n} values to unpack, got {k}{hint}", line, col)
     return None
 
 

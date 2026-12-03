@@ -968,21 +968,25 @@ class Interpreter:
             except ControlSignal:
                 raise
             except Exception as ex:                    # noqa: BLE001 - matched against the except clauses below
-                for kinds, name, body in s.handlers:
+                for hidx, (kinds, name, body) in enumerate(s.handlers):
                     classes = ()
                     if kinds:
                         cl = []
-                        for k in kinds:
+                        for ki, k in enumerate(kinds):
                             if X.ALIASES.get(k, k).split(".")[-1] in X.KINDS:
                                 continue
                             try:
                                 v = self.lookup(k.split(".")[0], env, s)
                                 for part in k.split(".")[1:]:
                                     v = getattr(v, part)
-                                if isinstance(v, type) and issubclass(v, BaseException):
-                                    cl.append(v)
                             except Exception:          # noqa: BLE001 - not a class: matched by name
-                                pass
+                                continue
+                            if isinstance(v, type) and issubclass(v, BaseException):
+                                cl.append(v)
+                            elif not isinstance(v, (type, StructType)):
+                                kp = getattr(s, "kpos", None) or []
+                                at = kp[hidx][ki] if hidx < len(kp) and ki < len(kp[hidx]) else (s.line, s.col)
+                                raise X.not_an_error_type(k, v, *at)
                         classes = tuple(cl)
                     if not kinds or X.matches(getattr(ex, "original", None) or ex, kinds, classes) \
                             or X.matches(ex, kinds, classes):
@@ -1278,6 +1282,10 @@ class Interpreter:
             except ApsiError as e:
                 if e.line is None and getattr(s, "tpos", None):
                     e.line, e.col = s.tpos                  # an item of another size: at the loop's targets
+                if isinstance(it, dict) and "values to unpack" in e.msg:
+                    from .codegen import _DICT_HINT
+                    e.msg += _DICT_HINT
+                    e.args = (e.msg,)
                 raise
             try:
                 self.exec_block(s.body, loop_env)

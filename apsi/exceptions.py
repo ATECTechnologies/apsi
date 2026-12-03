@@ -121,11 +121,26 @@ def kinds_of(ex):
     return ks
 
 
-def matches(ex, kinds, classes=()):
+def not_an_error_type(name, value, line=None, col=None):
+    """The error for `except NAME:` when NAME holds a value, not an error type."""
+    from .fmt import type_name
+    from .errors import TypeCheckError
+    return TypeCheckError(f"'except {name}:' catches only errors of the type named {name}, and '{name}' is "
+                     f"{type_name(value)}, not an error type; to catch every error and name it {name}, write "
+                     f"'except Exception as {name}:' (or 'except as {name}:')", line, col)
+
+
+def matches(ex, kinds, classes=(), where=None):
     """True when the exception `ex` is one of `kinds` (names as written after `except`) or an instance of one of
     `classes` (exception classes the program defined or imported)."""
     if isinstance(ex, (KeyboardInterrupt, SystemExit, GeneratorExit)):
         return False
+    if classes and not all(isinstance(c, type) for c in classes):
+        own = [k for k in kinds if ALIASES.get(k, k).split(".")[-1] not in KINDS]
+        for i, (k, c) in enumerate(zip(own, classes)):
+            if not isinstance(c, type):
+                at = where[i] if where and i < len(where) else (None, None)
+                raise not_an_error_type(k, c, *at)
     if classes:
         orig = getattr(ex, "original", None)
         if isinstance(ex, classes) or (orig is not None and isinstance(orig, classes)):

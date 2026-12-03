@@ -1,0 +1,15 @@
+# except NAME where NAME holds a value (not an error type) is a clear TypeError at the except, on every engine
+let err = 5
+try:
+    try:
+        print(1 / 0)
+    except err:
+        print("caught by err")
+except TypeError as t:
+    print("TypeError:", t)
+class MyError(Exception):
+    pass
+try:
+    raise MyError("mine")
+except MyError as m:
+    print("MyError:", m)

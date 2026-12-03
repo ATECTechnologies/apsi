@@ -93,6 +93,8 @@ static inline int a_is(AV v, AKind k) { return v.t == T_OBJ && v.o->kind == k; }
 typedef struct AFrame { struct AFrame *prev; int n; AV *slots; const char *name; int pos; int mod; } AFrame;   /* pos: line << 12 | column; mod: the file (0: the program) */
 A_CC void a_modules(const char **files, const char **sources, const unsigned char *internal, int n);
 extern AFrame *a_frame;
+extern int a_unpack_from_dict;
+A_CC int a_exc_matches_named(AV exc, AV cls, const char *name, int pos);
 extern size_t a_allocated, a_threshold, a_dev_since, a_dev_limit;
 A_CC void a_gc_now(void);
 static inline void a_gc_safe(void) { if (a_allocated > a_threshold || a_dev_since > a_dev_limit) a_gc_now(); }   /* the safe-point check, inline */

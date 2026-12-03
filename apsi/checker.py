@@ -445,7 +445,7 @@ class Checker:
                 info = sc.lookup(root)
                 not_type = False
                 if info is not None:
-                    not_type = "." not in base and info.kind in ("var", "fn", "param")
+                    not_type = "." not in base and info.kind in ("fn", "param")   # a let/var is checked when it runs
                 elif root in self.builtins:
                     v = self.builtins[root]
                     not_type = "." not in base and not (isinstance(v, type) and issubclass(v, BaseException))

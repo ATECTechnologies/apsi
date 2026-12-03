@@ -35,7 +35,7 @@ CASES = [
     ("import os\n", ["needs permission 'python'"], None),
     ("try:\n    print(1 / 0)\nexcept e:\n    print(e)\n",
      ["'except e:' catches only errors of the type named e", "write 'except Exception as e:'"], 8),
-    ("let err = 5\ntry:\n    print(1 / 0)\nexcept err:\n    print(1)\n", ["'err' is not an error type"], 8),
+    ("let err = 5\ntry:\n    print(1 / 0)\nexcept err:\n    print(1)\n", ["'except err:' catches only errors", "not an error type"], 8),
     ("try:\n    print(1 / 0)\nexcept ValueErr:\n    print(1)\n", ["unknown error kind 'ValueErr'"], 8),
 ]
 

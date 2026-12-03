@@ -532,6 +532,19 @@ int a_isinstance(AV v, AV cls) {
     return 0;
 }
 int a_exc_matches(AV exc, AV cls) { return a_isinstance(exc, cls); }
+static A_CC AV b_type(int n, AV *a, ADict *kw, AV self);
+extern int a_pymode;
+/* except NAME: where NAME holds a value, not an error type: a clear error at the except (pos: line << 12 | col) */
+int a_exc_matches_named(AV exc, AV cls, const char *name, int pos) {
+    if (!a_is(cls, O_CLASS) && !a_is(cls, O_TUPLE) && !a_is(cls, O_BUILTIN)) {
+        if (pos && a_frame) a_frame->pos = pos;
+        int saved = a_pymode; a_pymode = 0; AV tn = b_type(1, &cls, NULL, A_NONE); a_pymode = saved;   /* Int, Str … */
+        a_error("TypeError", "'except %s:' catches only errors of the type named %s, and '%s' is %s, not an error type; "
+                "to catch every error and name it %s, write 'except Exception as %s:' (or 'except as %s:')",
+                name, name, name, a_is(tn, O_STR) ? STR(tn)->s : a_tname(cls), name, name, name);
+    }
+    return a_isinstance(exc, cls);
+}
 
 /* =================================================================== hashing, equality, truth */
 uint64_t a_hash(AV v) {
@@ -1998,19 +2011,21 @@ int a_next(AV itv, AV *out) {
     default: return 0;
     }
 }
+int a_unpack_from_dict = 0;          /* set by a for loop over a dict: the error tells how to get keys and values */
+#define UNPACK_HINT (a_unpack_from_dict ? " (a dict gives its keys; for its keys and values write: for k, v in d.items())" : "")
 void a_unpack(AV v, int n, AV *out) {
     if (a_is(v, O_LIST) || a_is(v, O_TUPLE)) {
-        if (LIST(v)->len != n) a_error("ValueError", "expected %d values to unpack, got %lld", n, (long long)LIST(v)->len);
+        if (LIST(v)->len != n) a_error("ValueError", "expected %d values to unpack, got %lld%s", n, (long long)LIST(v)->len, UNPACK_HINT);
         memcpy(out, LIST(v)->v, sizeof(AV) * (size_t)n); return;
     }
     if (a_is(v, O_STR) || a_is(v, O_DICT) || a_is(v, O_SET) || a_is(v, O_BYTES) || a_is(v, O_TENSOR)) {
         int64_t len = a_len(v);                          /* a sized value: both counts in the error */
-        if (len != n) a_error("ValueError", "expected %d values to unpack, got %lld", n, (long long)len);
+        if (len != n) a_error("ValueError", "expected %d values to unpack, got %lld%s", n, (long long)len, UNPACK_HINT);
     }
     int sp = a_ntmp; AV it = a_iter(v); A_PUSH(it); int k = 0; AV x;
-    while (a_next(it, &x)) { if (k >= n) a_error("ValueError", "expected %d values to unpack, got more than %d", n, n); out[k++] = x; }
+    while (a_next(it, &x)) { if (k >= n) a_error("ValueError", "expected %d values to unpack, got more than %d%s", n, n, UNPACK_HINT); out[k++] = x; }
     a_ntmp = sp;
-    if (k != n) a_error("ValueError", "expected %d values to unpack, got %d", n, k);
+    if (k != n) a_error("ValueError", "expected %d values to unpack, got %d%s", n, k, UNPACK_HINT);
 }
 
 /* =================================================================== attributes and calls */
