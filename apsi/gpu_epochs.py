@@ -132,6 +132,7 @@ def run(which="127m", epochs=2, repeats=3, precision="auto", out=None):
               + f", loss {res.history[0]:.3f} -> {res.history[-1]:.3f}"
               + (f", {GT.LAST_REPLAY['replayed']} of {GT.LAST_REPLAY['steps']} steps replayed"
                  if getattr(GT, "LAST_REPLAY", None) else ""), file=out, flush=True)
+    _profile(GT, model, X, Y, batch, cfg["context"], precision, ops, adamw, out)
     med = sorted(runs)[len(runs) // 2]
     print(f"\n{which}: {med:,.0f} tokens/s, median of {len(runs)} whole {epochs}-epoch trainings "
           f"(runs {min(runs):,.0f} to {max(runs):,.0f})", file=out)
@@ -139,6 +140,36 @@ def run(which="127m", epochs=2, repeats=3, precision="auto", out=None):
                       "tokens_per_s_median": round(med), "runs": [round(r) for r in runs],
                       "card": getattr(ops, "name", None)}), file=out)
     return 0, med
+
+
+def _profile(GT, model, X, Y, batch, context, precision, ops, adamw, out):
+    """Where the card's time goes: 8 steps with every kernel timed on the card's own clock (what to fuse or tune
+    next), and the speed the kernels alone would allow."""
+    if not hasattr(ops, "start_profile"):
+        return
+    steps = 8
+    try:
+        ops.start_profile()
+        GT.fit(model, model.init(seed=0), X[:steps * batch], Y[:steps * batch], loss="cross_entropy",
+               opt=adamw(lr=1e-3), epochs=1, batch_size=batch, verbose=False, precision=precision, ops=ops)
+        prof = ops.stop_profile()
+    except Exception as e:                                    # noqa: BLE001
+        print(f"(no kernel profile: {type(e).__name__}: {e})", file=out)
+        return
+    total = sum(t for t, _ in prof.values())
+    if not total:
+        return
+    groups = {}
+    for name, (t, c) in prof.items():
+        g = name.split(" ")[0]
+        gt, gc = groups.get(g, (0.0, 0))
+        groups[g] = (gt + t, gc + c)
+    launches = sum(c for _, c in prof.values()) / steps
+    print(f"\nkernels alone: {steps * batch * context / total:,.0f} tokens/s ({1000 * total / steps:.2f} ms of card time "
+          f"a step, {launches:.0f} launches a step)", file=out)
+    print("kernel                       share    ms/step  launches/step", file=out)
+    for g, (t, c) in sorted(groups.items(), key=lambda kv: -kv[1][0])[:20]:
+        print(f"{g:<28} {100 * t / total:5.1f} %  {1000 * t / steps:8.3f}  {c / steps:6.1f}", file=out)
 
 
 def main(argv=None):
