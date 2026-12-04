@@ -386,6 +386,39 @@ def policy_from_args(args, program_path=None):
     return pol
 
 
+def policy_env(args, program_path):
+    """The policy of this run for Apsi's own runtime (APSI_POLICY, read by apsi_rt.c at start): the same rules
+    check_path / check_net / check_env apply on the Python host, one per line."""
+    pol = policy_from_args(args, program_path)
+    base = os.path.dirname(os.path.abspath(program_path))
+    out = [f"base {base}"]
+    for name in ("read", "write", "net", "env"):
+        v = getattr(pol, name)
+        if v is ALL:
+            out.append(f"{name} *")
+        elif not v:
+            out.append(f"{name} -")
+        else:
+            out += [f"{name} {x}" for x in v]
+    out += [f"protect {os.path.realpath(r)}" for r in protected_write_roots()]
+    out += [f"secret {os.path.realpath(r)}" for r in secret_read_roots()]
+    own = [config_dir(), os.environ.get("APSI_HUB_CACHE"), os.environ.get("APSI_CACHE")]
+    out += [f"own {os.path.realpath(r)}" for r in own if r]
+    if not getattr(pol, "unguarded", False):
+        from .guard import BehaviourMonitor
+        m = BehaviourMonitor()
+        out.append(f"guard {m.limit} {m.window:g}")
+    if getattr(pol, "block_private", False):
+        out.append("private")
+    if pol.ffi:
+        out.append("ffi")
+    if pol.python:
+        out.append(f"python {'all' if pol.python == 'all' else 'safe'}")
+    if os.environ.get("APSI_AUDIT_LOG") or load_config().get("audit_log"):
+        out.append(f"audit {os.path.join(config_dir(), 'audit.log')}")
+    return "\n".join(x for x in out if "\n" not in x)
+
+
 # ------------------------------------------------------------------ resource limits
 def parse_size(text):
     t = str(text).strip().upper().replace(" ", "")

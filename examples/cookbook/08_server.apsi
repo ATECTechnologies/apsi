@@ -1,4 +1,5 @@
 # a JSON API: apsi run 08_server.apsi --allow-net   (or build it natively with --allow-net)
+# parity: skip serves HTTP until it is stopped
 use web
 let app = server()
 var todos = []

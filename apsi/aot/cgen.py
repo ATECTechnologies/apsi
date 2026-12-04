@@ -828,6 +828,26 @@ class CGen:
             self.globals[key] = len(self.globals)
         return self.globals[key]
 
+    def py_need(self, name, at=None):
+        """pyimport / import of a Python module that has a native stand-in: the same permission apsi run asks for
+        (none for modules that only compute; --allow-python, or --allow-python=all for os, sys …)."""
+        from ..interop import PURE_MODULES
+        from ..guard import ESCAPE_MODULES, SAFE_SUBMODULES
+        name = str(name)
+        if name in PURE_MODULES or name == "asyncio":
+            return
+        root = name.split(".")[0]
+        flag = "--allow-python=all" if (root in ESCAPE_MODULES or root.startswith("_")) and \
+            name not in SAFE_SUBMODULES else "--allow-python"
+        call = f"a_py_need({cstr('pyimport(' + chr(34) + name + chr(34) + ')')}, {int(flag.endswith('=all'))});"
+        stmt = getattr(self, "stmt_pos", None)
+        if at is not None and getattr(at, "line", 0) and stmt is not None:
+            ln, cl = A.err_pos(at)
+            pos = (ln << 12) | min(cl or 0, 4095)
+            if pos != stmt:
+                call = f"fr.pos = {pos}; {call} fr.pos = {stmt};"     # at the call, as apsi run points
+        self.emit(call)
+
     # ---- modules
     def resolve_use(self, s):
         """('native', module, {name: builtin}) | ('local', path)"""
@@ -910,6 +930,8 @@ class CGen:
                     self.store(a, self.k_builtin(n))
             return
         r = self.resolve_use(s)
+        if getattr(s, "py", None) and s.path in PY_NATIVE:
+            self.py_need(s.path)
         if r[0] == "native":
             members = r[2]
             if s.names is not None:
@@ -1291,6 +1313,24 @@ class CGen:
             self.emit(f"a_setitem({o}, {i}, {v});")
         else:
             raise NativeError("cannot assign to this expression", t)
+
+    _AT = {"a_add", "a_sub", "a_mul", "a_mod", "a_floordiv", "a_binop", "a_binop_tmp", "a_cmpv", "a_getitem",
+           "a_getitem2", "a_attrk"}
+
+    def hold_at(self, e, v, col=None):
+        """hold(v) for an operation that can fail, written with its place (an operator at its sign, an index at its
+        '[', an attribute at its name) as the last argument of the _at form of the call: the fast path is the same,
+        the general path records the place while it runs, so an error is reported there, as apsi run does."""
+        stmt = getattr(self, "stmt_pos", None)
+        ln = getattr(e, "line", 0)
+        cl = col if col is not None else getattr(e, "col", 0)
+        m = re.match(r"(\w+)\((.*)\)$", v, re.S)
+        if not ln or not cl or stmt is None or not m or m.group(1) not in self._AT:
+            return self.hold(v)
+        pos = (ln << 12) | min(cl, 4095)
+        if pos == stmt:
+            return self.hold(v)
+        return self.hold(f"{m.group(1)}_at({m.group(2)}, {pos})")
 
     def hold(self, v):
         """Keep a value in a temporary slot (values are only safe in slots across calls)."""
@@ -1769,7 +1809,27 @@ if {done}:
         self.emit(f"a_raise({v});")
 
     def s_Assert(self, s):
-        c = self.cond(s.cond)
+        cond = s.cond
+        if s.msg is None and isinstance(cond, A.Binary) and cond.op in ("==", "!=", "<", "<=", ">", ">=", "~="):
+            # as apsi run: "assertion failed: 1 == 2" with the two values
+            l = self.hold(self.expr(cond.left))
+            r = self.hold(self.expr(cond.right))
+            if cond.op == "~=":
+                t = self.hold(f"a_call(a_global_builtin(\"op_approx\"), 2, (AV[]){{{l}, {r}}}, NULL)")
+                test = f"a_test({t})"
+            else:
+                test = f"a_test(a_cmpv({CMPOPS[cond.op]}, {l}, {r}))"
+            self.emit(f"if (!({test})) {{")
+            self.fn.ind += 1
+            m = self.hold(f"a_str(\"assertion failed: \")")
+            m = self.hold(f"a_binop(OP_ADD, {m}, a_to_str({l}))")
+            m = self.hold(f"a_binop(OP_ADD, {m}, a_str(\" {cond.op} \"))")
+            m = self.hold(f"a_binop(OP_ADD, {m}, a_to_str({r}))")
+            self.emit(f"a_raise(a_call(a_global_builtin(\"AssertionError\"), 1, (AV[]){{{m}}}, NULL));")
+            self.fn.ind -= 1
+            self.emit("}")
+            return
+        c = self.cond(cond)
         if s.msg is not None:
             self.emit(f"if (!({c})) {{")
             self.fn.ind += 1
@@ -2032,17 +2092,24 @@ finally:
     def e_Binary(self, e):
         a = self.hold(self.expr(e.left))
         b = self.expr(e.right)
+        return self._binary(e, a, b)
+
+    def _binary(self, e, a, b):
+        hold = self.hold
+        if (e.op in BINOPS or e.op in ("<", "<=", ">", ">=")):
+            def hold(v):
+                return self.hold_at(e, v)
         fresh = (isinstance(e.left, A.Binary) and e.left.op in ("+", "-", "*", "/")) or \
             (isinstance(e.left, A.Unary) and e.left.op == "-" and not isinstance(e.left.operand, A.Num))
         if fresh and e.op in ("+", "-", "*", "/"):
             # the left side was just made by an operator and nothing else holds it: reuse its buffer
-            return self.hold(f"a_binop_tmp({BINOPS[e.op]}, {a}, {b})")
+            return hold(f"a_binop_tmp({BINOPS[e.op]}, {a}, {b})")
         if e.op in FAST_BIN:
-            return self.hold(f"{FAST_BIN[e.op]}({a}, {b})")
+            return hold(f"{FAST_BIN[e.op]}({a}, {b})")
         if e.op in ("<", "<=", ">", ">=", "==", "!="):
-            return self.hold(f"a_cmpv({CMPOPS[e.op]}, {a}, {b})")
+            return hold(f"a_cmpv({CMPOPS[e.op]}, {a}, {b})")
         if e.op in CMPOPS:
-            return self.hold(f"a_bool({self.cmp_code(e.op, a, b)})")
+            return hold(f"a_bool({self.cmp_code(e.op, a, b)})")
         if e.op in ("~=", "±"):           # a ~= b: equal within 1e-6 (relative); a ± b: a measurement (use uncertain)
             c = A.Call(A.Name("op_approx" if e.op == "~=" else "plusminus"), [e.left, e.right], [])
             c.line, c.col = e.line, e.col
@@ -2050,7 +2117,7 @@ finally:
             return self.expr(c)
         if e.op not in BINOPS:
             raise NativeError(f"operator {e.op} is not supported natively", e)
-        return self.hold(f"a_binop({BINOPS[e.op]}, {a}, {b})")
+        return hold(f"a_binop({BINOPS[e.op]}, {a}, {b})")
 
     def cmp_code(self, op, a, b):
         if op in FAST_CMP:
@@ -2246,7 +2313,7 @@ finally:
             scale, dim = found
             return self.e_Num(A.Num(1, "1", (e.name, scale, dim)))
         o = self.expr(e.obj)
-        return self.hold(f"a_attrk({o}, {self.k_str(e.name)})")
+        return self.hold_at(e, f"a_attrk({o}, {self.k_str(e.name)})", getattr(e, "ncol", None) or e.col)
 
     def index(self, ix):
         if isinstance(ix, A.Slice):
@@ -2269,9 +2336,9 @@ finally:
         if self._pair(e.index):
             i = self.hold(self.expr(e.index.items[0]))
             j = self.hold(self.expr(e.index.items[1]))
-            return self.hold(f"a_getitem2({o}, {i}, {j})")
+            return self.hold_at(e, f"a_getitem2({o}, {i}, {j})")
         i = self.index(e.index)
-        return self.hold(f"a_getitem({o}, {i})")
+        return self.hold_at(e, f"a_getitem({o}, {i})")
 
     def e_Slice(self, e):
         return self.index(e)
@@ -2305,6 +2372,7 @@ finally:
                 and (f.id == "pyimport" and len(e.args) == 1 or f.id == "pyfrom" and len(e.args) == 2
                      and isinstance(e.args[1], A.Str)):
             r = self.resolve_use(A.Use(e.args[0].value, None, None, True))
+            self.py_need(e.args[0].value, e)
             mid, cname, pub = self.local_module(r[1])
             self.emit(f"if (!M[{mid}]) {{ M[{mid}] = 1; {cname}(NULL, 0, NULL, NULL); }}")
             if f.id == "pyfrom":
@@ -2313,6 +2381,9 @@ finally:
                     raise NativeError(f"cannot import name '{n}' from '{e.args[0].value}' in a native program", e)
                 return self.hold(f"a_gload(G[{self.gslot(n, mid)}], {cstr(n)})")
             return self.module_obj(e.args[0].value, [(n, f"a_gload(G[{self.gslot(n, mid)}], {cstr(n)})") for n in pub])
+        if isinstance(f, A.Name) and f.id in ("pyimport", "pyfrom", "pymodule") and f.id not in self.mod_scope.bound:
+            what = e.args[0].value if e.args and isinstance(e.args[0], A.Str) else "a module"
+            raise NativeError(f"{f.id}({what!r}) uses a Python module, which only the Python host has", e)
         # cload("file.c"): a C / C++ source next to the program is compiled into it
         if isinstance(f, A.Name) and f.id == "cload" and "cload" not in self.mod_scope.bound and len(e.args) == 1 \
                 and isinstance(e.args[0], A.Str):
@@ -2324,7 +2395,8 @@ finally:
                     raise NativeError(f"cload: no such C/C++ file '{path}'", e)
                 if full not in self.c_sources:
                     self.c_sources.append(os.path.abspath(full))
-                return self.hold("a_cload(NULL)")
+                # compiled in, and still allowed only with --allow-ffi, as apsi run allows cload()
+                return self.hold(f"(a_need(A_PERM_FFI, {cstr('cload(' + chr(34) + path + chr(34) + ')')}), a_cload(NULL))")
             return self.hold(f"a_cload({cstr(path)})")
         # lib.fn("name", [types], result): a typed C caller made at compile time (the C compiler gets the ABI right)
         if isinstance(f, A.Attr) and f.name == "fn" and len(e.args) >= 2 and isinstance(e.args[0], A.Str) and \

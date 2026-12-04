@@ -7,16 +7,34 @@ Apsi has two ways to turn a program into machine code:
 - **`@native` functions** inside `apsi run`: single numeric functions compiled with LLVM while the rest of the
   program runs on the Python host.
 
-**Run on Apsi's own runtime without building anything yourself:**
+**`apsi run` uses Apsi's own runtime (3.07.2):**
 
 ```bash
-apsi run --aot app.apsi              # compiled once (cached), then the machine code runs; no Python
-set APSI_RUN=aot                     # Windows: make it the default (Linux: export APSI_RUN=aot)
+apsi run app.apsi                    # compiled once (cached), then the machine code runs; no Python at run time
+apsi run --aot app.apsi              # the same, and the first run waits for the build however long it takes
+apsi run --python app.apsi           # the Python host (or APSI_RUN=python)
 ```
 
-The first run builds quickly and starts; the full -O3 build is made in the background for the runs after it. A
-change to any `.apsi` file next to the program rebuilds it. A program that calls Python itself (`pyimport`) runs on
-the Python host instead.
+The first run of a program builds it quickly (-O1) and runs it; the full -O3 build is made in the background for the
+runs after it. If that first build takes longer than `APSI_BUILD_WAIT` seconds (default 3), this one run is made on
+the Python host while the build goes on, so a first run is never held up by a long build. A change to any `.apsi`
+file next to the program, or a new Apsi, rebuilds it.
+
+The Python host still runs a program when:
+
+- it calls Python itself (`pyimport`, `use python`), or uses something the native compiler does not have: this is
+  noticed at the first build and remembered until the program changes, without a message (`--aot` says why);
+- there is no C compiler (`apsi toolchain` says which one is used);
+- it is read from stdin (`apsi run -`), or an option only the host has is given: `--watch`, `--venv`, `--env-file`,
+  `--fp-check`, `--native`, `--engine`, `--no-check`, `--time`, `--max-memory`, or a pinned `--allow-ffi=lib@sha256`.
+
+Both engines apply the same rules: Apsi Guard scans the program first; files are read and written from the
+program's folder; `--profile`, `--allow-read`, `--allow-write`, `--allow-net`, `--allow-env` and `--allow-ffi` grant
+the same things; protected locations are never written and credential folders are not read through a blanket grant;
+a wildcard `--allow-net` does not reach metadata or link-local addresses (nor private ones under `--profile strict`);
+the ransomware / wiper monitor stops a program that changes too many existing files; `--timeout` stops it. An error
+prints the same report (see Errors below). `tests/test_policy_parity.py` and `tests/test_error_parity.py` run the
+same programs on both engines and compare.
 
 ## Native programs
 
@@ -116,7 +134,8 @@ backward pass walks its graph iteratively, so very deep graphs cannot overflow t
 ### C and C++
 
 `cload("file.c")` or `cload("file.cpp")` compiles the source file into the program, and each
-`lib.fn("name", [types], result)` becomes a typed C call. See [INTEROP.md](INTEROP.md#c-and-c-source-files).
+`lib.fn("name", [types], result)` becomes a typed C call. As under the Python host, the program may load it only with
+`--allow-ffi` (given to `apsi run`, to `apsi build --native`, or to the built program). See [INTEROP.md](INTEROP.md#c-and-c-source-files).
 
 ### The standard library in native programs
 
@@ -186,16 +205,20 @@ masks, shuffles, episodes and actions come out the same.
 
 ### Errors
 
-A native program that stops on an error prints the same report as `apsi run`, and exits with code 1. A misspelt
-attribute or method gets a suggestion (`'str' object has no attribute 'uper'; did you mean 'upper'?`), and so does a
-misspelt module name at build time:
+A native program that stops on an error prints the same report as `apsi run`, and exits with code 1: the file name as
+it was given, the line and column of what failed (the operator, the `[`, the key, the attribute's name, the call), the
+same words, and the calls it was in (repeated calls folded). A misspelt attribute or method gets a suggestion
+(`Str has no attribute 'uper' (did you mean 'upper'?)`), and so does a misspelt module name at build time:
 
 ```
-app.apsi:12:5: RuntimeError: IndexError: index 5 is out of range for an axis of size 3
-    let y = x[5]
-    ^
+app.apsi:12:15: RuntimeError: index out of range for this List (positions start at 0; [-1] is the last element; len() gives the size)
+        let y = xs[5]
+                  ^
   in step()
 ```
+
+An error caught with `except IndexError as e` holds Python's text (`list index out of range`) on both engines.
+`tests/test_error_parity.py` runs each program in `tests/error_parity` both ways and compares the reports.
 
 ## `@native` functions
 

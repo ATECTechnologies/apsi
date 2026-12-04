@@ -1,4 +1,5 @@
 # call C directly: apsi run 12_native_c.apsi --allow-ffi, or apsi build --native 12_native_c.apsi --allow-ffi
+# parity: flags --allow-ffi
 let lib = cload("vec.c")
 let dot = lib.fn("dot", [ptr_f64, ptr_f64, i64], f64)
 let a = tensor([1.0, 2.0, 3.0])

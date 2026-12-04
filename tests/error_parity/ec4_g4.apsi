@@ -1,0 +1,4 @@
+struct P:
+    x: Int
+let p = P(x=1)
+print(p.y)

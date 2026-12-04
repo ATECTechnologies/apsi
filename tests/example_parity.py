@@ -1,5 +1,6 @@
-"""Every example in examples/: run with `apsi run`, built with `apsi build --native`, run again, and the two outputs
-compared. Numbers may differ in their last digits (sums in another order: relative 1e-7); lines that time something
+"""Every example in examples/: run with `apsi run --python` (the Python host), run with plain `apsi run` (Apsi's own
+runtime by default; a program it cannot take runs on the host), built with `apsi build --native` and run again; the
+outputs are compared with the host's. Numbers may differ in their last digits (sums in another order: relative 1e-7); lines that time something
 (seconds, ms, fps, per second) and the interpreter's own notes are not compared.
 
     python tests/example_parity.py                 # every example
@@ -94,15 +95,26 @@ def run_example(path, out_dir, py=sys.executable, timeout=300):
         return "SKIP", why, 0.0
     env = dict(os.environ, PYTHONPATH=ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONUTF8="1",
                PYTHONIOENCODING="utf-8")
+    env.pop("APSI_RUN", None)
     t0 = time.time()
     try:
         r = subprocess.run([py, "-m", "apsi", "run", "--python", path] + flags, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", cwd=EX, env=env, timeout=timeout)
+                           errors="replace", cwd=os.path.dirname(path), env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
         return "FAIL", f"apsi run took over {timeout} s", time.time() - t0
     if r.returncode != 0:
         return "FAIL", "apsi run failed:\n" + (r.stderr or r.stdout)[-1500:], time.time() - t0
     run_out = r.stdout
+    try:                                                   # the default engine: what `apsi run` users get
+        d = subprocess.run([py, "-m", "apsi", "run", path] + flags, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", cwd=os.path.dirname(path), env=dict(env, APSI_BUILD_WAIT="3600"), timeout=timeout * 3)
+    except subprocess.TimeoutExpired:
+        return "FAIL", f"apsi run (default engine) took over {timeout * 3} s", time.time() - t0
+    if d.returncode != 0:
+        return "FAIL", "apsi run (default engine) failed:\n" + (d.stderr or d.stdout)[-1500:], time.time() - t0
+    ok, diff = compare(run_out, d.stdout, ignore, rel)
+    if not ok:
+        return "FAIL", "apsi run (default engine): " + diff, time.time() - t0
     if mode == "run-only":
         return "PASS", f"apsi run only ({why})", time.time() - t0
     exe_dir = os.path.join(out_dir, name)
@@ -112,7 +124,7 @@ def run_example(path, out_dir, py=sys.executable, timeout=300):
     if b.returncode != 0 or not os.path.exists(exe):
         return "FAIL", "native build failed:\n" + (b.stderr or b.stdout)[-1500:], time.time() - t0
     try:
-        n = subprocess.run([exe] + flags, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=EX,
+        n = subprocess.run([exe] + flags, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=os.path.dirname(path),
                            env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
         return "FAIL", f"the native program took over {timeout} s", time.time() - t0
@@ -132,6 +144,9 @@ def main(argv):
     out_dir = out_dir or tempfile.mkdtemp(prefix="apsi-examples-")
     os.makedirs(out_dir, exist_ok=True)
     files = sorted(f for f in os.listdir(EX) if f.endswith(".apsi"))
+    cook = os.path.join(EX, "cookbook")                     # the cookbook's recipes too
+    files += sorted(os.path.join("cookbook", f) for f in os.listdir(cook) if f.endswith(".apsi")) \
+        if os.path.isdir(cook) else []
     if argv:
         files = [f for f in files if any(f.startswith(a) for a in argv)]
     counts = {"PASS": 0, "FAIL": 0, "SKIP": 0}

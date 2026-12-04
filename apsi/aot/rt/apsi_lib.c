@@ -128,43 +128,47 @@ static int a_replace(const char *from, const char *to) {
 }
 BI(lb_fs) {
     (void)self; (void)kw; const char *op = lib_str(a[0], "fs")->s, *path = lib_str(a[1], "fs")->s; struct stat st;
+    /* apsi run's policy: the path as the host reads it (from the program's folder), checked; messages keep the text */
+    int fm = !strcmp(op, "mkdir") || !strcmp(op, "remove") || !strcmp(op, "rmdir") || !strcmp(op, "rename") || !strcmp(op, "append")
+             || !strcmp(op, "writeb") ? 2 : 1;
+    const char *rp = strcmp(op, "cwd") ? a_fs_path(path, fm, "file access") : path;
     if (!strcmp(op, "list")) {
-        DIR *d = opendir(path); if (!d) a_error("FileNotFoundError", "cannot list the folder '%s': %s", path, strerror(errno));
+        DIR *d = opendir(rp); if (!d) a_error("FileNotFoundError", "cannot list the folder '%s': %s", path, strerror(errno));
         AV lst = a_list(0, NULL); int sp = a_ntmp; A_PUSH(lst); struct dirent *e;
         while ((e = readdir(d))) { if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue; a_list_append((AList *)lst.o, a_str(e->d_name)); }
         closedir(d);
         AList *l = (AList *)lst.o; qsort(l->v, (size_t)l->len, sizeof(AV), cmp_names);
         a_ntmp = sp; return lst;
     }
-    if (!strcmp(op, "isdir")) return a_bool(!stat(path, &st) && S_ISDIR(st.st_mode));
-    if (!strcmp(op, "isfile")) return a_bool(!stat(path, &st) && S_ISREG(st.st_mode));
-    if (!strcmp(op, "size")) { if (stat(path, &st)) a_error("FileNotFoundError", "no file '%s'", path); return a_int((int64_t)st.st_size); }
-    if (!strcmp(op, "mtime")) { if (stat(path, &st)) a_error("FileNotFoundError", "no file '%s'", path); return a_float((double)st.st_mtime); }
-    if (!strcmp(op, "mkdir")) { if (mkdirs(path)) a_error("OSError", "cannot make the folder '%s': %s", path, strerror(errno)); return A_NONE; }
-    if (!strcmp(op, "remove")) { if (remove(path)) a_error("OSError", "cannot remove '%s': %s", path, strerror(errno)); return A_NONE; }
+    if (!strcmp(op, "isdir")) return a_bool(!stat(rp, &st) && S_ISDIR(st.st_mode));
+    if (!strcmp(op, "isfile")) return a_bool(!stat(rp, &st) && S_ISREG(st.st_mode));
+    if (!strcmp(op, "size")) { if (stat(rp, &st)) a_error("FileNotFoundError", "no file '%s'", path); return a_int((int64_t)st.st_size); }
+    if (!strcmp(op, "mtime")) { if (stat(rp, &st)) a_error("FileNotFoundError", "no file '%s'", path); return a_float((double)st.st_mtime); }
+    if (!strcmp(op, "mkdir")) { if (mkdirs(rp)) a_error("OSError", "cannot make the folder '%s': %s", path, strerror(errno)); return A_NONE; }
+    if (!strcmp(op, "remove")) { if (remove(rp)) a_error("OSError", "cannot remove '%s': %s", path, strerror(errno)); return A_NONE; }
     if (!strcmp(op, "rmdir")) {
 #ifdef _WIN32
-        if (_rmdir(path))
+        if (_rmdir(rp))
 #else
-        if (rmdir(path))
+        if (rmdir(rp))
 #endif
             a_error("OSError", "cannot remove the folder '%s': %s", path, strerror(errno));
         return A_NONE;
     }
-    if (!strcmp(op, "rename")) { if (a_replace(path, lib_str(a[2], "fs")->s)) a_error("OSError", "cannot rename '%s': %s", path, strerror(errno)); return A_NONE; }
+    if (!strcmp(op, "rename")) { if (a_replace(rp, a_fs_path(lib_str(a[2], "fs")->s, 2, "file access"))) a_error("OSError", "cannot rename '%s': %s", path, strerror(errno)); return A_NONE; }
     if (!strcmp(op, "append")) {
-        FILE *f = a_fopen_w(path, "ab"); if (!f) a_error("IOError", "cannot open '%s': %s", path, strerror(errno));
+        FILE *f = a_fopen_w(rp, "ab"); if (!f) a_error("IOError", "cannot open '%s': %s", path, strerror(errno));
         AStr *s = lib_str(a[2], "append_text"); fwrite(s->s, 1, (size_t)s->len, f); fclose(f); return A_NONE;
     }
     if (!strcmp(op, "cwd")) { char b[4096]; if (!getcwd(b, sizeof b)) return a_str("."); return a_str(b); }
     if (!strcmp(op, "readb")) {                                      /* the whole file as bytes */
-        FILE *f = fopen(path, "rb"); if (!f) a_error("FileNotFoundError", "no such file: '%s'", path);
+        FILE *f = fopen(rp, "rb"); if (!f) a_error("FileNotFoundError", "[Errno 2] No such file or directory: '%s'", path);
         fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET); if (sz < 0) sz = 0;
         char *buf = (char *)malloc((size_t)sz + 1); size_t got = fread(buf, 1, (size_t)sz, f); fclose(f);
         AV r = a_bytes(buf, (int64_t)got); free(buf); return r;
     }
     if (!strcmp(op, "writeb")) {
-        AStr *d = lib_str(a[2], "fs"); FILE *f = a_fopen_w(path, "wb"); if (!f) a_error("OSError", "cannot write '%s': %s", path, strerror(errno));
+        AStr *d = lib_str(a[2], "fs"); FILE *f = a_fopen_w(rp, "wb"); if (!f) a_error("OSError", "cannot write '%s': %s", path, strerror(errno));
         fwrite(d->s, 1, (size_t)d->len, f); fclose(f); return A_NONE;
     }
     a_error("ValueError", "fs: unknown operation '%s'", op);
@@ -247,7 +251,7 @@ static void layout_hash(HCtx *h, LayRow *rows, int64_t n) {
 }
 /* __st_load(path, names_or_none) -> (tensors dict, metadata dict) */
 BI(lb_st_load) {
-    (void)self; (void)kw; const char *path = lib_str(a[0], "load_safetensors")->s; size_t len; unsigned char *b = read_all(path, &len);
+    (void)self; (void)kw; const char *path = a_fs_path(lib_str(a[0], "load_safetensors")->s, 1, "model files"); size_t len; unsigned char *b = read_all(path, &len);
     if (len < 8) { free(b); a_error("ValueError", "'%s' is not a safetensors file", path); }
     uint64_t hn = le64(b); if (hn > len - 8 || hn > ((uint64_t)100 << 20)) { free(b); a_error("ValueError", "'%s' is not a safetensors file (bad header size)", path); }
     int sp = a_ntmp; AV head = json_parse_text((const char *)b + 8, (size_t)hn); A_PUSH(head);
@@ -301,7 +305,7 @@ static void json_esc(FILE *f, const char *s) {
 }
 /* __st_save(path, {name: tensor}, {key: text}) */
 BI(lb_st_save) {
-    (void)self; (void)kw; const char *path = lib_str(a[0], "save_safetensors")->s;
+    (void)self; (void)kw; const char *path = a_fs_path(lib_str(a[0], "save_safetensors")->s, 2, "saving model files");
     if (!a_is(a[1], O_DICT)) a_error("TypeError", "save_safetensors(path, tensors): tensors is a dict of name -> tensor");
     ADict *D = (ADict *)a[1].o; int sp = a_ntmp;
     int64_t cnt = 0; for (int64_t i = 0; i < D->nent; i++) if (D->e[i].used) cnt++;
@@ -403,7 +407,7 @@ static AV npy_parse(const unsigned char *b, size_t len, const char *what) {
     return a_obj(t);
 }
 BI(lb_npy_load) {
-    (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "load_tensor")->s; size_t len; unsigned char *b = read_all(path, &len);
+    (void)self; (void)kw; (void)n; const char *path = a_fs_path(lib_str(a[0], "load_tensor")->s, 1, "model files"); size_t len; unsigned char *b = read_all(path, &len);
     if (len < 12 || memcmp(b, "\x93NUMPY", 6)) { free(b); a_error("ValueError", "'%s' is not a .npy file", path); }
     int sp = a_ntmp; AV r = npy_parse(b, len, path); free(b); a_ntmp = sp;
     return r;
@@ -431,7 +435,7 @@ static void *map_file(const char *path, size_t bytes, int write) {
 static int map_flush(void *p, size_t bytes) { return msync(p, bytes, MS_SYNC); }
 #endif
 BI(lb_npy_map) {      /* __npy_map(path, shape | none, dtype, mode): mode "w+" makes the file; "r" / "r+" open it */
-    (void)self; (void)kw; const char *path = lib_str(a[0], "open_tensor")->s; const char *mode = n > 3 ? lib_str(a[3], "open_tensor")->s : "w+";
+    (void)self; (void)kw; const char *mode = n > 3 ? lib_str(a[3], "open_tensor")->s : "w+"; const char *path = a_fs_path(lib_str(a[0], "open_tensor")->s, strcmp(mode, "r") ? 3 : 1, "open_tensor()");
     int write = strcmp(mode, "r") != 0;
     if (!strcmp(mode, "w+") || (!strcmp(mode, "r+") && access(path, 0) != 0)) {     /* a new file of zeros */
         int64_t shp[MAXD]; int nd = 0;
@@ -490,7 +494,7 @@ BI(lb_npy_flush) {                     /* the pages written so far, onto the dis
     return A_NONE;
 }
 BI(lb_st_header) {             /* __st_header(path): the JSON header text of a .safetensors file (the tensors unread) */
-    (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "safetensors_info")->s;
+    (void)self; (void)kw; (void)n; const char *path = a_fs_path(lib_str(a[0], "safetensors_info")->s, 1, "model files");
     FILE *f = fopen(path, "rb"); if (!f) a_error("IOError", "no file '%s'", path);
     unsigned char lb[8]; if (fread(lb, 1, 8, f) != 8) { fclose(f); a_error("ValueError", "'%s' is not a .safetensors file", path); }
     uint64_t hl = 0; for (int i = 7; i >= 0; i--) hl = hl << 8 | lb[i];
@@ -588,7 +592,7 @@ static void gg_q4_0(GBuf *b, const float *x, int64_t n) {        /* ggml Q4_0: f
 /* __gguf_save(path, names, tensors, keys, values, want): want 0 f32, 1 f16, 2 q4_0, 8 q8_0, 30 bf16 */
 BI(lb_gguf_save) {
     (void)self; (void)kw; (void)n;
-    const char *path = lib_str(a[0], "save_gguf")->s; AList *names = (AList *)a[1].o, *ts = (AList *)a[2].o, *ks = (AList *)a[3].o, *vs = (AList *)a[4].o;
+    const char *path = a_fs_path(lib_str(a[0], "save_gguf")->s, 2, "saving model files"); AList *names = (AList *)a[1].o, *ts = (AList *)a[2].o, *ks = (AList *)a[3].o, *vs = (AList *)a[4].o;
     int want = (int)a[5].i; int sp = a_ntmp;
     GBuf head = {0}, data = {0}, infos = {0};
     gb_put(&head, "GGUF", 4); gb_u32(&head, 3); gb_u64(&head, (uint64_t)names->len); gb_u64(&head, (uint64_t)ks->len);
@@ -654,7 +658,7 @@ static AV gr_value(GRd *r, int t, int depth) {
 }
 /* __gguf_read(path): [version, {key: value}, [[name, shape, type, offset], ...], data start] */
 BI(lb_gguf_read) {
-    (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "gguf_info")->s;
+    (void)self; (void)kw; (void)n; const char *path = a_fs_path(lib_str(a[0], "gguf_info")->s, 1, "model files");
     FILE *f = fopen(path, "rb"); if (!f) a_error("IOError", "no file '%s'", path);
     fseek(f, 0, SEEK_END); long long flen = ftell(f); fseek(f, 0, SEEK_SET);
     size_t cap = (size_t)(flen < (64LL << 20) ? flen : (64LL << 20));     /* the header is at the start: 64 MB is plenty */
@@ -683,7 +687,7 @@ BI(lb_gguf_read) {
 }
 /* __gguf_tensor(path, absolute offset, type, shape): one tensor decoded (F32 / F16 / BF16 / F64 / ints / Q8_0 / Q4_0) */
 BI(lb_gguf_tensor) {
-    (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "load_gguf")->s; int64_t off = a[1].i; int t = (int)a[2].i;
+    (void)self; (void)kw; (void)n; const char *path = a_fs_path(lib_str(a[0], "load_gguf")->s, 1, "model files"); int64_t off = a[1].i; int t = (int)a[2].i;
     AList *S = (AList *)a[3].o; int64_t sh[MAXD]; int nd = 0, cnt = 1; int64_t total = 1;
     for (int64_t i = 0; i < S->len && nd < MAXD; i++) { sh[nd++] = S->v[i].i; total *= S->v[i].i; } (void)cnt;
     size_t bytes = t == GT_F32 || t == GT_I32 ? 4 * (size_t)total : t == GT_F16 || t == GT_BF16 || t == GT_I16 ? 2 * (size_t)total : t == GT_I8 ? (size_t)total
@@ -730,7 +734,7 @@ static unsigned char *npy_image(ATensor *t, size_t *len) {
 }
 static ATensor *host_tensor(AV v) { v = deepval(v); if (!is_t(v)) v = as_tensor(v); if (TT(v)->dev) v = to_host(v); return TT(v); }
 BI(lb_npy_save) {
-    (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "save_tensor")->s; ATensor *t = host_tensor(a[1]);
+    (void)self; (void)kw; (void)n; const char *path = a_fs_path(lib_str(a[0], "save_tensor")->s, 2, "saving model files"); ATensor *t = host_tensor(a[1]);
     size_t len; unsigned char *img = npy_image(t, &len);
     FILE *f = a_fopen_w(path, "wb"); if (!f) { free(img); a_error("IOError", "cannot write '%s': %s", path, strerror(errno)); }
     int ok = fwrite(img, 1, len, f) == len; free(img);
@@ -748,7 +752,7 @@ static void put32(FILE *f, uint32_t v) { put16(f, v & 0xFFFF); put16(f, v >> 16)
 static unsigned le16(const unsigned char *p) { return (unsigned)p[0] | (unsigned)p[1] << 8; }
 /* __npz_save(path, names, tensors) */
 BI(lb_npz_save) {
-    (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "save_params")->s;
+    (void)self; (void)kw; (void)n; const char *path = a_fs_path(lib_str(a[0], "save_params")->s, 2, "saving model files");
     if (!a_is(a[1], O_LIST) || !a_is(a[2], O_LIST)) a_error("TypeError", "__npz_save: names and tensors are lists");
     AList *names = (AList *)a[1].o, *vals = (AList *)a[2].o; int64_t cnt = vals->len;
     if (cnt > 65535) a_error("ValueError", "save_params: at most 65535 tensors in one .npz");
@@ -780,7 +784,7 @@ BI(lb_npz_save) {
 }
 /* __npz_load(path) -> [[name, tensor], ...] in the order of the archive */
 BI(lb_npz_load) {
-    (void)self; (void)kw; (void)n; const char *path = lib_str(a[0], "load_params")->s; size_t len; unsigned char *b = read_all(path, &len);
+    (void)self; (void)kw; (void)n; const char *path = a_fs_path(lib_str(a[0], "load_params")->s, 1, "model files"); size_t len; unsigned char *b = read_all(path, &len);
     long e = -1; for (long i = (long)len - 22; i >= 0 && i >= (long)len - 22 - 65535; i--) if (le32(b + i) == 0x06054b50) { e = i; break; }
     if (e < 0) { free(b); a_error("ValueError", "'%s' is not an .npz file", path); }
     unsigned cnt = le16(b + e + 10); uint32_t cd = le32(b + e + 16);
@@ -1046,8 +1050,9 @@ static void set_nonblock(sock_t fd) {
 }
 /* __http_serve(host, port, handler, options): runs until Ctrl+C (or SIGTERM); returns the number of requests served */
 BI(lb_http_serve) {
-    a_need(A_PERM_NET, "serving HTTP");
     (void)self; (void)kw; const char *host = lib_str(a[0], "serve")->s; int64_t port = a[1].i; AV opt = n > 3 ? a[3] : A_NONE;
+    if (a_policy_on()) a_net_check(host, port, "app.run() (listening)");     /* as apsi run */
+    else a_need(A_PERM_NET, "serving HTTP");
     Srv S = {a[2], 1 << 20, 10, 30, 15, 1, 0, A_NONE, 20.0, 16 << 20}; int64_t maxc = 10000; const char *tls_cert = NULL, *tls_key = NULL; int tls_on = 0;
     if (a_is(opt, O_DICT)) {
         AV v; ADict *o = (ADict *)opt.o;

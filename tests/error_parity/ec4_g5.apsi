@@ -1,0 +1,4 @@
+class A:
+    fn m(self):
+        return self.zz
+A().m()

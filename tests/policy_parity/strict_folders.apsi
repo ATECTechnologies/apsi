@@ -1,0 +1,10 @@
+try:
+    write_text("../outside.txt", "x")
+except PermissionError as e:
+    print("W", e)
+try:
+    print(read_text("/etc/hostname") != "")
+except PermissionError as e:
+    print("R", e)
+write_text("in.txt", "ok")
+print(read_text("in.txt"))

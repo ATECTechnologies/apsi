@@ -73,6 +73,14 @@ A_CC AV a_qty_make(AV val, const int16_t *dim);
 #define A_PERM_ENV 4
 #define A_PERM_FFI 8
 #define A_PERM_ALL 15
+/* apsi run's policy (APSI_POLICY), enforced as on the Python host: paths, hosts, environment names */
+void a_policy_init(void);
+int a_policy_on(void);
+const char *a_fs_path(const char *path, int mode, const char *what);   /* mode: 1 read, 2 write, 3 both */
+void a_net_check(const char *host, int64_t port, const char *what);
+void a_net_ip_check(const char *host, const char *ip, int linklocal, int priv, const char *what);
+void a_env_check(const char *name);
+void a_py_need(const char *what, int all);
 extern char *a_stack_lo; A_CC void a_stack_overflow(void); A_CC void a_stack_rearm(char *p);
 #define A_STACK_CHECK(p) do { if ((char *)(p) < a_stack_lo) a_stack_overflow(); else if (!a_stack_lo) a_stack_rearm((char *)(p)); } while (0)
 extern int a_perm; A_CC void a_need(int bit, const char *what); A_CC AV a_permissions(void);
@@ -258,6 +266,40 @@ static inline AV a_cmpv(int op, AV a, AV b) {
     if (a.t == T_INT && b.t == T_INT) switch (op) { case OP_LT: return a_bool(a.i < b.i); case OP_LE: return a_bool(a.i <= b.i); case OP_GT: return a_bool(a.i > b.i); case OP_GE: return a_bool(a.i >= b.i); case OP_EQ: return a_bool(a.i == b.i); case OP_NE: return a_bool(a.i != b.i); default: break; }
     if (a.t == T_FLOAT && b.t == T_FLOAT) switch (op) { case OP_LT: return a_bool(a.f < b.f); case OP_LE: return a_bool(a.f <= b.f); case OP_GT: return a_bool(a.f > b.f); case OP_GE: return a_bool(a.f >= b.f); case OP_EQ: return a_bool(a.f == b.f); case OP_NE: return a_bool(a.f != b.f); default: break; }
     return a_cmp_slow(op, a, b);
+}
+/* The same operations with the place they are written at (line << 12 | column): the fast paths are unchanged; only
+   the general path records the place while it runs, so an error there is reported at the operator, the '[' or the
+   attribute's name, as apsi run does (and the statement's place is back afterwards). */
+A_CC AV a_binop_at(int op, AV a, AV b, int pos);
+A_CC AV a_cmp_at(int op, AV a, AV b, int pos);
+A_CC AV a_getitem_at_slow(AV o, AV i, int pos);
+A_CC AV a_getitem2_at(AV o, AV i, AV j, int pos);
+A_CC AV a_attrk_at(AV o, AV key, int pos);
+static inline AV a_add_at(AV a, AV b, int pos) { int64_t r; if (a.t == T_INT && b.t == T_INT && !__builtin_add_overflow(a.i, b.i, &r)) return a_int(r); if (a.t == T_FLOAT && b.t == T_FLOAT) return a_float(a.f + b.f); return a_binop_at(OP_ADD, a, b, pos); }
+static inline AV a_sub_at(AV a, AV b, int pos) { int64_t r; if (a.t == T_INT && b.t == T_INT && !__builtin_sub_overflow(a.i, b.i, &r)) return a_int(r); if (a.t == T_FLOAT && b.t == T_FLOAT) return a_float(a.f - b.f); return a_binop_at(OP_SUB, a, b, pos); }
+static inline AV a_mul_at(AV a, AV b, int pos) { int64_t r; if (a.t == T_INT && b.t == T_INT && !__builtin_mul_overflow(a.i, b.i, &r)) return a_int(r); if (a.t == T_FLOAT && b.t == T_FLOAT) return a_float(a.f * b.f); return a_binop_at(OP_MUL, a, b, pos); }
+static inline AV a_mod_at(AV a, AV b, int pos) {
+    if (a.t == T_INT && b.t == T_INT && b.i != 0 && b.i != -1) { int64_t r = a.i % b.i; if (r != 0 && ((r < 0) != (b.i < 0))) r += b.i; return a_int(r); }
+    return a_binop_at(OP_MOD, a, b, pos);
+}
+static inline AV a_floordiv_at(AV a, AV b, int pos) {
+    if (a.t == T_INT && b.t == T_INT && b.i != 0 && b.i != -1) { int64_t q = a.i / b.i; if ((a.i % b.i != 0) && ((a.i < 0) != (b.i < 0))) q--; return a_int(q); }
+    return a_binop_at(OP_FLOORDIV, a, b, pos);
+}
+static inline AV a_binop_tmp_at(int op, AV a, AV b, int pos) {
+    if (a.t == T_OBJ && a.o->kind == O_TENSOR) { int o = a_frame->pos; a_frame->pos = pos; AV r = a_tensor_binop_into(op, a, b); a_frame->pos = o; return r; }
+    switch (op) { case OP_ADD: return a_add_at(a, b, pos); case OP_SUB: return a_sub_at(a, b, pos); case OP_MUL: return a_mul_at(a, b, pos); default: return a_binop_at(op, a, b, pos); }
+}
+static inline AV a_cmpv_at(int op, AV a, AV b, int pos) {
+    if ((a.t == T_INT && b.t == T_INT) || (a.t == T_FLOAT && b.t == T_FLOAT)) return a_cmpv(op, a, b);
+    return a_cmp_at(op, a, b, pos);
+}
+static inline AV a_getitem_at(AV o, AV i, int pos) {      /* a list or tuple read with a whole number: no call */
+    if (o.t == T_OBJ && (o.o->kind == O_LIST || o.o->kind == O_TUPLE) && i.t == T_INT) {
+        AList *l = (AList *)o.o; int64_t k = i.i < 0 ? i.i + l->len : i.i;
+        if (k >= 0 && k < l->len) return l->v[k];
+    }
+    return a_getitem_at_slow(o, i, pos);
 }
 static inline int a_test(AV v) { if (v.t == T_BOOL || v.t == T_INT) return v.i != 0; return a_truthy(v); }
 static inline AV a_gload(AV v, const char *name) { return (uint8_t)v.tw == 255 ? a_gundef(name) : v; }

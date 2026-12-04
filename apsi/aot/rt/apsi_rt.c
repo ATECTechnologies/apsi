@@ -476,6 +476,128 @@ static int exc_reports_kind(AInst *s) {                         /* library error
     AV v = class_lookup(s->cls, "__report_kind__");
     return v.t != 255 && a_truthy(v);
 }
+/* An error the runtime itself raised (not a `raise` in the program) is shown in the words apsi run uses, with the
+   caret on what failed (the operator, the index, the key, the field): wrap_python_error in interpreter.py. */
+extern int a_pymode;
+static const char *apsi_type_word(const char *w) {
+    static const char *map[][2] = {{"list", "List"}, {"tuple", "Tuple"}, {"string", "Str"}, {"str", "Str"}, {"range object", "Range"},
+        {"int", "Int"}, {"float", "Float"}, {"bool", "Bool"}, {"NoneType", "None"}, {"dict", "Dict"}};
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) if (!strcmp(map[i][0], w)) return map[i][1];
+    return w;
+}
+static const char *type_hint(const char *m) {
+    if (strstr(m, "can only concatenate str") || (strstr(m, "unsupported operand") && strstr(m, "'str'")))
+        return "; to join text and a number write str(x) (or an f-string: f\"total {x}\")";
+    if (strstr(m, "takes no arguments")) return "; to take arguments, give the class an fn __init__(self, ...)";
+    if (strstr(m, "object is not callable")) return "; a value, not a function, is being called (check for a missing operator or a name reused)";
+    if (strstr(m, "has no len()")) return "; len() works on text, lists, tuples, dicts, sets and tensors";
+    if (strstr(m, "does not support item assignment") && strstr(m, "tuple")) return "; tuples cannot change: use a list ([...]) to change items";
+    if (strstr(m, "not subscriptable")) return "; only lists, tuples, text, dicts and tensors can be indexed with [...]";
+    if (strstr(m, "unhashable")) return "; dict keys and set items must not change: use a tuple instead of a list";
+    return "";
+}
+static const char *quoted_after(const char *m, const char *key, char *out, size_t n) {   /* key 'NAME' -> NAME */
+    const char *p = strstr(m, key); if (!p) return NULL;
+    p += strlen(key); const char *e = strchr(p, '\''); if (!e || (size_t)(e - p) >= n) return NULL;
+    memcpy(out, p, (size_t)(e - p)); out[e - p] = 0; return out;
+}
+static const char *friendly_text(const char *cls, const char *m, char *buf, size_t n, char *focus, size_t fn) {
+    if (!strcmp(cls, "ZeroDivisionError")) { snprintf(focus, fn, "%s", strstr(m, "modulo") ? "%" : "/"); return "division by zero"; }
+    if (!strcmp(cls, "IndexError")) {
+        snprintf(focus, fn, "[");
+        const char *at = strstr(m, " index out of range");
+        if (at) {
+            char what[128]; size_t k = (size_t)(at - m) < sizeof what - 1 ? (size_t)(at - m) : sizeof what - 1;
+            memcpy(what, m, k); what[k] = 0;
+            snprintf(buf, n, "index out of range for this %s (positions start at 0; [-1] is the last element; len() gives the size)", apsi_type_word(what));
+        } else if (strstr(m, "out of range")) snprintf(buf, n, "index out of range (positions start at 0; [-1] is the last element; len() gives the size)");
+        else snprintf(buf, n, "index out of range: %s", m);
+        return buf;
+    }
+    if (!strcmp(cls, "KeyError")) {
+        size_t k = strlen(m);
+        if (k >= 2 && m[0] == '\'' && m[k - 1] == '\'') snprintf(focus, fn, "\"%.*s\"", (int)(k - 2), m + 1);
+        else if (k && strspn(m, "-0123456789") == k) snprintf(focus, fn, "%s", m);
+        snprintf(buf, n, "key not found: %s (use d.get(key, default) when a key may be missing, or `key in d` to check first)", m);
+        return buf;
+    }
+    if (!strcmp(cls, "TypeError")) {
+        const char *c = strstr(m, "can only concatenate str (not \"");
+        if (c) {
+            char t[64]; c += strlen("can only concatenate str (not \""); const char *e = strchr(c, '"');
+            size_t k = e && (size_t)(e - c) < sizeof t ? (size_t)(e - c) : 0; memcpy(t, c, k); t[k] = 0;
+            const char *w = apsi_type_word(t); char cap[64]; snprintf(cap, sizeof cap, "%s", w);
+            if (w == t && cap[0] >= 'a' && cap[0] <= 'z') cap[0] = (char)(cap[0] - 32);
+            snprintf(focus, fn, "+");
+            snprintf(buf, n, "cannot join Str and %s with '+'%s", cap, type_hint(m));
+            return buf;
+        }
+        if (strstr(m, "has no len()")) snprintf(focus, fn, "len(");
+        else if (strstr(m, "item assignment")) snprintf(focus, fn, "[");
+        snprintf(buf, n, "type error: %s%s", m, type_hint(m));
+        return buf;
+    }
+    if (!strcmp(cls, "ValueError")) {
+        const char *p = strstr(m, "invalid literal for ");
+        if (p == m && (!strncmp(m + 20, "int()", 5) || !strncmp(m + 20, "float()", 7))) {
+            int isint = !strncmp(m + 20, "int()", 5);
+            const char *v = strstr(m, ": "); v = v ? v + 2 : "";
+            snprintf(focus, fn, isint ? "int(" : "float(");
+            snprintf(buf, n, "%s is not a %s: %s() reads text such as %s", v, isint ? "whole number" : "number", isint ? "int" : "float", isint ? "'42'" : "'3.5'");
+            return buf;
+        }
+        if (strstr(m, "could not convert string to float")) {
+            const char *v = strrchr(m, ':'); v = v ? v + 2 : m;
+            snprintf(focus, fn, "float(");
+            snprintf(buf, n, "%s is not a number: float() reads text such as '3.5'", v);
+            return buf;
+        }
+        return NULL;
+    }
+    if (!strcmp(cls, "AttributeError")) {
+        char nm[200];
+        if (quoted_after(m, "has no attribute '", nm, sizeof nm) || quoted_after(m, "has no field or method '", nm, sizeof nm)
+            || quoted_after(m, "has no field '", nm, sizeof nm)) snprintf(focus, fn, ".%s", nm);
+        return m;
+    }
+    if (!strcmp(cls, "RecursionError") || (!strcmp(cls, "RuntimeError") && !strcmp(m, "maximum recursion depth exceeded")))
+        return "maximum recursion depth exceeded";
+    return NULL;
+}
+static int focus_col(const char *src, int line, int col, const char *focus) {   /* as RuntimeErr.format: one place only */
+    const char *p = src; int l = 1;
+    while (*p && l < line) { if (*p == '\n') l++; p++; }
+    const char *e = strchr(p, '\n'); size_t len = e ? (size_t)(e - p) : strlen(p), fl = strlen(focus);
+    size_t from = col > 1 ? (size_t)(col - 1) : 0; long at = -1;
+    for (size_t i = from; i + fl <= len; i++) if (!memcmp(p + i, focus, fl)) { if (at >= 0) return col; at = (long)i; }
+    if (at < 0) return col;
+    return (int)at + 1 + (focus[0] == '.' && fl > 1 ? 1 : 0);
+}
+static void print_trace(AFrame *from) {       /* as _format_trace: repeated frames folded, a long trace cut short */
+    enum { KEEP = 8 };
+    const char *names[KEEP]; long counts[KEEP]; int nh = 0;   /* the first KEEP lines */
+    const char *tail[KEEP + 1]; long tcount[KEEP + 1]; int nt = 0; long lines = 0;
+    const char *cur = NULL; long run = 0;
+    for (AFrame *f = from; ; f = f->prev) {
+        const char *nm = NULL;
+        if (f && f->name && strncmp(f->name, "<module", 7) && !frame_internal(f)) nm = f->name;
+        if (f && !nm) continue;
+        if (nm) { const char *dot = strrchr(nm, '.'); if (dot && dot[1]) nm = dot + 1; }   /* A.m: m(), as apsi run */
+        if (f && cur && !strcmp(nm, cur)) { run++; continue; }
+        if (cur) {                                                /* one folded line is done */
+            if (nh < KEEP) { names[nh] = cur; counts[nh++] = run; }
+            else { if (nt == KEEP + 1) { memmove(tail, tail + 1, sizeof tail[0] * KEEP); memmove(tcount, tcount + 1, sizeof tcount[0] * KEEP); nt--; }
+                   tail[nt] = cur; tcount[nt++] = run; }
+            lines++;
+        }
+        if (!f) break;
+        cur = nm; run = 1;
+    }
+    for (int i = 0; i < nh; i++) { if (counts[i] > 1) fprintf(stderr, "  in %s()  [%ld nested calls]\n", names[i], counts[i]); else fprintf(stderr, "  in %s()\n", names[i]); }
+    int t0 = 0;
+    if (lines > 2 * KEEP + 1) { fprintf(stderr, "  ... %ld more frames ...\n", lines - 2 * KEEP); t0 = nt - KEEP; }
+    for (int i = t0; i < nt; i++) { if (tcount[i] > 1) fprintf(stderr, "  in %s()  [%ld nested calls]\n", tail[i], tcount[i]); else fprintf(stderr, "  in %s()\n", tail[i]); }
+}
 _Noreturn void a_raise(AV exc) {
     if (a_is(exc, O_CLASS)) exc = make_exc(exc, a_str(""));
     if (a_is(exc, O_STR)) exc = make_exc(a_exc_classes[31], exc);     /* raise "message" */
@@ -486,14 +608,33 @@ _Noreturn void a_raise(AV exc) {
         AFrame *at = a_frame;                                    /* the error is shown where the program's own code is */
         while (at && frame_internal(at) && at->prev) at = at->prev;
         if (at && frame_internal(at)) at = a_frame;
+        if (at && !at->pos && at->prev && !frame_internal(at->prev)) at = at->prev;   /* failed on entry: at the call */
         int pos = at ? at->pos : 0, line = pos >> 12, col = pos & 4095;
         const char *file = at && at->mod > 0 && at->mod < mod_n ? mod_files[at->mod] : a_file;
         const char *src = at && at->mod > 0 && at->mod < mod_n ? mod_srcs[at->mod] : a_source;
+        const char *given = getenv("APSI_SHOW_FILE");             /* "full path\nas given": only for this program */
+        size_t fl = strlen(a_file);
+        if (given && file == a_file && !strncmp(given, a_file, fl) && given[fl] == '\n' && given[fl + 1]) file = given + fl + 1;
         fflush(stdout);
-        if (exc_reports_kind(s)) fprintf(stderr, "%s:%d:%d: %s: %s\n", file, line, col, s->cls->name->s, STR(msg)->s);
+        char fbuf[1200], focus[256] = "";
+        const char *shown = NULL;
+        AV rtv; int shown_kind_only = 0;
+        if (s && !a_pymode && a_dict_get(s->attrs, a_str("__apsi_rt__"), &rtv)) {
+            shown = friendly_text(s->cls->name->s, STR(msg)->s, fbuf, sizeof fbuf, focus, sizeof focus);
+            shown_kind_only = !strcmp(s->cls->name->s, "PermissionError");
+        }
+        if (focus[0] && src) col = focus_col(src, line, col, focus);
+        if (s && !a_pymode && !strcmp(s->cls->name->s, "ValueError") && strstr(STR(msg)->s, " to unpack"))   /* as _unpack_error */
+            fprintf(stderr, "%s:%d:%d: ValueError: %s\n", file, line, col, STR(msg)->s);
+        else if (shown_kind_only)                                                       /* as apsi run */
+            fprintf(stderr, "%s:%d:%d: PermissionError: %s\n", file, line, col, STR(msg)->s);
+        else if (s && !strcmp(s->cls->name->s, "AssertionError") && !a_pymode)          /* as apsi run */
+            fprintf(stderr, "%s:%d:%d: AssertionError: %s\n", file, line, col, STR(msg)->s);
+        else if (exc_reports_kind(s)) fprintf(stderr, "%s:%d:%d: %s: %s\n", file, line, col, s->cls->name->s, STR(msg)->s);
+        else if (shown) fprintf(stderr, "%s:%d:%d: RuntimeError: %s\n", file, line, col, shown);
         else fprintf(stderr, "%s:%d:%d: RuntimeError: %s: %s\n", file, line, col, s ? s->cls->name->s : "Exception", STR(msg)->s);
         print_line_of(src, line, col);
-        for (AFrame *f = at; f; f = f->prev) if (f->name && strncmp(f->name, "<module", 7) && !frame_internal(f)) fprintf(stderr, "  in %s()\n", f->name);
+        print_trace(at);
         exit(1);
     }
     AHandler *h = a_handler;
@@ -505,7 +646,9 @@ _Noreturn void a_raise(AV exc) {
 _Noreturn void a_error(const char *type, const char *fmt, ...) {
     char buf[1024];
     va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
-    a_raise(make_exc(a_exc_classes[exc_index(type)], a_str(buf)));
+    AV e = make_exc(a_exc_classes[exc_index(type)], a_str(buf));
+    a_dict_set(((AInst *)e.o)->attrs, a_str("__apsi_rt__"), a_bool(1));   /* raised by the runtime, not by `raise` */
+    a_raise(e);
 }
 int a_isinstance(AV v, AV cls) {
     if (a_is(cls, O_TUPLE)) {
@@ -567,7 +710,7 @@ uint64_t a_hash(AV v) {
         for (int64_t i = 0; i < LIST(v)->len; i++) h = (h ^ a_hash(LIST(v)->v[i])) * 1000003ull;
         return h;
     }
-    case O_LIST: case O_DICT: case O_SET: case O_BYTEARRAY: a_error("TypeError", "unhashable type");
+    case O_LIST: case O_DICT: case O_SET: case O_BYTEARRAY: a_error("TypeError", "unhashable type: '%s'", tname(v));
     default: return (uint64_t)(uintptr_t)v.o * 0x9e3779b97f4a7c15ull;
     }
 }
@@ -1247,6 +1390,8 @@ static const char *opname(int op) {
     static const char *n[] = {"", "+", "-", "*", "/", "//", "%", "**", "@", "&", "|", "^", "<<", ">>"};
     return op < (int)(sizeof n / sizeof *n) ? n[op] : "?";
 }
+static const char *tname(AV v);
+static const char *py_tname(AV v) { return v.t == T_NONE ? "NoneType" : tname(v); }   /* Python's name, for its messages */
 static const char *tname(AV v) {
     switch (v.t) {
     case T_NONE: return "None"; case T_BOOL: return "bool"; case T_INT: return "int"; case T_FLOAT: return "float";
@@ -1412,7 +1557,13 @@ AV a_binop(int op, AV a, AV b) {
     static const char *dn[] = {"", "__add__", "__sub__", "__mul__", "__truediv__", "__floordiv__", "__mod__", "__pow__", "__matmul__", "__and__", "__or__", "__xor__", "__lshift__", "__rshift__"};
     static const char *rn[] = {"", "__radd__", "__rsub__", "__rmul__", "__rtruediv__", "__rfloordiv__", "__rmod__", "__rpow__", "__rmatmul__", "__rand__", "__ror__", "__rxor__", "__rlshift__", "__rrshift__"};
     if (op >= OP_ADD && op <= OP_SHR) { int ok; AV r = inst_op(a, b, dn[op], rn[op], &ok); if (ok) return r; }
-    a_error("TypeError", "unsupported operand types for %s: '%s' and '%s'", opname(op), tname(a), tname(b));
+    if (op == OP_ADD && (a_is(a, O_STR) || a_is(a, O_LIST) || a_is(a, O_TUPLE)) && !a_is(b, (AKind)a.o->kind))   /* Python's words */
+        a_error("TypeError", "can only concatenate %s (not \"%s\") to %s", tname(a), tname(b), tname(a));
+    if (op == OP_MUL && (a_is(a, O_STR) || a_is(a, O_LIST) || a_is(a, O_TUPLE)) && !num(b))
+        a_error("TypeError", "can't multiply sequence by non-int of type '%s'", py_tname(b));
+    if (op == OP_MUL && (a_is(b, O_STR) || a_is(b, O_LIST) || a_is(b, O_TUPLE)) && !num(a))
+        a_error("TypeError", "can't multiply sequence by non-int of type '%s'", py_tname(a));
+    a_error("TypeError", "unsupported operand type(s) for %s: '%s' and '%s'", op == OP_POW ? "** or pow()" : opname(op), py_tname(a), py_tname(b));
 }
 static AV inst_method(AV o, const char *name);
 AV a_unop(int op, AV a) {
@@ -1599,12 +1750,19 @@ int64_t a_len(AV o) {
     }
     a_error("TypeError", "object of type '%s' has no len()", tname(o));
 }
-static int64_t norm_index(AV i, int64_t n) {
-    if (!(i.t == T_INT || i.t == T_BOOL)) a_error("TypeError", "indices must be integers, not %s", tname(i));
+static int64_t norm_index_of(AV i, int64_t n, const char *what) {   /* the same words as the Python host */
+    if (!(i.t == T_INT || i.t == T_BOOL)) {
+        char w[32] = "sequence"; if (what) { size_t k = strcspn(what, " "); if (k > 31) k = 31; memcpy(w, what, k); w[k] = 0; }
+        a_error("TypeError", "%s indices must be integers or slices, not %s", w, tname(i));
+    }
     int64_t k = i.i < 0 ? i.i + n : i.i;
-    if (k < 0 || k >= n) a_error("IndexError", "index %lld out of range (length %lld)", (long long)i.i, (long long)n);
+    if (k < 0 || k >= n) {
+        if (what) a_error("IndexError", "%s out of range", what);
+        a_error("IndexError", "index out of range");
+    }
     return k;
 }
+#define norm_index(i, n) norm_index_of(i, n, NULL)
 static void slice_bounds(ASlice *s, int64_t n, int64_t *lo, int64_t *hi, int64_t *st) {
     int64_t step = s->step.t == T_NONE ? 1 : s->step.i;
     if (step == 0) a_error("ValueError", "slice step cannot be zero");
@@ -1635,7 +1793,7 @@ AV a_getitem(AV o, AV i) {
             for (int64_t k = a; st > 0 ? k < b : k > b; k += st) a_list_append(r, l->v[k]);
             return a_obj(r);
         }
-        return l->v[norm_index(i, l->len)];
+        return l->v[norm_index_of(i, l->len, a_is(o, O_TUPLE) ? "tuple index" : "list index")];
     }
     case O_BYTES: {
         AStr *s = STR(o);
@@ -1657,7 +1815,7 @@ AV a_getitem(AV o, AV i) {
             for (int64_t k = a; st > 0 ? k < b : k > b; k += st) { int64_t x = str_off(s, k), y = str_off(s, k + 1); sb_put(&sb, s->s + x, y - x); }
             return sb_done(&sb);
         }
-        int64_t k = norm_index(i, s->nchars), x = str_off(s, k), y = str_off(s, k + 1);
+        int64_t k = norm_index_of(i, s->nchars, "string index"), x = str_off(s, k), y = str_off(s, k + 1);
         return a_strn(s->s + x, y - x);
     }
     case O_DICT: {
@@ -1716,7 +1874,7 @@ void a_setitem(AV o, AV i, AV v) {
             AV *tmp = l->v; l->v = nl->v; l->len = nl->len; l->cap = nl->cap; nl->v = tmp; nl->len = 0;
             a_ntmp = sp; return;
         }
-        l->v[norm_index(i, l->len)] = v; return;
+        l->v[norm_index_of(i, l->len, "list assignment index")] = v; return;
     }
     if (a_is(o, O_DICT)) { a_dict_set(DICT(o), i, v); return; }
     if (a_is(o, O_INST)) { AV f = a_getattr(o, "__setitem__"); if (f.t != 255) { AV a2[2] = {i, v}; a_call(f, 2, a2, NULL); return; } }
@@ -2145,13 +2303,24 @@ static const char *list_methods[] = {"append", "extend", "pop", "insert", "index
 static const char *dict_methods[] = {"get", "keys", "values", "items", "pop", "popitem", "setdefault", "update", "clear", "copy", NULL};
 static const char *set_methods[] = {"add", "discard", "remove", "clear", "copy", "union", "intersection", "difference",
     "symmetric_difference", "update", "issubset", "issuperset", "isdisjoint", "pop", NULL};
+static int lcs_len(const char *a, const char *b) {             /* matching characters, as difflib's ratio counts them */
+    size_t la = strlen(a), lb = strlen(b); if (la > 63 || lb > 63) return 0;
+    int d[64][64] = {{0}};
+    for (size_t i = 1; i <= la; i++) for (size_t j = 1; j <= lb; j++)
+        d[i][j] = a[i - 1] == b[j - 1] ? d[i - 1][j - 1] + 1 : (d[i - 1][j] > d[i][j - 1] ? d[i - 1][j] : d[i][j - 1]);
+    return d[la][lb];
+}
 static void consider(const char *want, const char *have, const char **best, int *bd) {
-    if (!have || have[0] == '_') return;
-    int d = edit_distance(want, have);
-    if (d < *bd) { *bd = d; *best = have; }
+    /* the same choice as the host's did_you_mean: similarity of at least 0.7, or the same name in another case */
+    if (!have || have[0] == '_' || !strcmp(want, have)) return;
+    int la = (int)strlen(want), lb = (int)strlen(have), score;
+    if (la == lb && !strcasecmp(want, have)) score = 999;
+    else { int m = lcs_len(want, have); if (10 * 2 * m < 7 * (la + lb)) return; score = 1000 * 2 * m / (la + lb) - 1000; }
+    if (-score < *bd) { *bd = -score; *best = have; }
+    (void)edit_distance;
 }
 static const char *attr_hint(AV o, const char *name) {
-    const char *best = NULL; int bd = (int)strlen(name) / 3 + 1; if (bd > 3) bd = 3;
+    const char *best = NULL; int bd = 1 << 30;
     const char **tab = NULL;
     if (o.t == T_OBJ) switch (o.o->kind) {
     case O_STR: tab = str_methods; break;
@@ -2185,6 +2354,41 @@ static AV qty_attr(AV o, const char *name) {      /* x.value (SI), x.magnitude (
     }
     return (AV){.tw = 255};
 }
+static A_CC AV b_type(int n, AV *a, ADict *kw, AV self);
+static _Noreturn void a_no_attr(AV o, const char *name, const char *hint) {
+    SB b = {0}; char hb[160] = "";
+    if (hint) snprintf(hb, sizeof hb, " (did you mean '%s'?)", hint);
+    if (a_is(o, O_INST)) {
+        AInst *s = (AInst *)o.o; AClass *c = s->cls;
+        if (!strcmp(c->name->s, "record")) {
+            sb_puts(&b, "record has no field '"); sb_puts(&b, name); sb_puts(&b, "' (fields: ");
+            int k = 0;
+            for (int64_t i = 0; i < s->attrs->nent; i++) if (s->attrs->e[i].used && a_is(s->attrs->e[i].k, O_STR)) {
+                if (k++) sb_puts(&b, ", ");
+                sb_puts(&b, STR(s->attrs->e[i].k)->s);
+            }
+            sb_puts(&b, ")"); sb_puts(&b, hb);
+            AV m = sb_done(&b); a_error("AttributeError", "%s", STR(m)->s);
+        }
+        if (c->is_struct) {
+            sb_puts(&b, c->name->s); sb_puts(&b, " has no field or method '"); sb_puts(&b, name); sb_puts(&b, "' (it has: ");
+            int k = 0;
+            for (int i = 0; i < c->nfields; i++) { if (k++) sb_puts(&b, ", "); sb_puts(&b, c->fields[i]->s); }
+            for (int64_t i = 0; i < c->attrs->nent; i++) {
+                ADEnt *e = &c->attrs->e[i];
+                if (!e->used || !a_is(e->k, O_STR) || STR(e->k)->s[0] == '_') continue;
+                if (!(a_is(e->v, O_FUNC) || a_is(e->v, O_BUILTIN) || a_is(e->v, O_BOUND))) continue;
+                if (k++) sb_puts(&b, ", ");
+                sb_puts(&b, STR(e->k)->s);
+            }
+            if (!k) sb_puts(&b, "nothing");
+            sb_puts(&b, ")"); sb_puts(&b, hb);
+            AV m = sb_done(&b); a_error("AttributeError", "%s", STR(m)->s);
+        }
+    }
+    AV tn = b_type(1, &o, NULL, A_NONE);
+    a_error("AttributeError", "%s has no attribute '%s'%s", a_is(tn, O_STR) ? STR(tn)->s : tname(o), name, hb);
+}
 AV a_attr(AV o, const char *name) {
     if (a_is(o, O_QTY)) { AV r = qty_attr(o, name); if (r.t != 255) return r; }
     AV v = a_getattr(o, name);
@@ -2194,8 +2398,11 @@ AV a_attr(AV o, const char *name) {
     }
     if (v.t == 255) {
         const char *h = attr_hint(o, name);
-        if (h) a_error("AttributeError", "'%s' object has no attribute '%s'; did you mean '%s'?", tname(o), name, h);
-        a_error("AttributeError", "'%s' object has no attribute '%s'", tname(o), name);
+        if (a_pymode) {
+            if (h) a_error("AttributeError", "'%s' object has no attribute '%s'; did you mean '%s'?", tname(o), name, h);
+            a_error("AttributeError", "'%s' object has no attribute '%s'", tname(o), name);
+        }
+        a_no_attr(o, name, h);                                   /* the same words as apsi run */
     }
     return v;
 }
@@ -2625,9 +2832,9 @@ static A_CC AV m_list_insert(int n, AV *a, ADict *kw, AV s) {
     a_list_append(l, A_NONE); memmove(l->v + k + 1, l->v + k, sizeof(AV) * (size_t)(l->len - k - 1)); l->v[k] = a[1];
     return A_NONE;
 }
-static A_CC AV m_list_index(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; for (int64_t i = 0; i < LIST(s)->len; i++) if (a_eq(LIST(s)->v[i], a[0])) return a_int(i); a_error("ValueError", "value is not in the list"); }
+static A_CC AV m_list_index(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; for (int64_t i = 0; i < LIST(s)->len; i++) if (a_eq(LIST(s)->v[i], a[0])) return a_int(i); { AV r = a_repr(a[0]); a_error("ValueError", "%s is not in list", STR(r)->s); } }
 static A_CC AV m_list_count(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; int64_t c = 0; for (int64_t i = 0; i < LIST(s)->len; i++) if (a_eq(LIST(s)->v[i], a[0])) c++; return a_int(c); }
-static A_CC AV m_list_remove(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AList *l = LIST(s); for (int64_t i = 0; i < l->len; i++) if (a_eq(l->v[i], a[0])) { memmove(l->v + i, l->v + i + 1, sizeof(AV) * (size_t)(l->len - i - 1)); l->len--; return A_NONE; } a_error("ValueError", "value is not in the list"); }
+static A_CC AV m_list_remove(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AList *l = LIST(s); for (int64_t i = 0; i < l->len; i++) if (a_eq(l->v[i], a[0])) { memmove(l->v + i, l->v + i + 1, sizeof(AV) * (size_t)(l->len - i - 1)); l->len--; return A_NONE; } a_error("ValueError", "list.remove(x): x not in list"); }
 static A_CC AV m_list_reverse(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AList *l = LIST(s); for (int64_t i = 0, j = l->len - 1; i < j; i++, j--) { AV t = l->v[i]; l->v[i] = l->v[j]; l->v[j] = t; } return A_NONE; }
 static A_CC AV m_list_clear(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (a_is(s, O_LIST)) LIST(s)->len = 0; else { ADict *d = DICT(s); d->len = d->nent = 0; for (int64_t i = 0; i < d->icap; i++) d->idx[i] = -1; } return A_NONE; }
 static A_CC AV m_list_copy(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (a_is(s, O_LIST)) return a_list(LIST(s)->len, LIST(s)->v); AV r = s.o->kind == O_SET ? a_set() : a_dict(); ADict *d = DICT(s); for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) a_dict_set(DICT(r), d->e[i].k, d->e[i].v); return r; }
@@ -2966,7 +3173,7 @@ static A_CC AV b_int(int n, AV *a, ADict *kw, AV self) {
             }
             a_ntmp = sp; return neg ? a_unop(OP_NEG, acc) : acc;
         }
-        if (end == STR(st)->s || *end) a_error("ValueError", "invalid literal for int(): '%s'", STR(v)->s);
+        if (end == STR(st)->s || *end) a_error("ValueError", "invalid literal for int() with base %d: '%s'", base, STR(v)->s);
         return a_int(r);
     }
     if (a_is_tn(v)) { double d = a_tensor_float(v); if (isnan(d) || isinf(d)) a_error("ValueError", "cannot convert float %f to integer", d); return a_int((int64_t)d); }
@@ -3014,7 +3221,7 @@ static AV minmax(int n, AV *a, ADict *kw, int mx) {
         if (!have || (mx ? a_compare(OP_GT, k, bestk) : a_compare(OP_LT, k, bestk))) { best = x; bestk = k; have = 1; a_tmp[sp + 1] = best; a_tmp[sp + 2] = bestk; }
     }
     a_ntmp = sp;
-    if (!have) { AV d; if (kw && a_dict_get(kw, a_str("default"), &d)) return d; a_error("ValueError", "%s() of an empty sequence", mx ? "max" : "min"); }
+    if (!have) { AV d; if (kw && a_dict_get(kw, a_str("default"), &d)) return d; a_error("ValueError", "%s() iterable argument is empty", mx ? "max" : "min"); }
     return best;
 }
 static A_CC AV b_min(int n, AV *a, ADict *kw, AV self) { if ((n == 1 || kw) && a_is_tn(a[0])) return a_tensor_builtin("min", 1)(n, a, kw, self); (void)self; return minmax(n, a, kw, 0); }
@@ -3159,21 +3366,36 @@ static AV inst_math(AV x, const char *nm) {          /* sin(x) of an object that
     if (f.t == 255) a_error("TypeError", "%s() needs a number", nm);
     return a_call(f, 0, NULL, NULL);
 }
-#define MATH1(nm, fn) static A_CC AV b_##nm(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; if (a_is(a[0], O_INST)) return inst_math(a[0], #nm); if (a_is_tn(a[0])) return a_tensor_builtin(#nm, 1)(n, a, kw, self); if (a_is(a[0], O_QTY)) a_error("UnitError", #nm "() needs a dimensionless number"); if (!num(a[0])) a_error("TypeError", #nm "() needs a number"); return a_float(fn(fval(a[0]))); }
+#define MATH1(nm, fn) static A_CC AV b_##nm(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; if (a_is(a[0], O_INST)) return inst_math(a[0], #nm); if (a_is_tn(a[0])) return a_tensor_builtin(#nm, 1)(n, a, kw, self); if (a_is(a[0], O_QTY)) a_error("UnitError", #nm "() needs a dimensionless number"); if (!num(a[0])) a_error("TypeError", #nm "() needs a number"); double x_ = fval(a[0]), r_ = fn(x_); if (!isfinite(r_) && isfinite(x_)) fp_note(#nm, r_); return a_float(r_); }
 static A_CC AV b_sqrt(int n, AV *a, ADict *kw, AV self) { if (n && a_is(a[0], O_INST)) return inst_math(a[0], "sqrt"); if (n && a_is_tn(a[0])) return a_tensor_builtin("sqrt", 1)(n, a, kw, self);
     (void)n; (void)kw; (void)self;
     if (a_is(a[0], O_QTY)) return qty_binop(OP_POW, a[0], a_float(0.5));
     if (!num(a[0])) a_error("TypeError", "sqrt() needs a number");
-    double x = fval(a[0]); if (x < 0) a_error("ValueError", "math domain error: sqrt of %g", x); return a_float(sqrt(x));
+    double x = fval(a[0]); return a_float(x < 0 ? NAN : sqrt(x));     /* as apsi run: nan for a negative number */
 }
-static double mylog(double x) { if (x <= 0) a_error("ValueError", "math domain error: log of %g", x); return log(x); }
-MATH1(sin, sin) MATH1(cos, cos) MATH1(tan, tan) MATH1(exp, exp) MATH1(log, mylog)
+static double mylog1p(double x) { if (x <= -1) a_error("ValueError", "math domain error"); return log1p(x); }   /* as Python's math.log1p */
+/* inf or nan from a finite number: a note once per kind, in the words apsi run uses (NumPy's names), and the value */
+static void fp_note(const char *fn, double r) {
+    static const char *np[][2] = {{"asin", "arcsin"}, {"acos", "arccos"}, {"atan", "arctan"}, {"log2", "log"}};
+    const char *name = fn;
+    for (size_t i = 0; i < sizeof np / sizeof np[0]; i++) if (!strcmp(np[i][0], fn)) name = np[i][1];
+    char msg[96];
+    if (isnan(r)) snprintf(msg, sizeof msg, "invalid value in %s", name);
+    else if (!strncmp(name, "log", 3)) snprintf(msg, sizeof msg, "divide by zero in %s", name);
+    else snprintf(msg, sizeof msg, "overflow in %s", name);
+    static char seen[16][96]; static int nseen;
+    for (int i = 0; i < nseen; i++) if (!strcmp(seen[i], msg)) return;
+    if (nseen < 16) strcpy(seen[nseen++], msg);
+    fflush(stdout);
+    fprintf(stderr, "apsi: note: %s \xe2\x80\x94 the result holds inf/nan; run with --fp-check to stop at the line where it happens\n", msg);
+}
+MATH1(sin, sin) MATH1(cos, cos) MATH1(tan, tan) MATH1(exp, exp) MATH1(log, log)
 MATH1(log10, log10) MATH1(log2, log2) MATH1(atan, atan) MATH1(asin, asin) MATH1(acos, acos) MATH1(tanh, tanh)
 MATH1(sinh, sinh) MATH1(cosh, cosh)
 
 /* ---- more mathematics */
 static A_CC AV b_cbrt(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; if (a_is(a[0], O_QTY)) return qty_binop(OP_POW, a[0], a_float(1.0 / 3.0)); return a_float(cbrt(fval(a[0]))); }
-MATH1(erf, erf) MATH1(erfc, erfc) MATH1(expm1, expm1) MATH1(log1p, log1p) MATH1(lgamma, lgamma)
+MATH1(erf, erf) MATH1(erfc, erfc) MATH1(expm1, expm1) MATH1(log1p, mylog1p) MATH1(lgamma, lgamma)
 static A_CC AV b_gamma(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_float(tgamma(fval(a[0]))); }
 static A_CC AV b_beta(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; double x = fval(a[0]), y = fval(a[1]); return a_float(exp(lgamma(x) + lgamma(y) - lgamma(x + y))); }
 static A_CC AV b_factorial(int n, AV *a, ADict *kw, AV self) {
@@ -3331,11 +3553,11 @@ static A_CC AV b_randn(int n, AV *a, ADict *kw, AV self) { return with_seed(b_ra
 static A_CC AV b_randint(int n, AV *a, ADict *kw, AV self) { return with_seed(b_randint0, n, a, kw, self); }
 static A_CC AV b_permutation(int n, AV *a, ADict *kw, AV self) { return with_seed(b_permutation0, n, a, kw, self); }
 /* ---- files */
-static A_CC AV b_exists(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; FILE *f = fopen(STR(a_to_str(a[0]))->s, "rb"); if (f) fclose(f); return a_bool(f != NULL); }
+static A_CC AV b_exists(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; FILE *f = fopen(a_fs_path(STR(a_to_str(a[0]))->s, 1, NULL), "rb"); if (f) fclose(f); return a_bool(f != NULL); }
 static A_CC AV b_read_text(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
-    const char *p = STR(a_to_str(a[0]))->s; FILE *f = fopen(p, "rb");
-    if (!f) a_error("FileNotFoundError", "no such file: '%s'", p);
+    const char *p = STR(a_to_str(a[0]))->s; FILE *f = fopen(a_fs_path(p, 1, NULL), "rb");
+    if (!f) a_error("FileNotFoundError", "[Errno 2] No such file or directory: '%s'", p);
     SB b = {0}; char buf[65536]; size_t k;
     while ((k = fread(buf, 1, sizeof buf, f)) > 0) sb_put(&b, buf, (int64_t)k);
     fclose(f);
@@ -3357,8 +3579,8 @@ static A_CC AV b_at(int n, AV *a, ADict *kw, AV self) {
 }
 static A_CC AV b_read_bytes(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
-    const char *p = STR(a_to_str(a[0]))->s; FILE *f = fopen(p, "rb");
-    if (!f) a_error("FileNotFoundError", "no such file: '%s'", p);
+    const char *p = STR(a_to_str(a[0]))->s; FILE *f = fopen(a_fs_path(p, 1, NULL), "rb");
+    if (!f) a_error("FileNotFoundError", "[Errno 2] No such file or directory: '%s'", p);
     SB b = {0}; char buf[65536]; size_t k;
     while ((k = fread(buf, 1, sizeof buf, f)) > 0) sb_put(&b, buf, (int64_t)k);
     fclose(f);
@@ -3383,7 +3605,7 @@ FILE *a_fopen_w(const char *path, const char *mode) {
 }
 static A_CC AV b_write_bytes(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
-    const char *p = STR(a_to_str(a[0]))->s; AV d = a[1]; const char *src; int64_t len; char *tmp = NULL;
+    const char *p = STR(a_to_str(a[0]))->s, *rp = a_fs_path(p, 2, NULL); AV d = a[1]; const char *src; int64_t len; char *tmp = NULL;
     if (a_is(d, O_BYTES) || a_is(d, O_BYTEARRAY)) { AV bb = ba_bytes(d); src = STR(bb)->s; len = STR(bb)->len; }
     else if (a_is(d, O_LIST) || a_is(d, O_TUPLE)) {
         AList *l = (AList *)d.o; len = l->len; tmp = malloc((size_t)(len ? len : 1));
@@ -3393,7 +3615,7 @@ static A_CC AV b_write_bytes(int n, AV *a, ADict *kw, AV self) {
         }
         src = tmp;
     } else a_error("TypeError", "write_bytes() takes bytes, a bytearray or a list of integers 0..255, not %s (use write_text for text, or encode it: s.encode())", a_tname(d));
-    FILE *f = a_fopen_w(p, "wb");
+    FILE *f = a_fopen_w(rp, "wb");
     if (!f) { free(tmp); a_error("OSError", "cannot write '%s'", p); }
     size_t w = fwrite(src, 1, (size_t)len, f); fclose(f); free(tmp);
     if ((int64_t)w != len) a_error("OSError", "cannot write '%s': the disk may be full", p);
@@ -3401,7 +3623,7 @@ static A_CC AV b_write_bytes(int n, AV *a, ADict *kw, AV self) {
 }
 static A_CC AV b_write_text(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
-    const char *p = STR(a_to_str(a[0]))->s; FILE *f = a_fopen_w(p, "wb");
+    const char *p = STR(a_to_str(a[0]))->s; FILE *f = a_fopen_w(a_fs_path(p, 2, NULL), "wb");
     if (!f) a_error("OSError", "cannot write '%s'", p);
     AV s = a_to_str(a[1]); fwrite(STR(s)->s, 1, (size_t)STR(s)->len, f); fclose(f);
     return A_NONE;
@@ -3572,7 +3794,7 @@ static A_CC AV b_clock(int n, AV *a, ADict *kw, AV self) {
     return a_qty((double)ts.tv_sec + ts.tv_nsec * 1e-9, sec, NULL, 1.0);       /* seconds, as in apsi run */
 }
 static A_CC AV b_getenv(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; const char *v = getenv(STR(a_to_str(a[0]))->s);
-    if (!(a_perm & A_PERM_ENV) && strncmp(STR(a_to_str(a[0]))->s, "APSI_", 5)) a_error("PermissionError", "reading environment variable '%s' needs --allow-env", STR(a_to_str(a[0]))->s);
+    if (strncmp(STR(a_to_str(a[0]))->s, "APSI_", 5)) a_env_check(STR(a_to_str(a[0]))->s);
     return v ? a_str(v) : (n > 1 ? a[1] : A_NONE); }
 static A_CC AV b_getenv_lib(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; const char *v = getenv(STR(a_to_str(a[0]))->s); return v ? a_str(v) : (n > 1 ? a[1] : A_NONE); }
 static A_CC AV b_program_dir(int n, AV *a, ADict *kw, AV self) {      /* the folder of the program's source file */
@@ -3790,8 +4012,10 @@ static void stack_init(void) {
 }
 void a_init(int argc, char **argv) {
     stack_init();
+    a_policy_init();
     int keep = 1;
     for (int i = 1; i < argc; i++) {
+        if (a_policy_on()) { argv[keep++] = argv[i]; continue; }   /* apsi run's policy: every argument is the program's */
         int f = strcmp(argv[i], "--") ? perm_flag(argv[i]) : 0;
         if (f & 0x200) { a_perm = 0; continue; }
         if (f & 0x100) { a_perm |= f & 0xff; continue; }
@@ -3937,7 +4161,7 @@ AV a_list_of(AV v) { if (a_is(v, O_LIST)) return v; AV l = a_list(0, NULL); int 
 #endif
 AV a_cload(const char *path) {          /* NULL: the C sources built into this program */
     void *h;
-    if (path) a_need(A_PERM_FFI, "cload()");
+    if (path) { char w[600]; snprintf(w, sizeof w, "cload(\"%s\")", path); a_need(A_PERM_FFI, w); }   /* as apsi run */
 #ifdef _WIN32
     h = path ? (void *)LoadLibraryA(path) : (void *)GetModuleHandleA(NULL);
 #else
@@ -3971,3 +4195,291 @@ const char *a_c_str(AV v) { if (v.t == T_NONE) return NULL; return STR(a_to_str(
 void a_float_repr(double x, char *out, size_t cap) { float_repr(x, out, cap); }
 const char *a_tname(AV v) { return tname(v); }
 void a_slice_bounds(AV sl, int64_t n, int64_t *lo, int64_t *hi, int64_t *st) { slice_bounds((ASlice *)sl.o, n, lo, hi, st); }
+
+/* ---- operations with their place in the source: the place is set only while the general path runs */
+#define AT_BEGIN(pos) AFrame *f_ = a_frame; int o_ = f_ ? f_->pos : 0; if (f_) f_->pos = pos;
+#define AT_END if (f_) f_->pos = o_;
+A_CC AV a_binop_at(int op, AV a, AV b, int pos) { AT_BEGIN(pos) AV r = a_binop(op, a, b); AT_END return r; }
+A_CC AV a_cmp_at(int op, AV a, AV b, int pos) { AT_BEGIN(pos) AV r = a_cmp_slow(op, a, b); AT_END return r; }
+A_CC AV a_getitem_at_slow(AV o, AV i, int pos) { AT_BEGIN(pos) AV r = a_getitem(o, i); AT_END return r; }
+A_CC AV a_getitem2_at(AV o, AV i, AV j, int pos) { AT_BEGIN(pos) AV r = a_getitem2(o, i, j); AT_END return r; }
+A_CC AV a_attrk_at(AV o, AV key, int pos) {                   /* a_attrk; the place only for the general path */
+    if (a_is(o, O_INST)) {
+        AInst *s = (AInst *)o.o; AV v;
+        if (a_dict_get(s->attrs, key, &v)) { if (!a_is(v, O_INST) || !descr_kind(v)) return v; goto general; }
+        for (AClass *c = s->cls; c; c = c->base) if (a_dict_get(c->attrs, key, &v)) { if (a_is(v, O_INST) && descr_kind(v)) goto general; return a_is(v, O_FUNC) ? a_bound(o, v) : v; }
+    }
+general:;
+    AT_BEGIN(pos) AV r = a_attr(o, STR(key)->s); AT_END return r;
+}
+
+/* =================================================================== the run policy (as apsi run enforces it)
+   `apsi run` hands the program the same policy the Python host enforces (security.py), in APSI_POLICY, one rule per
+   line: "base DIR" (relative paths are read from the program's folder), "read *" / "read -" / "read DIR" (and the
+   same for write, net, env), "protect ROOT" (never written), "secret ROOT" (never read through a blanket grant),
+   "guard LIMIT WINDOW" (the ransomware / wiper monitor), "private" (a wildcard --allow-net may not reach private
+   addresses), "audit FILE" (security events are logged there). A program run without it (a built executable started
+   by hand) keeps the coarse permissions it was built with. */
+#include <ctype.h>
+#include <time.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <windows.h>
+#define A_SEP '\\'
+#define strcasecmp _stricmp
+#else
+#include <limits.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#define A_SEP '/'
+#endif
+typedef struct { int all, n; char **v; } AScope;           /* all: anywhere; n == 0 and !all: denied */
+static struct {
+    int on, guard, priv, ffi, python, gl; double gw; char base[4096]; AScope read, write, net, env; char **prot, **secret, **own; int nprot, nsecret, nown;
+    char audit[4096];
+} pol;
+static void scope_add(AScope *s, const char *x) {
+    if (!strcmp(x, "*")) { s->all = 1; return; }
+    if (!strcmp(x, "-")) return;
+    s->v = (char **)realloc(s->v, sizeof(char *) * (size_t)(s->n + 1)); s->v[s->n++] = strdup(x);
+}
+static void list_add(char ***l, int *n, const char *x) { *l = (char **)realloc(*l, sizeof(char *) * (size_t)(*n + 1)); (*l)[(*n)++] = strdup(x); }
+void a_policy_init(void) {
+    const char *p = getenv("APSI_POLICY");
+    if (!p || !*p) return;
+    pol.on = 1;
+    char *all = strdup(p), *next = all;
+    while (next && *next) {
+        char *ln = next, *nl = strchr(ln, '\n'); next = nl ? nl + 1 : NULL; if (nl) *nl = 0;
+        if (!*ln) continue;
+        char *sp = strchr(ln, ' '); const char *arg = sp ? sp + 1 : ""; if (sp) *sp = 0;
+        if (!strcmp(ln, "base")) snprintf(pol.base, sizeof pol.base, "%s", arg);
+        else if (!strcmp(ln, "read")) scope_add(&pol.read, arg);
+        else if (!strcmp(ln, "write")) scope_add(&pol.write, arg);
+        else if (!strcmp(ln, "net")) scope_add(&pol.net, arg);
+        else if (!strcmp(ln, "env")) scope_add(&pol.env, arg);
+        else if (!strcmp(ln, "protect")) list_add(&pol.prot, &pol.nprot, arg);
+        else if (!strcmp(ln, "secret")) list_add(&pol.secret, &pol.nsecret, arg);
+        else if (!strcmp(ln, "guard")) { pol.guard = 1; pol.gl = atoi(arg); const char *w = strchr(arg, ' '); pol.gw = w ? atof(w + 1) : 20; }
+        else if (!strcmp(ln, "private")) pol.priv = 1;
+        else if (!strcmp(ln, "ffi")) pol.ffi = 1;
+        else if (!strcmp(ln, "own")) list_add(&pol.own, &pol.nown, arg);
+        else if (!strcmp(ln, "python")) pol.python = !strcmp(arg, "all") ? 2 : 1;
+        else if (!strcmp(ln, "audit")) snprintf(pol.audit, sizeof pol.audit, "%s", arg);
+    }
+    free(all);
+    a_perm = (pol.read.all || pol.read.n || pol.write.all || pol.write.n ? A_PERM_FS : 0) | (pol.net.all || pol.net.n ? A_PERM_NET : 0)
+           | (pol.env.all || pol.env.n ? A_PERM_ENV : 0) | (pol.ffi ? A_PERM_FFI : 0);
+}
+int a_policy_on(void) { return pol.on; }
+static void pol_record(const char *kind, const char *detail) {   /* security.py _record: one JSON line per event */
+    if (!pol.audit[0]) return;
+    FILE *f = fopen(pol.audit, "ab"); if (!f) return;
+    time_t t = time(NULL); struct tm tmv;
+#ifdef _WIN32
+    localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);
+#endif
+    char ts[32]; strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%S", &tmv);
+    fprintf(f, "{\"t\": \"%s\", \"event\": \"%s\", \"detail\": \"", ts, kind);
+    for (const char *c = detail; *c; c++) { if (*c == '"' || *c == '\\') fputc('\\', f); if ((unsigned char)*c >= 32) fputc(*c, f); }
+    fprintf(f, "\", \"pid\": %d}\n", (int)
+#ifdef _WIN32
+        GetCurrentProcessId()
+#else
+        getpid()
+#endif
+    );
+    fclose(f);
+}
+static int same_prefix(const char *a, const char *b, size_t n) {
+#ifdef _WIN32
+    return !_strnicmp(a, b, n);
+#else
+    return !strncmp(a, b, n);
+#endif
+}
+static int within(const char *full, const char *root) {           /* security._within: the folder or inside it */
+    size_t n = strlen(root); while (n > 1 && (root[n - 1] == '/' || root[n - 1] == '\\')) n--;
+    if (!same_prefix(full, root, n)) return 0;
+    return full[n] == 0 || full[n] == '/' || full[n] == '\\';
+}
+/* the absolute path with . and .. taken out and links resolved as far as the path exists (os.path.realpath) */
+static void real_path(const char *path, char *out, size_t cap) {
+    char tmp[8192];
+    int abs_ = path[0] == '/' || path[0] == '\\' || (path[0] && path[1] == ':');
+    if (abs_ || !pol.base[0]) snprintf(tmp, sizeof tmp, "%s", path);
+    else snprintf(tmp, sizeof tmp, "%s%c%s", pol.base, A_SEP, path);
+#ifdef _WIN32
+    if (!_fullpath(out, tmp, cap)) snprintf(out, cap, "%s", tmp);
+    for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
+#else
+    if (tmp[0] != '/') { char cwd[4096]; if (getcwd(cwd, sizeof cwd)) { char t2[8192]; snprintf(t2, sizeof t2, "%s/%s", cwd, tmp); snprintf(tmp, sizeof tmp, "%s", t2); } }
+    /* lexical clean-up first, then the longest part that exists is resolved by realpath() */
+    char *parts[1024]; int np = 0; char buf[8192]; snprintf(buf, sizeof buf, "%s", tmp);
+    for (char *s = buf, *e; s && np < 1024; s = e) {
+        e = strchr(s, '/'); if (e) *e++ = 0;
+        if (!strcmp(s, ".") || !*s) continue;
+        if (!strcmp(s, "..")) { if (np) np--; continue; }
+        parts[np++] = s;
+    }
+    char clean[8192] = ""; size_t k = 0;
+    for (int i = 0; i < np; i++) k += (size_t)snprintf(clean + k, sizeof clean - k, "/%s", parts[i]);
+    if (!np) snprintf(clean, sizeof clean, "/");
+    char res[PATH_MAX];
+    for (int cut = np; cut >= 0; cut--) {                      /* the existing prefix, then the rest as written */
+        char pre[8192] = ""; size_t q = 0;
+        for (int i = 0; i < cut; i++) q += (size_t)snprintf(pre + q, sizeof pre - q, "/%s", parts[i]);
+        if (!cut) snprintf(pre, sizeof pre, "/");
+        if (realpath(pre, res)) {
+            size_t m = (size_t)snprintf(out, cap, "%s", strcmp(res, "/") ? res : "");
+            for (int i = cut; i < np && m < cap; i++) m += (size_t)snprintf(out + m, cap - m, "/%s", parts[i]);
+            if (!out[0]) snprintf(out, cap, "/");
+            return;
+        }
+    }
+    snprintf(out, cap, "%s", clean);
+#endif
+}
+static void scope_text(const AScope *s, char *out, size_t cap) {
+    size_t k = 0; out[0] = 0;
+    for (int i = 0; i < s->n && k < cap; i++) k += (size_t)snprintf(out + k, cap - k, "%s%s", i ? ", " : "", s->v[i]);
+}
+/* the ransomware / wiper monitor (guard.BehaviourMonitor): existing files changed or removed, counted per window */
+static struct { char **touched; int nt, ct; double *ev; int ne, ce; } mon;
+static double mono_now(void) {
+#ifdef _WIN32
+    return (double)GetTickCount64() / 1000.0;
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+#endif
+}
+static void destructive(const char *full, const char *what) {
+    char tripped[600] = "";
+    const char *nm = strrchr(full, A_SEP); nm = nm ? nm + 1 : full;
+    if (!strncmp(nm, ".apsi-decoy", 11)) snprintf(tripped, sizeof tripped, "touched decoy file %s", full);
+    else {
+        struct stat st;
+        if (!stat(full, &st)) {
+            for (int i = 0; i < mon.nt; i++) if (!strcmp(mon.touched[i], full)) return;
+            if (mon.nt == mon.ct) { mon.ct = mon.ct ? mon.ct * 2 : 64; mon.touched = (char **)realloc(mon.touched, sizeof(char *) * (size_t)mon.ct); }
+            mon.touched[mon.nt++] = strdup(full);
+            double now = mono_now();
+            if (mon.ne == mon.ce) { mon.ce = mon.ce ? mon.ce * 2 : 64; mon.ev = (double *)realloc(mon.ev, sizeof(double) * (size_t)mon.ce); }
+            mon.ev[mon.ne++] = now;
+            int drop = 0; while (drop < mon.ne && now - mon.ev[drop] > pol.gw) drop++;
+            if (drop) { memmove(mon.ev, mon.ev + drop, sizeof(double) * (size_t)(mon.ne - drop)); mon.ne -= drop; }
+            if (mon.ne > pol.gl) snprintf(tripped, sizeof tripped, "%d existing files modified or deleted in %.0f s by %s (limit %d)", mon.ne, pol.gw, what, pol.gl);
+        }
+    }
+    if (tripped[0]) {
+        pol_record("guard-stop", tripped);
+        a_error("PermissionError", "Apsi Guard stopped the program: %s. This looks like ransomware or a wiper. If it is intended, raise the limit with APSI_GUARD_MAX_OVERWRITES.", tripped);
+    }
+}
+static int bad_device(const char *path) {
+#ifdef _WIN32
+    char p[4096]; snprintf(p, sizeof p, "%s", path); for (char *c = p; *c; c++) if (*c == '/') *c = '\\';
+    if (!strncmp(p, "\\\\?\\", 4) || !strncmp(p, "\\\\.\\", 4)) return 1;
+    const char *b = strrchr(p, '\\'); b = b ? b + 1 : p; char stem[16]; size_t k = 0;
+    while (b[k] && b[k] != '.' && k < 15) { stem[k] = (char)toupper((unsigned char)b[k]); k++; } stem[k] = 0;
+    static const char *bad[] = {"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+                                "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) if (!strcmp(stem, bad[i])) return 2;
+    if (strlen(p) > 2 && strchr(p + 2, ':')) return 3;
+#else
+    (void)path;
+#endif
+    return 0;
+}
+/* the path a file operation uses, after the checks apsi run makes (security.check_path); mode 1 read, 2 write, 3 both */
+const char *a_fs_path(const char *path, int mode, const char *what) {
+    static _Thread_local char bufs[4][8192]; static _Thread_local int turn;
+    if (!pol.on) return path;
+    if (!what) what = "file access";
+    if (!path || !*path) a_error("PermissionError", "%s: path must be a non-empty string", what);
+    int dev = bad_device(path);
+    if (dev == 1) a_error("PermissionError", "%s: device and \\\\?\\ paths are not allowed", what);
+    if (dev == 2) a_error("PermissionError", "%s: '%s' is a reserved device name", what, path);
+    if (dev == 3) a_error("PermissionError", "%s: alternate data streams are not allowed ('%s')", what, path);
+    char *full = bufs[turn]; turn = (turn + 1) & 3;
+    real_path(path, full, sizeof bufs[0]);
+    if (a_frame && frame_internal(a_frame))                       /* Apsi's own files (~/.apsi: hub cache, store), */
+        for (int i = 0; i < pol.nown; i++) if (within(full, pol.own[i])) return full;   /* used by its library, as on the host */
+    const AScope *sc[2]; int ns = 0;
+    if (mode & 1) sc[ns++] = &pol.read;
+    if (mode & 2) sc[ns++] = &pol.write;
+    for (int i = 0; i < ns; i++) {
+        if (!sc[i]->all && !sc[i]->n) {
+            const char *flag = mode == 3 ? "--allow-read and --allow-write" : sc[i] == &pol.read ? "--allow-read" : "--allow-write";
+            a_error("PermissionError", "%s ('%s') needs %s permission; run with %s (or a profile that allows it)", what, path,
+                    mode == 1 ? "read" : mode == 2 ? "write" : "rw", flag);
+        }
+        if (!sc[i]->all) {
+            int ok = 0; for (int j = 0; j < sc[i]->n && !ok; j++) ok = within(full, sc[i]->v[j]);
+            if (!ok) { char t[2048]; scope_text(sc[i], t, sizeof t); a_error("PermissionError", "%s: '%s' is outside the allowed folders (%s)", what, path, t); }
+        }
+    }
+    if ((mode & 2) && pol.guard) destructive(full, what);
+    if (mode & 2) for (int i = 0; i < pol.nprot; i++) if (within(full, pol.prot[i])) {
+        pol_record("denied-write", full);
+        a_error("PermissionError", "%s: '%s' is a protected location (Apsi settings, the runtime, system folders, shell start-up files); programs can never write there", what, path);
+    }
+    if ((mode & 1) && pol.read.all) for (int i = 0; i < pol.nsecret; i++) if (within(full, pol.secret[i])) {
+        pol_record("denied-read", full);
+        char dir[8192]; snprintf(dir, sizeof dir, "%s", full); char *cut = strrchr(dir, A_SEP); if (cut && cut != dir) *cut = 0;
+        a_error("PermissionError", "%s: '%s' holds credentials or browser data; allow it explicitly with --allow-read=%s", what, path, dir);
+    }
+    return full;
+}
+/* security.check_net: --allow-net=host, host:port, :port, *.domain */
+void a_net_check(const char *host, int64_t port, const char *what) {
+    if (!pol.on) { a_need(A_PERM_NET, what ? what : "network access"); return; }
+    if (!what) what = "network access";
+    if (!pol.net.all && !pol.net.n) a_error("PermissionError", "%s needs permission 'net'; run with --allow-net or --allow-net=%s", what, host);
+    if (pol.net.all) return;
+    char h[512]; snprintf(h, sizeof h, "%s", host ? host : ""); for (char *c = h; *c; c++) *c = (char)tolower((unsigned char)*c);
+    for (int i = 0; i < pol.net.n; i++) {
+        char e[512]; snprintf(e, sizeof e, "%s", pol.net.v[i]); for (char *c = e; *c; c++) *c = (char)tolower((unsigned char)*c);
+        char *colon = strchr(e, ':'); const char *pp = ""; int one = colon && !strchr(colon + 1, ':');
+        if (e[0] == ':') { if (port >= 0 && atoll(e + 1) == port) return; continue; }
+        if (one) { *colon = 0; pp = colon + 1; }
+        int port_ok = !*pp || port < 0 || atoll(pp) == port;
+        if ((!strcmp(e, h) || !strcmp(e, "*")) && port_ok) return;
+        if (e[0] == '*' && e[1] == '.') { size_t le = strlen(e + 1), lh = strlen(h); if (lh >= le && !strcmp(h + lh - le, e + 1) && port_ok) return; }
+    }
+    char d[600]; snprintf(d, sizeof d, "%s:%lld", host, (long long)port); pol_record("denied-net", d);
+    char t[2048]; scope_text(&pol.net, t, sizeof t);
+    if (port >= 0) a_error("PermissionError", "%s: '%s:%lld' is not in --allow-net (%s)", what, host, (long long)port, t);
+    a_error("PermissionError", "%s: '%s' is not in --allow-net (%s)", what, host, t);
+}
+/* security.resolve_checked: an address a wildcard grant must not reach (metadata, link-local; private under strict) */
+void a_net_ip_check(const char *host, const char *ip, int linklocal, int priv, const char *what) {
+    if (!pol.on || (!linklocal && !priv)) return;
+    int explicit_ = 0;
+    if (!pol.net.all) for (int i = 0; i < pol.net.n && !explicit_; i++) {
+        char e[512]; snprintf(e, sizeof e, "%s", pol.net.v[i]); char *c = strchr(e, ':'); if (c) *c = 0;
+        explicit_ = !strcasecmp(e, host);
+    }
+    if (!what) what = "network access";
+    char d[600]; snprintf(d, sizeof d, "%s -> %s", host, ip);
+    if (linklocal && !explicit_) { pol_record("denied-net", d); a_error("PermissionError", "%s: '%s' resolves to %s (link-local/metadata); this address is blocked unless the host is listed exactly in --allow-net", what, host, ip); }
+    if (priv && !explicit_ && pol.net.all && pol.priv) { pol_record("denied-net", d); a_error("PermissionError", "%s: '%s' resolves to private address %s; list it in --allow-net to reach internal services", what, host, ip); }
+}
+/* security.check_env */
+void a_env_check(const char *name) {
+    if (!pol.on) { if (!(a_perm & A_PERM_ENV)) a_error("PermissionError", "reading environment variable '%s' needs --allow-env", name); return; }
+    if (!pol.env.all && !pol.env.n) a_error("PermissionError", "reading environment variable '%s' needs --allow-env", name);
+    if (pol.env.all) return;
+    for (int i = 0; i < pol.env.n; i++) if (!strcmp(pol.env.v[i], name)) return;
+    char t[2048]; scope_text(&pol.env, t, sizeof t);
+    a_error("PermissionError", "environment variable '%s' is not in --allow-env (%s)", name, t);
+}
+/* pyimport / import of a Python module with a native stand-in: interop._need_python, under apsi run's policy */
+void a_py_need(const char *what, int all) {
+    if (!pol.on || a_pymode) return;
+    const char *flag = all ? "--allow-python=all" : "--allow-python";
+    if (!pol.python) a_error("PermissionError", "%s uses Python and needs %s (or --allow-all)", what, flag);
+    if (all && pol.python != 2) a_error("PermissionError", "%s would bypass Apsi's permissions; it needs %s (or the developer profile)", what, flag);
+}

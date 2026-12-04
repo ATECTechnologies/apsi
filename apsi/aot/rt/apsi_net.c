@@ -406,9 +406,61 @@ static AV net_posix_http(const char *method, const char *url, AV headers, AV bod
 }
 #endif
 
+/* apsi run's network rules (security.check_net and resolve_checked): the host must be granted, and the addresses it
+   resolves to must not be metadata / link-local (or, under the strict profile, private) through a wildcard grant */
+static void net_classify(const struct sockaddr *sa, int *ll, int *pv, char *ip, size_t cap) {
+    *ll = *pv = 0; ip[0] = 0;
+    const unsigned char *b = NULL; unsigned char v4[4];
+    if (sa->sa_family == AF_INET) { b = (const unsigned char *)&((const struct sockaddr_in *)sa)->sin_addr; memcpy(v4, b, 4); }
+    else if (sa->sa_family == AF_INET6) {
+        const unsigned char *a6 = (const unsigned char *)&((const struct sockaddr_in6 *)sa)->sin6_addr;
+        static const unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        if (!memcmp(a6, mapped, 12)) { memcpy(v4, a6 + 12, 4); b = v4; }
+        else {
+            size_t k = 0; for (int i = 0; i < 16; i += 2) k += (size_t)snprintf(ip + k, cap - k, "%s%x", i ? ":" : "", (a6[i] << 8) | a6[i + 1]);
+            int zero = 1; for (int i = 0; i < 15; i++) zero &= a6[i] == 0;
+            if (zero && a6[15] == 0) *ll = 1;                        /* :: */
+            else if (zero && a6[15] == 1) *pv = 1;                   /* ::1 */
+            else if (a6[0] == 0xfe && (a6[1] & 0xc0) == 0x80) *ll = 1;   /* fe80::/10 */
+            else if (a6[0] == 0xff) *ll = 1;                         /* multicast */
+            else if ((a6[0] & 0xfe) == 0xfc) *pv = 1;                /* fc00::/7 */
+            return;
+        }
+    } else return;
+    snprintf(ip, cap, "%u.%u.%u.%u", v4[0], v4[1], v4[2], v4[3]);
+    if (v4[0] == 169 && v4[1] == 254) *ll = 1;
+    else if (v4[0] >= 224) *ll = 1;                                  /* multicast and reserved */
+    else if (!v4[0] && !v4[1] && !v4[2] && !v4[3]) *ll = 1;
+    else if (v4[0] == 0 || v4[0] == 10 || v4[0] == 127 || (v4[0] == 172 && (v4[1] & 0xf0) == 16) || (v4[0] == 192 && v4[1] == 168)
+             || (v4[0] == 192 && v4[1] == 0 && v4[2] == 2) || (v4[0] == 198 && (v4[1] & 0xfe) == 18) || (v4[0] == 198 && v4[1] == 51 && v4[2] == 100)
+             || (v4[0] == 203 && v4[1] == 0 && v4[2] == 113)) *pv = 1;
+}
+static void net_guard(const char *host, int64_t port, const char *what) {
+    a_net_check(host, port, what);
+    if (!a_policy_on()) return;
+    net_init();
+    struct addrinfo hints, *ai = NULL, *p; memset(&hints, 0, sizeof hints); hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+    char ps[16]; snprintf(ps, sizeof ps, "%lld", (long long)port);
+    int rc = getaddrinfo(host, ps, &hints, &ai);
+    if (rc || !ai) {                                                 /* as security.resolve_checked */
+#ifdef _WIN32
+        a_error("PermissionError", "%s: cannot resolve '%s' ([Errno %d] getaddrinfo failed)", what, host, WSAGetLastError());
+#else
+        a_error("PermissionError", "%s: cannot resolve '%s' ([Errno %d] %s)", what, host, rc, gai_strerror(rc));
+#endif
+    }
+    struct { int ll, pv; char ip[64]; } got[32]; int ng = 0;
+    for (p = ai; p && ng < 32; p = p->ai_next) { net_classify(p->ai_addr, &got[ng].ll, &got[ng].pv, got[ng].ip, sizeof got[ng].ip); ng++; }
+    freeaddrinfo(ai);
+    for (int i = 0; i < ng; i++) a_net_ip_check(host, got[i].ip, got[i].ll, got[i].pv, what);
+}
 BI(lb_net) {
     (void)self; (void)kw; const char *op = lib_str(a[0], "net")->s;
-    if (!strcmp(op, "connect") || !strcmp(op, "request")) a_need(A_PERM_NET, "network access");
+    if (!strcmp(op, "connect")) net_guard(lib_str(a[1], "net")->s, a[2].i, n > 4 && a_is(a[4], O_STR) ? STR(a[4])->s : "network access");
+    if (!strcmp(op, "request")) {
+        const char *what = n > 6 && a_is(a[6], O_STR) ? STR(a[6])->s : "network access";
+        NetURL gu; if (net_parse_url(lib_str(a[2], "net")->s, &gu)) net_guard(gu.host, gu.port, what); else a_need(A_PERM_NET, what);
+    }
     if (!strcmp(op, "connect")) return net_connect(lib_str(a[1], "net")->s, a[2].i, n > 3 ? a_c_f64(a[3]) : 0);
     if (!strcmp(op, "tls")) return net_tls(net_get(a[1]), lib_str(a[2], "net")->s, n > 3 ? a_truthy(a[3]) : 1);
     if (!strcmp(op, "send")) {

@@ -1,0 +1,8 @@
+use net
+for u in ["http://169.254.169.254/latest", "http://other.invalid/x"]:
+    try:
+        print(net.http_get(u, timeout=2))
+    except PermissionError as e:
+        print("P", e)
+    except Exception as e:
+        print("X", e)

@@ -1,0 +1,11 @@
+struct P:
+    x: Int
+class C:
+    fn __init__(self):
+        self.v = 1
+let tries = [fn() => [1].apend(2), fn() => "s".uper(), fn() => P(x=1).y, fn() => C().w, fn() => C().vv, fn() => record(a=1, b=2).c]
+for t in tries:
+    try:
+        t()
+    except AttributeError as e:
+        print(e)

@@ -387,6 +387,8 @@ def _wrap_python_error(e):
                              + _type_hint(msg))
             err.focus = "+"
             return err
+        if "unhashable type: 'numpy.ndarray'" in msg:      # a list of whole numbers as an index is read as a tensor
+            msg = msg.replace("'numpy.ndarray'", "'list'")
         err = RuntimeErr(f"type error: {msg}" + _type_hint(msg))
         if "has no len()" in msg:
             err.focus = "len("

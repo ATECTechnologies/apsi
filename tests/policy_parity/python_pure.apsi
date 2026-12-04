@@ -1,0 +1,4 @@
+let m = pyimport("math")
+print(m.sqrt(4.0))
+let s = pyimport("statistics")
+print(s.median([3, 1, 2]))

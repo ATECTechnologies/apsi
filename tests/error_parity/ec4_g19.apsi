@@ -1,0 +1,1 @@
+print(open("/nonexistent/x.txt").read())

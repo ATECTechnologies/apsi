@@ -374,9 +374,29 @@ def _():
 
 @item("A10-parallel", "large builds: all cores, only changed functions/modules rebuilt, faster than the same C/C++")
 def _():
-    src = open(os.path.join(ROOT, "apsi", "aot", "build.py"), encoding="utf-8").read()
-    need("prelude.o" in src or "module_objects" in src,
-         "the prelude and stdlib are compiled into every program (no cached per-module objects, no parallel build)")
+    if not cc():
+        raise Skip("no C compiler")
+    # a program large enough to be split: 400 functions; one line changed must rebuild only part of it
+    body = "".join(f"fn f{i}(x):\n    let y = x * {i} + 1\n    return y - {i}\n\n" for i in range(400))
+    p = _write(body + "print(f1(2) + f399(3))\n")
+    r = apsi("build", "--native", p, "-o", p + ".bin", timeout=1800)
+    need(r.returncode == 0, r.stderr[-300:])
+    m = re.search(r"program: (\d+) parts in parallel\s+(\d+) rebuilt, (\d+) cached", r.stdout + r.stderr)
+    need(m is not None, "a large program is built as one piece (no parts compiled in parallel): "
+                        + (r.stdout + r.stderr)[-300:])
+    with open(p, encoding="utf-8") as f:
+        src = f.read()
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(src.replace("return y - 200\n", "return y - 201\n"))
+    r = apsi("build", "--native", p, "-o", p + ".bin", timeout=1800)
+    m = re.search(r"program: (\d+) parts in parallel\s+(\d+) rebuilt, (\d+) cached", r.stdout + r.stderr)
+    need(r.returncode == 0 and m is not None, (r.stdout + r.stderr)[-300:])
+    parts, rebuilt = int(m.group(1)), int(m.group(2))
+    need(rebuilt < parts, f"one changed line rebuilt {rebuilt} of {parts} parts")
+    exe = next((x for x in (os.path.join(p + ".bin", "p"), os.path.join(p + ".bin", "p.exe"), p + ".bin")
+                if os.path.isfile(x)), p + ".bin")
+    out = subprocess.run([exe], capture_output=True, text=True, timeout=60).stdout.strip()
+    need(out == str((2 * 1 + 1 - 1) + (3 * 399 + 1 - 399)), f"the rebuilt program printed {out!r}")
 
 
 # ============================================================================ B: every change
@@ -415,7 +435,13 @@ def _():
         raise Skip("HANDOFF_QUICK: run tests/example_parity.py")
     r = subprocess.run([PY, os.path.join(HERE, "example_parity.py")], capture_output=True, text=True, env=ENV,
                        timeout=7200)
-    need(r.returncode == 0, r.stdout[-500:])
+    fails, keep = [], False
+    for line in r.stdout.splitlines():                 # the failing examples with their reasons, and the total
+        if re.match(r"\[\d+/\d+\] ", line):
+            keep = " FAIL " in line
+        if keep or line.startswith("examples:"):
+            fails.append(line)
+    need(r.returncode == 0, "\n".join(fails)[-3000:] or r.stdout[-500:])
 
 
 @item("P1-speed", "the own runtime is faster than apsi run --python in every speed program")

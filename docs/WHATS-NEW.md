@@ -4,12 +4,25 @@
 `dev/3.07.2` branch now; it grows with the version. The changes of 2.6.6 are in
 [What's new in 2.6.6](WHATS-NEW-2.6.6.md).
 
+- [`apsi run` without Python](#apsi-run-without-python)
 - [The language](#the-language)
 - [Errors that point at the exact place](#errors-that-point-at-the-exact-place)
 - [Async without Python](#async-without-python)
 - [Python from Apsi](#python-from-apsi)
 - [Files, models and data](#files-models-and-data)
 - [Tools](#tools)
+
+## `apsi run` without Python
+
+- `apsi run app.apsi` compiles the program to machine code with Apsi's own runtime (once; cached) and runs that: no
+  Python at run time. `apsi run --python` (or `APSI_RUN=python`) uses the Python host.
+- A first build longer than `APSI_BUILD_WAIT` seconds (default 3) goes on in the background, and that one run is
+  made on the host. `--aot` waits for the build.
+- A program that calls Python (`pyimport`), stdin, and the options only the host has run on the host, silently.
+- The same rules on both engines: Apsi Guard, file scopes (paths are read from the program's folder), protected and
+  credential locations, `--allow-net` hosts and blocked addresses, `--allow-env` names, the wiper monitor,
+  `--timeout`. The same error reports. See [Native code](NATIVE.md).
+- A large native build is compiled in parts on all cores, each part cached: a one-line change rebuilds its part only.
 
 ## The language
 
@@ -43,6 +56,9 @@ fields). **Type aliases:** `type Vec3f = Tensor[3, float32]`.
 
 - An expression inside an f-string reports its own line and column.
 - With several calls on one line, the error points at the call that failed, on every engine.
+- On the own runtime an error reads as on the host: the file as given, the column of the operator, the `[`, the key
+  or the attribute's name, the same words (`index out of range for this List …`, `key not found: …`,
+  `Str has no attribute 'uper' (did you mean 'upper'?)`), and repeated calls folded in the trace.
 - "Did you mean" only names something that exists in that place and works there; a test applies every suggestion
   and runs the program.
 - `:doc value_and_grad` (and every autodiff function) shows the full description: parameters, the shapes it

@@ -1,0 +1,27 @@
+let r = record(a=1)
+let d = {"a": 1}
+let x = [1]
+try:
+    print(r.b)
+except AttributeError as e:
+    print("A", e)
+try:
+    print(d["b"])
+except KeyError as e:
+    print("K", e)
+try:
+    print(x[3])
+except IndexError as e:
+    print("I", e)
+try:
+    print(1 / 0)
+except ZeroDivisionError as e:
+    print("Z", e)
+try:
+    print(len(5))
+except TypeError as e:
+    print("T", e)
+try:
+    print(int("x"))
+except ValueError as e:
+    print("V", e)

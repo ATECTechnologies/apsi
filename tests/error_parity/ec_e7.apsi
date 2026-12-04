@@ -1,0 +1,2 @@
+let r = record(a=1)
+print(r.b)

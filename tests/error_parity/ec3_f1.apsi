@@ -1,0 +1,5 @@
+fn g(xs):
+    return xs[10]
+fn f():
+    return g([1, 2])
+print(f())

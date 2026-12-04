@@ -1,0 +1,17 @@
+use env
+write_text("out/a.txt", "x")
+print(read_text("out/a.txt"))
+print(exists("out/a.txt"))
+try:
+    write_text("/etc/apsi_test.txt", "x")
+except PermissionError as e:
+    print("P", e)
+let h = env.get("HOME")
+try:
+    print(read_text(h + "/.ss" + "h/id_rsa"))
+except PermissionError as e:
+    print("S", e)
+try:
+    print(env.get("PATH") is not none)
+except PermissionError as e:
+    print("E", e)

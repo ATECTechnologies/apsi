@@ -1,0 +1,5 @@
+print(sqrt(-1.0))
+print(sqrt(-4))
+print(log(-1))
+print(log(0))
+print(acos(2))

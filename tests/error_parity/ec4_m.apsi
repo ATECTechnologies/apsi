@@ -1,0 +1,8 @@
+print(exp(1000))
+print(log10(-1))
+print(log2(0))
+print(asin(3))
+print(cosh(1000))
+print(log1p(-2))
+print(sqrt(-4))
+print(1.0 / 0.0)

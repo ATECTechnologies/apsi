@@ -110,6 +110,67 @@ def perms_of_args(args):
     return bits
 
 
+def split_c(c, parts):
+    """The program's C as translation units that compile side by side: [common declarations + the globals + main,
+    functions …, functions …]. None when the C does not have the plain layout this needs (then it is one unit).
+    The functions become external (hidden), the globals G / K / M are defined once and declared everywhere."""
+    import re
+    lines = c.split("\n")
+    try:
+        cut = lines.index("#include <stdint.h>")
+        mi = lines.index("int main(int argc, char **argv) {")
+    except ValueError:
+        return None
+    head, body, main = lines[:cut + 1], lines[cut + 1:mi], lines[mi:]
+    glob = [ln for ln in head if re.match(r"static (AV|char) [GKM]\[\d+\];$", ln)]
+    if len(glob) != 3:
+        return None
+    funcs, cur = [], []
+    for ln in body:
+        if re.match(r"static A_CC AV \w+\(AFunc \*self, int n, AV \*args, ADict \*kw\) \{$", ln):
+            if cur:
+                funcs.append(cur)
+            cur = [ln]
+        elif cur:
+            cur.append(ln)
+        elif ln.strip():
+            return None                          # something else at the top level: keep one unit
+        if cur and ln and not ln[0].isspace() and ln != "}" and not ln.startswith("static A_CC AV "):
+            return None
+    if cur:
+        funcs.append(cur)
+    hid = "__attribute__((visibility(\"hidden\"))) " if os.name != "nt" else ""
+    # the arrays without their sizes, and in each unit only the prototypes it uses: a change elsewhere in the
+    # program leaves a unit's text, and so its cached object, as it was
+    base = [("extern " + re.sub(r"\[\d+\]", "[]", ln[len("static "):])) if ln in glob else ln
+            for ln in head if not ln.startswith("static A_CC AV ")]
+    protos = {re.match(r"static A_CC AV (\w+)\(", ln).group(1): hid + ln[len("static "):]
+              for ln in head if ln.startswith("static A_CC AV ")}
+
+    def with_protos(code_lines):
+        text = "\n".join(code_lines)
+        used = [p for name, p in protos.items() if re.search(r"\b" + name + r"\b", text)]
+        at = base.index("#include <stdint.h>")
+        return base[:at] + used + base[at:] + code_lines
+
+    common = base
+    defs = [ln[len("static "):] for ln in glob]
+    unit0 = with_protos(defs + main)
+    size = sum(len(f) for f in funcs)
+    per = max(1, size // max(1, parts) + 1)
+    units, chunk, n = [], [], 0
+    for f in funcs:
+        f = [hid + f[0][len("static "):]] + f[1:]
+        chunk += f
+        n += len(f)
+        if n >= per:
+            units.append(with_protos(chunk))
+            chunk, n = [], 0
+    if chunk:
+        units.append(with_protos(chunk))
+    return ["\n".join(unit0)] + ["\n".join(u) for u in units]
+
+
 LAST_REPORT = []       # what the last build did: [(part, "rebuilt" | "from the cache", seconds)]
 
 
@@ -203,7 +264,7 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     import hashlib
     key = hashlib.sha256(repr(cmd).replace(work, "").encode() + c.encode()
                          + b"".join(open(x, "rb").read() for x in extra if os.path.isfile(x))
-                         + "|".join(objs_rt).encode()).hexdigest()[:24]
+                         + "|".join(objs_rt).encode() + str(bool(os.environ.get("APSI_ONE_UNIT"))).encode()).hexdigest()[:24]
     cached = os.path.join(_cache_root(), "programs", key + (".exe" if out.lower().endswith(".exe") else ""))
     t0 = _t.perf_counter()
     if os.path.isfile(cached):
@@ -211,19 +272,85 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
         shutil.rmtree(work, ignore_errors=True)
         LAST_REPORT.append((f"program ({opt}) and link", "from the cache", _t.perf_counter() - t0))
         return out
+    units = None if extra or os.environ.get("APSI_ONE_UNIT") or c.count("\n") < 2500 else \
+        split_c(c, max(4, min(16, (os.cpu_count() or 2))))
+    if units:                                   # a large program: its parts compile side by side, each cached
+        r = _build_units(cmd, cfile, units, cc, work)
+        if r is not None:
+            shutil.rmtree(work, ignore_errors=True)
+            if r.returncode != 0:
+                raise NativeError("C compiler failed:\n" + r.stderr[-4000:])
+            _keep(out, cached)
+            return out
     r = subprocess.run(cmd, capture_output=True, text=True)
     shutil.rmtree(work, ignore_errors=True)
     if r.returncode != 0:
         raise NativeError("C compiler failed:\n" + r.stderr[-4000:])
     LAST_REPORT.append((f"program ({opt}) and link", "rebuilt", _t.perf_counter() - t0))
+    _keep(out, cached)
+    return out
+
+
+def _keep(path, cached):
     try:
         os.makedirs(os.path.dirname(cached), exist_ok=True)
         tmp = cached + f".{os.getpid()}.tmp"
-        shutil.copy2(out, tmp)
+        shutil.copy2(path, tmp)
         os.replace(tmp, cached)                     # whole or not at all: safe with builds running side by side
     except OSError:
         pass
-    return out
+
+
+def _build_units(cmd, cfile, units, cc, work):
+    """Compile the program's units in parallel (each object cached by its text, the flags and the compiler), then
+    link. None: fall back to one unit."""
+    import hashlib
+    import time as _t
+    from concurrent.futures import ThreadPoolExecutor
+    at, oi = cmd.index(cfile), cmd.index("-o")
+    flags = [x for x in cmd[1:at] if x not in ("-x",)]
+    link_tail = cmd[at + 1:]
+    try:
+        st = os.stat(shutil.which(cc) or cc)
+        ccid = f"{cc}|{st.st_size}|{st.st_mtime_ns}"
+    except OSError:
+        ccid = cc
+    root = os.path.join(_cache_root(), "units")
+    os.makedirs(root, exist_ok=True)
+    jobs, objs, hits = [], [], 0
+    for i, u in enumerate(units):
+        key = hashlib.sha256((ccid + repr(flags) + u).encode()).hexdigest()[:24]
+        o = os.path.join(root, key + ".o")
+        objs.append(o)
+        if os.path.isfile(o):
+            hits += 1
+            continue
+        src = os.path.join(work, f"unit{i}.c")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(u)
+        jobs.append((src, o))
+
+    def one(job):
+        src, o = job
+        tmp = o + f".{os.getpid()}.{os.path.basename(src)}.tmp"
+        r = subprocess.run([cc] + flags + ["-c", src, "-o", tmp], capture_output=True, text=True)
+        if r.returncode == 0:
+            os.replace(tmp, o)
+        return r
+
+    t0 = _t.perf_counter()
+    with ThreadPoolExecutor(max_workers=max(1, min(len(jobs), os.cpu_count() or 2))) as ex:
+        results = list(ex.map(one, jobs))
+    bad = [r for r in results if r.returncode != 0]
+    if bad:
+        return bad[0]
+    LAST_REPORT.append((f"program: {len(units)} parts in parallel", f"{len(jobs)} rebuilt, {hits} cached",
+                        _t.perf_counter() - t0))
+    t0 = _t.perf_counter()
+    link = [cc] + [x for x in flags if not x.startswith("-O") or True] + objs + link_tail
+    r = subprocess.run(link, capture_output=True, text=True)
+    LAST_REPORT.append(("link", "rebuilt", _t.perf_counter() - t0))
+    return r
 
 
 def _runtime_cached(cc, flags, names, target):

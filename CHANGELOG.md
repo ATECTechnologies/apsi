@@ -3,6 +3,14 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- **`apsi run` uses Apsi's own runtime by default**: the program is compiled to machine code once (cached) and runs
+  without Python; a first build longer than `APSI_BUILD_WAIT` (3 s) goes on in the background while that run is made
+  on the host; programs that need Python, stdin and host-only options run on the host; `--python` / `APSI_RUN=python`
+  choose the host. Both engines enforce the same policy (Apsi Guard, file scopes from the program's folder,
+  protected and credential locations, `--allow-net` hosts and blocked addresses, `--allow-env` names, the wiper
+  monitor, `--timeout`) and print the same error reports (file as given, line, column of the operator / `[` / key /
+  attribute, words, folded call trace).
+- **Large native builds in parallel parts** with a per-part cache: a one-line change rebuilds only its part.
 - **One `device=` / `precision=` setting** for training (`"gpu"`, `"cpu"`, `"auto"`; `"fp32"`, `"bf16"` …) in
   `use llm` (create, train, finetune; saved with the model), `layers.fit` and `pinn_fit`, with `device()`,
   `precision_of()`, `APSI_DEVICE` / `APSI_PRECISION` and `apsi.toml [run]`; results and logs say what was used.

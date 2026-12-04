@@ -82,7 +82,7 @@ fn request(method, url, headers=none, body=none, timeout=30, what="request()"):
             hs.append([str(k), str(headers[k])])
     var hops = 0
     while true:
-        let r = __net("request", m, u, hs, data, float(timeout))
+        let r = __net("request", m, u, hs, data, float(timeout), what)
         if isinstance(r, tuple) and len(r) == 3 and r[0] == "error":
             _raise_net(r)
         var hd = {}
