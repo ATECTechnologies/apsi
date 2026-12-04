@@ -213,6 +213,13 @@ class GpuFunction:
         self._apsi_native_e = self.cpu._apsi_native_e
         self.plans = {}
         self.warned = False
+        self.parts = None
+        try:
+            subs = split_parts(self.fndef)
+            if subs:                                       # one GPU function per parallel for, run in order
+                self.parts = [GpuFunction(_Shim(fn, sd), options) for sd in subs]
+        except Exception:                                  # noqa: BLE001 - the whole function on the CPU
+            self.parts = None
         try:
             self.gpu_fndef, self.collapsed = collapse(self.fndef)
         except Exception:                                  # noqa: BLE001 - analysis problems: keep the loop as is
@@ -227,6 +234,11 @@ class GpuFunction:
             if bound is None:
                 return self.cpu(*args, **kwargs)
             args = bound
+        if self.parts:
+            out = None
+            for p in self.parts:
+                out = p(*args)
+            return out
         on_gpu = [a for a in args if isinstance(a, GpuArray)]
         key = []
         for a in args:
@@ -314,6 +326,36 @@ class GpuFunction:
 
 
 # ----------------------------------------------------------------------------- analysis
+def split_parts(fd):
+    """A function with several top-level `parallel for` loops as one function per loop (each: the `let` / `var`
+    lines before it, the loop, and for the last a final `return`), or None. Each part is a whole computation on the
+    same arguments, so running the parts in order is running the function."""
+    if fd.is_expr:
+        return None
+    body = fd.body
+    loops = [k for k, s in enumerate(body) if isinstance(s, A.For) and s.parallel]
+    if len(loops) <= 1:
+        return None
+    lets, parts = [], []
+    for k, s in enumerate(body):
+        if isinstance(s, (A.Let, A.Pass, A.Assert)):
+            lets.append(s)
+        elif isinstance(s, A.For) and s.parallel:
+            tail = []
+            if k == loops[-1]:
+                tail = body[k + 1:]
+                if tail and (len(tail) != 1 or not isinstance(tail[0], A.Return)):
+                    return None
+            parts.append(A.FnDef(f"{fd.name}__part{len(parts)}", fd.shape_params, fd.params, fd.ret if tail else None,
+                                 list(lets) + [s] + list(tail), False, fd.decorators, fd.is_async,
+                                 line=fd.line, col=fd.col))
+        elif isinstance(s, A.Return) and k > loops[-1]:
+            continue
+        else:
+            return None
+    return parts
+
+
 def kernel_shape(fd):
     """(prelude statements, the parallel for, reduction variable returned or None) or raise Unsupported."""
     from .compiler import Unsupported

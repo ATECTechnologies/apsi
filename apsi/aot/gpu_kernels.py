@@ -137,43 +137,23 @@ def build(fd, table, kinds=None):
 
 def build_parts(fd, table):
     """A @gpu function as kernels: [build(...)] with one entry, or one entry per `parallel for` when the function
-    has several (scalar `let` / `var` lines may come before and between them; the last may be followed by
-    `return` of a reduction). None: the ordinary body runs."""
+    has several (apsi.native.gpu.split_parts). None: the ordinary body runs."""
     if gpu_options(fd) is None or fd.is_expr:
         return None
-    body = fd.body
-    loops = [k for k, s in enumerate(body) if isinstance(s, A.For) and s.parallel]
-    if len(loops) <= 1:
+    from ..native.gpu import split_parts
+    subs = split_parts(fd)
+    if not subs:
         one = build(fd, table)
         return [one] if one is not None else None
-    lets = []
+    kinds = _param_kinds(fd)
     parts = []
-    for k, s in enumerate(body):
-        if isinstance(s, (A.Let, A.Pass, A.Assert)):
-            lets.append(s)
-            continue
-        if isinstance(s, A.For) and s.parallel:
-            tail = []
-            if k == loops[-1] and k + 1 < len(body):
-                rest = body[k + 1:]
-                if len(rest) != 1 or not isinstance(rest[0], A.Return):
-                    return None
-                tail = rest
-            elif k == loops[-1]:
-                pass
-            sub = A.FnDef(f"{fd.name}__part{len(parts)}", fd.shape_params, fd.params, fd.ret,
-                          list(lets) + [s] + list(tail), False, fd.decorators, fd.is_async, line=fd.line, col=fd.col)
-            info = build(sub, table, _param_kinds(fd))
-            if info is None:
-                return None
-            info["helper"].name = f"{fd.name}__gpu_range{len(parts)}"
-            parts.append(info)
-            continue
-        if isinstance(s, A.Return) and k > loops[-1]:
-            continue
-        return None                                  # anything else between the loops: the body runs
-    codes = [set(c for _, c in p["variants"]) for p in parts]
-    common = set.intersection(*codes)
+    for sub in subs:
+        info = build(sub, table, kinds)
+        if info is None:
+            return None
+        info["helper"].name = f"{fd.name}__gpu_range{len(parts)}"
+        parts.append(info)
+    common = set.intersection(*[set(c for _, c in p["variants"]) for p in parts])
     if not common:
         return None
     for p in parts:                                  # only variants every part has: all run on the card, or none
