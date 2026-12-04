@@ -585,6 +585,16 @@ class CodeGen:
                 self._for(s, scope)
                 self.indent -= 1
                 return
+            from .idioms import match_gemv
+            v = match_gemv(s)
+            if v is not None:                        # a matrix times a vector written as loops
+                args = ", ".join([str(v.mode), str(v.trans)] + [self.load(n, scope) for n in (v.a, v.x, v.y)] +
+                                 [self.expr(e, scope) for e in (v.M, v.N)])
+                self.emit(f"if not {HELPER_PREFIX}gemv({args}):")
+                self.indent += 1
+                self._for(s, scope)
+                self.indent -= 1
+                return
         self._for(s, scope)
 
     def _for(self, s, scope):
@@ -2067,7 +2077,7 @@ def _dual(f, fe):
     return f
 
 
-from .idioms import gemm as _gemm  # noqa: E402
+from .idioms import gemm as _gemm, gemv as _gemv  # noqa: E402
 
 
 def _irange(a, b, inclusive):
@@ -2230,7 +2240,7 @@ class Compiled:
             f"{HELPER_PREFIX}twin": _twin, f"{HELPER_PREFIX}dual": _dual,
             f"{HELPER_PREFIX}auto_native": _auto_native, f"{HELPER_PREFIX}native_e": _native_e,
             f"{HELPER_PREFIX}truth": _truth, f"{HELPER_PREFIX}T": _truth, f"{HELPER_PREFIX}all": _all,
-            f"{HELPER_PREFIX}irange": _irange, f"{HELPER_PREFIX}gemm": _gemm,
+            f"{HELPER_PREFIX}irange": _irange, f"{HELPER_PREFIX}gemm": _gemm, f"{HELPER_PREFIX}gemv": _gemv,
             f"{HELPER_PREFIX}int": int, f"{HELPER_PREFIX}float": float, f"{HELPER_PREFIX}bool": bool, f"{HELPER_PREFIX}iterable": _iterable,
             f"{HELPER_PREFIX}idx": _idx, f"{HELPER_PREFIX}unpack": _unpack,
             f"{HELPER_PREFIX}unpack_failed": _unpack_failed,

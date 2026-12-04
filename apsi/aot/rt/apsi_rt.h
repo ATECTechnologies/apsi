@@ -82,6 +82,7 @@ void a_net_ip_check(const char *host, const char *ip, int linklocal, int priv, c
 void a_env_check(const char *name);
 void a_py_need(const char *what, int all);
 int a_idiom_gemm(int mode, AV a, AV b, AV c, AV M, AV N, AV K);
+int a_idiom_gemv(int mode, int trans, AV a, AV x, AV y, AV M, AV N);
 extern char *a_stack_lo; A_CC void a_stack_overflow(void); A_CC void a_stack_rearm(char *p);
 #define A_STACK_CHECK(p) do { if ((char *)(p) < a_stack_lo) a_stack_overflow(); else if (!a_stack_lo) a_stack_rearm((char *)(p)); } while (0)
 extern int a_perm; A_CC void a_need(int bit, const char *what); A_CC AV a_permissions(void);

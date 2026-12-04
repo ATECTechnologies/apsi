@@ -1,0 +1,29 @@
+# a matrix times a vector written as loops: the product kernel, the same values as the loops
+let a = tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+let at = transpose(a)
+let x = tensor([1.0, 0.5, 0.25])
+var y = zeros(2)
+for i in 0..2:
+    var s = 0.0
+    for j in 0..3:
+        s += a[i, j] * x[j]
+    y[i] = s
+print(y)
+var y2 = tensor([1.0, 1.0])
+for i in 0..2:
+    for j in 0..3:
+        y2[i] += x[j] * a[i, j]
+print(y2)
+var y3 = zeros(2)
+for i in range(2):
+    for j in range(3):
+        y3[i] += at[j, i] * x[j]
+print(y3)
+# a bound past the arrays: the loops run and raise as always
+try:
+    var z = zeros(2)
+    for i in 0..2:
+        for j in 0..4:
+            z[i] += a[i, j] * x[j]
+except IndexError as e:
+    print("IndexError")

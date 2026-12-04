@@ -18,6 +18,16 @@ apply exactly: arrays that are not 2-D float64/float32 of one type, bounds outsi
 the same error it always did), or `c` sharing memory with `a` or `b`. Results equal the loops up to the order in
 which floating-point products are added (differences in the last bits, like any optimised BLAS).
 
+A matrix times a vector written as two loops is recognised the same way (`match_gemv`):
+
+    for i in 0..M:                           for i in 0..M:
+        for j in 0..N:                           var s = 0.0
+            y[i] += a[i, j] * x[j]               for j in 0..N:
+                                                     s += a[i, j] * x[j]
+                                                 y[i] = s
+
+(also with a[j, i]: the transposed matrix) and runs `y[:M] (+)= a[:M, :N] @ x[:N]` with the product kernel.
+
 APSI_IDIOMS=0 turns the replacement off.
 """
 import os
@@ -258,4 +268,127 @@ def gemm(mode, a, b, c, M, N, K):
             cv += a[:M, :K] @ b[:K, :N]
         return True
     except Exception:                                     # noqa: BLE001 - anything odd: the loops decide
+        return False
+
+
+class Gemv:
+    __slots__ = ("a", "x", "y", "M", "N", "mode", "trans")
+
+    def __init__(self, a, x, y, M, N, mode, trans):
+        self.a, self.x, self.y, self.M, self.N, self.mode, self.trans = a, x, y, M, N, mode, trans
+
+    def __repr__(self):
+        return f"Gemv({self.y}[:M] {'+=' if self.mode == 0 else '='} {self.a}{'.T' if self.trans else ''} @ {self.x})"
+
+
+def _idx1(e):
+    """(array name, index name) of `x[p]`, else None."""
+    if isinstance(e, A.Index) and isinstance(e.obj, A.Name) and isinstance(e.index, A.Name):
+        return e.obj.id, e.index.id
+    return None
+
+
+def match_gemv(s):
+    """A Gemv for a two-loop nest that is a matrix times a vector, else None."""
+    if not ENABLED:
+        return None
+    l1 = _loop(s, None)
+    if l1 is None:
+        return None
+    i, e1, b1 = l1
+    mode = 0
+    if len(b1) == 1:                                   # for j: y[i] += a[i, j] * x[j]
+        l2 = _loop(b1[0], 1)
+        if l2 is None:
+            return None
+        j, e2, b2 = l2
+        st = b2[0]
+        if not (isinstance(st, A.AugAssign) and st.op == "+"):
+            return None
+        yref = _idx1(st.target)
+        prod = st.value
+    elif len(b1) == 3 and isinstance(b1[0], A.Let) and b1[0].mutable and len(b1[0].targets) == 1 \
+            and isinstance(b1[0].targets[0], str) and b1[0].type is None:
+        name = b1[0].targets[0]
+        init = b1[0].value
+        if not (isinstance(init, A.Num) and init.value == 0 and init.unit is None):
+            return None
+        l2 = _loop(b1[1], 1)
+        if l2 is None:
+            return None
+        j, e2, b2 = l2
+        st = b2[0]
+        if not (isinstance(st, A.AugAssign) and st.op == "+" and isinstance(st.target, A.Name)
+                and st.target.id == name):
+            return None
+        fin = b1[2]
+        if not (isinstance(fin, A.Assign) and not fin.more and isinstance(fin.value, A.Name)
+                and fin.value.id == name):
+            return None
+        yref = _idx1(fin.target)
+        prod = st.value
+        mode = 1
+    else:
+        return None
+    if yref is None or yref[1] != i or i == j or not (isinstance(prod, A.Binary) and prod.op == "*"):
+        return None
+    a = x = None
+    trans = False
+    for f, g in ((prod.left, prod.right), (prod.right, prod.left)):
+        m, v = _idx2(f), _idx1(g)
+        if m is None or v is None or v[1] != j:
+            continue
+        if (m[1], m[2]) == (i, j):
+            a, x, trans = m[0], v[0], False
+            break
+        if (m[1], m[2]) == (j, i):
+            a, x, trans = m[0], v[0], True
+            break
+    if a is None:
+        return None
+    y = yref[0]
+    if y in (a, x) or len({i, j, a, x, y}) < 5:
+        return None
+    locals_ = {i, j} | ({b1[0].targets[0]} if mode == 1 else set())
+    if locals_ & {a, x, y}:
+        return None
+    for e in (e1, e2):
+        used = set()
+        if not _names(e, used) or used & locals_ or y in used:
+            return None
+    return Gemv(a, x, y, e1, e2, mode, trans)
+
+
+def gemv(mode, trans, a, x, y, M, N):
+    """Run the matched matrix-vector product. True when done; False means "run the loops"."""
+    import numpy as np
+    try:
+        if not (type(a) is np.ndarray and type(x) is np.ndarray and type(y) is np.ndarray):
+            return False
+        if a.ndim != 2 or x.ndim != 1 or y.ndim != 1 or not (a.dtype == x.dtype == y.dtype) \
+                or a.dtype not in (np.float64, np.float32) or not y.flags.writeable:
+            return False
+        for v in (M, N):
+            if isinstance(v, bool) or not isinstance(v, (int, np.integer)):
+                return False
+        M, N = int(M), int(N)
+        if M <= 0:
+            return True
+        rows, cols = (a.shape[1], a.shape[0]) if trans else a.shape
+        if M > y.shape[0] or (N > 0 and (M > rows or N > cols or N > x.shape[0])):
+            return False
+        if np.may_share_memory(y, a) or np.may_share_memory(y, x):
+            return False
+        if N <= 0:
+            if mode == 1:
+                y[:M] = 0
+            return True
+        m = a[:N, :M].T if trans else a[:M, :N]
+        r = m @ x[:N]
+        if mode == 1:
+            y[:M] = r
+        else:
+            y[:M] += r
+        return True
+    except Exception:                                     # noqa: BLE001
         return False

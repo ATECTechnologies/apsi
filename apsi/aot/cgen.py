@@ -1507,6 +1507,21 @@ if {done}:
                 self.fn.ind -= 1
                 self.emit("}")
                 return
+            from ..idioms import match_gemv
+            v = match_gemv(s) if ENABLED else None
+            if v is not None:                    # a matrix times a vector written as loops
+                args = [self.hold(self.expr(A.Name(n))) for n in (v.a, v.x, v.y)] + \
+                       [self.hold(self.expr(e)) for e in (v.M, v.N)]
+                self.emit(f"if (!a_idiom_gemv({v.mode}, {int(v.trans)}, {', '.join(args)})) {{")
+                self.fn.ind += 1
+                self.gemm_done.add(id(s))
+                try:
+                    self.s_For(s)
+                finally:
+                    self.gemm_done.discard(id(s))
+                self.fn.ind -= 1
+                self.emit("}")
+                return
         self.for_tpos = getattr(s, "tpos", None)
         if s.parallel:
             pass                                  # a parallel for runs in order natively

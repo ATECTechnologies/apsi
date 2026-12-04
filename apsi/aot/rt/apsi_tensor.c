@@ -649,6 +649,24 @@ static void mm_one(void *p, int64_t q) {
     if (j->dt == DT_F64) a_gemm_d((double *)a->p + ia * M * K, (double *)b->p + ib * K * N, (double *)j->o->p + q * M * N, M, N, K, j->par, 0);
     else a_gemm_f((float *)a->p + ia * M * K, (float *)b->p + ib * K * N, (float *)j->o->p + q * M * N, M, N, K, j->par, 0);
 }
+/* a matrix times a vector written as two loops (apsi/idioms.py match_gemv): y[:M] (+)= a[:M, :N] @ x[:N], or with
+   a[:N, :M] transposed; 0 = the loops run (nothing was written) */
+int a_idiom_gemv(int mode, int trans, AV av, AV xv, AV yv, AV Mv, AV Nv) {
+    if (!is_t(av) || !is_t(xv) || !is_t(yv) || Mv.t != T_INT || Nv.t != T_INT) return 0;
+    ATensor *a = TT(av), *x = TT(xv), *y = TT(yv);
+    if (a->dev || x->dev || y->dev || a->nd != 2 || x->nd != 1 || y->nd != 1 || a->dt != x->dt || x->dt != y->dt
+        || (a->dt != DT_F64 && a->dt != DT_F32)) return 0;
+    int64_t M = Mv.i, N = Nv.i, es = a->dt == DT_F64 ? 8 : 4;
+    if (M <= 0) return 1;
+    int64_t rows = trans ? a->sh[1] : a->sh[0], cols = trans ? a->sh[0] : a->sh[1];
+    if (M > y->sh[0] || (N > 0 && (M > rows || N > cols || N > x->sh[0]))) return 0;
+    char *yp = (char *)y->p, *ye = yp + y->n * es;
+    if (((char *)a->p < ye && yp < (char *)a->p + a->n * es) || ((char *)x->p < ye && yp < (char *)x->p + x->n * es)) return 0;
+    if (N <= 0) { if (mode == 1) memset(yp, 0, (size_t)(M * es)); return 1; }
+    if (a->dt == DT_F64) a_gemm_ex_d(trans, 0, M, 1, N, (const double *)a->p, a->sh[1], (const double *)x->p, 1, (double *)y->p, 1, mode != 1, 1);
+    else a_gemm_ex_f(trans, 0, M, 1, N, (const float *)a->p, a->sh[1], (const float *)x->p, 1, (float *)y->p, 1, mode != 1, 1);
+    return 1;
+}
 /* a matrix product written as three loops (apsi/idioms.py found it): c[:M, :N] (+)= a[:M, :K] @ b[:K, :N] with the
    packed product when the arrays are 2-d host float64 / float32 of one type, the bounds are inside them and c does
    not share memory with a or b; 0 = the loops run (nothing was written) */
