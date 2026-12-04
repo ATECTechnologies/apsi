@@ -1,0 +1,476 @@
+# Apsi's lexer written in Apsi: the self-hosted front-end, step 1 (apsi/lexer.py is the reference; the two must give
+# the same tokens for every program: tests/test_selfhost.py checks every example and test program).
+#
+#   use lexer
+#   let toks = tokenize(read_text("app.apsi"))     # [[type, value, line, col, unit, pos], ...]
+#
+# A token is a list: type ("NUMBER" "STRING" "FSTRING" "BYTES" "NAME" "KW" "OP" "UNIT" "NEWLINE" "INDENT" "DEDENT"
+# "EOF"), value (a str; an int for INDENT / DEDENT; none for EOF), line, col (1-based, in characters), unit (a str or
+# none) and pos (f-strings: [line, col] of every character of value; none otherwise). Bytes literals give their
+# characters (each below 256) as a str. Errors raise LexError(message, line, col). Not yet here: checking that a
+# unit is a known unit (apsi/units.py), which the reference does while lexing.
+
+let KEYWORDS = {"let", "var", "fn", "return", "if", "elif", "else", "while", "for", "in", "break", "continue",
+                "struct", "true", "false", "none", "and", "or", "not", "use", "import", "assert", "evolve", "as", "pass"}
+let OPS3 = {"..=", "**=", "//=", "<<=", ">>="}
+let OPS2 = {"..", "**", "//", "==", "!=", "<=", ">=", "->", "=>", "|>", "+=", "-=", "*=", "/=", "~=", "%=", "@=", "<<",
+            ">>", "|=", "&=", ":=", "^=", "??", "?.", "?["}
+let OPS1 = "+-*/%@^<>=()[]{},.:'|&~"
+let UNICODE_OPS = {"±": "±", "×": "*", "·": "*", "≤": "<=", "≥": ">=", "≠": "!=", "≈": "~=", "→": "->", "−": "-"}
+let UNIT_CHARS = "µμΩÅ"
+let ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "\"": "\"", "0": "\0", "'": "'", "a": "\a", "b": "\b",
+               "f": "\f", "v": "\v"}
+let HEX_ESC = {"x": 2, "u": 4, "U": 8}
+let HEXD = "0123456789abcdefABCDEF"
+
+# the reference's LexError: "message (line L, column C)" as a ValueError
+fn LexError(message, line, col) = ValueError(f"{message} (line {line}, column {col})")
+
+fn _is_digit(ch) = ch >= "0" and ch <= "9"
+fn _ascii(ch) = ord(ch) < 128
+fn _alnum(ch) = ch.isalnum()
+# letters of any script, and combining marks after the first character (Python's identifier rules, as the
+# reference uses them, for the characters programs use)
+fn _uni_ident(ch, first):
+    let o = ord(ch)
+    if ch.isalpha():
+        return true
+    return not first and o >= 0x0300 and o <= 0x036F
+fn _ident_start(ch):
+    if _ascii(ch):
+        return (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_"
+    return _uni_ident(ch, false)
+fn _ident_char(ch):
+    if _ascii(ch):
+        return (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_" or _is_digit(ch)
+    return _uni_ident(ch, false)
+
+# whether cs (a list of characters) holds the text t at i
+fn _at(cs, i, t):
+    let m = len(t)
+    if i + m > len(cs):
+        return false
+    var k = 0
+    while k < m:
+        if cs[i + k] != t[k]:
+            return false
+        k += 1
+    return true
+
+fn _find(cs, t, i):
+    var j = i
+    let n = len(cs)
+    while j < n:
+        if _at(cs, j, t):
+            return j
+        j += 1
+    return -1
+
+fn _text(cs, a, b) = "".join(cs[a:b])
+
+fn _foreign_letter(word):
+    for ch in word:
+        let o = ord(ch)
+        if o < 128 or (o >= 0x0370 and o <= 0x03FF) or (o >= 0x1F00 and o <= 0x1FFF) or (o >= 0x0300 and o <= 0x036F) or (o >= 0x2070 and o <= 0x209F) or (o >= 0x2100 and o <= 0x214F) or (o >= 0x1D400 and o <= 0x1D7FF) or ch in "µ²³¹′″‴ħƛ":
+            continue
+        if o >= 0x00C0 and o <= 0x024F:
+            return ch
+        if ch.isalpha():
+            return ch
+    return none
+
+fn _single_quote_string(cs, i, prefixed):
+    let j = i - 2 if prefixed else i - 1
+    if j >= 0 and (_alnum(cs[j]) or cs[j] in "_)]}'"):
+        return false
+    if _at(cs, i, "'''"):
+        return true
+    var k = i + 1
+    let n = len(cs)
+    while k < n and cs[k] != "\n":
+        if cs[k] == "\\":
+            k += 2
+            continue
+        if cs[k] == "'":
+            if prefixed:
+                var r = k + 1
+                while r < n and cs[r] in " \t":
+                    r += 1
+                if r < n and cs[r] == "=" and not (r + 1 < n and cs[r + 1] == "="):
+                    return false
+            return true
+        k += 1
+    return false
+
+fn _skip_string(cs, i):
+    let qc = cs[i]
+    let q = qc * 3 if _at(cs, i, qc * 3) else qc
+    var k = i + len(q)
+    let n = len(cs)
+    while k < n:
+        if cs[k] == "\\":
+            k += 2
+            continue
+        if _at(cs, k, q):
+            return k + len(q)
+        if len(q) == 1 and cs[k] == "\n":
+            return -1
+        k += 1
+    return -1
+
+fn _is_shape_suffix(u):
+    # (x\d+)+
+    if len(u) < 2:
+        return false
+    var k = 0
+    while k < len(u):
+        if u[k] != "x":
+            return false
+        k += 1
+        let s = k
+        while k < len(u) and _is_digit(u[k]):
+            k += 1
+        if k == s:
+            return false
+    return true
+
+fn tokenize(source):
+    var src = source
+    if src.startswith("﻿"):
+        src = src[1:]
+    src = src.replace("\r\n", "\n").replace("\r", "\n")
+    let cs = list(src)
+    let n = len(cs)
+    var toks = []
+    var indents = [0]
+    var depth = 0
+    var i = 0
+    var line = 1
+    var line_start = 0
+    var at_line_start = true
+
+    fn last_type():
+        return toks[-1][0] if len(toks) > 0 else none
+
+    while i < n:
+        if at_line_start and depth == 0:
+            var j = i
+            var width = 0
+            while j < n and cs[j] in " \t":
+                width += 4 if cs[j] == "\t" else 1
+                j += 1
+            if j >= n:
+                i = j
+                break
+            if cs[j] == "\r" or cs[j] == "\n" or cs[j] == "#":
+                while j < n and cs[j] != "\n":
+                    j += 1
+                i = j + 1
+                line += 1
+                line_start = i
+                continue
+            i = j
+            if _at(cs, j, "|>") and last_type() == "NEWLINE":
+                toks.pop()
+                at_line_start = false
+                continue
+            if width > indents[-1]:
+                indents.append(width)
+                toks.append(["INDENT", width, line, i - line_start + 1, none, none])
+            else:
+                while width < indents[-1]:
+                    indents.pop()
+                    toks.append(["DEDENT", width, line, i - line_start + 1, none, none])
+                if width != indents[-1]:
+                    raise LexError("indentation does not match any outer block", line, i - line_start + 1)
+            at_line_start = false
+            continue
+
+        let c = cs[i]
+        if c == "\n":
+            if depth == 0 and len(toks) > 0 and not (last_type() in ("NEWLINE", "INDENT", "DEDENT")):
+                toks.append(["NEWLINE", "\n", line, i - line_start + 1, none, none])
+            i += 1
+            line += 1
+            line_start = i
+            at_line_start = depth == 0
+            continue
+        if c == " " or c == "\t" or c == "\r":
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n and cs[i + 1] == "\n":
+            i += 2
+            line += 1
+            line_start = i
+            continue
+        if c == "#":
+            let e = _find(cs, "\n", i)
+            i = e if e >= 0 else n
+            continue
+        if c == ";":
+            if depth == 0 and len(toks) > 0 and last_type() != "NEWLINE":
+                toks.append(["NEWLINE", ";", line, i - line_start + 1, none, none])
+            i += 1
+            continue
+
+        let start_col = i - line_start + 1
+        # numbers
+        if c == "0" and i + 1 < n and cs[i + 1] in "xXbBoO":
+            let bch = cs[i + 1].lower()
+            let base = 16 if bch == "x" else (2 if bch == "b" else 8)
+            let ok = HEXD if base == 16 else ("01" if base == 2 else "01234567")
+            var j = i + 2
+            while j < n and (cs[j] in ok or (cs[j] == "_" and j + 1 < n and cs[j + 1] in ok)):
+                j += 1
+            let digits = _text(cs, i + 2, j).replace("_", "")
+            if digits == "":
+                raise LexError(f"{_text(cs, i, i + 2)} needs digits after it", line, start_col)
+            if j < n and (_alnum(cs[j]) or cs[j] == "."):
+                raise LexError(f"'{cs[j]}' in a base-{base} number", line, start_col + (j - i))
+            toks.append(["NUMBER", str(int(digits, base)), line, start_col, none, none])
+            i = j
+            continue
+        if _is_digit(c):
+            let s = i
+            while i < n and (_is_digit(cs[i]) or cs[i] == "_"):
+                i += 1
+            if i + 1 < n and cs[i] == "." and _is_digit(cs[i + 1]):
+                i += 1
+                while i < n and (_is_digit(cs[i]) or cs[i] == "_"):
+                    i += 1
+            if i < n and (cs[i] == "e" or cs[i] == "E"):
+                var k = i + 1
+                if k < n and (cs[k] == "+" or cs[k] == "-"):
+                    k += 1
+                if k < n and _is_digit(cs[k]):
+                    i = k
+                    while i < n and _is_digit(cs[i]):
+                        i += 1
+            let text = _text(cs, s, i).replace("_", "")
+            var unit = none
+            if i < n and cs[i] == "[":
+                let j = _find(cs, "]", i)
+                if j < 0 or "\n" in _text(cs, i, j):
+                    raise LexError("unclosed unit bracket", line, i - line_start + 1)
+                unit = _text(cs, i + 1, j).strip()
+                i = j + 1
+            elif i < n and (cs[i].isalpha() or cs[i] in UNIT_CHARS):
+                var j = i
+                while j < n and (_alnum(cs[j]) or cs[j] in UNIT_CHARS):
+                    j += 1
+                unit = _text(cs, i, j)
+                i = j
+            toks.append(["NUMBER", text, line, start_col, unit, none])
+            continue
+        # raw strings r#"..."#
+        if c == "r" and i + 1 < n and cs[i + 1] == "#":
+            var j = i + 1
+            while j < n and cs[j] == "#":
+                j += 1
+            if j < n and cs[j] == "\"":
+                let close = "\"" + "#" * (j - i - 1)
+                let e = _find(cs, close, j + 1)
+                if e < 0:
+                    raise LexError("unterminated raw string", line, start_col)
+                let text = _text(cs, j + 1, e)
+                toks.append(["STRING", text, line, start_col, none, none])
+                line += text.count("\n")
+                if "\n" in text:
+                    line_start = j + 1 + text.rfind("\n") + 1
+                i = e + len(close)
+                continue
+        # Python raw strings r"…" rb"…" br"…"
+        if c in "rRbB" and (i == 0 or not (_alnum(cs[i - 1]) or cs[i - 1] == "_")):
+            var k = i + 1
+            if k < n and cs[k] in "rRbB" and cs[k].lower() != c.lower():
+                k += 1
+            let pre = _text(cs, i, k).lower()
+            if "r" in pre and k < n and (cs[k] == "\"" or (cs[k] == "'" and _single_quote_string(cs, k, true))):
+                let qc = cs[k]
+                let q = qc * 3 if _at(cs, k, qc * 3) else qc
+                var j = k + len(q)
+                while j < n and not _at(cs, j, q):
+                    if cs[j] == "\\":
+                        j += 1
+                    elif cs[j] == "\n" and len(q) == 1:
+                        raise LexError("unterminated string", line, start_col)
+                    j += 1
+                if j >= n:
+                    raise LexError("unterminated string", line, start_col)
+                let text = _text(cs, k + len(q), j)
+                toks.append(["BYTES" if "b" in pre else "STRING", text, line, start_col, none, none])
+                line += text.count("\n")
+                if "\n" in text:
+                    line_start = k + len(q) + text.rfind("\n") + 1
+                i = j + len(q)
+                continue
+        # strings
+        let fb = c == "f" or c == "b"
+        if c == "\"" or (fb and i + 1 < n and cs[i + 1] == "\"") or (c == "'" and _single_quote_string(cs, i, false)) or (fb and i + 1 < n and cs[i + 1] == "'" and _single_quote_string(cs, i + 1, true)):
+            let is_f = c == "f"
+            let is_b = c == "b"
+            if is_f or is_b:
+                i += 1
+            let qc = cs[i]
+            let triple = _at(cs, i, qc * 3)
+            let q = qc * 3 if triple else qc
+            i += len(q)
+            var buf = []
+            var fpos = []
+            let str_line = line
+            var fdepth = 0
+            while true:
+                if i >= n:
+                    raise LexError("unterminated string", line, start_col)
+                if is_f and fdepth > 0 and (cs[i] == "\"" or cs[i] == "'"):
+                    let k = _skip_string(cs, i)
+                    if k < 0:
+                        raise LexError("unterminated string", line, start_col)
+                    buf.append(_text(cs, i, k))
+                    for d in range(k - i):
+                        fpos.append([line, i + d - line_start + 1])
+                    i = k
+                    continue
+                if fdepth == 0 and _at(cs, i, q):
+                    i += len(q)
+                    break
+                let ch = cs[i]
+                if is_f:
+                    if ch == "{":
+                        if fdepth == 0 and _at(cs, i, "{{"):
+                            buf.append("{{")
+                            fpos.append([line, i - line_start + 1])
+                            fpos.append([line, i - line_start + 2])
+                            i += 2
+                            continue
+                        fdepth += 1
+                    elif ch == "}" and fdepth > 0:
+                        fdepth -= 1
+                var prev_start = line_start
+                if ch == "\n":
+                    if not triple:
+                        raise LexError("unterminated string", line, start_col)
+                    line += 1
+                    line_start = i + 1
+                if ch == "\\" and i + 1 < n:
+                    let e = cs[i + 1]
+                    if e in ESCAPES and not (is_f and (e == "{" or e == "}")):
+                        buf.append(ESCAPES[e])
+                        fpos.append([line, i - line_start + 1])
+                        i += 2
+                        continue
+                    if e in HEX_ESC and not (is_b and e != "x"):
+                        let k = HEX_ESC[e]
+                        let digits = _text(cs, i + 2, min(n, i + 2 + k))
+                        var good = len(digits) == k
+                        for d in digits:
+                            if not (d in HEXD):
+                                good = false
+                        if good:
+                            buf.append(chr(int(digits, 16)))
+                            fpos.append([line, i - line_start + 1])
+                            i += 2 + k
+                            continue
+                    if e == "\n":
+                        line += 1
+                        line_start = i + 2
+                        i += 2
+                        continue
+                buf.append(ch)
+                if ch != "\n":
+                    fpos.append([line, i - line_start + 1])
+                else:
+                    fpos.append([line - 1, i - prev_start + 1])
+                i += 1
+            let value = "".join(buf)
+            if is_b:
+                for ch in value:
+                    if ord(ch) > 255:
+                        raise LexError("bytes literals hold only characters up to \\xff", line, start_col)
+                toks.append(["BYTES", value, line, start_col, none, none])
+                continue
+            if is_f:
+                toks.append(["FSTRING", value, str_line, start_col, none, fpos])
+            else:
+                toks.append(["STRING", value, line, start_col, none, none])
+            continue
+        # identifiers
+        if _ident_start(c) and not _is_digit(c):
+            let s = i
+            while i < n and _ident_char(cs[i]):
+                i += 1
+            let word = _text(cs, s, i)
+            var ascii = true
+            for ch in word:
+                if ord(ch) >= 128:
+                    ascii = false
+            if not ascii:
+                let bad = _foreign_letter(word)
+                if bad != none:
+                    raise LexError(f"names are written in English (Latin letters; Greek letters and math marks are allowed as math symbols): '{word}' has '{bad}'; other languages belong in comments, docstrings and strings", line, start_col)
+            if word in KEYWORDS:
+                toks.append(["KW", word, line, start_col, none, none])
+                if word == "as":
+                    var k = i
+                    while k < n and (cs[k] == " " or cs[k] == "\t"):
+                        k += 1
+                    if k < n and cs[k] == "[":
+                        let j = _find(cs, "]", k)
+                        if j < 0:
+                            raise LexError("unclosed unit bracket", line, i - line_start + 1)
+                        toks.append(["UNIT", _text(cs, k + 1, j).strip(), line, k - line_start + 1, none, none])
+                        i = j + 1
+            else:
+                toks.append(["NAME", word, line, start_col, none, none])
+            continue
+        if c == "`":
+            let j = _find(cs, "`", i + 1)
+            let word = _text(cs, i + 1, j) if j > 0 else ""
+            if j < 0 or not word.isidentifier():
+                raise LexError("expected an identifier between backticks, e.g. `var`", line, start_col)
+            toks.append(["NAME", word, line, start_col, none, none])
+            i = j + 1
+            continue
+        # operators
+        if c in UNICODE_OPS:
+            toks.append(["OP", UNICODE_OPS[c], line, start_col, none, none])
+            i += 1
+            continue
+        if _at(cs, i, "+/-"):
+            toks.append(["OP", "±", line, start_col, none, none])
+            i += 3
+            continue
+        var m = _text(cs, i, min(n, i + 3))
+        if not (m in OPS3):
+            m = _text(cs, i, min(n, i + 2))
+            if not (m in OPS2):
+                m = none
+        if m != none:
+            if m == "?[":
+                depth += 1
+            toks.append(["OP", m, line, start_col, none, none])
+            i += len(m)
+        elif c in OPS1:
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth = max(depth - 1, 0)
+            toks.append(["OP", c, line, start_col, none, none])
+            i += 1
+        else:
+            var hint = ""
+            if c == "&":
+                hint = " (for 'both' write: and)"
+            elif c == "|":
+                hint = " (for 'either' write: or)"
+            elif c == "!":
+                hint = " (for 'not' write: not; for 'not equal' write: !=)"
+            raise LexError(f"unexpected character {repr(c)}{hint}", line, start_col)
+
+    if len(toks) > 0 and not (last_type() in ("NEWLINE", "DEDENT", "INDENT")):
+        toks.append(["NEWLINE", "\n", line, i - line_start + 1, none, none])
+    while len(indents) > 1:
+        indents.pop()
+        toks.append(["DEDENT", 0, line, i - line_start + 1, none, none])
+    toks.append(["EOF", none, line, i - line_start + 1, none, none])
+    return toks

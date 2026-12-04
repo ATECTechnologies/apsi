@@ -2322,7 +2322,7 @@ static int edit_distance(const char *a, const char *b) {
     return d[la][lb];
 }
 static const char *str_methods[] = {"upper", "lower", "strip", "lstrip", "rstrip", "split", "rsplit", "join", "replace", "startswith",
-    "endswith", "find", "rfind", "index", "rindex", "count", "isdigit", "isalpha", "isspace", "isalnum", "isupper", "islower",
+    "endswith", "find", "rfind", "index", "rindex", "count", "isdigit", "isalpha", "isascii", "isspace", "isalnum", "isupper", "islower",
     "title", "capitalize", "swapcase", "ljust", "rjust", "center", "zfill", "partition", "rpartition", "splitlines",
     "removeprefix", "removesuffix", "casefold", "expandtabs", NULL};
 static const char *list_methods[] = {"append", "extend", "pop", "insert", "index", "count", "remove", "reverse", "sort", "clear", "copy", NULL};
@@ -2839,8 +2839,40 @@ static A_CC AV m_str_count(int n, AV *a, ADict *kw, AV s) {
     for (int64_t i = 0; i + x->len <= STR(s)->len;) { if (!memcmp(STR(s)->s + i, x->s, (size_t)x->len)) { c++; i += x->len; } else i++; }
     return a_int(c);
 }
-static A_CC AV m_str_isdigit(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (!STR(s)->len) return a_bool(0); for (int64_t i = 0; i < STR(s)->len; i++) if (STR(s)->s[i] < '0' || STR(s)->s[i] > '9') return a_bool(0); return a_bool(1); }
-static A_CC AV m_str_isalpha(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (!STR(s)->len) return a_bool(0); for (int64_t i = 0; i < STR(s)->len; i++) { unsigned char c = (unsigned char)STR(s)->s[i]; if (!((c | 32) >= 'a' && (c | 32) <= 'z') && c < 0x80) return a_bool(0); } return a_bool(1); }
+/* character classes of every code point as Python's str methods give them (rt/apsi_ustr.h, from unicodedata) */
+#include "apsi_ustr.h"
+static int uclass(uint32_t c, int k) {
+    switch (k) {
+    case 0: return c < 0x80 ? ((c | 32) >= 'a' && (c | 32) <= 'z') : U_ALPHA(c);
+    case 1: return c < 0x80 ? (c >= '0' && c <= '9') : U_DIGIT(c);
+    case 2: return c < 0x80 ? (c >= '0' && c <= '9') : U_DECIMAL(c);
+    case 3: return c < 0x80 ? (c >= '0' && c <= '9') : U_NUMERIC(c);
+    case 4: return c < 0x80 ? (((c | 32) >= 'a' && (c | 32) <= 'z') || (c >= '0' && c <= '9'))
+                            : (U_ALPHA(c) || U_DECIMAL(c) || U_DIGIT(c) || U_NUMERIC(c));
+    case 5: return c < 0x80 ? (((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_') : U_ID_START(c);
+    default: return c < 0x80 ? (((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_' || (c >= '0' && c <= '9')) : U_ID_CONT(c);
+    }
+}
+/* every character of s in class k (5: an identifier: the first in 5, the others in 6) */
+static AV str_class(AV s, int k) {
+    const unsigned char *p = (const unsigned char *)STR(s)->s; int64_t n = STR(s)->len, i = 0; int first = 1;
+    if (!n) return a_bool(0);
+    while (i < n) {
+        uint32_t c; int w = utf8_dec(p + i, n - i, &c);
+        if (!uclass(c, k == 5 ? (first ? 5 : 6) : k)) return a_bool(0);
+        first = 0; i += w;
+    }
+    return a_bool(1);
+}
+static A_CC AV m_str_isdigit(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_class(s, 1); }
+static A_CC AV m_str_isdecimal(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_class(s, 2); }
+static A_CC AV m_str_isnumeric(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_class(s, 3); }
+static A_CC AV m_str_isalpha(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_class(s, 0); }
+static A_CC AV m_str_isascii(int n, AV *a, ADict *kw, AV s) {
+    (void)n; (void)a; (void)kw;
+    for (int64_t i = 0; i < STR(s)->len; i++) if ((unsigned char)STR(s)->s[i] >= 0x80) return a_bool(0);
+    return a_bool(1);
+}
 static A_CC AV m_str_isspace(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (!STR(s)->len) return a_bool(0); for (int64_t i = 0; i < STR(s)->len; i++) if (!is_ws(STR(s)->s[i])) return a_bool(0); return a_bool(1); }
 
 static A_CC AV m_list_append(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; a_list_append(LIST(s), a[0]); return A_NONE; }
@@ -3000,10 +3032,10 @@ static AV str_test(AV s, int mode) {
     }
     return a_bool(mode == 1 || mode == 2 ? cased : any);
 }
-static A_CC AV m_str_isalnum(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_test(s, 0); }
+static A_CC AV m_str_isalnum(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_class(s, 4); }
 static A_CC AV m_str_isupper(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_test(s, 1); }
 static A_CC AV m_str_islower(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_test(s, 2); }
-static A_CC AV m_str_isidentifier(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_test(s, 3); }
+static A_CC AV m_str_isidentifier(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return str_class(s, 5); }
 static AV str_pad(AV s, int64_t width, const char *fill, int where) {   /* where: 0 left-justify, 1 right, 2 center */
     int64_t have = STR(s)->nchars; if (width <= have) return s;
     int64_t padn = width - have, l = where == 1 ? padn : where == 2 ? padn / 2 + (padn % 2 && width % 2 ? 1 : 0) : 0, r = padn - l;
@@ -3171,7 +3203,7 @@ static AV method_of(AV o, const char *name) {
         M("index", m_str_index); M("rfind", m_str_rfind); M("rindex", m_str_rindex); M("title", m_str_title);
         M("capitalize", m_str_capitalize); M("swapcase", m_str_swapcase); M("isalnum", m_str_isalnum);
         M("isupper", m_str_isupper); M("islower", m_str_islower); M("isidentifier", m_str_isidentifier);
-        M("isnumeric", m_str_isdigit); M("isdecimal", m_str_isdigit); M("ljust", m_str_ljust); M("rjust", m_str_rjust);
+        M("isnumeric", m_str_isnumeric); M("isascii", m_str_isascii); M("isdecimal", m_str_isdecimal); M("ljust", m_str_ljust); M("rjust", m_str_rjust);
         M("center", m_str_center); M("zfill", m_str_zfill); M("partition", m_str_partition); M("rpartition", m_str_rpartition);
         M("splitlines", m_str_splitlines); M("rsplit", m_str_rsplit); M("removeprefix", m_str_removeprefix);
         M("removesuffix", m_str_removesuffix); M("casefold", m_str_lower); M("expandtabs", m_str_expandtabs);

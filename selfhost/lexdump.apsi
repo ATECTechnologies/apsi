@@ -1,0 +1,5 @@
+# Prints the tokens of a file as JSON (one token a line), as tests/test_selfhost.py compares them with apsi/lexer.py's.
+use lexer
+let path = args()[0]
+for t in tokenize(read_text(path)):
+    print(json_str(t, ensure_ascii=true))
