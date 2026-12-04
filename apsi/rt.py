@@ -1353,11 +1353,11 @@ class Background:
     was learning. Moving things are never learned into the scene."""
 
     def __init__(self, alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=60, step=None, tile=32, shadows=True,
-                 clean=True, relearn=0.6, ghost=8, aspect=None):
+                 clean=True, relearn=0.6, ghost=8, aspect=None, device="auto"):
         self.alpha, self.k, self.min_diff = float(alpha), float(k), float(min_diff)
         self.warmup, self.absorb, self.step = int(warmup), absorb, step
         self.tile, self.shadows, self.clean, self.relearn = tile, shadows, clean, relearn
-        self.ghost, self.aspect = ghost, aspect
+        self.ghost, self.aspect, self.device = ghost, aspect, device   # device: the native runtime's card (here numpy)
         self.mean = self.var = self.prev = self.still = self.fgprev = None
         self.n = 0
         self.light = 0.0
@@ -1489,8 +1489,8 @@ class Background:
 
 
 def background(alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=60, step=None, tile=32, shadows=True, clean=True,
-               relearn=0.6, ghost=8, aspect=None):
-    return Background(alpha, k, min_diff, warmup, absorb, step, tile, shadows, clean, relearn, ghost, aspect)
+               relearn=0.6, ghost=8, aspect=None, device="auto"):
+    return Background(alpha, k, min_diff, warmup, absorb, step, tile, shadows, clean, relearn, ghost, aspect, device)
 
 
 class Tracker:

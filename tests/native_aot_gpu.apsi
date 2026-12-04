@@ -4,6 +4,11 @@ let a = to_gpu(tensor([[1.0, 2.0, 3.0], [4.0, -5.0, 6.0]]))
 let b = to_gpu(ones(3, 2))
 print(a.device, a @ b, sum(a), mean(a, axis=0), a * 2.0 + 1.0, relu(a), softmax(a), a.T, exp(a) > 2.0)
 print(log_softmax(a, axis=-1), max(a, axis=1), a[1], a[:, 1:])
+let hb = randn(300, 41, seed=5)
+let db = to_gpu(hb)
+print("arg", argmax(db) == argmax(hb), to_host(argmax(db, axis=1)).tolist() == argmax(hb, axis=1).tolist(),
+      to_host(argmin(db, axis=0)).tolist() == argmin(hb, axis=0).tolist(),
+      abs(std(db) - std(hb)) < 1e-4, max(abs(to_host(std(db, axis=0)) - std(hb, axis=0))) < 1e-4)
 fn loss(w) = mean((a @ w - 1.0) ** 2)
 var w = to_gpu(zeros(3, 2))
 for i in 0..200:

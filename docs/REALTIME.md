@@ -87,7 +87,7 @@ rt.video(rt.camera(0, "fhd", fps=60), process, fps=60, seconds=30)
 ```
 
 * **`rt.background(alpha=0.03, k=3.0, min_diff=12, warmup=10, absorb=60, tile=32, shadows=true, clean=true,
-  relearn=0.6, ghost=8, aspect=none)`** keeps the mean and the spread of every pixel. A pixel is foreground only when
+  relearn=0.6, ghost=8, aspect=none, device="auto")`** keeps the mean and the spread of every pixel. A pixel is foreground only when
   it differs by more than `k` times *its own* usual noise (and at least `min_diff`), so a flickering screen or leaves
   in the wind do not count as motion while a still wall reacts to small changes. Light is taken out before that test:
   the change of the whole frame (`r.light`), the change of each `tile` (pixels that were scene in the last frame
@@ -101,7 +101,10 @@ rt.video(rt.camera(0, "fhd", fps=60), process, fps=60, seconds=30)
   a smear in it; something that stands still for `absorb` frames becomes scene at once (`absorb=none`: never), and
   what stood in the scene while the model was learning (a **ghost**) goes after `ghost` frames. `aspect` is passed
   to `rt.blobs`. Above 640×480 it works on every second pixel (the gray of only those pixels is made): the same
-  objects, 4× less work.
+  objects, 4× less work. **On the card**: `device="gpu"` (or `"auto"` with a card and a million pixels or more after
+  that) keeps the model in GPU memory and runs both passes and the 3×3 vote there; only 1/16 of the pixels come
+  back for the light estimate, and the mask for `rt.blobs`. The masks and objects are the processor's (tested on the
+  emulated card, frame by frame); `apsi run` stays on numpy.
 * **`rt.blobs(mask, min_area=0.0005, split=true, join=1, aspect=none)`** splits a mask into separate objects,
   largest first: `box` (tight, in pixels, from the object's own pixels), `cx`, `cy` (true centre), `area`,
   `fraction`. Parts of one body up to `join` cells apart one above the other (a head and a body the mask lost the

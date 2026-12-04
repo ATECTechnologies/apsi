@@ -138,24 +138,31 @@ KERNEL void k_permute(KArgs k) {
 /* one block per output element of a reduction over an axis: a is viewed as [outer, len, inner] */
 KERNEL void k_reduce(KArgs k) {
     SHARED float part[256];
+    SHARED float pidx[256];       /* argmax / argmin: where the best value is (the first one on a tie, as the processor) */
     long long o = BID;
     long long outer_i = o / k.inner, inner_i = o % k.inner;
     const float *base = k.a + outer_i * k.len * k.inner + inner_i;
-    float acc = k.op == K_MAX ? -3.4e38f : k.op == K_MIN ? 3.4e38f : 0.0f;
+    int arg = k.op == K_ARGMAX || k.op == K_ARGMIN, mx = k.op == K_MAX || k.op == K_ARGMAX, mn = k.op == K_MIN || k.op == K_ARGMIN;
+    float acc = mx ? -3.4e38f : mn ? 3.4e38f : 0.0f, ai = -1.0f;
     for (long long j = TID; j < k.len; j += NTID) {
         float x = base[j * k.inner];
-        if (k.op == K_MAX) acc = x > acc ? x : acc; else if (k.op == K_MIN) acc = x < acc ? x : acc; else acc += x;
+        if (mx) { if (x > acc || ai < 0) { acc = x; ai = (float)j; } }
+        else if (mn) { if (x < acc || ai < 0) { acc = x; ai = (float)j; } }
+        else acc += x;
     }
-    part[TID] = acc;
+    part[TID] = acc; pidx[TID] = ai;
     SYNC();
     for (unsigned s = NTID / 2; s > 0; s >>= 1) {
         if (TID < s) {
-            float x = part[TID + s], y = part[TID];
-            part[TID] = k.op == K_MAX ? (x > y ? x : y) : k.op == K_MIN ? (x < y ? x : y) : x + y;
+            float x = part[TID + s], y = part[TID], xi = pidx[TID + s], yi = pidx[TID];
+            if (mx || mn) {
+                int take = xi >= 0 && (yi < 0 || (mx ? x > y : x < y) || (x == y && xi < yi));
+                if (take) { part[TID] = x; pidx[TID] = xi; }
+            } else part[TID] = x + y;
         }
         SYNC();
     }
-    if (TID == 0) k.c[o] = k.op == K_MEAN ? part[0] / (float)k.len : part[0];
+    if (TID == 0) k.c[o] = arg ? pidx[0] : k.op == K_MEAN ? part[0] / (float)k.len : part[0];
 }
 /* softmax / log-softmax along the last axis: one block per row */
 KERNEL void k_softmax(KArgs k) {
@@ -288,5 +295,81 @@ KERNEL void k_adam(KArgs k) {
         float m = k.s2 * k.c[i] + (1 - k.s2) * g, v = k.s3 * k.d[i] + (1 - k.s3) * g * g;
         k.c[i] = m; k.d[i] = v;
         k.a[i] = k.a[i] * (1 - k.s5) - k.s * (m / k.s4) / (SQRTF(v / k.s6) + k.s7);
+    }
+}
+/* ---- rt.background on the card: the same steps as the processor's (apsi_tensor.c tb_rt_bg), one thread per pixel.
+   Extra pointers ride in sa[]: sa[0] tile shifts, sa[1] previous frame, sa[2] still counts. sh[0] = H, sh[1] = W,
+   M = tile size, N = tiles down, K = tiles across; flag bits: 1 learning, 2 shadows, 4 per-tile light. */
+static inline float rt_k_shift(const KArgs *k, long long y, long long x, float dm, float m) {
+    const float *ts = (const float *)k->sa[0];
+    long long T = k->M, ty = y / T, tx = x / T;
+    const float *t = ts + ty * k->K;
+    float best = t[tx], e = __builtin_fabsf(dm - best), c;
+    if (!(k->flag & 4)) return best;
+    if (tx > 0) { c = t[tx - 1]; if (__builtin_fabsf(dm - c) < e) { e = __builtin_fabsf(dm - c); best = c; } }
+    if (tx + 1 < k->K) { c = t[tx + 1]; if (__builtin_fabsf(dm - c) < e) { e = __builtin_fabsf(dm - c); best = c; } }
+    if (ty > 0) { c = t[tx - k->K]; if (__builtin_fabsf(dm - c) < e) { e = __builtin_fabsf(dm - c); best = c; } }
+    if (ty + 1 < k->N) { c = t[tx + k->K]; if (__builtin_fabsf(dm - c) < e) { e = __builtin_fabsf(dm - c); best = c; } }
+    if (k->s5 != 1.0f) { c = (k->s5 - 1.0f) * m; if (__builtin_fabsf(dm - c) < e) best = c; }
+    return best;
+}
+/* every 4th pixel both ways: x - m, (x + 1) / (m + 1) and whether it was foreground last frame (c, 3 per sample) */
+KERNEL void k_rt_samp(KArgs k) {
+    long long i = (long long)BID * NTID + TID, H = k.sh[0], W = k.sh[1], w4 = (W + 3) / 4;
+    for (; i < k.n; i += (long long)NBID * NTID) {
+        long long p = (i / w4) * 4 * W + (i % w4) * 4;
+        k.c[3 * i] = k.a[p] - k.b[p]; k.c[3 * i + 1] = (k.a[p] + 1.0f) / (k.b[p] + 1.0f);
+        k.c[3 * i + 2] = k.d ? (float)((k.flag ? ((int)k.d[p]) >> 1 : (int)k.d[p]) & 1) : 0.0f;   /* flag: no 3x3 vote */
+        (void)H;
+    }
+}
+/* pass 1: a = frame, b = mean, d = spread; c = 1 foreground, 2 shadow, 0 scene */
+KERNEL void k_rt_mark(KArgs k) {
+    long long i = (long long)BID * NTID + TID, H = k.sh[0], W = k.sh[1];
+    for (; i < k.n; i += (long long)NBID * NTID) {
+        long long y = i / W, xx = i % W;
+        float x = k.a[i], m = k.b[i], s = rt_k_shift(&k, y, xx, x - m, m);
+        float d = x - m - s, sq = d * d, lim = k.d[i] * k.s3; if (lim < k.s4) lim = k.s4;
+        int fg = !(k.flag & 1) && sq > lim, shadow = 0;
+        if (fg && (k.flag & 2)) {
+            float xs = x - s, r = (xs + 1.0f) / (m + 1.0f);
+            if (r >= 0.45f && r <= 0.95f) {
+                long long ir = xx + 1 < W ? i + 1 : i, id = y + 1 < H ? i + W : i;
+                float gx = (k.a[ir] - x) - r * (k.b[ir] - m), gy = (k.a[id] - x) - r * (k.b[id] - m);
+                if (__builtin_fabsf(gx) + __builtin_fabsf(gy) < 10.0f) { fg = 0; shadow = 1; }
+            }
+        }
+        k.c[i] = (float)(fg | (shadow << 1));
+    }
+}
+/* pass 2: learn (b mean, d spread, previous frame and still counts in place); c becomes 1 / 0 foreground */
+KERNEL void k_rt_learn(KArgs k) {
+    long long i = (long long)BID * NTID + TID, W = k.sh[1];
+    float *pv = (float *)k.sa[1], *st = (float *)k.sa[2];
+    for (; i < k.n; i += (long long)NBID * NTID) {
+        long long y = i / W, xx = i % W;
+        float x = k.a[i], m = k.b[i], va = k.d[i], s = rt_k_shift(&k, y, xx, x - m, m);
+        float d = x - m - s, sq = d * d;
+        int code = (int)k.c[i], fg = code & 1, shadow = (code >> 1) & 1;
+        float mv = x - pv[i] - s, slim = va * (k.s3 / 4); if (slim < k.s4 / 4) slim = k.s4 / 4;
+        int still = fg && mv * mv <= slim;
+        st[i] = still ? st[i] + 1.0f : 0.0f;
+        if (k.s6 > 0 && fg && st[i] < k.s6) st[i] = k.s6;
+        float rr = (fg || shadow) ? 0.0f : k.s;
+        k.b[i] = m + (rr * d + s);
+        float nv = va + rr * (sq - va); k.d[i] = nv > 4.0f ? nv : 4.0f;
+        if (k.s2 > 0 && st[i] >= k.s2) { k.b[i] = x; st[i] = 0.0f; fg = 0; }
+        k.c[i] = (float)fg;
+        pv[i] = x;
+    }
+}
+/* a = foreground (0 / 1); c = clean | 2 * foreground: the 3x3 majority and the raw mark in one number */
+KERNEL void k_rt_clean(KArgs k) {
+    long long i = (long long)BID * NTID + TID, H = k.sh[0], W = k.sh[1];
+    for (; i < k.n; i += (long long)NBID * NTID) {
+        long long y = i / W, x = i % W; int n = 0;
+        for (int dy = -1; dy <= 1; dy++) { long long yy = y + dy; if (yy < 0 || yy >= H) continue;
+            for (int dx = -1; dx <= 1; dx++) { long long xq = x + dx; if (xq >= 0 && xq < W) n += k.a[yy * W + xq] != 0.0f; } }
+        k.c[i] = (float)((n >= 5 ? 1 : 0) | (k.a[i] != 0.0f ? 2 : 0));
     }
 }

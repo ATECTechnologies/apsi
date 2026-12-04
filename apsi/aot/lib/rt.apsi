@@ -706,6 +706,8 @@ class Background:
     var relearns = 0
     var ghost = 8
     var aspect = none
+    var device = "auto"
+    var on_card = none
     var mean = none
     var var_ = none
     var prev = none
@@ -725,7 +727,11 @@ class Background:
         var st = self.step if self.step != none else (2 if sh[0] * sh[1] > 640 * 480 else 1)
         st = max(1, int(st))
         # a colour frame: the gray of only the pixels kept, in one pass (no full-size gray image on the way)
-        let x = _f32(__rt_sub(_f32(frame), st)) if len(sh) == 3 and not (_MEMO[0] != none and frame is _MEMO[0]) else _f32(_sub(gray(frame), st))
+        let xh = _f32(__rt_sub(_f32(frame), st)) if len(sh) == 3 and not (_MEMO[0] != none and frame is _MEMO[0]) else _f32(_sub(gray(frame), st))
+        if self.on_card == none:          # the model on the card: chosen, or a big frame and a card to put it on
+            let px = shape(xh)[0] * shape(xh)[1]
+            self.on_card = gpu_available() and (self.device == "gpu" or (self.device == "auto" and px >= 1000000))
+        let x = to_gpu(xh) if self.on_card else xh
         if self.mean == none or shape(self.mean) != shape(x):
             self.mean = x + 0.0
             self.var_ = x * 0.0 + 25.0
@@ -733,7 +739,7 @@ class Background:
             self.still = x * 0.0
             self.fgprev = none
             self.n = 1
-            return record(moving=false, fraction=0.0, mask=x * 0.0, objects=[], light=0.0, relearned=false)
+            return record(moving=false, fraction=0.0, mask=xh * 0.0, objects=[], light=0.0, relearned=false)
         let learning = self.n < self.warmup
         let a = 1.0 / (self.n + 1) if learning else self.alpha
         let hold = float(self.absorb) if self.absorb else 0.0
@@ -753,15 +759,15 @@ class Background:
             self.fgprev = none
             self.n = 1
             self.relearns = self.relearns + 1
-            return record(moving=false, fraction=0.0, mask=x * 0.0, objects=[], light=shift, relearned=true)
-        self.fgprev = fg
+            return record(moving=false, fraction=0.0, mask=xh * 0.0, objects=[], light=shift, relearned=true)
+        self.fgprev = r[4] if len(r) > 4 else fg          # on the card: its own copy, no upload
         self.n = self.n + 1
         let objs = blobs(fg, min_area=min_area, scale=st, aspect=self.aspect)
         let frac = r[3]
         return record(moving=len(objs) > 0, fraction=frac, mask=fg, objects=objs, light=shift, relearned=false)
 
 fn background(alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=60, step=none, tile=32, shadows=true, clean=true,
-              relearn=0.6, ghost=8, aspect=none):
+              relearn=0.6, ghost=8, aspect=none, device="auto"):
     var b = Background()
     b.alpha = float(alpha)
     b.k = float(k)
@@ -775,6 +781,7 @@ fn background(alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=60, step=none,
     b.relearn = relearn
     b.ghost = ghost
     b.aspect = aspect
+    b.device = str(device)
     return b
 
 fn _median(xs):

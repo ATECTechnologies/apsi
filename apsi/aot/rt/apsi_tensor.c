@@ -1371,7 +1371,21 @@ static AV d_unary(int u, AV v) {
 }
 static AV d_reduce(int op, AV v, AV axis, int keep, int ddof) {
     ATensor *a = TT(v);
-    int kop = op == R_SUM ? K_SUM : op == R_MEAN ? K_MEAN : op == R_MAX ? K_MAX : op == R_MIN ? K_MIN : -1;
+    if ((op == R_VAR || op == R_STD) && a->n > 0) {      /* on the card too: the mean, the squares around it, their mean */
+        int sp = a_ntmp;
+        AV m = d_reduce(R_MEAN, v, axis, 1, 0); A_PUSH(m);
+        AV d = d_ewise(E_SUB, v, m); A_PUSH(d);
+        AV q = d_ewise(E_MUL, d, d); A_PUSH(q);
+        AV s = d_reduce(R_SUM, q, axis, keep, 0); A_PUSH(s);
+        int64_t len = axis.t == T_NONE ? a->n : a->sh[norm_axis((int)axis.i, a->nd)];
+        double den = (double)(len - ddof);
+        AV r;
+        if (!is_t(s)) { double x = (s.t == T_INT ? (double)s.i : s.f) / den; r = a_float(op == R_STD ? sqrt(x) : x); }
+        else { AV dv = as_tensor(a_float(den)); A_PUSH(dv); r = d_ewise(E_DIV, s, dv); if (op == R_STD) { A_PUSH(r); r = d_unary(U_SQRT, r); } }
+        a_ntmp = sp; return r;
+    }
+    int kop = op == R_SUM ? K_SUM : op == R_MEAN ? K_MEAN : op == R_MAX ? K_MAX : op == R_MIN ? K_MIN :
+              (op == R_ARGMAX && a->n < (1 << 24)) ? K_ARGMAX : (op == R_ARGMIN && a->n < (1 << 24)) ? K_ARGMIN : -1;
     if (kop < 0 || a->n == 0) { int sp = a_ntmp; AV h = to_host(v); A_PUSH(h); AV r = reduce(op, h, axis, keep, ddof); if (is_t(r)) { A_PUSH(r); r = to_dev(r); } a_ntmp = sp; return r; }
     int64_t outer, len, inner, osh[MAXD]; int ond = 0;
     if (axis.t == T_NONE) { outer = 1; len = a->n; inner = 1; if (keep) for (int i = 0; i < a->nd; i++) osh[ond++] = 1; }
@@ -1380,10 +1394,11 @@ static AV d_reduce(int op, AV v, AV axis, int keep, int ddof) {
         outer = prod(a->sh, ax); len = a->sh[ax]; inner = prod(a->sh + ax + 1, a->nd - ax - 1);
         for (int i = 0; i < a->nd; i++) { if (i == ax) { if (keep) osh[ond++] = 1; } else osh[ond++] = a->sh[i]; }
     }
-    ATensor *o = d_new(DT_F32, ond, osh);
+    int arg = kop == K_ARGMAX || kop == K_ARGMIN;
+    ATensor *o = d_new(arg ? DT_I64 : DT_F32, ond, osh);
     KArgs k = kargs(); k.op = kop; k.len = len; k.inner = inner; k.a = (float *)a->p; k.c = (float *)o->p;
     a_gpu_launch("k_reduce", &k, (unsigned)(outer * inner), 256);
-    if (ond == 0) { float x; a_gpu_download(&x, o->p, 4); return a_float(x); }
+    if (ond == 0) { float x; a_gpu_download(&x, o->p, 4); return arg ? a_int((int64_t)x) : a_float(x); }
     return a_obj(o);
 }
 int a_gpu_gemm_blas(const float *A, const float *B, float *C, int64_t M, int64_t N, int64_t K, int64_t batch, int64_t sa, int64_t sb);
@@ -2664,44 +2679,26 @@ static void rt_clean_part(void *p, int64_t q) {    /* 3x3 majority: a lone pixel
     free(vs);
     C->on[q] = on;
 }
-BI(tb_rt_bg) {   /* __rt_bg(x, mean, var, prev, still, rate, hold, k2, min2, learning[, fgprev, tile, shadows, clean]):
-                   one background step in place -> [mask, light, raw foreground share]. The lighting change is taken
-                   out per tile of `tile` pixels (the median change of the tile's pixels that were background in the
-                   last frame), so a lamp on one side or a cloud over half the scene does not light up the mask.
-                   Foreground is never learned; foreground standing still for `hold` frames becomes background at
-                   once (parked objects, ghosts of where something stood while learning). shadows: a pixel darker by
-                   a steady factor whose texture is unchanged is a shadow, not an object. clean: a 3x3 majority vote. */
-    UNUSED;
-    int sp = a_ntmp; AV vx = rt_f32_host(a[0]); A_PUSH(vx);
-    ATensor *X = TT(vx), *M = TT(a[1]), *V = TT(a[2]), *Pv = TT(a[3]), *St = TT(a[4]);
-    if (M->dt != DT_F32 || V->dt != DT_F32 || Pv->dt != DT_F32 || St->dt != DT_F32 || !same_shape(X, M) || !same_shape(X, V)
-        || !same_shape(X, Pv) || !same_shape(X, St) || M->dev || V->dev || Pv->dev || St->dev)
-        a_error("ValueError", "rt.background: the model does not match the frame");
-    float rate = (float)rt_num(a[5]), hold = (float)rt_num(a[6]), k2 = (float)rt_num(a[7]), md2 = (float)rt_num(a[8]);
-    int learning = a[9].t == T_BOOL ? a[9].i != 0 : rt_int(a[9]) != 0;
-    const float *fp = NULL;
-    if (n > 10 && a[10].t == T_OBJ) { ATensor *F = TT(a[10]); if (F->dt == DT_F32 && same_shape(X, F) && !F->dev) fp = (const float *)F->p; }
-    int64_t T = n > 11 ? rt_int(a[11]) : 0; int shadows = n > 12 && a_truthy(a[12]), clean = n > 13 && a_truthy(a[13]);
-    const float *x = (const float *)X->p; float *m = (float *)M->p;
-    int64_t nn = X->n, H = X->nd == 2 ? X->sh[0] : 1, W = X->nd == 2 ? X->sh[1] : nn, ns = 0;
-    if (T <= 0 || T % 4) T = 0;
-    /* the whole frame's change: the median over every 4th pixel both ways */
-    float *smp = (float *)malloc((size_t)(((H + 3) / 4) * ((W + 3) / 4) + 1) * sizeof(float));
-    for (int64_t i = 0; i < H; i += 4) for (int64_t j = 0; j < W; j += 4) smp[ns++] = x[i * W + j] - m[i * W + j];
-    float shift = ns ? rt_median(smp, ns) : 0.0f, gain = 1.0f;
+/* The light this frame, from samples at every 4th pixel both ways (dm = x - mean, rt = (x + 1) / (mean + 1), ex = was
+   foreground last frame): the whole frame's change (*shift), its gain (*gain, 1 when under 3 %) and each tile's
+   change (ts, gh x gw): the median of the tile's scene samples, then the median of it and its neighbours, kept only
+   when it differs from the whole frame by min_diff or more. The processor and the card share this. */
+static void rt_light(const float *dm, const float *rt, const uint8_t *ex, int64_t h4, int64_t w4, int64_t T, float md2,
+                     float *shift, float *gain, float *ts, int64_t gh, int64_t gw) {
+    int64_t ns = h4 * w4;
+    float *smp = (float *)malloc((size_t)(ns + 1) * sizeof(float));
+    memcpy(smp, dm, (size_t)ns * sizeof(float));
+    *shift = ns ? rt_median(smp, ns) : 0.0f; *gain = 1.0f;
     if (T && ns) {                 /* the whole frame's gain, for light that scales every pixel (exposure, a dimmer) */
-        ns = 0;
-        for (int64_t i = 0; i < H; i += 4) for (int64_t j = 0; j < W; j += 4) smp[ns++] = (x[i * W + j] + 1.0f) / (m[i * W + j] + 1.0f);
-        gain = rt_median(smp, ns);
-        if (fabsf(gain - 1.0f) < 0.03f) gain = 1.0f;
+        memcpy(smp, rt, (size_t)ns * sizeof(float));
+        *gain = rt_median(smp, ns);
+        if (fabsf(*gain - 1.0f) < 0.03f) *gain = 1.0f;
     }
-    int64_t Tt = T ? T : (H > W ? H : W) + 4, gh = (H + Tt - 1) / Tt, gw = (W + Tt - 1) / Tt;
-    float *ts = (float *)malloc((size_t)(gh * gw) * sizeof(float));
-    for (int64_t k = 0; k < gh * gw; k++) ts[k] = shift;
+    for (int64_t k = 0; k < gh * gw; k++) ts[k] = *shift;
     if (T) for (int64_t ty = 0; ty < gh; ty++) for (int64_t tx = 0; tx < gw; tx++) {   /* each tile's own change */
-        int64_t c = 0;
-        for (int64_t i = ty * T; i < H && i < (ty + 1) * T; i += 4) for (int64_t j = tx * T; j < W && j < (tx + 1) * T; j += 4)
-            if (!fp || fp[i * W + j] == 0.0f) smp[c++] = x[i * W + j] - m[i * W + j];
+        int64_t c = 0, T4 = T / 4;
+        for (int64_t i = ty * T4; i < h4 && i < (ty + 1) * T4; i++) for (int64_t j = tx * T4; j < w4 && j < (tx + 1) * T4; j++)
+            if (!ex || !ex[i * w4 + j]) smp[c++] = dm[i * w4 + j];
         if (c >= 8) ts[ty * gw + tx] = rt_median(smp, c);
     }
     if (T && gh * gw > 1) {        /* light changes over areas, an object is local: the median of each tile and its neighbours */
@@ -2716,9 +2713,44 @@ BI(tb_rt_bg) {   /* __rt_bg(x, mean, var, prev, still, rate, hold, k2, min2, lea
         /* a tile follows its own light only when it differs from the whole frame by min_diff or more: smaller
            differences are noise and patterns the per-pixel test already allows for */
         float md = sqrtf(md2);
-        for (int64_t k = 0; k < gh * gw; k++) if (fabsf(ts[k] - shift) < md) ts[k] = shift;
+        for (int64_t k = 0; k < gh * gw; k++) if (fabsf(ts[k] - *shift) < md) ts[k] = *shift;
     }
     free(smp);
+}
+static AV rt_bg_gpu(int n, AV *a);
+BI(tb_rt_bg) {   /* __rt_bg(x, mean, var, prev, still, rate, hold, k2, min2, learning[, fgprev, tile, shadows, clean]):
+                   one background step in place -> [mask, light, raw foreground share]. The lighting change is taken
+                   out per tile of `tile` pixels (the median change of the tile's pixels that were background in the
+                   last frame), so a lamp on one side or a cloud over half the scene does not light up the mask.
+                   Foreground is never learned; foreground standing still for `hold` frames becomes background at
+                   once (parked objects, ghosts of where something stood while learning). shadows: a pixel darker by
+                   a steady factor whose texture is unchanged is a shadow, not an object. clean: a 3x3 majority vote. */
+    UNUSED;
+    if (on_dev(a[1])) return rt_bg_gpu(n, a);          /* the model lives on the card: the step runs there */
+    int sp = a_ntmp; AV vx = rt_f32_host(a[0]); A_PUSH(vx);
+    ATensor *X = TT(vx), *M = TT(a[1]), *V = TT(a[2]), *Pv = TT(a[3]), *St = TT(a[4]);
+    if (M->dt != DT_F32 || V->dt != DT_F32 || Pv->dt != DT_F32 || St->dt != DT_F32 || !same_shape(X, M) || !same_shape(X, V)
+        || !same_shape(X, Pv) || !same_shape(X, St) || M->dev || V->dev || Pv->dev || St->dev)
+        a_error("ValueError", "rt.background: the model does not match the frame");
+    float rate = (float)rt_num(a[5]), hold = (float)rt_num(a[6]), k2 = (float)rt_num(a[7]), md2 = (float)rt_num(a[8]);
+    int learning = a[9].t == T_BOOL ? a[9].i != 0 : rt_int(a[9]) != 0;
+    const float *fp = NULL;
+    if (n > 10 && a[10].t == T_OBJ) { ATensor *F = TT(a[10]); if (F->dt == DT_F32 && same_shape(X, F) && !F->dev) fp = (const float *)F->p; }
+    int64_t T = n > 11 ? rt_int(a[11]) : 0; int shadows = n > 12 && a_truthy(a[12]), clean = n > 13 && a_truthy(a[13]);
+    const float *x = (const float *)X->p; float *m = (float *)M->p;
+    int64_t nn = X->n, H = X->nd == 2 ? X->sh[0] : 1, W = X->nd == 2 ? X->sh[1] : nn, ns = 0;
+    if (T <= 0 || T % 4) T = 0;
+    int64_t h4 = (H + 3) / 4, w4 = (W + 3) / 4, Tt = T ? T : (H > W ? H : W) + 4, gh = (H + Tt - 1) / Tt, gw = (W + Tt - 1) / Tt;
+    float *dm = (float *)malloc((size_t)(h4 * w4 + 1) * sizeof(float)), *rq = (float *)malloc((size_t)(h4 * w4 + 1) * sizeof(float));
+    uint8_t *ex = (uint8_t *)malloc((size_t)(h4 * w4 + 1));
+    for (int64_t i = 0; i < h4; i++) for (int64_t j = 0; j < w4; j++) {      /* the samples: every 4th pixel both ways */
+        int64_t p = i * 4 * W + j * 4;
+        dm[i * w4 + j] = x[p] - m[p]; rq[i * w4 + j] = (x[p] + 1.0f) / (m[p] + 1.0f);
+        ex[i * w4 + j] = fp ? (uint8_t)(((int)fp[p]) & 1) : 0;
+    }
+    float shift, gain; float *ts = (float *)malloc((size_t)(gh * gw) * sizeof(float));
+    rt_light(dm, rq, ex, h4, w4, T, md2, &shift, &gain, ts, gh, gw);
+    free(dm); free(rq); free(ex);
     ATensor *o = t_new(DT_F32, X->nd, X->sh); AV ov = a_obj(o); A_PUSH(ov);
     uint8_t *raw = (uint8_t *)malloc((size_t)(nn ? nn : 1));
     RtBg B = {x, m, (float *)V->p, (float *)Pv->p, (float *)St->p, (float *)o->p, ts, raw, H, W, Tt, gw, 0, rate, hold, k2, md2,
@@ -2739,6 +2771,64 @@ BI(tb_rt_bg) {   /* __rt_bg(x, mean, var, prev, still, rate, hold, k2, min2, lea
     free(raw); free(ts);
     AV items[4] = {ov, a_float(shift), a_float(nn ? (double)nraw / (double)nn : 0.0), a_float(nn ? (double)non / (double)nn : 0.0)};
     AV out = a_list(4, items);
+    a_ntmp = sp; return out;
+}
+/* rt.background with its model on the card: the samples come back (1/16 of the pixels), the light is worked out
+   here exactly as for the processor, and the two passes and the 3x3 vote run on the card. The mask comes back for
+   rt.blobs; the card keeps a copy (clean | 2 x raw) as the next frame's "was foreground". */
+static AV rt_bg_gpu(int n, AV *a) {
+    int sp = a_ntmp;
+    AV vx = on_dev(a[0]) ? a[0] : to_dev(rt_f32_host(a[0])); A_PUSH(vx);
+    for (int i = 1; i <= 4; i++) if (!on_dev(a[i]) || TT(a[i])->dt != DT_F32 || !same_shape(TT(vx), TT(a[i])))
+        a_error("ValueError", "rt.background: the model does not match the frame");
+    ATensor *X = TT(vx), *M = TT(a[1]), *V = TT(a[2]), *Pv = TT(a[3]), *St = TT(a[4]);
+    if (X->dt != DT_F32 || X->nd != 2) a_error("ValueError", "rt.background: a 2-D gray frame is needed");
+    float rate = (float)rt_num(a[5]), hold = (float)rt_num(a[6]), k2 = (float)rt_num(a[7]), md2 = (float)rt_num(a[8]);
+    int learning = a[9].t == T_BOOL ? a[9].i != 0 : rt_int(a[9]) != 0;
+    ATensor *F = (n > 10 && on_dev(a[10]) && same_shape(X, TT(a[10]))) ? TT(a[10]) : NULL;
+    int64_t T = n > 11 ? rt_int(a[11]) : 0; int shadows = n > 12 && a_truthy(a[12]), clean = n > 13 && a_truthy(a[13]);
+    float ghost0 = n > 14 ? (float)rt_num(a[14]) : 0.0f;
+    int64_t nn = X->n, H = X->sh[0], W = X->sh[1];
+    if (T <= 0 || T % 4) T = 0;
+    int64_t h4 = (H + 3) / 4, w4 = (W + 3) / 4, Tt = T ? T : (H > W ? H : W) + 4, gh = (H + Tt - 1) / Tt, gw = (W + Tt - 1) / Tt;
+    int64_t s3sh[1] = {3 * h4 * w4};
+    ATensor *sd = d_new(DT_F32, 1, s3sh); AV sdv = a_obj(sd); A_PUSH(sdv);
+    KArgs k = kargs(); k.n = h4 * w4; k.sh[0] = H; k.sh[1] = W; k.a = (float *)X->p; k.b = (float *)M->p; k.c = (float *)sd->p;
+    k.d = F ? (float *)F->p : NULL; k.flag = !clean;
+    a_gpu_launch("k_rt_samp", &k, grid_for(k.n), 256);
+    float *hs = (float *)malloc((size_t)(3 * h4 * w4 + 1) * sizeof(float));
+    a_gpu_download(hs, sd->p, (size_t)(3 * h4 * w4) * sizeof(float));
+    float *dm = (float *)malloc((size_t)(h4 * w4 + 1) * sizeof(float)), *rq = (float *)malloc((size_t)(h4 * w4 + 1) * sizeof(float));
+    uint8_t *ex = (uint8_t *)malloc((size_t)(h4 * w4 + 1));
+    for (int64_t i = 0; i < h4 * w4; i++) { dm[i] = hs[3 * i]; rq[i] = hs[3 * i + 1]; ex[i] = hs[3 * i + 2] != 0.0f; }
+    free(hs);
+    float shift, gain; float *ts = (float *)malloc((size_t)(gh * gw) * sizeof(float));
+    rt_light(dm, rq, F ? ex : NULL, h4, w4, T, md2, &shift, &gain, ts, gh, gw);
+    free(dm); free(rq); free(ex);
+    int64_t tsh[1] = {gh * gw};
+    ATensor *tsd = d_new(DT_F32, 1, tsh); AV tsv = a_obj(tsd); A_PUSH(tsv);
+    a_gpu_upload(tsd->p, ts, (size_t)(gh * gw) * sizeof(float)); free(ts);
+    ATensor *raw = d_new(DT_F32, 2, X->sh); AV rawv = a_obj(raw); A_PUSH(rawv);
+    ATensor *code = d_new(DT_F32, 2, X->sh); AV codev = a_obj(code); A_PUSH(codev);
+    k = kargs(); k.n = nn; k.sh[0] = H; k.sh[1] = W; k.M = Tt; k.N = gh; k.K = gw;
+    k.flag = (learning ? 1 : 0) | (shadows ? 2 : 0) | (T > 0 ? 4 : 0);
+    k.s = rate; k.s2 = hold; k.s3 = k2; k.s4 = md2; k.s5 = gain; k.s6 = ghost0;
+    k.a = (float *)X->p; k.b = (float *)M->p; k.c = (float *)raw->p; k.d = (float *)V->p;
+    k.sa[0] = (long long)(intptr_t)tsd->p; k.sa[1] = (long long)(intptr_t)Pv->p; k.sa[2] = (long long)(intptr_t)St->p;
+    a_gpu_launch("k_rt_mark", &k, grid_for(nn), 256);
+    a_gpu_launch("k_rt_learn", &k, grid_for(nn), 256);
+    KArgs kc = kargs(); kc.n = nn; kc.sh[0] = H; kc.sh[1] = W; kc.a = (float *)raw->p; kc.c = (float *)code->p;
+    a_gpu_launch("k_rt_clean", &kc, grid_for(nn), 256);
+    ATensor *o = t_new(DT_F32, 2, X->sh); AV ov = a_obj(o); A_PUSH(ov);
+    a_gpu_download(o->p, code->p, (size_t)nn * sizeof(float));
+    float *f = (float *)o->p; int64_t nraw = 0, non = 0;
+    for (int64_t i = 0; i < nn; i++) {
+        int c = (int)f[i], r = (c >> 1) & 1, cl = c & 1;
+        nraw += r; non += cl; f[i] = (float)(clean ? cl : r);
+    }
+    if (!clean) non = nraw;
+    AV items[5] = {ov, a_float(shift), a_float(nn ? (double)nraw / (double)nn : 0.0), a_float(nn ? (double)non / (double)nn : 0.0), codev};
+    AV out = a_list(5, items);
     a_ntmp = sp; return out;
 }
 static int rt_cmp_i64(const void *a, const void *b) { int64_t x = *(const int64_t *)a, y = *(const int64_t *)b; return x < y ? -1 : x > y; }

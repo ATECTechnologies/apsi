@@ -1,0 +1,31 @@
+# rt.background + rt.blobs + rt.tracker per frame at 640x480, 1920x1080 and 3840x2160, on the processor and (when
+# there is one) on the card: the milliseconds per frame and the frames per second they allow
+use rt
+fn frames_for(W, H):
+    let xs = reshape(arange(W) * 1.0, [1, W])
+    let ys = reshape(arange(H) * 1.0, [H, 1])
+    let base = 80.0 + ((xs * 37.0 + ys * 91.0) % 41.0)
+    var out = []
+    for f in 0..8:
+        var g = base + (((xs * 13.0 + ys * 7.0 + f * 17.0) % 7.0) - 3.0)
+        g[H // 3:H // 3 + H // 4, W // 8 + f * (W // 64):W // 8 + f * (W // 64) + W // 20] = 210.0
+        out.append(tensor(stack([g, g, g], axis=2), "float32"))
+    return out
+for wh in [[640, 480], [1920, 1080], [3840, 2160]]:
+    let fr = frames_for(wh[0], wh[1])
+    for step in [1, 2]:
+        for dev in ["cpu", "gpu"]:
+            let bg = rt.background(warmup=3, step=step, device=dev)
+            let tr = rt.tracker()
+            for i in 0..8:
+                tr.update(bg.update(fr[i % 8]).objects)
+            if dev == "gpu" and not bg.on_card:
+                print(f"{wh[0]}x{wh[1]} step {step} gpu: no card")
+                continue
+            let n = 24
+            let t = clock()
+            var k = 0
+            for i in 0..n:
+                k = k + len(tr.update(bg.update(fr[i % 8]).objects))
+            let ms = float((clock() - t) / 1[ms]) / n
+            print(f"{wh[0]}x{wh[1]} step {step} {dev}: {ms:.2f} ms per frame ({1000.0 / ms:.0f} fps), tracks {k // n}")

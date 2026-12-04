@@ -55,7 +55,7 @@ size_t a_dev_since = 0, a_dev_limit = (size_t)1 << 30;   /* card bytes allocated
 /* ---- the emulated card: kernels.c compiled for the host */
 void k_binary(KArgs); void k_scalar(KArgs); void k_unary(KArgs); void k_fill(KArgs); void k_where(KArgs);
 void k_permute(KArgs); void k_reduce(KArgs); void k_softmax(KArgs); void k_gemm(KArgs); void k_gemm128(KArgs); void k_gemv(KArgs); void k_gevm(KArgs); void k_gather(KArgs);
-void k_scatter_add(KArgs); void k_adam(KArgs);
+void k_scatter_add(KArgs); void k_adam(KArgs); void k_rt_samp(KArgs); void k_rt_mark(KArgs); void k_rt_learn(KArgs); void k_rt_clean(KArgs);
 extern __thread unsigned emu_tid, emu_bid, emu_ntid, emu_nbid;
 static __thread pthread_barrier_t *emu_bar;
 void emu_sync(void) { pthread_barrier_wait(emu_bar); }
@@ -67,7 +67,8 @@ static void *emu_thread(void *p) {
 static struct { const char *name; void (*fn)(KArgs); int sync; } emu_table[] = {
     {"k_binary", k_binary, 0}, {"k_scalar", k_scalar, 0}, {"k_unary", k_unary, 0}, {"k_fill", k_fill, 0},
     {"k_where", k_where, 0}, {"k_permute", k_permute, 0}, {"k_reduce", k_reduce, 1}, {"k_softmax", k_softmax, 1},
-    {"k_gemm", k_gemm, 1}, {"k_gemm128", k_gemm128, 1}, {"k_gemv", k_gemv, 1}, {"k_gevm", k_gevm, 0}, {"k_gather", k_gather, 0}, {"k_scatter_add", k_scatter_add, 0}, {"k_adam", k_adam, 0}, {NULL, NULL, 0}};
+    {"k_gemm", k_gemm, 1}, {"k_gemm128", k_gemm128, 1}, {"k_gemv", k_gemv, 1}, {"k_gevm", k_gevm, 0}, {"k_gather", k_gather, 0}, {"k_scatter_add", k_scatter_add, 0}, {"k_adam", k_adam, 0},
+    {"k_rt_samp", k_rt_samp, 0}, {"k_rt_mark", k_rt_mark, 0}, {"k_rt_learn", k_rt_learn, 0}, {"k_rt_clean", k_rt_clean, 0}, {NULL, NULL, 0}};
 static void emu_launch(const char *name, KArgs *k, unsigned grid, unsigned block) {
     for (int i = 0; emu_table[i].name; i++) if (!strcmp(emu_table[i].name, name)) {
         for (unsigned b = 0; b < grid; b++) {

@@ -53,6 +53,17 @@ def test_gpu_kernels_emulated(tmp_path, monkeypatch):
     assert lines[-2].startswith("0.0002282") and lines[-2].endswith("gpu")
 
 
+@pytest.mark.skipif(CC is None or os.name == "nt", reason="the emulated card runs on POSIX threads")
+def test_rt_background_on_emulated_card(tmp_path, monkeypatch):
+    """rt.background(device="gpu"): the card's kernels give the processor's masks and objects on every frame."""
+    from apsi.aot.build import build
+    monkeypatch.setenv("APSI_GPU_EMU_BUILD", "1")
+    exe = build(os.path.join(HERE, "native_aot_gpu_rt.apsi"), str(tmp_path / "gpurt"))
+    got = subprocess.run([exe], capture_output=True, text=True, env=dict(os.environ, APSI_GPU_EMU="1"))
+    assert got.returncode == 0, got.stderr
+    assert got.stdout.strip() == "true same masks 56 same objects 56 of 56, pixels apart 0"
+
+
 @pytest.mark.skipif(CC is None, reason="no C compiler")
 def test_c_and_cpp_sources(tmp_path):
     """cload("x.c") / cload("y.cpp"): built into a native program, and built once for apsi run."""

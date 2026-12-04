@@ -13,6 +13,9 @@ rem   5. CPU programs:             the eight heavy programs in Apsi and every ot
 rem                                (C/C++ with gcc or clang, Rust, Go, Java, Node.js, C#, Julia: missing ones are skipped)
 rem   6. Apsi 3.07.2 against 2.6.0 and 2.4.4: the same programs, start-up and checking, on this computer
 rem                                (their source from Downloads, or downloaded from GitHub)
+rem   7. real-time vision:         background + blobs + tracker per frame at 640x480, 1080p and 4K, processor and card;
+rem                                the card's masks against the processor's, frame by frame
+rem   8. web server:               the realistic shop API, Apsi native against Node.js (needs Go and Node.js: else skipped)
 rem Not run here (not part of this test): real language models from Hugging Face (use hub), the AI server, databases.
 setlocal EnableDelayedExpansion
 chcp 65001 >nul
@@ -99,6 +102,22 @@ for %%V in (2.6.0 2.4.4) do (
         echo the source of %%V was not found or downloaded: skipped >> "%LOG%"
     )
 )
+
+echo == 7. real-time vision
+echo == 7. real-time vision >> "%LOG%"
+!PY! -m apsi build --native benchmarks\rt\bench_rt.apsi -o "%OUT%" --name bench_rt > "%OUT%\rt-build.txt" 2>&1
+"%OUT%\bench_rt.exe" > "%OUT%\rt-bench.txt" 2>&1
+type "%OUT%\rt-bench.txt" >> "%LOG%"
+!PY! -m apsi build --native tests\native_aot_gpu_rt.apsi -o "%OUT%" --name rt_card_check > "%OUT%\rt-card-build.txt" 2>&1
+echo -- the card against the processor (true same masks 56 same objects 56 of 56, pixels apart 0 = identical): >> "%LOG%"
+"%OUT%\rt_card_check.exe" >> "%LOG%" 2>&1
+
+echo == 8. web server against Node.js
+echo == 8. web server >> "%LOG%"
+where go >nul 2>nul && where node >nul 2>nul && (
+    !PY! benchmarks\web\realistic\run.py --out "%OUT%\web" > "%OUT%\web.txt" 2>&1
+    type "%OUT%\web.txt" >> "%LOG%"
+) || echo Go or Node.js is not installed: skipped >> "%LOG%"
 
 echo == done >> "%LOG%"
 echo.

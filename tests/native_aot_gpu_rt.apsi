@@ -1,0 +1,47 @@
+# rt.background on the card (or its emulation) against the processor, on the scene of rt_scene.apsi
+# use rt on a harder scene: two people cross (one walks behind the other), a shadow under one of them, a lamp
+# that lights the right half, two more people walking side by side, and sensor noise on every frame
+use rt
+let W = 320
+let H = 240
+let xs = reshape(arange(W) * 1.0, [1, W])
+let ys = reshape(arange(H) * 1.0, [H, 1])
+let scene = 80.0 + ((xs * 37.0 + ys * 91.0) % 41.0)
+fn person(img, x0, y0, w, h, v):
+    var out = img
+    out[y0:y0 + h, x0:x0 + w] = v
+    return out
+fn frame(f):
+    var g = scene + (((xs * 13.0 + ys * 7.0 + f * 17.0) % 7.0) - 3.0)
+    if f >= 40:
+        g[:, 160:320] = g[:, 160:320] + 40.0           # a lamp on the right side
+    let ax = 40 + 4 * f                                 # A walks right, light clothes
+    let bx = 264 - 4 * f                                # B walks left, dark clothes, behind A
+    if bx > 0 and bx < W - 16:
+        g = person(g, bx, 100, 16, 48, 30.0)
+    if ax > 0 and ax < W - 16:
+        g = person(g, ax, 100, 16, 48, 210.0)
+        let s0 = max(0, ax - 10)
+        let s1 = min(W, ax + 26)
+        g[148:160, s0:s1] = g[148:160, s0:s1] * 0.7     # A's shadow on the floor
+    let px = 20 + 2 * f                                 # C and D walk together, side by side, touching
+    if px < W - 40:
+        g = person(g, px, 180, 16, 44, 200.0)
+        g = person(g, px + 17, 182, 15, 42, 190.0)
+    return stack([g, g, g], axis=2)
+let a = rt.background(warmup=8, aspect=0.4, device="cpu")
+let b = rt.background(warmup=8, aspect=0.4, device="gpu")
+var same_masks = 0
+var same_objects = 0
+var diff_px = 0
+for f in 0..56:
+    let fr = frame(f)
+    let ra = a.update(fr)
+    let rb = b.update(fr)
+    let d = int(sum(abs(ra.mask - rb.mask)))
+    diff_px = diff_px + d
+    if d == 0:
+        same_masks = same_masks + 1
+    if str([o.box for o in ra.objects]) == str([o.box for o in rb.objects]):
+        same_objects = same_objects + 1
+print(b.on_card, "same masks", same_masks, "same objects", same_objects, "of 56, pixels apart", diff_px)

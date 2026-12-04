@@ -400,6 +400,8 @@ On the card: `@` (2-D, batched 3-D, `[B, M, K] @ [K, N]`), `+ - * / **` with a t
 `.maximum(y) .minimum(y)` (division and square roots IEEE-exact, exp and log within a few units in the last place),
 `.relu() .gelu() .silu() .tanh() .sigmoid() .softplus() .mish() .elu() .leaky_relu()
 .sin() .cos()`, `.softmax()`, `.layer_norm(gamma, beta)`, `.rms_norm(gamma)`, `.sum(axis)`, `.mean(axis)`,
+`max`, `min`, `argmax`, `argmin`, `std` and `var` with or without an axis (argmax and argmin give the first index on a
+tie, as the processor),
 `.rows(ids)`, `.reshape(…)`. Any other function (`exp(h)`, `sort(h)`, your own) sees an ordinary tensor: the values
 come to the processor for it, so nothing has to be rewritten to run. `.numpy()` brings the values back.
 
@@ -408,7 +410,7 @@ come to the processor for it, so nothing has to be rewritten to run. `.numpy()` 
 A function written once compiles for the processor (`@native`) and the card (`@gpu`), one thread per element:
 luminance + Sobel edges on RGB frames ran at 69 fps in 4K and 34 fps in 8K on the RTX 3060 (9 and 2 fps on all 12
 processor threads), with exactly the processor's results. Frames kept on the card between calls (`to_gpu`) avoid
-the copies. Several GPUs: `APSI_GPUS=0,2`. Small launches go to the processor by themselves (`APSI_GPU_AUTO=0`,
+the copies; `rt.background(device="gpu")` keeps the whole background model on the card (REALTIME.md). Several GPUs: `APSI_GPUS=0,2`. Small launches go to the processor by themselves (`APSI_GPU_AUTO=0`,
 `APSI_GPU_MIN`). See [NATIVE.md](NATIVE.md) and [REALTIME.md](REALTIME.md).
 
 ---
