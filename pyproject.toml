@@ -25,5 +25,5 @@ apsi = "apsi.cli:main"
 packages = ["apsi", "apsi.native", "apsi.aot"]
 
 [tool.setuptools.package-data]
-apsi = ["MANIFEST.json", "ptx/*.ptx.gz", "csrc/*"]
+apsi = ["MANIFEST.json", "ptx/*.ptx.gz", "csrc/*", "selfhost/*.apsi"]
 "apsi.aot" = ["prelude.apsi", "rt/*.c", "rt/*.h", "lib/*.apsi", "lib/*/*.apsi"]

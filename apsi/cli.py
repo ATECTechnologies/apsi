@@ -172,9 +172,10 @@ def _aot_wanted(args):
 def _aot_key(args, entry, perms):
     import hashlib
     from . import __version__
-    h = hashlib.sha256(f"{__version__}|{perms}|{entry}".encode())
-    aot = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aot")    # a changed runtime or compiler: rebuild
-    for root, dirs, files in os.walk(aot):
+    h = hashlib.sha256(f"{__version__}|{perms}|{entry}|{os.environ.get('APSI_FRONTEND', 'python')}".encode())
+    pkg = os.path.dirname(os.path.abspath(__file__))
+    for root, dirs, files in [w for d in ("aot", "selfhost") for w in os.walk(os.path.join(pkg, d))]:
+        # a changed runtime or compiler (the Python one or the self-hosted one): rebuild
         dirs[:] = sorted(d for d in dirs if d != "__pycache__")
         for f in sorted(files):
             if f.endswith((".c", ".h", ".apsi", ".py")):
@@ -219,6 +220,8 @@ def _run_aot(args):
     the Python host (None is returned), and that is remembered until the program changes."""
     import subprocess
     import time
+    if not os.path.isdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "aot", "rt")):
+        return None                         # Apsi packed in a zip (apsi build): no runtime sources to compile with
     from .aot.build import build, perms_of_args, CheckError, find_cc
     from .aot.cgen import NativeError
     from .compile_cache import cache_dir

@@ -1,0 +1,333 @@
+# Loop idioms the code generator replaces with a runtime kernel (apsi/idioms.py is the reference): a matrix
+# product, a matrix times a vector, a sum or a dot product written as loops. Each match_* gives a dict of what the
+# kernel needs, or none.
+use parser
+
+let PURE_CALLS = {"len", "min", "max", "int"}
+
+fn idioms_enabled() = getenv("APSI_IDIOMS", "1") != "0"
+
+# [var, end expression, body] of `for v in 0..X` / `for v in range(X)` with nothing unusual, else none
+fn loop_of(s, need_body_len=none):
+    if not K(s, "For") or (F(s, 4) != none and len(F(s, 4)) > 0) or F(s, 5):
+        return none
+    let ts = pl_items(F(s, 0)) if is_pl(F(s, 0)) else F(s, 0)
+    if len(ts) != 1 or type(ts[0]) != type(""):
+        return none
+    let it = F(s, 1)
+    var end = none
+    if K(it, "Range"):
+        let st = F(it, 0)
+        if F(it, 2) or not (K(st, "Num") and F(st, 0) == 0 and F(st, 2) == none and type(F(st, 0)) == type(0)):
+            return none
+        end = F(it, 1)
+    elif K(it, "Call") and K(F(it, 0), "Name") and F(F(it, 0), 0) == "range" and len(F(it, 1)) == 1 and len(F(it, 2)) == 0:
+        end = F(it, 1)[0]
+    else:
+        return none
+    if need_body_len != none and len(F(s, 2)) != need_body_len:
+        return none
+    return [ts[0], end, F(s, 2)]
+
+# the names an end expression reads into out; false when it could have side effects
+fn names_of(e, out):
+    if K(e, "Name"):
+        out.add(F(e, 0))
+        return true
+    if K(e, "Num"):
+        return F(e, 2) == none
+    if K(e, "Attr"):
+        return names_of(F(e, 0), out)
+    if K(e, "Index"):
+        return names_of(F(e, 0), out) and names_of(F(e, 1), out)
+    if K(e, "TupleLit"):
+        for x in F(e, 0):
+            if not names_of(x, out):
+                return false
+        return true
+    if K(e, "Binary"):
+        return F(e, 0) in ("+", "-", "*", "//") and names_of(F(e, 1), out) and names_of(F(e, 2), out)
+    if K(e, "Call"):
+        if not (K(F(e, 0), "Name") and F(F(e, 0), 0) in PURE_CALLS and len(F(e, 2)) == 0):
+            return false
+        for x in F(e, 1):
+            if not names_of(x, out):
+                return false
+        out.add(F(F(e, 0), 0))
+        return true
+    return false
+
+fn idx2(e):
+    if K(e, "Index") and K(F(e, 0), "Name") and K(F(e, 1), "TupleLit") and len(F(F(e, 1), 0)) == 2:
+        let items = F(F(e, 1), 0)
+        if K(items[0], "Name") and K(items[1], "Name"):
+            return [F(F(e, 0), 0), F(items[0], 0), F(items[1], 0)]
+    return none
+
+fn idx1(e):
+    if K(e, "Index") and K(F(e, 0), "Name") and K(F(e, 1), "Name"):
+        return [F(F(e, 0), 0), F(F(e, 1), 0)]
+    return none
+
+fn product_of(e, hoisted=none):
+    if not (K(e, "Binary") and F(e, 0) == "*"):
+        return none
+    var out = []
+    for f in [F(e, 1), F(e, 2)]:
+        if hoisted != none and K(f, "Name") and F(f, 0) == hoisted:
+            out.append(["hoist", F(f, 0)])
+        else:
+            let r = idx2(f)
+            if r == none:
+                return none
+            out.append(r)
+    return out
+
+fn roles_of(c_ref, factors, hoist=none):
+    let r = c_ref[1]
+    let col = c_ref[2]
+    for pair in [[factors[0], factors[1]], [factors[1], factors[0]]]:
+        var fa = pair[0]
+        let fb = pair[1]
+        if fa[0] == "hoist":
+            if hoist == none:
+                continue
+            fa = hoist
+        if fb[0] == "hoist":
+            continue
+        if fa[1] == r and fb[2] == col and fa[2] == fb[1]:
+            return [fa[0], fb[0], r, col, fa[2]]
+    return none
+
+fn match_gemm(s):
+    if not idioms_enabled():
+        return none
+    let l1 = loop_of(s, 1)
+    if l1 == none:
+        return none
+    let v1 = l1[0]
+    let e1 = l1[1]
+    let l2 = loop_of(l1[2][0])
+    if l2 == none:
+        return none
+    let v2 = l2[0]
+    let e2 = l2[1]
+    let b2 = l2[2]
+    var hoist = none
+    var mode = 0
+    var c_ref = none
+    var factors = none
+    var l3 = none
+    if len(b2) == 1:
+        l3 = loop_of(b2[0], 1)
+        if l3 == none:
+            return none
+        let st = l3[2][0]
+        if not (K(st, "AugAssign") and F(st, 1) == "+"):
+            return none
+        c_ref = idx2(F(st, 0))
+        factors = product_of(F(st, 2))
+    elif len(b2) == 2 and K(b2[0], "Let") and len(F(b2[0], 0)) == 1 and type(F(b2[0], 0)[0]) == type("") and F(b2[0], 1) == none:
+        let name = F(b2[0], 0)[0]
+        let init = F(b2[0], 2)
+        l3 = loop_of(b2[1], 1) if K(b2[1], "For") else none
+        if l3 == none:
+            return none
+        let st = l3[2][0]
+        if not (K(st, "AugAssign") and F(st, 1) == "+"):
+            return none
+        if not F(b2[0], 3) and idx2(init) != none:
+            hoist = idx2(init)
+            c_ref = idx2(F(st, 0))
+            factors = product_of(F(st, 2), name)
+            if factors == none:
+                return none
+            var any_hoist = false
+            for f in factors:
+                if f[0] == "hoist":
+                    any_hoist = true
+            if not any_hoist:
+                return none
+            if set([hoist[1], hoist[2]]) != set([v1, v2]):
+                return none
+        else:
+            return none
+    elif len(b2) == 3 and K(b2[0], "Let") and F(b2[0], 3) and len(F(b2[0], 0)) == 1 and type(F(b2[0], 0)[0]) == type("") and (F(b2[0], 1) == none or (K(F(b2[0], 1), "TName") and F(F(b2[0], 1), 0) in ("f64", "f32", "f16", "bf16"))):
+        let name = F(b2[0], 0)[0]
+        let init = F(b2[0], 2)
+        if not (K(init, "Num") and F(init, 0) == 0 and F(init, 2) == none):
+            return none
+        l3 = loop_of(b2[1], 1)
+        if l3 == none:
+            return none
+        let st = l3[2][0]
+        if not (K(st, "AugAssign") and F(st, 1) == "+" and K(F(st, 0), "Name") and F(F(st, 0), 0) == name):
+            return none
+        let fin = b2[2]
+        if not (K(fin, "Assign") and (F(fin, 2) == none or len(F(fin, 2)) == 0) and K(F(fin, 1), "Name") and F(F(fin, 1), 0) == name):
+            return none
+        c_ref = idx2(F(fin, 0))
+        factors = product_of(F(st, 2))
+        mode = 1
+        if c_ref == none or set([c_ref[1], c_ref[2]]) != set([v1, v2]):
+            return none
+    else:
+        return none
+    if c_ref == none or factors == none:
+        return none
+    let roles = roles_of(c_ref, factors, hoist)
+    if roles == none:
+        return none
+    let a = roles[0]
+    let b = roles[1]
+    let r = roles[2]
+    let col = roles[3]
+    let red = roles[4]
+    let v3 = l3[0]
+    let e3 = l3[1]
+    var loops = {}
+    loops[v1] = e1
+    loops[v2] = e2
+    loops[v3] = e3
+    if len(loops) != 3 or set([r, col, red]) != set(loops.keys()):
+        return none
+    if mode == 1 and red != v3:
+        return none
+    if hoist != none and v3 != col:
+        return none
+    let c = c_ref[0]
+    if c == a or c == b or len(set([v1, v2, v3, a, b, c])) < 5 + (1 if a != b else 0):
+        return none
+    var locals_ = set([v1, v2, v3])
+    if hoist != none or mode == 1:
+        locals_.add(F(b2[0], 0)[0])
+    if a in locals_ or b in locals_ or c in locals_:
+        return none
+    for e in [e1, e2, e3]:
+        var used = set()
+        if not names_of(e, used):
+            return none
+        for u in used:
+            if u in locals_:
+                return none
+        if c in used:
+            return none
+    return {"a": a, "b": b, "c": c, "M": loops[r], "N": loops[col], "K": loops[red], "mode": mode}
+
+fn match_gemv(s):
+    if not idioms_enabled():
+        return none
+    let l1 = loop_of(s, none)
+    if l1 == none:
+        return none
+    let i = l1[0]
+    let e1 = l1[1]
+    let b1 = l1[2]
+    var mode = 0
+    var yref = none
+    var prod = none
+    var l2 = none
+    if len(b1) == 1:
+        l2 = loop_of(b1[0], 1)
+        if l2 == none:
+            return none
+        let st = l2[2][0]
+        if not (K(st, "AugAssign") and F(st, 1) == "+"):
+            return none
+        yref = idx1(F(st, 0))
+        prod = F(st, 2)
+    elif len(b1) == 3 and K(b1[0], "Let") and F(b1[0], 3) and len(F(b1[0], 0)) == 1 and type(F(b1[0], 0)[0]) == type("") and F(b1[0], 1) == none:
+        let name = F(b1[0], 0)[0]
+        let init = F(b1[0], 2)
+        if not (K(init, "Num") and F(init, 0) == 0 and F(init, 2) == none):
+            return none
+        l2 = loop_of(b1[1], 1)
+        if l2 == none:
+            return none
+        let st = l2[2][0]
+        if not (K(st, "AugAssign") and F(st, 1) == "+" and K(F(st, 0), "Name") and F(F(st, 0), 0) == name):
+            return none
+        let fin = b1[2]
+        if not (K(fin, "Assign") and (F(fin, 2) == none or len(F(fin, 2)) == 0) and K(F(fin, 1), "Name") and F(F(fin, 1), 0) == name):
+            return none
+        yref = idx1(F(fin, 0))
+        prod = F(st, 2)
+        mode = 1
+    else:
+        return none
+    let j = l2[0]
+    let e2 = l2[1]
+    if yref == none or yref[1] != i or i == j or not (K(prod, "Binary") and F(prod, 0) == "*"):
+        return none
+    var a = none
+    var x = none
+    var trans = false
+    for fg in [[F(prod, 1), F(prod, 2)], [F(prod, 2), F(prod, 1)]]:
+        let m = idx2(fg[0])
+        let v = idx1(fg[1])
+        if m == none or v == none or v[1] != j:
+            continue
+        if m[1] == i and m[2] == j:
+            a = m[0]
+            x = v[0]
+            trans = false
+            break
+        if m[1] == j and m[2] == i:
+            a = m[0]
+            x = v[0]
+            trans = true
+            break
+    if a == none:
+        return none
+    let y = yref[0]
+    if y == a or y == x or len(set([i, j, a, x, y])) < 5:
+        return none
+    var locals_ = set([i, j])
+    if mode == 1:
+        locals_.add(F(b1[0], 0)[0])
+    if a in locals_ or x in locals_ or y in locals_:
+        return none
+    for e in [e1, e2]:
+        var used = set()
+        if not names_of(e, used):
+            return none
+        for u in used:
+            if u in locals_:
+                return none
+        if y in used:
+            return none
+    return {"a": a, "x": x, "y": y, "M": e1, "N": e2, "mode": mode, "trans": trans}
+
+fn match_reduce(s):
+    if not idioms_enabled():
+        return none
+    let l1 = loop_of(s, 1)
+    if l1 == none:
+        return none
+    let i = l1[0]
+    let n = l1[1]
+    let st = l1[2][0]
+    if not (K(st, "AugAssign") and F(st, 1) == "+" and K(F(st, 0), "Name")):
+        return none
+    let acc = F(F(st, 0), 0)
+    let v = F(st, 2)
+    var a = none
+    var b = none
+    let one = idx1(v)
+    if one != none and one[1] == i:
+        a = one[0]
+    elif K(v, "Binary") and F(v, 0) == "*":
+        let x = idx1(F(v, 1))
+        let y = idx1(F(v, 2))
+        if x == none or y == none or x[1] != i or y[1] != i:
+            return none
+        a = x[0]
+        b = y[0]
+    else:
+        return none
+    if acc == i or acc == a or acc == b or a == i or b == i:
+        return none
+    var used = set()
+    if not names_of(n, used) or i in used or acc in used:
+        return none
+    return {"s": acc, "a": a, "b": b, "N": n}

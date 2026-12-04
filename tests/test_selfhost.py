@@ -1,12 +1,16 @@
 """The self-hosted front-end (selfhost/*.apsi) against the reference (apsi/*.py), on every example and test program.
 
-Step 1, the lexer: selfhost/lexer.apsi built by Apsi's own runtime must give the same tokens as apsi/lexer.py for
+Step 1, the lexer: apsi/selfhost/lexer.apsi built by Apsi's own runtime must give the same tokens as apsi/lexer.py for
 every .apsi file of the repository that the reference lexes without an error.
-Step 2, the parser: selfhost/parser.apsi must build the same tree as apsi/parser.py for every such file, and give the
+Step 2, the parser: apsi/selfhost/parser.apsi must build the same tree as apsi/parser.py for every such file, and give the
 same error (message, line, column) for programs damaged on purpose (cut short, a few characters dropped or repeated).
-Step 3, the checker: selfhost/checker.apsi must report the same errors (kind, message, line, column, in the same order)
-as apsi/checker.py for every program, for selfhost/testdata/check_errors.apsi (one of every kind of error), and for
-programs changed on purpose (a name misspelt, a unit swapped, a line dropped, a number changed)."""
+Step 3, the checker: apsi/selfhost/checker.apsi must report the same errors (kind, message, line, column, in the same order)
+as apsi/checker.py for every program, for apsi/selfhost/testdata/check_errors.apsi (one of every kind of error), and for
+programs changed on purpose (a name misspelt, a unit swapped, a line dropped, a number changed).
+Step 4, the code generator: apsi/selfhost/cgen.apsi must write the same C, byte for byte, as apsi/aot/cgen.py (without
+the LLVM machine-code paths) for every program, for apsi/selfhost/testdata/cgen/features.apsi (the less common
+constructs) and give the same error for each program of apsi/selfhost/testdata/cgen/errors. apsic (the whole front-end
+in Apsi) compiles its own source to the C the Python front-end writes for it, and builds programs that run."""
 import glob
 import json
 import os
@@ -28,7 +32,7 @@ import random  # noqa: E402
 
 def _files():
     out = []
-    for pat in ("examples/**/*.apsi", "tests/**/*.apsi", "selfhost/*.apsi", "apsi/aot/lib/*.apsi", "apsi/aot/prelude.apsi"):
+    for pat in ("examples/**/*.apsi", "tests/**/*.apsi", "apsi/selfhost/*.apsi", "apsi/aot/lib/*.apsi", "apsi/aot/prelude.apsi"):
         out += glob.glob(os.path.join(ROOT, pat), recursive=True)
     return sorted(set(out))
 
@@ -52,7 +56,7 @@ def _reference(path):
 @pytest.fixture(scope="module")
 def lexdump(tmp_path_factory):
     from apsi.aot.build import build
-    exe = build(os.path.join(ROOT, "selfhost", "lexdump.apsi"), str(tmp_path_factory.mktemp("sh") / "lexdump"), perms=15)
+    exe = build(os.path.join(ROOT, "apsi", "selfhost", "lexdump.apsi"), str(tmp_path_factory.mktemp("sh") / "lexdump"), perms=15)
     return exe
 
 
@@ -77,7 +81,7 @@ def test_lexer_matches_the_reference_on_every_program(lexdump):
 
 
 def _tree(x):
-    """apsi/parser.py's tree in selfhost/parser.apsi's form: [kind, fields..., line, col]; a tuple is ["$t", ...], a
+    """apsi/parser.py's tree in apsi/selfhost/parser.apsi's form: [kind, fields..., line, col]; a tuple is ["$t", ...], a
     sequence pattern ["$p", line, col, ...]; a unit is kept as its text (its scale and dimension are not ported)."""
     if isinstance(x, A.AST):
         k = type(x).__name__
@@ -117,7 +121,7 @@ def _parse_reference(src):
 @pytest.fixture(scope="module")
 def parsedump(tmp_path_factory):
     from apsi.aot.build import build
-    return build(os.path.join(ROOT, "selfhost", "parsedump.apsi"), str(tmp_path_factory.mktemp("sh") / "parsedump"),
+    return build(os.path.join(ROOT, "apsi", "selfhost", "parsedump.apsi"), str(tmp_path_factory.mktemp("sh") / "parsedump"),
                  perms=15)
 
 
@@ -198,7 +202,7 @@ def _check_reference(path):
 @pytest.fixture(scope="module")
 def checkdump(tmp_path_factory):
     from apsi.aot.build import build
-    return build(os.path.join(ROOT, "selfhost", "checkdump.apsi"), str(tmp_path_factory.mktemp("sh") / "checkdump"),
+    return build(os.path.join(ROOT, "apsi", "selfhost", "checkdump.apsi"), str(tmp_path_factory.mktemp("sh") / "checkdump"),
                  perms=15)
 
 
@@ -216,7 +220,7 @@ def _check_compare(checkdump, path):
 
 
 def test_checker_matches_the_reference_on_every_program(checkdump):
-    files = _files() + [os.path.join(ROOT, "selfhost", "testdata", "check_errors.apsi")]
+    files = _files() + [os.path.join(ROOT, "apsi", "selfhost", "testdata", "check_errors.apsi")]
     bad, errors = [], 0
     for path in files:
         ref, d = _check_compare(checkdump, path)
@@ -274,3 +278,79 @@ def test_checker_matches_the_reference_on_changed_programs(checkdump):
             bad.append(f"case {k} ({mode}, {os.path.relpath(f, ROOT)}): {d}")
     assert with_errors > 40
     assert not bad, f"{len(bad)} changed programs differ:\n" + "\n".join(bad[:20])
+
+
+def _cgen_files():
+    out = []
+    for pat in ("examples/**/*.apsi", "tests/**/*.apsi", "apsi/selfhost/*.apsi", "apsi/selfhost/testdata/cgen/**/*.apsi",
+                "apsi/aot/lib/*.apsi", "apsi/aot/lib/_py/*.apsi", "apsi/aot/prelude.apsi"):
+        out += glob.glob(pat, recursive=True)
+    return sorted(set(out))
+
+
+def _cgen_reference(path):
+    from apsi.aot.cgen import compile_c
+    with open(path, encoding="utf-8") as fh:
+        src = fh.read()
+    try:
+        return compile_c(src, path)
+    except Exception as e:                              # noqa: BLE001 - NativeError, UnitError, a parse error
+        return json.dumps(["NativeError", getattr(e, "msg", None) or str(e)])
+
+
+@pytest.fixture(scope="module")
+def cgendump(tmp_path_factory):
+    from apsi.aot.build import build
+    return build(os.path.join(ROOT, "apsi", "selfhost", "cgendump.apsi"), str(tmp_path_factory.mktemp("sh") / "cgendump"),
+                 perms=15)
+
+
+def test_cgen_writes_the_same_c_as_the_reference(cgendump, tmp_path, monkeypatch):
+    import difflib
+    monkeypatch.chdir(ROOT)                             # module paths in the C are relative to the working folder
+    files = _cgen_files()
+    assert len(files) > 300
+    bad, errors = [], 0
+    out = str(tmp_path / "out.c")
+    for path in files:
+        ref = _cgen_reference(path)
+        errors += ref.startswith('["NativeError"')
+        p = subprocess.run([cgendump, path, os.path.join("apsi", "aot"), out], capture_output=True, text=True,
+                           encoding="utf-8", timeout=300)
+        if p.returncode != 0:
+            bad.append(f"{path}: exit {p.returncode}: {p.stderr.strip()[-300:]}")
+            continue
+        with open(out, encoding="utf-8") as fh:
+            got = fh.read()
+        if got != ref:
+            d = list(difflib.unified_diff(ref.splitlines(), got.splitlines(), lineterm="", n=0))[2:8]
+            bad.append(f"{path}: " + " | ".join(d)[:400])
+    assert errors >= 20                                 # every program of testdata/cgen/errors is refused
+    assert not bad, f"{len(bad)} of {len(files)} programs differ:\n" + "\n".join(bad[:20])
+
+
+def test_apsic_compiles_itself_to_the_reference_c(monkeypatch):
+    from apsi.aot import selfhost
+    monkeypatch.chdir(ROOT)
+    same, size = selfhost.bootstrap()
+    assert same and size > 100000
+
+
+def test_build_with_the_self_hosted_front_end_runs(tmp_path, monkeypatch):
+    from apsi.aot.build import build, CheckError
+    monkeypatch.setenv("APSI_FRONTEND", "selfhost")
+    for name in ("02_units.apsi", "04_projectile.apsi", "01_hello.apsi"):
+        src = os.path.join(ROOT, "examples", name)
+        if not os.path.isfile(src):
+            continue
+        exe = build(src, str(tmp_path / name[:-5]), perms=15)
+        got = subprocess.run([exe], capture_output=True, text=True, timeout=120)
+        want = subprocess.run([sys.executable, "-m", "apsi", "run", "--python", src], capture_output=True, text=True,
+                              timeout=300, cwd=ROOT)
+        assert got.returncode == 0 and got.stdout == want.stdout, name
+    bad = tmp_path / "bad.apsi"
+    bad.write_text("let x = 3[m] + 2[s]\nprint(y)\n", encoding="utf-8")
+    with pytest.raises(CheckError) as ei:
+        build(str(bad), str(tmp_path / "bad"), perms=15)
+    text = str(ei.value)
+    assert "cannot add Length [m] and Time [s]" in text and "'y' is not defined" in text

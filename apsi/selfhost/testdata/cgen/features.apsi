@@ -1,0 +1,130 @@
+# The code generator's less common paths, for tests/test_selfhost.py (compiled, not run).
+use math
+from collections import first, fold
+import json
+use ffi
+var total = 0
+fn counter():
+    var n = 0
+    fn inc():
+        nonlocal n
+        n += 1
+        return n
+    return inc
+fn gen(k):
+    for i in 0..k:
+        yield i * 2
+    yield from [7, 8]
+async fn work(x):
+    await sleep_async(0)
+    return x + 1
+class Base:
+    fn __init__(self, a):
+        self.a = a
+    fn get(self) = self.a
+class Child(Base):
+    tag: Str = "c"
+    fn __init__(self, a, b):
+        super().__init__(a)
+        self.b = b
+    @staticmethod
+    fn make() = Child(1, 2)
+    fn get(self) = super().get() + self.b
+struct P:
+    x: Float = 0.0
+    y: Float
+    fn norm(self) = sqrt(self.x ^ 2 + self.y ^ 2)
+fn shape_of[N](v: Tensor[N, f64]) = N
+fn kinds(*args, scale=2, **kw) = [a * scale for a in args] + list(kw.keys())
+let q = 3[m] + 2[km]
+let w = (5[m/s] * 2[s]) as [km]
+let unit_k = u.km
+let b = b"\x00ab\xff"
+let st = {1, 2, *[3, 4]}
+let d = {"a": 1, **{"b": 2}}
+let lst = [*range(3), 9]
+let fs = f"{q!r:>10} {w:.{3}f} {d['a']=} {'x'!s}"
+let ch = 1 < 2 <= 3 != 4
+let lam = [fn(x, k=i) => x + k for i in range(3)]
+let nested = [(i, j) for i in range(3) if i > 0 for j in range(i) if j != 1]
+let dc = {k: v for k, v in [(1, 2), (3, 4)]}
+let sc = {x % 3 for x in range(10)}
+let ge = sum(x * x for x in range(5))
+if (n := len(lst)) > 2:
+    total += n
+for i in range(10, 0, -3):
+    total += i
+else:
+    total -= 1
+var k = 0
+while k < 3:
+    k += 1
+    if k == 2:
+        continue
+else:
+    total += 100
+match d:
+    case {"a": 1, **rest}:
+        total += 1
+    case [x, *ys] if x > 0:
+        total += x
+    case P(x=0.0, y=yy) | P(x=1.0, y=yy):
+        total += 2
+    case int(v) as whole:
+        total += v
+    case math.pi:
+        pass
+    case (1, 2) | None:
+        pass
+    case {x, y}:
+        pass
+    case _:
+        pass
+try:
+    let z = 1 / 0
+except ZeroDivisionError as e:
+    total += 1
+except (ValueError, KeyError):
+    pass
+else:
+    pass
+finally:
+    total += 0
+fn finder(xs):
+    for x in xs:
+        try:
+            if x > 3:
+                return x
+            if x < 0:
+                break
+        finally:
+            total = total
+    return none
+with open_resource() as (fa, fb), other() as g:
+    pass
+async fn agen():
+    async with lock() as l:
+        async for item in stream():
+            print(item)
+        else:
+            print("done")
+del d["a"]
+assert total >= 0
+assert total == total, "same"
+assert ch
+assert 1.0 ~= 1.0
+let m = pyimport("math")
+let floor_ = pyfrom("math", "floor")
+let nm = __name__
+let a, *rest2 = [1, 2, 3]
+var (pa, pb), pc = (1, 2), 3
+pa, pb = pb, pa
+lst[0] += 1
+d["z"] = d.get("z", 0)
+let mat = zeros((2, 2))
+mat[0, 1] = 5.0
+mat[1, 0] += mat[0, 1]
+print(mat[0:1, ::2], -lst[0], not ch, ~3, 2 ** 10, 7 // 2, 7 % 3, 1 << 3, 6 & 3, 6 | 1, 99999999999, -2.5e-300)
+print(*lst, sep=", ", **{"end": "\n"})
+print(Child.make().get(), counter()(), list(gen(3)), shape_of(zeros(4)), kinds(1, 2, a=1))
+let pm = 3.0 ± 0.1

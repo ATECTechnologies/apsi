@@ -188,15 +188,22 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     LAST_REPORT.clear()
     t0 = _t.perf_counter()
     src = open(path, encoding="utf-8").read()
-    check(src, path)
-    LAST_REPORT.append(("check", "rebuilt", _t.perf_counter() - t0))
-    t0 = _t.perf_counter()
     extra = []
-    c = compile_c(src, path, extra)
+    if os.environ.get("APSI_FRONTEND", "python") == "selfhost":
+        # the self-hosted front-end (apsi/selfhost: Apsi's front-end written in Apsi) checks and writes the C
+        from .selfhost import front
+        c, extra = front(path, src)
+        LAST_REPORT.append(("check + C code (self-hosted)", "rebuilt", _t.perf_counter() - t0))
+    else:
+        check(src, path)
+        LAST_REPORT.append(("check", "rebuilt", _t.perf_counter() - t0))
+        t0 = _t.perf_counter()
+        c = compile_c(src, path, extra)
     global LAST_NEEDS_PYTHON
     LAST_NEEDS_PYTHON = c[len("/* apsi: needs-python "):c.index(" */")] if c.startswith("/* apsi: needs-python ") \
         else None                       # apsi run gives such a program to the Python host
-    LAST_REPORT.append(("C code", "rebuilt", _t.perf_counter() - t0))
+    if LAST_REPORT[-1][0] == "check":
+        LAST_REPORT.append(("C code", "rebuilt", _t.perf_counter() - t0))
     if perms is not None:                       # the permissions the program starts with
         c = c.replace("    a_init(argc, argv);", f"    a_perm = {int(perms)};\n    a_init(argc, argv);", 1)
     if out is None:

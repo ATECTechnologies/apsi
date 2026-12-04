@@ -1,0 +1,2955 @@
+# Apsi's native code generator written in Apsi: the self-hosted front-end, step 4 (apsi/aot/cgen.py is the
+# reference; for every program both must write the same C, byte for byte: tests/test_selfhost.py compares them).
+#
+#   use cgen
+#   let c = compile_c(read_text("app.apsi"), "app.apsi", "path/to/apsi/aot")
+#
+# The machine-code paths of the reference build (@native functions, @gpu kernels and `parallel for` loops compiled
+# with LLVM) are not here: they need LLVM. A program built from this C runs those functions as ordinary compiled
+# code (the reference does the same with APSI_NATIVE_LLVM=0). An error is raised as ValueError("line N: message").
+use parser
+use units
+use idioms
+use cgen_env
+use closest
+
+let CG_BUILTINS = set(RT_BUILTINS)
+let PURE_SET = set(PURE_MODULES)
+let ESCAPE_SET = set(ESCAPE_MODULES)
+let SAFE_SUB_SET = set(SAFE_SUBMODULES)
+let FFI_NAMES = {"cload", "ptr_f64", "ptr_f32", "ptr_i64", "ptr_i32", "ptr_u8", "ptr_void", "void", "u8", "u16", "u32",
+                 "u64", "i8", "i16", "i32", "i64", "f32", "f64"}
+
+fn NativeError(msg, node=none):
+    var line = 0
+    if node != none and is_node(node):
+        line = LN(node) ?? 0
+    return ValueError(f"line {line}: {msg}" if line else msg)
+
+fn same_(names):
+    var out = {}
+    for n in names:
+        out[n] = n
+    return out
+
+let NATIVE_MODULES = {
+    "math": same_(["abs", "acos", "asin", "atan", "atan2", "cbrt", "ceil", "comb", "cos", "cosh", "e", "erf", "erfc",
+                   "exp", "factorial", "floor", "gamma", "inf", "lgamma", "log", "log10", "log2", "nan", "pi",
+                   "round", "sin", "sinh", "sqrt", "tan", "tanh", "tau", "beta", "hypot", "expm1", "log1p"]),
+    "random": same_(["seed", "rand", "randint", "randn", "permutation"]),
+    "io": same_(["exists", "read_text", "write_text", "read_bytes", "write_bytes", "save_npy", "load_npy", "json_parse",
+                 "json_str", "load_json", "save_json"]),
+    "sys": same_(["cpu_threads", "gpu_available", "gpu_info", "to_gpu", "to_cpu"]),
+    "collections": same_(["first", "last", "fold", "scan", "partition", "flat_map", "take_while", "drop_while",
+                          "max_by", "min_by", "sum_by", "frequencies", "distinct_by", "interleave", "zip_longest",
+                          "compose", "partial"])}
+
+fn auto_lib_map():
+    var m = {}
+    for n in ["quantize", "dequantize", "round_to", "qmatmul", "quant_error", "format_info", "fp8_e4m3", "fp8_e5m2",
+              "fp6_e3m2", "fp6_e2m3", "fp4_e2m1", "fp8", "bf8", "e4m3", "e5m2", "fp6", "fp4"]:
+        m[n] = "precision"
+    m["http_get"] = "net"
+    m["http_post_json"] = "net"
+    for n in ["plusminus", "measure", "nominal", "sigma", "relative_uncertainty", "Uncertain"]:
+        m[n] = "uncertain"
+    return m
+let AUTO_LIB = auto_lib_map()
+
+let PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/collections",
+                 "functools": "_py/functools", "itertools": "_py/itertools", "typing": "_py/typing",
+                 "dataclasses": "_py/dataclasses", "copy": "_py/copy", "sys": "_py/sys", "random": "_py/random",
+                 "heapq": "_py/heapq", "bisect": "_py/bisect", "string": "_py/string", "operator": "_py/operator",
+                 "json": "_py/json", "time": "_py/time", "abc": "_py/abc", "statistics": "_py/statistics",
+                 "os": "_py/os", "os.path": "_py/os", "re": "_py/re"}
+
+let FFI = {
+    "f64": ["double", "a_c_f64({})", "a_float({})"], "f32": ["float", "(float)a_c_f64({})", "a_float({})"],
+    "i64": ["int64_t", "a_c_i64({})", "a_int({})"], "i32": ["int32_t", "(int32_t)a_c_i64({})", "a_int({})"],
+    "i16": ["int16_t", "(int16_t)a_c_i64({})", "a_int({})"], "i8": ["int8_t", "(int8_t)a_c_i64({})", "a_int({})"],
+    "u64": ["uint64_t", "(uint64_t)a_c_i64({})", "a_int((int64_t){})"],
+    "u32": ["uint32_t", "(uint32_t)a_c_i64({})", "a_int({})"],
+    "u16": ["uint16_t", "(uint16_t)a_c_i64({})", "a_int({})"], "u8": ["uint8_t", "(uint8_t)a_c_i64({})", "a_int({})"],
+    "cstr": ["const char *", "a_c_str({})", "a_str({0} ? {0} : \"\")"],
+    "str": ["const char *", "a_c_str({})", "a_str({0} ? {0} : \"\")"],
+    "ptr_f64": ["double *", "(double *)a_tensor_ptr({}, 0, \"ptr_f64\")", none],
+    "ptr_f32": ["float *", "(float *)a_tensor_ptr({}, 1, \"ptr_f32\")", none],
+    "ptr_i64": ["int64_t *", "(int64_t *)a_tensor_ptr({}, 2, \"ptr_i64\")", none],
+    "ptr_i32": ["int32_t *", "(int32_t *)a_tensor_ptr({}, 3, \"ptr_i32\")", none],
+    "ptr_u8": ["uint8_t *", "(uint8_t *)a_tensor_ptr({}, 4, \"ptr_u8\")", none],
+    "ptr_void": ["void *", "a_tensor_ptr({}, 4, \"ptr_void\")", none],
+    "void": ["void", none, none]}
+
+# Python's str.format for the FFI templates: "{}" (in order) and "{0}"
+fn ffi_fmt(tmpl, x) = tmpl.replace("{0}", x).replace("{}", x)
+
+let BINOPS = {"+": "OP_ADD", "-": "OP_SUB", "*": "OP_MUL", "/": "OP_DIV", "//": "OP_FLOORDIV", "%": "OP_MOD",
+              "**": "OP_POW", "@": "OP_MATMUL", "&": "OP_AND", "|": "OP_OR", "^": "OP_XOR", "<<": "OP_SHL",
+              ">>": "OP_SHR"}
+let CMPOPS = {"==": "OP_EQ", "!=": "OP_NE", "<": "OP_LT", "<=": "OP_LE", ">": "OP_GT", ">=": "OP_GE", "in": "OP_IN",
+              "not in": "OP_NOTIN", "is": "OP_IS", "is not": "OP_ISNOT"}
+let FAST_CMP = {"<": "a_lt", "<=": "a_le", ">": "a_gt", ">=": "a_ge", "==": "a_eqf"}
+let FAST_BIN = {"+": "a_add", "-": "a_sub", "*": "a_mul", "%": "a_mod", "//": "a_floordiv"}
+let AT_FNS = {"a_add", "a_sub", "a_mul", "a_mod", "a_floordiv", "a_binop", "a_binop_tmp", "a_cmpv", "a_getitem",
+              "a_getitem2", "a_attrk"}
+let PTYPES = {"int": "a_is_int", "float": "a_is_float", "str": "a_is_str", "bool": "a_is_bool", "list": "a_is_list",
+              "tuple": "a_is_tuple", "dict": "a_is_dict", "set": "a_is_set"}
+
+# ---------------------------------------------------------------- text helpers
+fn octal3(b):
+    return str(b // 64) + str((b // 8) % 8) + str(b % 8)
+
+fn cstr(s):
+    var out = ["\""]
+    for b in s.encode("utf-8"):
+        if b == 34 or b == 92:
+            out.append("\\" + chr(b))
+        elif b >= 32 and b < 127 and b != 63:
+            out.append(chr(b))
+        else:
+            out.append("\\" + octal3(b))
+    out.append("\"")
+    return "".join(out)
+
+fn utf8_len(s) = len(s.encode("utf-8"))
+
+fn is_digit(c) = c >= "0" and c <= "9"
+fn is_word(c) = (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or is_digit(c) or c == "_"
+
+# the end of a slot reference "S[...]" / "G[...]" starting at i, or -1
+fn slot_end(s, i):
+    if i + 1 >= len(s) or not (s[i] == "S" or s[i] == "G") or s[i + 1] != "[":
+        return -1
+    var j = i + 2
+    let start = j
+    while j < len(s) and (is_word(s[j]) or s[j] == "+" or s[j] == " "):
+        j += 1
+    if j == start or j >= len(s) or s[j] != "]":
+        return -1
+    return j + 1
+
+# `S[3] = S[T+2];` -> the two slot references, else none
+fn slot_copy(s):
+    let e1 = slot_end(s, 0)
+    if e1 < 0 or not s[e1:].startswith(" = "):
+        return none
+    let e2 = slot_end(s, e1 + 3)
+    if e2 < 0 or s[e2:] != ";":
+        return none
+    return [s[:e1], s[e1 + 3:e2]]
+
+fn all_digits(s, neg_ok=false):
+    var t = s
+    if neg_ok and t.startswith("-"):
+        t = t[1:]
+    if t == "":
+        return false
+    for c in t:
+        if not is_digit(c):
+            return false
+    return true
+
+# hold()'s values that need no slot: S[12], S[T+3], K[4], a_int(-5), A_NONE, a_bool(0|1)
+fn simple_value(v):
+    if v == "A_NONE" or v == "a_bool(0)" or v == "a_bool(1)":
+        return true
+    if v.startswith("S[") and v.endswith("]"):
+        var mid = v[2:len(v) - 1]
+        if mid.startswith("T+"):
+            mid = mid[2:]
+        return all_digits(mid)
+    if v.startswith("K[") and v.endswith("]"):
+        return all_digits(v[2:len(v) - 1])
+    if v.startswith("a_int(") and v.endswith(")"):
+        return all_digits(v[6:len(v) - 1], true)
+    return false
+
+fn cname_part(name):
+    var out = []
+    for c in name:
+        out.append(c if is_word(c) and ord(c) < 128 else "_")
+    return "".join(out)[:40]
+
+# ---------------------------------------------------------------- paths (as os.path does it: "\\" on Windows)
+let WINDOWS = _native_info()["os"] == "windows"
+let SEP = "\\" if WINDOWS else "/"
+var CWD = none
+fn cwd():
+    if CWD == none:
+        CWD = __fs("cwd", ".")
+    return CWD
+
+fn norm_path(p):
+    let q = p.replace("\\", "/") if WINDOWS else p
+    var drive = ""
+    var rest = q
+    if WINDOWS and len(q) > 1 and q[1] == ":":
+        drive = q[:2]
+        rest = q[2:]
+    let absolute = rest.startswith("/")
+    var parts = []
+    for seg in rest.split("/"):
+        if seg == "" or seg == ".":
+            continue
+        if seg == "..":
+            if len(parts) > 0 and parts[-1] != "..":
+                parts.pop()
+            elif not absolute:
+                parts.append("..")
+            continue
+        parts.append(seg)
+    let body = SEP.join(parts)
+    if absolute:
+        return drive + SEP + body
+    return drive + (body if body != "" else ".")
+
+fn is_abs(p) = p.startswith("/") or (WINDOWS and (p.startswith("\\") or (len(p) > 1 and p[1] == ":")))
+fn abspath(p) = norm_path(p if is_abs(p) else cwd() + SEP + p)
+fn join_path(a, b):
+    if is_abs(b):
+        return b
+    if a == "" or a.endswith("/") or (WINDOWS and a.endswith("\\")):
+        return a + b
+    return a + SEP + b
+fn last_sep(p) = max(p.rfind("/"), p.rfind("\\")) if WINDOWS else p.rfind("/")
+fn dirname(p):
+    let i = last_sep(p)
+    if i < 0:
+        return ""
+    var head = p[:i]
+    while len(head) > 1 and (head.endswith("/") or (WINDOWS and head.endswith("\\"))):
+        head = head[:len(head) - 1]
+    return head if head != "" else p[:1]
+fn basename(p) = p[last_sep(p) + 1:]
+fn splitext_root(p):
+    let b = basename(p)
+    let i = b.rfind(".")
+    var lead = 0
+    while lead < len(b) and b[lead] == ".":
+        lead += 1
+    if i < 0 or i < lead:
+        return p
+    return p[:len(p) - (len(b) - i)]
+fn relpath(p):
+    let a = [x for x in abspath(p).replace("\\", "/").split("/") if x != ""] if WINDOWS else [x for x in abspath(p).split("/") if x != ""]
+    let b = [x for x in abspath(cwd()).replace("\\", "/").split("/") if x != ""] if WINDOWS else [x for x in abspath(cwd()).split("/") if x != ""]
+    var k = 0
+    while k < len(a) and k < len(b) and (a[k].lower() == b[k].lower() if WINDOWS else a[k] == b[k]):
+        k += 1
+    var parts = [".." for x in range(len(b) - k)]
+    for x in a[k:]:
+        parts.append(x)
+    return SEP.join(parts) if len(parts) > 0 else "."
+fn is_file(p) = __fs("isfile", p)
+
+fn is_ident_part(s):
+    if s == "" or not (s[0] == "_" or s[0].isalpha()):
+        return false
+    for c in s:
+        if not (c == "_" or c.isalnum()):
+            return false
+    return true
+
+# the file `use NAME` loads from the program's own folder (apsi/apsil.py local_module), or none
+fn local_module_file(name, base0):
+    if base0 == none or base0 == "" or name == "":
+        return none
+    var base = base0
+    let rest = name.lstrip(".")
+    let dots = len(name) - len(rest)
+    for k in range(max(0, dots - 1)):
+        base = dirname(base)
+    if rest == "":
+        return none
+    for part in rest.split("."):
+        if not is_ident_part(part):
+            return none
+    var p = base
+    for part in rest.split("."):
+        p = join_path(p, part)
+    for cand in [p + ".apsi", join_path(p, "__init__.apsi"), join_path(p, "main.apsi")]:
+        if is_file(cand):
+            return abspath(cand)
+    return none
+
+# ---------------------------------------------------------------- tree helpers
+fn nfields(n) = len(n) - 3
+fn is_pattern_list(p) = is_list(p) and not is_node(p) and not is_tup(p)
+fn list_items(p) = pl_items(p) if is_pl(p) else p
+fn is_star(p) = is_tup(p) and len(p) == 3 and p[1] == "*"
+fn mk0(kind, fields) = mk(kind, fields, 0, 0)
+
+fn err_pos(e0):
+    var e = e0
+    if K(e, "Call") and KS(F(e, 0), {"Name", "Attr"}):
+        e = F(e, 0)
+    if K(e, "Attr") and F(e, 2) != none and F(e, 2) != 0:
+        return [LN(e), F(e, 2)]
+    return [LN(e), CL(e)]
+
+fn pos_of(line, col) = line * 4096 + min(col ?? 0, 4095)
+
+# ---------------------------------------------------------------- @precision(exact) and `use ffi`
+fn is_exact_deco(d):
+    if not (K(d, "Call") and K(F(d, 0), "Name") and F(F(d, 0), 0) == "precision" and len(F(d, 1)) == 1):
+        return false
+    let a = F(d, 1)[0]
+    return (K(a, "Name") and F(a, 0) == "exact") or (K(a, "Str") and F(a, 0) == "exact")
+
+fn exact_fix(n, keep):
+    if K(n, "Num"):
+        if keep or F(n, 2) != none:
+            return n
+        let txt = F(n, 1) if F(n, 1) != none and F(n, 1) != "" else str(F(n, 0))
+        return mk("Call", [mk("Name", ["exact"], LN(n), CL(n)), [mk("Str", [txt.replace("_", "")], LN(n), CL(n))], []], LN(n), CL(n))
+    if KS(n, {"Range", "Index"}):
+        for k in range(nfields(n)):
+            setF(n, k, exact_fix(F(n, k), true))
+        return n
+    if K(n, "FnDef"):
+        return n
+    if is_node(n):
+        for k in range(nfields(n)):
+            setF(n, k, exact_fix(F(n, k), keep))
+    elif is_tup(n):
+        return T([exact_fix(x, keep) for x in n[1:]])
+    elif is_pl(n):
+        return [exact_fix(x, keep) for x in pl_items(n)]
+    elif is_list(n):
+        return [exact_fix(x, keep) for x in n]
+    return n
+
+fn exact_find(n):
+    if K(n, "FnDef"):
+        var has = false
+        for d in F(n, 6) ?? []:
+            if is_exact_deco(d):
+                has = true
+        if has:
+            let body = F(n, 4)
+            if is_list(body) and not is_node(body):
+                setF(n, 4, [exact_fix(x, false) for x in body])
+            else:
+                setF(n, 4, exact_fix(body, false))
+    if is_node(n):
+        for k in range(nfields(n)):
+            exact_find(F(n, k))
+    elif is_pl(n):
+        for x in pl_items(n):
+            exact_find(x)
+    elif is_list(n) and not is_tup(n):
+        for x in n:
+            exact_find(x)
+
+fn exact_rewrite(prog):
+    exact_find(prog)
+    return prog
+
+fn ffi_find(n, aliases):
+    if K(n, "Use") and F(n, 0) == "ffi" and not F(n, 3) and F(n, 2) == none:
+        aliases.add(F(n, 1) if F(n, 1) != none and F(n, 1) != "" else "ffi")
+    if is_node(n):
+        for k in range(nfields(n)):
+            ffi_find(F(n, k), aliases)
+    elif is_pl(n):
+        for x in pl_items(n):
+            ffi_find(x, aliases)
+    elif is_list(n) and not is_tup(n):
+        for x in n:
+            ffi_find(x, aliases)
+
+fn ffi_fix(n, aliases):
+    if K(n, "Attr") and K(F(n, 0), "Name") and F(F(n, 0), 0) in aliases and F(n, 1) in FFI_NAMES:
+        return mk("Name", [F(n, 1)], LN(n), CL(n))
+    if is_node(n):
+        for k in range(nfields(n)):
+            setF(n, k, ffi_fix(F(n, k), aliases))
+    elif is_tup(n):
+        return T([ffi_fix(x, aliases) for x in n[1:]])
+    elif is_pl(n):
+        return [ffi_fix(x, aliases) for x in pl_items(n)]
+    elif is_list(n):
+        return [ffi_fix(x, aliases) for x in n]
+    return n
+
+fn ffi_rewrite(prog):
+    var aliases = set()
+    ffi_find(prog, aliases)
+    if len(aliases) == 0:
+        return prog
+    return ffi_fix(prog, aliases)
+
+# ---------------------------------------------------------------- the build's state
+var AOT = "."
+var EV = 0
+var PRELUDE_NAMES = none
+
+fn prelude_path() = abspath(join_path(AOT, "prelude.apsi"))
+fn lib_dir() = join_path(AOT, "lib")
+
+fn prelude_names():
+    if PRELUDE_NAMES == none:
+        let prog = parse(read_text(prelude_path()))
+        var out = set()
+        for n in static_public(prog).keys():
+            out.add(n)
+        out.add("__destructure")
+        PRELUDE_NAMES = set([n for n in out if not (n in CG_BUILTINS)])
+    return PRELUDE_NAMES
+
+# public top-level names of a parsed file, in order (apsi/parser.py static_public)
+fn static_public(prog):
+    var out = {}
+    var listed = none
+    for st in F(prog, 0):
+        var names = []
+        if K(st, "Let"):
+            names = [t for t in F(st, 0) if type(t) == type("")]
+        elif K(st, "Assign") and K(F(st, 0), "Name"):
+            names = [F(F(st, 0), 0)]
+        elif KS(st, {"FnDef", "StructDef", "ClassDef"}):
+            names = [F(st, 0)]
+        elif K(st, "Use") and F(st, 2) != none:
+            names = [na[2] if na[2] != none and na[2] != "" else na[1] for na in F(st, 2)]
+        if names == ["__all__"]:
+            let v = F(st, 2) if K(st, "Let") else F(st, 1)
+            if KS(v, {"ListLit", "TupleLit"}):
+                var all_str = true
+                for x in F(v, 0):
+                    if not K(x, "Str"):
+                        all_str = false
+                if all_str:
+                    listed = [F(x, 0) for x in F(v, 0)]
+            continue
+        for n in names:
+            if not n.startswith("_"):
+                out[n] = "struct" if KS(st, {"StructDef", "ClassDef"}) else "builtin"
+    if listed != none:
+        var res = {}
+        for n in listed:
+            res[n] = out.get(n, "builtin")
+        return res
+    return out
+
+# ---------------------------------------------------------------- scopes
+fn Scope(node, parent, kind):
+    return {"node": node, "parent": parent, "kind": kind, "bound": [], "bound_set": set(), "used": set(),
+            "globals_": set(), "nonlocals": set(), "children": [], "cells": set(), "free": [], "loop_names": [],
+            "snap": set(), "is_coro": false, "is_gen": false, "plain": []}
+
+fn bind(sc, name):
+    if not (name in sc["bound_set"]):
+        sc["bound"].append(name)
+        sc["bound_set"].add(name)
+
+fn fn_scope(sc0):
+    var s = sc0
+    while s["kind"] == "class":
+        s = s["parent"]
+    return s
+
+fn lower_evolve(body):
+    var out = []
+    for st in body:
+        if K(st, "While"):
+            if is_list(F(st, 1)):
+                setF(st, 1, lower_evolve(F(st, 1)))
+            if is_list(F(st, 2)):
+                setF(st, 2, lower_evolve(F(st, 2)))
+        elif K(st, "For"):
+            if is_list(F(st, 2)):
+                setF(st, 2, lower_evolve(F(st, 2)))
+            if is_list(F(st, 4)):
+                setF(st, 4, lower_evolve(F(st, 4)))
+        elif K(st, "If"):
+            if is_list(F(st, 1)):
+                setF(st, 1, lower_evolve(F(st, 1)))
+        elif K(st, "Try"):
+            if is_list(F(st, 0)):
+                setF(st, 0, lower_evolve(F(st, 0)))
+            if is_list(F(st, 2)):
+                setF(st, 2, lower_evolve(F(st, 2)))
+            if is_list(F(st, 3)):
+                setF(st, 3, lower_evolve(F(st, 3)))
+        elif KS(st, {"FnDef", "Test", "With", "Evolve"}):
+            let k = 4 if K(st, "FnDef") else (1 if KS(st, {"Test", "With"}) else 7)
+            if is_list(F(st, k)) and not is_node(F(st, k)):
+                setF(st, k, lower_evolve(F(st, k)))
+        if K(st, "If"):
+            setF(st, 0, [T([br[1], lower_evolve(br[2])]) for br in F(st, 0)])
+        if K(st, "Try"):
+            setF(st, 1, [T([h[1], h[2], lower_evolve(h[3])]) for h in F(st, 1)])
+        if K(st, "Match"):
+            setF(st, 1, [T([c[1], c[2], lower_evolve(c[3])]) for c in F(st, 1)])
+        if K(st, "ClassDef"):
+            setF(st, 3, lower_evolve(F(st, 3)))
+        if not K(st, "Evolve"):
+            out.append(st)
+            continue
+        EV += 1
+        let n = EV
+        let line = LN(st)
+        let dname = f"evolve_deriv_{n}"
+        let names = list(F(st, 0))
+        var dvars = {}
+        for s_ in names:
+            dvars[s_] = f"d_{s_}_{n}"
+        var fbody = []
+        for x in lower_evolve(F(st, 7)):
+            if K(x, "Deriv"):
+                fbody.append(mk("Let", [[dvars[F(x, 0)]], none, F(x, 1), true], LN(x), 0))
+            else:
+                fbody.append(x)
+        for s_ in names:
+            var found = false
+            for x in F(st, 7):
+                if K(x, "Deriv") and F(x, 0) == s_:
+                    found = true
+            if not found:
+                raise NativeError(f"evolve: no derivative for {s_} (add a line {s_}' = ...)", st)
+        fbody.append(mk0("Return", [mk0("ListLit", [[mk0("Name", [dvars[s_]]) for s_ in names]])]))
+        let params = [mk0("Param", [F(st, 1), none, none, none])] + [mk0("Param", [s_, none, none, none]) for s_ in names]
+        out.append(mk("FnDef", [dname, none, params, none, fbody, false, [], false], line, 0))
+        var t0 = none
+        var t1 = none
+        let rng = F(st, 2)
+        if K(rng, "Range"):
+            t0 = F(rng, 0)
+            t1 = F(rng, 1)
+        else:
+            t0 = mk0("Attr", [rng, "start", none])
+            t1 = mk0("Attr", [rng, "end", none])
+        let every = F(st, 5) if F(st, 5) != none else mk0("Num", [1, "1", none])
+        let into = F(st, 6) != none and F(st, 6) != ""
+        let call = mk0("Call", [mk0("Name", ["evolve_run"]), [mk0("ListLit", [[mk0("Str", [s_]) for s_ in names]]), mk0("ListLit", [[mk0("Name", [s_]) for s_ in names]]), t0, t1, F(st, 3), mk0("Str", [F(st, 4)]), every, mk0("Bool", [into]), mk0("Name", [dname])], [T(["tol", F(st, 8)])] if F(st, 8) != none else []])
+        let res = f"evolve_result_{n}"
+        out.append(mk("Let", [[res], none, call, false], line, 0))
+        var k = 0
+        for s_ in names:
+            out.append(mk("Assign", [mk0("Name", [s_]), mk0("Index", [mk0("Index", [mk0("Name", [res]), mk0("Num", [0, "0", none])]), mk0("Num", [k, str(k), none])]), []], line, 0))
+            k += 1
+        if into:
+            out.append(mk("Let", [[F(st, 6)], none, mk0("Index", [mk0("Name", [res]), mk0("Num", [1, "1", none])]), false], line, 0))
+    return out
+
+# ---------------------------------------------------------------- the analyzer: bound / used names, cells, free names
+var AN_scopes = {}
+var AN_comp_n = 0
+
+fn analyze(prog):
+    AN_scopes = {}
+    AN_comp_n = 0
+    setF(prog, 0, lower_evolve(F(prog, 0)))
+    lower_fns(F(prog, 0))
+    let mod = Scope(prog, none, "module")
+    AN_scopes[id(prog)] = mod
+    a_block(F(prog, 0), mod)
+    resolve_plain(mod)
+    resolve_cells(mod)
+    return mod
+
+fn lower_fns(body):
+    for st in body:
+        if K(st, "FnDef") and not F(st, 5):
+            setF(st, 4, lower_evolve(F(st, 4)))
+            lower_fns(F(st, 4))
+
+fn resolve_plain(sc):
+    if sc["kind"] == "fn":
+        for name in sc["plain"]:
+            if name in sc["bound_set"] or name in sc["globals_"] or name in sc["nonlocals"]:
+                continue
+            var p = fn_scope(sc["parent"]) if sc["parent"] != none else none
+            var where = none
+            while p != none:
+                if p["kind"] == "module":
+                    if name in p["bound_set"]:
+                        where = "global"
+                    break
+                if name in p["bound_set"] or name in p["nonlocals"]:
+                    where = "nonlocal"
+                    break
+                p = fn_scope(p["parent"]) if p["parent"] != none else none
+            if where == "nonlocal":
+                sc["nonlocals"].add(name)
+            elif where == "global":
+                sc["globals_"].add(name)
+            else:
+                bind(sc, name)
+    for c in sc["children"]:
+        resolve_plain(c)
+
+fn bind_pattern(p, sc):
+    if type(p) == type(""):
+        bind(sc, p)
+    elif is_star(p):
+        bind(sc, p[2])
+    elif is_pattern_list(p):
+        for x in list_items(p):
+            bind_pattern(x, sc)
+
+fn bind_target(t, sc, plain=false):
+    if K(t, "Name"):
+        if plain and sc["kind"] == "fn":
+            if not (F(t, 0) in sc["plain"]):
+                sc["plain"].append(F(t, 0))
+        else:
+            bind(sc, F(t, 0))
+    elif KS(t, {"TupleLit", "ListLit"}):
+        for x in F(t, 0):
+            bind_target(x, sc, plain)
+    elif K(t, "Spread"):
+        bind_target(F(t, 0), sc, plain)
+    else:
+        a_expr(t, sc)
+
+fn a_block(body, sc):
+    for s in body:
+        a_stmt(s, sc)
+
+fn a_function(node, params, body, expr_body, sc):
+    var fs = Scope(node, sc, "fn")
+    if K(node, "FnDef") and F(node, 7):
+        fs["is_gen"] = true
+        fs["is_coro"] = true
+    AN_scopes[id(node)] = fs
+    if sc["kind"] != "class":
+        fn_scope(sc)["children"].append(fs)
+    else:
+        fn_scope(sc["parent"])["children"].append(fs)
+    for p in params:
+        if F(p, 2) != none:
+            a_expr(F(p, 2), sc)
+        bind(fs, F(p, 0))
+    if K(node, "FnDef"):
+        for sp in F(node, 1) ?? []:
+            bind(fs, sp)
+    if body != none:
+        a_block(body, fs)
+    else:
+        a_expr(expr_body, fs)
+    return fs
+
+fn fn_body_of(s) = none if F(s, 5) else F(s, 4)
+fn fn_expr_of(s) = F(s, 4) if F(s, 5) else none
+
+fn a_stmt(s, sc):
+    let k = s[0]
+    if k == "Let":
+        if F(s, 2) != none:
+            a_expr(F(s, 2), sc)
+        for t in F(s, 0):
+            bind_pattern(t, sc)
+            if not F(s, 3) and len(sc["loop_names"]) > 0:
+                loop_declare(t, sc)
+    elif k == "Declare":
+        for n in F(s, 0):
+            bind(sc, n)
+    elif k == "Assign":
+        a_expr(F(s, 1), sc)
+        for t in [F(s, 0)] + list(F(s, 2) ?? []):
+            bind_target(t, sc, true)
+    elif k == "AugAssign":
+        a_expr(F(s, 2), sc)
+        if K(F(s, 0), "Name"):
+            sc["used"].add(F(F(s, 0), 0))
+            bind_target(F(s, 0), sc, true)
+        else:
+            a_expr(F(s, 0), sc)
+    elif k == "ExprStmt":
+        a_expr(F(s, 0), sc)
+    elif k == "FnDef":
+        for d in F(s, 6) ?? []:
+            a_expr(d, sc)
+        bind(sc, F(s, 0))
+        a_function(s, F(s, 2), fn_body_of(s), fn_expr_of(s), sc)
+    elif k == "StructDef" or k == "ClassDef":
+        bind(sc, F(s, 0))
+        if k == "ClassDef":
+            for b in F(s, 1) ?? []:
+                a_expr(b, sc)
+            for d in F(s, 4) ?? []:
+                a_expr(d, sc)
+        let cs = Scope(s, sc, "class")
+        AN_scopes[id(s)] = cs
+        if k == "StructDef":
+            for f in F(s, 1):
+                if F(f, 2) != none:
+                    a_expr(F(f, 2), sc)
+            for m in F(s, 2):
+                a_function(m, F(m, 2), fn_body_of(m), fn_expr_of(m), sc)
+        else:
+            for item in F(s, 3):
+                if K(item, "FnDef"):
+                    for d in F(item, 6) ?? []:
+                        a_expr(d, sc)
+                    a_function(item, F(item, 2), fn_body_of(item), fn_expr_of(item), sc)
+                elif K(item, "FieldDef"):
+                    if F(item, 2) != none:
+                        a_expr(F(item, 2), sc)
+                elif K(item, "Let"):
+                    if F(item, 2) != none:
+                        a_expr(F(item, 2), sc)
+                elif K(item, "Assign"):
+                    a_expr(F(item, 1), sc)
+                elif KS(item, {"Pass", "ExprStmt"}):
+                    pass
+                else:
+                    raise NativeError(f"a {item[0]} in a class body is not supported natively", item)
+    elif k == "If":
+        for br in F(s, 0):
+            a_expr(br[1], sc)
+            a_block(br[2], sc)
+        a_block(F(s, 1) ?? [], sc)
+    elif k == "While":
+        a_expr(F(s, 0), sc)
+        sc["loop_names"].append(set())
+        a_block(F(s, 1), sc)
+        sc["loop_names"].pop()
+        a_block(F(s, 2) ?? [], sc)
+    elif k == "For":
+        a_expr(F(s, 1), sc)
+        sc["loop_names"].append(set())
+        for t in list_items(F(s, 0)):
+            bind_pattern(t, sc)
+            loop_declare(t, sc)
+        a_block(F(s, 2), sc)
+        sc["loop_names"].pop()
+        a_block(F(s, 4) ?? [], sc)
+    elif k == "Return":
+        if F(s, 0) != none:
+            a_expr(F(s, 0), sc)
+    elif k in ("Break", "Continue", "Pass", "Test"):
+        pass
+    elif k == "Try":
+        a_block(F(s, 0), sc)
+        for h in F(s, 1):
+            let kinds = h[1]
+            if kinds != none:
+                for x in (kinds if is_list(kinds) and not is_node(kinds) else [kinds]):
+                    if type(x) == type(""):
+                        sc["used"].add(x)
+                    else:
+                        a_expr(x, sc)
+            if h[2] != none and h[2] != "":
+                bind(sc, h[2])
+            a_block(h[3], sc)
+        a_block(F(s, 2) ?? [], sc)
+        a_block(F(s, 3) ?? [], sc)
+    elif k == "Raise":
+        if F(s, 0) != none:
+            a_expr(F(s, 0), sc)
+    elif k == "Yield":
+        fn_scope(sc)["is_gen"] = true
+        if F(s, 0) != none:
+            a_expr(F(s, 0), sc)
+    elif k == "Assert":
+        a_expr(F(s, 0), sc)
+        if F(s, 1) != none:
+            a_expr(F(s, 1), sc)
+    elif k == "Global":
+        for n in F(s, 0):
+            if F(s, 1):
+                sc["nonlocals"].add(n)
+            else:
+                sc["globals_"].add(n)
+    elif k == "Del":
+        for t in F(s, 0):
+            a_expr(t, sc)
+    elif k == "With":
+        for it in F(s, 0):
+            a_expr(it[1], sc)
+            let t = it[2]
+            if t != none:
+                if is_node(t):
+                    bind_target(t, sc)
+                else:
+                    bind_pattern(t, sc)
+        a_block(F(s, 1), sc)
+    elif k == "Use":
+        for n in use_names(s):
+            bind(sc, n)
+    elif k == "Match":
+        a_expr(F(s, 0), sc)
+        for c in F(s, 1):
+            a_pattern(c[1], sc)
+            if c[2] != none:
+                a_expr(c[2], sc)
+            a_block(c[3], sc)
+    else:
+        raise NativeError(f"'{k}' is not supported by the native backend yet", s)
+
+fn a_pattern(p, sc):
+    let k = p[1]
+    if k == "capture":
+        bind(sc, p[2])
+    elif k == "star" and p[2] != none and p[2] != "":
+        bind(sc, p[2])
+    elif k == "as":
+        a_pattern(p[2], sc)
+        bind(sc, p[3])
+    elif k == "or" or k == "seq":
+        for x in p[2]:
+            a_pattern(x, sc)
+    elif k == "map":
+        for kv in p[2]:
+            if is_node(kv[1]):
+                a_expr(kv[1], sc)
+            a_pattern(kv[2], sc)
+        if p[3] != none and p[3] != "":
+            bind(sc, p[3])
+    elif k == "class":
+        sc["used"].add(p[2].split(".")[0])
+        for x in p[3]:
+            a_pattern(x, sc)
+        for kv in p[4]:
+            a_pattern(kv[2], sc)
+    elif k == "value":
+        sc["used"].add(p[2].split(".")[0])
+    elif k == "lit":
+        if is_node(p[2]):
+            a_expr(p[2], sc)
+
+fn loop_declare(p, sc):
+    if type(p) == type(""):
+        sc["loop_names"][-1].add(p)
+    elif is_star(p):
+        sc["loop_names"][-1].add(p[2])
+    elif is_pattern_list(p):
+        for x in list_items(p):
+            loop_declare(x, sc)
+
+# comprehension fields: ListComp / SetComp / GenExp: elem 0, targets 1, iter 2, cond 3, more 4; DictComp: key 0,
+# value 1, targets 2, iter 3, cond 4, more 5
+fn comp_at(e) = 2 if K(e, "DictComp") else 1
+
+fn a_comp(e, sc):
+    let at = comp_at(e)
+    var clauses = [[F(e, at), F(e, at + 1), F(e, at + 2)]]
+    for c in F(e, at + 3) ?? []:
+        clauses.append([c[1], c[2], c[3]])
+    var ren = {}
+    fn_scope(sc)["loop_names"].append(set())
+    try:
+        a_comp_body(e, sc, clauses, ren, at)
+    finally:
+        fn_scope(sc)["loop_names"].pop()
+
+fn a_comp_body(e, sc, clauses, ren, at):
+    var i = 0
+    for cl in clauses:
+        let targets = cl[0]
+        let it = cl[1]
+        let cond = cl[2]
+        if len(ren) == 0:
+            a_expr(it, sc)
+        else:
+            a_expr(rename(it, ren), sc)
+        let new_t = [rename_pat(t, ren) for t in list_items(targets)]
+        for t in new_t:
+            bind_pattern(t, sc)
+            loop_declare(t, fn_scope(sc))
+        let it2 = rename(it, ren) if i > 0 else it
+        clauses[i] = [new_t, it2, rename(cond, ren) if cond != none else none]
+        i += 1
+    setF(e, at, clauses[0][0])
+    setF(e, at + 1, clauses[0][1])
+    setF(e, at + 2, clauses[0][2])
+    setF(e, at + 3, [T(c) for c in clauses[1:]])
+    for c in clauses[1:]:
+        if c[2] != none:
+            a_expr(c[2], sc)
+    if F(e, at + 2) != none:
+        a_expr(F(e, at + 2), sc)
+    for k in range(at):
+        if F(e, k) != none:
+            setF(e, k, rename(F(e, k), ren))
+            a_expr(F(e, k), sc)
+
+fn rename_pat(p, ren):
+    if type(p) == type(""):
+        AN_comp_n += 1
+        ren[p] = f"{p}${AN_comp_n}"
+        return ren[p]
+    if is_star(p):
+        return T(["*", rename_pat(p[2], ren)])
+    return [rename_pat(x, ren) for x in list_items(p)]
+
+fn rename(e, ren):
+    if len(ren) == 0 or e == none:
+        return e
+    if K(e, "Name"):
+        if F(e, 0) in ren:
+            setF(e, 0, ren[F(e, 0)])
+        return e
+    if K(e, "Lambda"):
+        var pn = set([F(p, 0) for p in F(e, 0)])
+        var inner = {}
+        for k in ren.keys():
+            if not (k in pn):
+                inner[k] = ren[k]
+        rename(F(e, 1), inner)
+        return e
+    if is_node(e):
+        for k in range(nfields(e)):
+            let v = F(e, k)
+            if is_node(v):
+                rename(v, ren)
+            elif is_list(v) and not is_tup(v):
+                for x in list_items(v):
+                    if is_node(x):
+                        rename(x, ren)
+                    elif is_tup(x):
+                        for y in x[1:]:
+                            if is_node(y):
+                                rename(y, ren)
+    return e
+
+fn a_expr(e, sc):
+    if e == none or not is_node(e):
+        return
+    let k = e[0]
+    if k == "Name":
+        sc["used"].add(F(e, 0))
+    elif k == "ListComp" or k == "DictComp" or k == "SetComp" or k == "GenExp":
+        a_comp(e, sc)
+    elif k == "Lambda":
+        var fs = a_function(e, F(e, 0), none, F(e, 1), sc)
+        for names in fn_scope(sc)["loop_names"]:
+            for n in names:
+                fs["snap"].add(n)
+    elif k == "NamedExpr":
+        bind(sc, F(e, 0))
+        a_expr(F(e, 1), sc)
+    elif k == "YieldExpr":
+        fn_scope(sc)["is_gen"] = true
+        if F(e, 0) != none:
+            a_expr(F(e, 0), sc)
+    elif k == "Await":
+        let fs = fn_scope(sc)
+        if fs["kind"] != "fn" or not fs["is_coro"]:
+            raise NativeError("'await' outside an async fn", e)
+        a_expr(F(e, 0), sc)
+    elif k == "FStr":
+        for p in F(e, 0):
+            if is_tup(p):
+                a_expr(p[1], sc)
+                if is_node(p[2]):
+                    a_expr(p[2], sc)
+    elif k == "Call":
+        a_expr(F(e, 0), sc)
+        for a in F(e, 1):
+            a_expr(a, sc)
+        for kv in F(e, 2):
+            a_expr(kv[2], sc)
+    elif k == "DictLit":
+        for kv in F(e, 0):
+            a_expr(kv[1], sc)
+            a_expr(kv[2], sc)
+    else:
+        for f in range(nfields(e)):
+            let v = F(e, f)
+            if is_node(v):
+                a_expr(v, sc)
+            elif is_list(v) and not is_tup(v):
+                for x in list_items(v):
+                    if is_node(x):
+                        a_expr(x, sc)
+
+fn resolve_cells(mod):
+    visit_cells(mod)
+
+fn visit_cells(fs):
+    for c in fs["children"]:
+        visit_cells(c)
+    if fs["kind"] == "fn":
+        for name in sorted(list(reads_of(fs))):
+            if name in fs["snap"] and not (name in fs["bound_set"]):
+                if not (name in fs["free"]):
+                    fs["free"].append(name)
+                continue
+            capture(fs, name)
+
+fn reads_of(fs):
+    var own = set()
+    for n in fs["bound"]:
+        if not (n in fs["globals_"]) and not (n in fs["nonlocals"]):
+            own.add(n)
+    var r = set()
+    for n in fs["used"]:
+        if not (n in own):
+            r.add(n)
+    for n in fs["nonlocals"]:
+        r.add(n)
+    for c in fs["children"]:
+        for n in c["free"]:
+            if not (n in own):
+                r.add(n)
+    var out = set()
+    for n in r:
+        if not (n in fs["globals_"]):
+            out.add(n)
+    return out
+
+fn capture(fs, name):
+    var p = fn_scope(fs["parent"]) if fs["parent"] != none else none
+    while p != none and p["kind"] != "module":
+        if name in p["bound_set"] and not (name in p["globals_"]) and not (name in p["nonlocals"]):
+            p["cells"].add(name)
+            if not (name in fs["free"]):
+                fs["free"].append(name)
+            return
+        p = fn_scope(p["parent"]) if p["parent"] != none else none
+
+# ---------------------------------------------------------------- code generation state
+fn new_fn(cname, scope, name):
+    return {"cname": cname, "scope": scope, "name": name, "lines": [], "ind": 1, "slots": {}, "nlocal": 1, "t": 0,
+            "tmax": 0, "loops": [], "trys": [], "uid": 0, "mod": 0, "text": []}
+
+fn fn_local(f, name):
+    if not (name in f["slots"]):
+        f["slots"][name] = f["nlocal"]
+        f["nlocal"] += 1
+    return f["slots"][name]
+
+var G_filename = "<program>"
+var G_source = ""
+var G_fns = []
+var G_consts = {}
+var G_const_init = []
+var G_globals = {}
+var G_fn = none
+var G_fn_n = 0
+var G_mod_scope = none
+var G_mod_id = 0
+var G_mod_info = {}
+var G_base_dir = "."
+var G_local_mods = {}
+var G_compiling = set()
+var G_c_sources = []
+var G_thunks = []
+var G_gemm_done = set()
+var G_n_mods = 0
+var G_stmt_pos = none
+var G_for_tpos = none
+var G_n_with = 0
+var G_py_needed = []
+
+fn emit(s0):
+    var s = s0
+    let m = slot_copy(s)
+    if m != none:
+        s = f"A_CP({m[0]}, {m[1]});"
+    G_fn["lines"].append("    " * G_fn["ind"] + s)
+
+fn tmp():
+    let k = G_fn["t"]
+    G_fn["t"] += 1
+    G_fn["tmax"] = max(G_fn["tmax"], G_fn["t"])
+    return f"S[T+{k}]"
+
+fn label(p="L"):
+    G_fn["uid"] += 1
+    return f"{p}{G_fn['uid']}"
+
+fn k_const(key, init_fn):
+    if not (key in G_consts):
+        G_consts[key] = len(G_consts)
+        G_const_init.append(init_fn(G_consts[key]))
+    return f"K[{G_consts[key]}]"
+
+fn k_str(s) = k_const("s|" + s, fn(i) => f"K[{i}] = a_strn({cstr(s)}, {utf8_len(s)});")
+fn k_builtin(name) = k_const("b|" + name, fn(i) => f"K[{i}] = a_global_builtin({cstr(name)});")
+
+fn gslot(name, mod=none):
+    let key = f"{G_mod_id if mod == none else mod}|{name}"
+    if not (key in G_globals):
+        G_globals[key] = len(G_globals)
+    return G_globals[key]
+
+fn py_need(name0, at=none):
+    let name = str(name0)
+    if name in PURE_SET or name == "asyncio":
+        return
+    let root = name.split(".")[0]
+    let flag = "--allow-python=all" if (root in ESCAPE_SET or root.startswith("_")) and not (name in SAFE_SUB_SET) else "--allow-python"
+    var call = f"a_py_need({cstr('pyimport(' + chr(34) + name + chr(34) + ')')}, {1 if flag.endswith('=all') else 0});"
+    if at != none and LN(at) != 0 and G_stmt_pos != none:
+        let lc = err_pos(at)
+        let pos = pos_of(lc[0], lc[1])
+        if pos != G_stmt_pos:
+            call = f"fr.pos = {pos}; {call} fr.pos = {G_stmt_pos};"
+    emit(call)
+
+# ---------------------------------------------------------------- modules
+fn lib_names():
+    var out = []
+    for f in __fs("list", lib_dir()):
+        if f.endswith(".apsi") and not f.startswith("_"):
+            out.append(f[:len(f) - 5])
+    return sorted(out)
+
+fn resolve_use(s):
+    let path = F(s, 0)
+    let py = F(s, 3) == true
+    var lib = join_path(lib_dir(), path.replace(".", "/") + ".apsi")
+    if py and path in PY_NATIVE:
+        lib = join_path(lib_dir(), PY_NATIVE[path] + ".apsi")
+    if is_file(lib) and (not py or path in PY_NATIVE) and local_module_file(path, G_base_dir) == none:
+        return ["local", abspath(lib)]
+    if path in NATIVE_MODULES and not py:
+        return ["native", path, NATIVE_MODULES[path]]
+    let local = local_module_file(path, G_base_dir)
+    if local != none:
+        return ["local", local]
+    if path in NATIVE_MODULES:
+        return ["native", path, NATIVE_MODULES[path]]
+    var have_set = set(NATIVE_MODULES.keys())
+    for n in lib_names():
+        have_set.add(n)
+    let have = sorted(list(have_set))
+    if path == "python" or (py and not (path in have_set)):
+        raise NativeError(f"module '{path}' runs Python code, so this program runs on the Python host (`apsi run` does that by itself); a native executable (apsi build --native) cannot contain Python", s)
+    let near = close_match(path, have, 0.6)
+    let hint = f" Did you mean '{near}'?" if near != none else ""
+    raise NativeError(f"module '{path}' is not available in native programs.{hint} Native modules: {', '.join(have)}, and the program's own files. `apsi run` has every module.", s)
+
+fn use_names(s):
+    let path = F(s, 0)
+    let names = F(s, 2)
+    let alias = F(s, 1)
+    if path == "ffi" and not F(s, 3):
+        return [na[2] for na in (names ?? []) if na[2] != none and na[2] != "" and na[2] != na[1]]
+    let r = resolve_use(s)
+    if names != none:
+        return [na[2] if na[2] != none and na[2] != "" else na[1] for na in names]
+    if alias != none and alias != "":
+        return [alias]
+    if r[0] == "native":
+        return list(r[2].keys()) + ([path] if not ("." in path) else [])
+    let pub = list(static_public(parse(read_text(r[1]))).keys())
+    let extra = [path] if not ("." in path) and not (path in pub) and not (path in CG_BUILTINS) and not (path in prelude_names()) else []
+    return pub + extra
+
+fn local_module(path):
+    if path in G_local_mods:
+        return G_local_mods[path]
+    let text = read_text(path)
+    let prog = exact_rewrite(ffi_rewrite(parse(text)))
+    G_n_mods += 1
+    let mid = G_n_mods
+    let cname = f"mod{mid}_body"
+    let pub = list(static_public(prog).keys())
+    G_local_mods[path] = [mid, cname, pub]
+    let ap = abspath(path)
+    let internal = ap.startswith(abspath(lib_dir()) + SEP) or ap == prelude_path()
+    G_mod_info[mid] = [path, none if internal else text, internal]
+    G_compiling.add(path)
+    let saved = [G_fn, G_mod_scope, G_mod_id, G_base_dir, AN_scopes, AN_comp_n]
+    G_fn = none
+    G_mod_id = mid
+    G_base_dir = dirname(path)
+    G_mod_scope = analyze(prog)
+    function_body(cname, G_mod_scope, f"<module {basename(path)}>", none, F(prog, 0), none)
+    G_fn = saved[0]
+    G_mod_scope = saved[1]
+    G_mod_id = saved[2]
+    G_base_dir = saved[3]
+    AN_scopes = saved[4]
+    AN_comp_n = saved[5]
+    if path in G_compiling:
+        G_compiling.remove(path)
+    return G_local_mods[path]
+
+fn mod_init(mid, cname):
+    emit(f"if (!M[{mid}]) {{ M[{mid}] = 1; {cname}(NULL, 0, NULL, NULL); }}")
+
+fn gload_of(n, mid) = f"a_gload(G[{gslot(n, mid)}], {cstr(n)})"
+
+fn s_use(s):
+    let path = F(s, 0)
+    let alias = F(s, 1)
+    let names = F(s, 2)
+    let py = F(s, 3) == true
+    let has_alias = alias != none and alias != ""
+    if path == "ffi" and not py:
+        for na in names ?? []:
+            if not (na[1] in FFI_NAMES) or na[1] == "cload":
+                raise NativeError(f"use ffi ({na[1]}): import cload as `use ffi` and call ffi.cload(...)", s)
+            if na[2] != none and na[2] != "" and na[2] != na[1]:
+                store(na[2], k_builtin(na[1]))
+        return
+    let r = resolve_use(s)
+    if py and path in PY_NATIVE:
+        py_need(path)
+    if r[0] == "native":
+        let members = r[2]
+        if names != none:
+            for na in names:
+                if not (na[1] in members):
+                    raise NativeError(f"module '{path}' has no '{na[1]}' natively", s)
+                store(na[2] if na[2] != none and na[2] != "" else na[1], k_builtin(members[na[1]]))
+            return
+        if has_alias or not ("." in path):
+            let mod = module_obj(path, [[n, k_builtin(members[n])] for n in members.keys()])
+            store(alias if has_alias else path, mod)
+            if has_alias:
+                return
+        for n in members.keys():
+            store(n, k_builtin(members[n]))
+        return
+    let lm = local_module(r[1])
+    let mid = lm[0]
+    let pub = lm[2]
+    mod_init(mid, lm[1])
+    let vals = [[n, gload_of(n, mid)] for n in pub]
+    if names != none:
+        for na in names:
+            store(na[2] if na[2] != none and na[2] != "" else na[1], gload_of(na[1], mid))
+        return
+    if has_alias:
+        store(alias, module_obj(path, vals))
+        return
+    if py and not ("." in path):
+        store(path, module_obj(path, vals))
+        return
+    for nv in vals:
+        store(nv[0], nv[1])
+    if not ("." in path) and not (path in pub) and not (path in CG_BUILTINS) and not (path in prelude_names()):
+        store(path, module_obj(path, vals))
+
+fn module_obj(name, items):
+    let base = block_of([x[1] for x in items]) if len(items) > 0 else "S[0]"
+    let arr = ", ".join([cstr(x[0]) for x in items]) if len(items) > 0 else "NULL"
+    let t = tmp()
+    emit(f"{{ static const char *nm[] = {{{arr}}}; {t} = a_module({cstr(name)}, {len(items)}, nm, &{base}); }}")
+    return t
+
+# ---------------------------------------------------------------- names
+fn where_(name):
+    let f = G_fn
+    let sc = f["scope"]
+    if sc["kind"] == "fn" and not (name in sc["globals_"]):
+        if name in sc["nonlocals"]:
+            return ["free", sc["free"].index(name)]
+        if name in sc["bound_set"]:
+            return ["cell" if name in sc["cells"] else "local", fn_local(f, name)]
+        if name in sc["free"]:
+            return ["free", sc["free"].index(name)]
+    if name in G_mod_scope["bound_set"] or name in sc["globals_"]:
+        return ["global", gslot(name)]
+    if name in CG_BUILTINS:
+        return ["builtin", k_builtin(name)]
+    if name in prelude_names() and not (prelude_path() in G_compiling):
+        let mid = local_module(prelude_path())[0]
+        return ["prelude", mid, gslot(name, mid)]
+    if name in AUTO_LIB:
+        let lib = abspath(join_path(lib_dir(), AUTO_LIB[name] + ".apsi"))
+        if not (lib in G_compiling):
+            let mid = local_module(lib)[0]
+            return ["prelude", mid, gslot(name, mid)]
+    return ["global", gslot(name)]
+
+fn load(name, node=none):
+    let w = where_(name)
+    if w[0] == "local":
+        return f"S[{w[1]}]"
+    if w[0] == "cell":
+        return f"((ACell *)S[{w[1]}].o)->v"
+    if w[0] == "free":
+        return f"self->cells[{w[1]}]->v"
+    if w[0] == "global":
+        return f"a_gload(G[{w[1]}], {cstr(name)})"
+    if w[0] == "prelude":
+        emit(f"if (!M[{w[1]}]) {{ M[{w[1]}] = 1; mod{w[1]}_body(NULL, 0, NULL, NULL); }}")
+        return f"G[{w[2]}]"
+    return w[1]
+
+fn store(name, val):
+    let w = where_(name)
+    if w[0] == "local":
+        emit(f"S[{w[1]}] = {val};")
+    elif w[0] == "cell":
+        emit(f"((ACell *)S[{w[1]}].o)->v = {val};")
+    elif w[0] == "free":
+        emit(f"self->cells[{w[1]}]->v = {val};")
+    elif w[0] == "global":
+        emit(f"G[{w[1]}] = {val};")
+    else:
+        emit(f"G[{gslot(name)}] = {val};")
+
+# ---------------------------------------------------------------- the program
+fn dim_c(dim):
+    var out = []
+    for x in dim:
+        let y = q_mul(x, [60, 1])
+        if y[1] != 1:
+            raise NativeError("a unit exponent must be a multiple of 1/60 natively")
+        out.append(str(y[0]))
+    return "{" + ", ".join(out) + "}"
+
+fn program(prog0):
+    let prog = exact_rewrite(ffi_rewrite(prog0))
+    G_mod_scope = analyze(prog)
+    let main = function_body("apsi_main", G_mod_scope, "<module>", none, F(prog, 0), none)
+    let ng = max(1, len(G_globals))
+    var out = ["#include \"apsi_rt.h\"", "#include <stdio.h>", ""]
+    out.append(f"static AV G[{ng}];")
+    out.append(f"static AV K[{max(1, len(G_consts))}];")
+    out.append(f"static char M[{G_n_mods + 1}];")
+    for f in G_fns:
+        out.append(f"static A_CC AV {f['cname']}(AFunc *self, int n, AV *args, ADict *kw);")
+    out.append("#include <stdint.h>")
+    for t in G_thunks:
+        out.append(t)
+    out.append("")
+    for f in G_fns:
+        for line in f["text"]:
+            out.append(line)
+        out.append("")
+    out.append("int main(int argc, char **argv) {")
+    out.append("    a_init(argc, argv);")
+    out.append(f"    a_file = {cstr(G_filename)};")
+    out.append(f"    a_source = {cstr(G_source)};")
+    if len(G_mod_info) > 0:
+        var n = 0
+        for mid in G_mod_info.keys():
+            n = max(n, mid + 1)
+        var files = ["NULL"] * n
+        var srcs = ["NULL"] * n
+        var libs = ["0"] * n
+        for mid in G_mod_info.keys():
+            let info = G_mod_info[mid]
+            files[mid] = cstr(relpath(info[0]) if not info[2] else basename(info[0]))
+            srcs[mid] = cstr(info[1]) if info[1] != none else "NULL"
+            libs[mid] = "1" if info[2] else "0"
+        out.append(f"    static const char *mf[] = {{{', '.join(files)}}}; static const char *ms[] = {{{', '.join(srcs)}}};")
+        out.append(f"    static const unsigned char ml[] = {{{', '.join(libs)}}}; a_modules(mf, ms, ml, {n});")
+    var seen = []
+    var names = []
+    for row in DISPLAY:
+        if not (row[1] in seen):
+            seen.append(row[1])
+            names.append(f"{{{dim_c(row[1])}, {cstr(row[0])}}}")
+    out.append(f"    static const AUnitName un[] = {{{', '.join(names)}}};")
+    out.append(f"    a_unit_names(un, {len(names)});")
+    seen = []
+    var dn = []
+    for row in DIM_TABLE:
+        if not (row[0] in DIM_ALIASES) and not (row[1] in seen):
+            seen.append(row[1])
+            dn.append(f"{{{dim_c(row[1])}, {cstr(row[0])}}}")
+    out.append(f"    static const AUnitName dn[] = {{{', '.join(dn)}}};")
+    out.append(f"    a_dim_names(dn, {len(dn)});")
+    out.append(f"    for (int i = 0; i < {ng}; i++) {{ G[i].tw = 255; G[i].i = 0; }}")
+    out.append(f"    a_root(G, {ng});")
+    out.append(f"    a_root(K, {max(1, len(G_consts))});")
+    for line in G_const_init:
+        out.append("    " + line)
+    out.append(f"    {main['cname']}(NULL, 0, NULL, NULL);")
+    out.append("    fflush(stdout);")
+    out.append("    return 0;")
+    out.append("}")
+    return "\n".join(out) + "\n"
+
+fn function_body(cname, scope, name, params, body, expr_body):
+    let outer = G_fn
+    var f = new_fn(cname, scope, name)
+    f["mod"] = G_mod_id
+    G_fn = f
+    G_fns.append(f)
+    emit_params(params ?? [])
+    let node = scope["node"]
+    if K(node, "FnDef"):
+        for sp in F(node, 1) ?? []:
+            for p in params ?? []:
+                let ty = F(p, 1)
+                let args = F(ty, 1) if K(ty, "TName") else []
+                var hit = -1
+                var i = 0
+                for a in args:
+                    if hit < 0 and K(a, "TName") and F(a, 0) == sp:
+                        hit = i
+                    i += 1
+                if hit >= 0:
+                    let shp = hold(f"a_call({k_builtin('shape')}, 1, &{load(F(p, 0))}, NULL)")
+                    store(sp, f"a_getitem({shp}, a_int({hit}))")
+                    break
+    if scope["kind"] == "fn":
+        var pnames = set([F(p, 0) for p in (params ?? [])])
+        for nm in scope["bound"]:
+            if nm in scope["cells"] and not (nm in pnames):
+                emit(f"S[{fn_local(f, nm)}] = a_obj(a_cell(A_NONE));")
+    emit("a_gc_safe();")
+    if expr_body != none:
+        let saved = G_stmt_pos
+        G_stmt_pos = none
+        if LN(expr_body) != 0:
+            G_stmt_pos = pos_of(LN(expr_body), CL(expr_body))
+            emit(f"fr.pos = {G_stmt_pos};")
+        let v = expr(expr_body)
+        G_stmt_pos = saved
+        ret(v)
+    else:
+        block(body)
+    emit("a_frame = fr.prev;")
+    emit("return A_NONE;")
+    let nslots = f["nlocal"] + f["tmax"]
+    let head = [f"static A_CC AV {cname}(AFunc *self, int n, AV *args, ADict *kw) {{",
+                f"    AV S[{nslots}]; enum {{ T = {f['nlocal']} }};",
+                f"    for (int i = 0; i < {nslots}; i++) S[i] = A_NONE;",
+                "    if (self) S[0] = a_obj(self);",
+                f"    AFrame fr = {{a_frame, {nslots}, S, {cstr(name)}, 0, {f['mod']}}}; a_frame = &fr; A_STACK_CHECK(&fr);",
+                "    (void)n; (void)args; (void)kw;"]
+    f["text"] = head + f["lines"] + ["}"]
+    G_fn = outer
+    return f
+
+fn star_of(p) = F(p, 3)
+
+fn emit_params(params):
+    if len(params) == 0:
+        return
+    let f = G_fn
+    let sc = f["scope"]
+    var npos = 0
+    for p in params:
+        if star_of(p) != none and star_of(p) != "":
+            break
+        npos += 1
+    var has_star = false
+    for p in params:
+        if star_of(p) == "*":
+            has_star = true
+    if not has_star:
+        emit(f"if (n > {npos}) a_error(\"TypeError\", \"{f['name']}() takes {npos} positional argument{'s' if npos != 1 else ''} but %d were given\", n);")
+    var di = 0
+    var pos = 0
+    var kwonly = false
+    let names = [F(p, 0) for p in params if star_of(p) == none or star_of(p) == ""]
+    for p in params:
+        let slot = fn_local(f, F(p, 0))
+        if star_of(p) == "*":
+            emit(f"S[{slot}] = a_rest_args(n, args, {npos});")
+            kwonly = true
+        elif star_of(p) == "**":
+            let arr = ", ".join([cstr(x) for x in names]) if len(names) > 0 else "NULL"
+            emit(f"{{ static const char *nm[] = {{{arr}}}; S[{slot}] = a_obj(a_rest_kw(kw, {len(names)}, nm)); }}")
+        else:
+            if F(p, 0) == none:
+                raise NativeError("a '/' marker in the parameters is not supported natively", p)
+            let key = k_str(F(p, 0))
+            let pos_part = f"if (n > {pos}) S[{slot}] = args[{pos}]; else " if not kwonly else ""
+            var tail = ""
+            if F(p, 2) != none:
+                tail = f"S[{slot}] = self->defaults[{di}];"
+                di += 1
+            else:
+                tail = f"a_error(\"TypeError\", \"{f['name']}() missing argument '{F(p, 0)}'\");"
+            emit(f"{pos_part}if (!(kw && a_dict_get(kw, {key}, &S[{slot}]))) {tail}")
+            if not kwonly:
+                pos += 1
+        if F(p, 0) in sc["cells"]:
+            emit(f"S[{slot}] = a_obj(a_cell(S[{slot}]));")
+
+fn make_function(node, params, body, expr_body, name):
+    let scope = AN_scopes[id(node)]
+    G_fn_n += 1
+    let cname = f"f{G_fn_n}_{cname_part(name)}"
+    let defaults = [F(p, 2) for p in params if F(p, 2) != none]
+    var dvals = []
+    for d in defaults:
+        let v = expr(d)
+        let t = tmp()
+        emit(f"{t} = {v};")
+        dvals.append(t)
+    if scope["is_gen"]:
+        function_body(cname + "_body", scope, name, params, body, expr_body)
+        var wrap = new_fn(cname, scope, name)
+        let kind = "coro" if scope["is_coro"] else "gen"
+        wrap["text"] = [f"static A_CC AV {cname}(AFunc *self, int n, AV *args, ADict *kw) {{",
+                        f"    return a_{kind}_new(self, {cname}_body, n, args, kw);", "}"]
+        G_fns.append(wrap)
+    else:
+        function_body(cname, scope, name, params, body, expr_body)
+    let t = tmp()
+    emit(f"{t} = a_func({cstr(name)}, {cname}, {len(scope['free'])}, {len(defaults)});")
+    var nreq = 0
+    for p in params:
+        if star_of(p) != none and star_of(p) != "":
+            break
+        if F(p, 2) == none:
+            nreq += 1
+    emit(f"((AFunc *){t}.o)->nreq = {nreq};")
+    var i = 0
+    for nm in scope["free"]:
+        if nm in scope["snap"]:
+            emit(f"((AFunc *){t}.o)->cells[{i}] = a_cell({load(nm)});")
+        else:
+            emit(f"((AFunc *){t}.o)->cells[{i}] = {cell_ref(nm)};")
+        i += 1
+    i = 0
+    for d in dvals:
+        emit(f"((AFunc *){t}.o)->defaults[{i}] = {d};")
+        i += 1
+    return t
+
+fn cell_ref(name):
+    let w = where_(name)
+    if w[0] == "cell":
+        return f"(ACell *)S[{w[1]}].o"
+    if w[0] == "free":
+        return f"self->cells[{w[1]}]"
+    raise NativeError(f"internal: '{name}' is not a cell here")
+
+# ---------------------------------------------------------------- statements
+fn block(body):
+    for s in body:
+        stmt(s)
+
+fn stmt(s):
+    let t0 = G_fn["t"]
+    let saved = G_stmt_pos
+    if LN(s) != 0:
+        G_stmt_pos = pos_of(LN(s), CL(s))
+        emit(f"fr.pos = {G_stmt_pos};")
+    let k = s[0]
+    if k == "Pass" or k == "Test" or k == "Declare" or k == "Global":
+        pass
+    elif k == "ExprStmt":
+        let v = expr(F(s, 0))
+        emit(f"(void)({v});")
+    elif k == "Let":
+        s_let(s)
+    elif k == "Assign":
+        s_assign(s)
+    elif k == "AugAssign":
+        s_aug(s)
+    elif k == "If":
+        s_if(s)
+    elif k == "While":
+        s_while(s)
+    elif k == "For":
+        s_for(s)
+    elif k == "_BindPattern":
+        let v = hold(load(s[2]))
+        let p = s[1]
+        if is_node(p):
+            assign_target(p, v)
+        else:
+            assign_pattern(p, v)
+    elif k == "Break":
+        s_break(s)
+    elif k == "Continue":
+        s_continue(s)
+    elif k == "Return":
+        ret(expr(F(s, 0)) if F(s, 0) != none else "A_NONE")
+    elif k == "FnDef":
+        s_fndef(s)
+    elif k == "StructDef":
+        s_struct(s)
+    elif k == "ClassDef":
+        s_class(s)
+    elif k == "Yield":
+        s_yield(F(s, 0), F(s, 1))
+    elif k == "Match":
+        s_match(s)
+    elif k == "Raise":
+        if F(s, 0) == none:
+            emit("a_raise(a_exc);")
+        else:
+            let v = expr(F(s, 0))
+            emit(f"a_raise({v});")
+    elif k == "Assert":
+        s_assert(s)
+    elif k == "Del":
+        s_del(s)
+    elif k == "Try":
+        s_try(s)
+    elif k == "With":
+        s_with(s)
+    elif k == "Use":
+        s_use(s)
+    else:
+        raise NativeError(f"'{k}' is not supported by the native backend yet", s)
+    G_stmt_pos = saved
+    G_fn["t"] = t0
+
+fn s_let(s):
+    if F(s, 2) == none:
+        return
+    let targets = F(s, 0)
+    if len(targets) == 1:
+        assign_pattern(targets[0], expr(F(s, 2)))
+        return
+    assign_many(targets, F(s, 2))
+
+fn has_spread(items):
+    for x in items:
+        if K(x, "Spread"):
+            return true
+    return false
+
+fn assign_many(targets, value):
+    if K(value, "TupleLit") and len(F(value, 0)) == len(targets) and not has_spread(F(value, 0)):
+        var temps = []
+        for x in F(value, 0):
+            let v = expr(x)
+            let t = tmp()
+            emit(f"{t} = {v};")
+            temps.append(t)
+        var i = 0
+        for tg in targets:
+            assign_pattern(tg, temps[i])
+            i += 1
+        return
+    assign_pattern(list(targets), expr(value))
+
+fn assign_pattern(p, val):
+    if type(p) == type(""):
+        store(p, val)
+        return
+    if is_node(p):
+        assign_target(p, val)
+        return
+    let items = list(list_items(p))
+    var stars = []
+    var i = 0
+    for x in items:
+        if is_star(x) or K(x, "Spread"):
+            stars.append(i)
+        i += 1
+    let f = G_fn
+    let base = f["t"]
+    f["t"] += len(items)
+    f["tmax"] = max(f["tmax"], f["t"])
+    let src = tmp()
+    emit(f"{src} = {val};")
+    if len(stars) > 0:
+        let si = stars[0]
+        emit(f"a_unpack_star({src}, {si}, {len(items) - si - 1}, &S[T+{base}]);")
+    else:
+        emit(f"a_unpack({src}, {len(items)}, &S[T+{base}]);")
+    i = 0
+    for x0 in items:
+        var x = x0
+        if is_star(x):
+            x = x[2]
+        elif K(x, "Spread"):
+            x = F(x, 0)
+        assign_pattern(x, f"S[T+{base + i}]")
+        i += 1
+
+fn assign_target(t, val):
+    if K(t, "Name"):
+        store(F(t, 0), val)
+    elif KS(t, {"TupleLit", "ListLit"}):
+        assign_pattern(list(F(t, 0)), val)
+    elif K(t, "Attr"):
+        let v = hold(val)
+        let o = expr(F(t, 0))
+        emit(f"a_setattrk({o}, {k_str(F(t, 1))}, {v});")
+    elif K(t, "Index"):
+        let v = hold(val)
+        let o = hold(expr(F(t, 0)))
+        if is_pair(F(t, 1)):
+            let items = F(F(t, 1), 0)
+            let i = hold(expr(items[0]))
+            let j = hold(expr(items[1]))
+            emit(f"a_setitem2({o}, {i}, {j}, {v});")
+            return
+        let i = index(F(t, 1))
+        emit(f"a_setitem({o}, {i}, {v});")
+    else:
+        raise NativeError("cannot assign to this expression", t)
+
+fn hold_at(e, v, col=none):
+    let ln = LN(e)
+    let cl = col if col != none else CL(e)
+    let open_ = v.find("(")
+    var name = ""
+    var ok = open_ > 0 and v.endswith(")")
+    if ok:
+        name = v[:open_]
+        for c in name:
+            if not is_word(c):
+                ok = false
+    if ln == 0 or cl == none or cl == 0 or G_stmt_pos == none or not ok or not (name in AT_FNS):
+        return hold(v)
+    let pos = pos_of(ln, cl)
+    if pos == G_stmt_pos:
+        return hold(v)
+    return hold(f"{name}_at({v[open_ + 1:len(v) - 1]}, {pos})")
+
+fn hold(v):
+    if simple_value(v):
+        return v
+    let t = tmp()
+    emit(f"{t} = {v};")
+    return t
+
+fn s_assign(s):
+    let target = F(s, 0)
+    let value = F(s, 1)
+    let targets = [target] + list(F(s, 2) ?? [])
+    if len(targets) == 1 and K(target, "TupleLit") and K(value, "TupleLit") and len(F(target, 0)) == len(F(value, 0)) and not has_spread(F(target, 0)) and not has_spread(F(value, 0)):
+        assign_many(F(target, 0), value)
+        return
+    var v = expr(value)
+    if len(targets) > 1:
+        v = hold(v)
+    for t in targets:
+        assign_target(t, v)
+
+fn aug_op(op) = BINOPS[op[:len(op) - 1]] if op.endswith("=") and op != "==" else BINOPS[op]
+
+fn s_aug(s):
+    let op = aug_op(F(s, 1))
+    let t = F(s, 0)
+    if K(t, "Name"):
+        let cur = load(F(t, 0))
+        let v = expr(F(s, 2))
+        store(F(t, 0), f"a_inplace({op}, {cur}, {v})")
+    elif K(t, "Attr"):
+        let o = hold(expr(F(t, 0)))
+        let k = k_str(F(t, 1))
+        let cur = hold(f"a_attrk({o}, {k})")
+        let v = expr(F(s, 2))
+        emit(f"a_setattrk({o}, {k}, a_inplace({op}, {cur}, {v}));")
+    elif K(t, "Index"):
+        let o = hold(expr(F(t, 0)))
+        if is_pair(F(t, 1)):
+            let items = F(F(t, 1), 0)
+            let i = hold(expr(items[0]))
+            let j = hold(expr(items[1]))
+            let cur = hold(f"a_getitem2({o}, {i}, {j})")
+            let v = expr(F(s, 2))
+            let r = hold(f"a_inplace({op}, {cur}, {v})")
+            emit(f"a_setitem2({o}, {i}, {j}, {r});")
+            return
+        let i = hold(index(F(t, 1)))
+        let cur = hold(f"a_getitem({o}, {i})")
+        let v = expr(F(s, 2))
+        let r = hold(f"a_inplace({op}, {cur}, {v})")
+        emit(f"a_setitem({o}, {i}, {r});")
+    else:
+        raise NativeError("cannot assign to this expression", t)
+
+fn s_if(s):
+    var closes = 0
+    let branches = F(s, 0)
+    let else_body = F(s, 1)
+    let has_else = else_body != none and len(else_body) > 0
+    let last_cond = branches[-1][1]
+    for br in branches:
+        let cond_e = br[1]
+        let t0 = G_fn["t"]
+        let c = cond(cond_e)
+        emit(f"if ({c}) {{")
+        G_fn["ind"] += 1
+        block(br[2])
+        G_fn["ind"] -= 1
+        G_fn["t"] = t0
+        if has_else or not (cond_e is last_cond):
+            emit("} else {")
+            G_fn["ind"] += 1
+            closes += 1
+        else:
+            emit("}")
+    if has_else:
+        block(else_body)
+    for x in range(closes):
+        G_fn["ind"] -= 1
+        emit("}")
+
+# a loop: head lines, then pre() (the condition, the next item), the body, and the else body after the loop
+fn loop(head_lines, body, else_body, pre):
+    let f = G_fn
+    var flag = none
+    let has_else = else_body != none and len(else_body) > 0
+    if has_else:
+        flag = label("brk")
+        emit(f"int {flag} = 0;")
+    for h in head_lines:
+        emit(h)
+    G_fn["ind"] += 1
+    f["loops"].append([flag, len(f["trys"])])
+    if pre != none:
+        pre()
+    block(body)
+    f["loops"].pop()
+    G_fn["ind"] -= 1
+    emit("}")
+    if has_else:
+        emit(f"if (!{flag}) {{")
+        G_fn["ind"] += 1
+        block(else_body)
+        G_fn["ind"] -= 1
+        emit("}")
+
+fn s_while(s):
+    fn pre():
+        let t0 = G_fn["t"]
+        let c = cond(F(s, 0))
+        emit(f"if (!({c})) break;")
+        G_fn["t"] = t0
+    loop(["for (;;) {", "    a_gc_safe();"], F(s, 1), F(s, 2), pre)
+
+fn without_declares(stmts) = [t for t in stmts if not K(t, "Declare")]
+
+fn s_async_for(s):
+    G_n_with += 1
+    let k = G_n_with
+    let src = f"__afor_src{k}"
+    let ait = f"__afor_it{k}"
+    let item = f"__afor_item{k}"
+    let done = f"__afor_done{k}"
+    for nm in [src, ait, item, done]:
+        bind(G_fn["scope"], nm)
+    store(src, hold(expr(F(s, 1))))
+    var tmpl = without_declares(F(parse(f"{ait} = {src}.__aiter__()\n{done} = false\nwhile true:\n    try:\n        {item} = await {ait}.__anext__()\n    except StopAsyncIteration:\n        {done} = true\n        break\n    pass\nif {done}:\n    pass\n"), 0))
+    let targets = list_items(F(s, 0))
+    let bindp = ["_BindPattern", targets[0] if len(targets) == 1 else list(targets), item, LN(s), CL(s)]
+    let lp = tmpl[2]
+    setF(lp, 1, [F(lp, 1)[0], bindp] + list(F(s, 2)))
+    if F(s, 4) != none and len(F(s, 4)) > 0:
+        setF(tmpl[3], 0, [T([F(tmpl[3], 0)[0][1], list(F(s, 4))])])
+    else:
+        tmpl = tmpl[:3]
+    for st in tmpl:
+        if LN(st) == 0:
+            st[-2] = LN(s)
+            st[-1] = CL(s)
+        stmt(st)
+
+fn subloop(s):
+    G_gemm_done.add(id(s))
+    try:
+        s_for(s)
+    finally:
+        G_gemm_done.remove(id(s))
+
+fn s_for(s):
+    if F(s, 5):
+        s_async_for(s)
+        return
+    if not (id(s) in G_gemm_done):
+        let g = match_gemm(s)
+        if g != none:
+            var args = [hold(expr(mk0("Name", [n]))) for n in [g["a"], g["b"], g["c"]]]
+            for e in [g["M"], g["N"], g["K"]]:
+                args.append(hold(expr(e)))
+            emit(f"if (!a_idiom_gemm({g['mode']}, {', '.join(args)})) {{")
+            G_fn["ind"] += 1
+            subloop(s)
+            G_fn["ind"] -= 1
+            emit("}")
+            return
+        let rd = match_reduce(s)
+        if rd != none:
+            let sv = hold(expr(mk0("Name", [rd["s"]])))
+            let av = hold(expr(mk0("Name", [rd["a"]])))
+            let bv = hold(expr(mk0("Name", [rd["b"]]))) if rd["b"] != none else "A_NONE"
+            let nv = hold(expr(rd["N"]))
+            let r = tmp()
+            emit(f"{r} = a_idiom_reduce({sv}, {av}, {bv}, {nv});")
+            emit(f"if ({r}.t == T_NONE) {{")
+            G_fn["ind"] += 1
+            subloop(s)
+            G_fn["ind"] -= 1
+            emit("} else {")
+            G_fn["ind"] += 1
+            store(rd["s"], r)
+            G_fn["ind"] -= 1
+            emit("}")
+            return
+        let v = match_gemv(s)
+        if v != none:
+            var args = [hold(expr(mk0("Name", [n]))) for n in [v["a"], v["x"], v["y"]]]
+            for e in [v["M"], v["N"]]:
+                args.append(hold(expr(e)))
+            emit(f"if (!a_idiom_gemv({v['mode']}, {1 if v['trans'] else 0}, {', '.join(args)})) {{")
+            G_fn["ind"] += 1
+            subloop(s)
+            G_fn["ind"] -= 1
+            emit("}")
+            return
+    G_for_tpos = F(s, 6)
+    let targets = F(s, 0)
+    let it = F(s, 1)
+    if K(it, "Range"):
+        let a = hold(expr(F(it, 0)))
+        let b = hold(expr(F(it, 1)))
+        let incl = 1 if F(it, 2) else 0
+        let st = tmp()
+        emit(f"{st} = (({a}.t == T_INT || {a}.t == T_BOOL) && ({b}.t == T_INT || {b}.t == T_BOOL)) ? A_NONE : a_iter(a_range_val({a}, {b}, {incl}));")
+        let c = label("i")
+        let e = label("e")
+        let cur = tmp()
+        emit(f"int64_t {c} = {a}.i, {e} = {b}.i + {incl};")
+        fn pre():
+            emit(f"if ({st}.t == T_NONE) {{ if ({c} >= {e}) break; {cur} = a_int({c}++); }}")
+            emit(f"else if (!a_next({st}, &{cur})) break;")
+            bind_for(targets, cur)
+        loop(["for (;;) {", "    a_gc_safe();"], F(s, 2), F(s, 4), pre)
+        return
+    if K(it, "Call") and K(F(it, 0), "Name") and F(F(it, 0), 0) == "range" and len(F(it, 2)) == 0 and len(F(it, 1)) >= 1 and len(F(it, 1)) <= 3 and not has_spread(F(it, 1)) and where_("range")[0] == "builtin":
+        let vals = [hold(expr(x)) for x in F(it, 1)]
+        var lo = "a_int(0)"
+        var hi = vals[0]
+        var step = "a_int(1)"
+        if len(vals) == 2:
+            lo = vals[0]
+            hi = vals[1]
+        elif len(vals) == 3:
+            lo = vals[0]
+            hi = vals[1]
+            step = vals[2]
+        let ints = " && ".join([f"({v}.t == T_INT || {v}.t == T_BOOL)" for v in vals])
+        let st = tmp()
+        let base = block_of(vals)
+        emit(f"{st} = ({ints} && {step}.i != 0) ? A_NONE : a_iter(a_call({k_builtin('range')}, {len(vals)}, &{base}, NULL));")
+        let c = label("i")
+        let e = label("e")
+        let d = label("d")
+        let cur = tmp()
+        emit(f"int64_t {c} = {lo}.i, {e} = {hi}.i, {d} = {step}.i;")
+        fn pre():
+            emit(f"if ({st}.t == T_NONE) {{ if ({d} > 0 ? {c} >= {e} : {c} <= {e}) break; {cur} = a_int({c}); {c} += {d}; }}")
+            emit(f"else if (!a_next({st}, &{cur})) break;")
+            bind_for(targets, cur)
+        loop(["for (;;) {", "    a_gc_safe();"], F(s, 2), F(s, 4), pre)
+        return
+    let src = hold(expr(it))
+    let itv = tmp()
+    emit(f"{itv} = a_iter({src});")
+    let cur = tmp()
+    let tl = list_items(targets)
+    let unpacks = len(tl) > 1 or is_pattern_list(tl[0])
+    var flag = none
+    if unpacks:
+        flag = label("fromdict")
+        emit(f"int {flag} = a_is({src}, O_DICT);")
+    fn pre():
+        emit(f"if (!a_next({itv}, &{cur})) break;")
+        if unpacks:
+            emit(f"a_unpack_from_dict = {flag};")
+        bind_for(targets, cur)
+        if unpacks:
+            emit("a_unpack_from_dict = 0;")
+    loop(["for (;;) {", "    a_gc_safe();"], F(s, 2), F(s, 4), pre)
+
+fn bind_for(targets, cur):
+    let ts = list_items(targets)
+    let pat = ts[0] if len(ts) == 1 else list(ts)
+    let tpos = G_for_tpos
+    let here = pos_of(tpos[1], tpos[2]) if tpos != none else none
+    if is_pattern_list(pat) and here != none and G_stmt_pos != none and here != G_stmt_pos:
+        emit(f"fr.pos = {here};")
+        assign_pattern(pat, cur)
+        emit(f"fr.pos = {G_stmt_pos};")
+    else:
+        assign_pattern(pat, cur)
+
+fn unwind(depth):
+    let f = G_fn
+    let saved = list(f["trys"])
+    var i = len(f["trys"]) - 1
+    while i >= depth:
+        let tr = f["trys"][i]
+        emit(f"a_handler = {tr[0]}.prev;")
+        if tr[1] != none and tr[2] == "final":
+            f["trys"] = saved[:i]
+            block(tr[1])
+            f["trys"] = saved
+        i -= 1
+    f["trys"] = saved
+
+fn s_break(s):
+    let f = G_fn
+    if len(f["loops"]) == 0:
+        raise NativeError("break outside a loop", s)
+    let lp = f["loops"][-1]
+    unwind(lp[1])
+    emit(f"{lp[0] + ' = 1; ' if lp[0] != none else ''}break;")
+
+fn s_continue(s):
+    let f = G_fn
+    if len(f["loops"]) == 0:
+        raise NativeError("continue outside a loop", s)
+    unwind(f["loops"][-1][1])
+    emit("continue;")
+
+fn ret(v0):
+    let v = hold(v0)
+    unwind(0)
+    emit(f"a_frame = fr.prev; return {v};")
+
+fn s_fndef(s):
+    var t = make_function(s, F(s, 2), fn_body_of(s), fn_expr_of(s), F(s, 0))
+    let decos = F(s, 6) ?? []
+    var i = len(decos) - 1
+    while i >= 0:
+        let dv = expr(decos[i])
+        let t2 = tmp()
+        emit(f"{t2} = a_call({dv}, 1, &{t}, NULL);")
+        t = t2
+        i -= 1
+    store(F(s, 0), t)
+
+fn s_struct(s):
+    let fields = [F(f, 0) for f in F(s, 1)]
+    let arr = ", ".join([cstr(x) for x in fields]) if len(fields) > 0 else "NULL"
+    let c = tmp()
+    emit(f"{{ static const char *fl[] = {{{arr}}}; {c} = a_class({cstr(F(s, 0))}, A_NONE, 1, {len(fields)}, fl); }}")
+    for f in F(s, 1):
+        if F(f, 2) != none:
+            let v = expr(F(f, 2))
+            emit(f"a_dict_set(((AClass *){c}.o)->attrs, {k_str(F(f, 0))}, {v});")
+    store(F(s, 0), c)
+    for m in F(s, 2):
+        let t0 = G_fn["t"]
+        let fv = make_function(m, F(m, 2), fn_body_of(m), fn_expr_of(m), f"{F(s, 0)}.{F(m, 0)}")
+        emit(f"a_dict_set(((AClass *){c}.o)->attrs, {k_str(F(m, 0))}, {fv});")
+        G_fn["t"] = t0
+
+fn s_class(s):
+    let bases = F(s, 1)
+    if len(bases) > 1:
+        raise NativeError("a class with several bases is not supported by the native backend yet", s)
+    let base = hold(expr(bases[0])) if len(bases) > 0 else "A_NONE"
+    let fields = [F(x, 0) for x in F(s, 3) if K(x, "FieldDef")]
+    var has_init = false
+    for x in F(s, 3):
+        if K(x, "FnDef") and F(x, 0) == "__init__":
+            has_init = true
+    let is_struct = 1 if len(fields) > 0 and not has_init else 0
+    let arr = ", ".join([cstr(x) for x in fields]) if is_struct == 1 else "NULL"
+    let c = tmp()
+    emit(f"{{ static const char *fl[] = {{{arr if arr != '' else 'NULL'}}}; {c} = a_class({cstr(F(s, 0))}, {base}, {is_struct}, {len(fields) if is_struct == 1 else 0}, fl); }}")
+    store(F(s, 0), c)
+    for item in F(s, 3):
+        let t0 = G_fn["t"]
+        if K(item, "FnDef"):
+            var fv = make_function(item, F(item, 2), fn_body_of(item), fn_expr_of(item), f"{F(s, 0)}.{F(item, 0)}")
+            let decos = F(item, 6) ?? []
+            var i = len(decos) - 1
+            while i >= 0:
+                let d = decos[i]
+                i -= 1
+                let dname = F(d, 0) if K(d, "Name") else none
+                if dname == "staticmethod":
+                    continue
+                let dv = expr(d)
+                let t2 = tmp()
+                emit(f"{t2} = a_call({dv}, 1, &{fv}, NULL);")
+                fv = t2
+            emit(f"a_dict_set(((AClass *){c}.o)->attrs, {k_str(F(item, 0))}, {fv});")
+        elif K(item, "FieldDef"):
+            if F(item, 2) != none:
+                let v = expr(F(item, 2))
+                emit(f"a_dict_set(((AClass *){c}.o)->attrs, {k_str(F(item, 0))}, {v});")
+        elif K(item, "Let") and F(item, 2) != none and len(F(item, 0)) == 1 and type(F(item, 0)[0]) == type(""):
+            let v = expr(F(item, 2))
+            emit(f"a_dict_set(((AClass *){c}.o)->attrs, {k_str(F(item, 0)[0])}, {v});")
+        elif K(item, "Assign") and K(F(item, 0), "Name"):
+            let v = expr(F(item, 1))
+            emit(f"a_dict_set(((AClass *){c}.o)->attrs, {k_str(F(F(item, 0), 0))}, {v});")
+        G_fn["t"] = t0
+    let decos = F(s, 4) ?? []
+    var i = len(decos) - 1
+    while i >= 0:
+        let dv = expr(decos[i])
+        let t2 = tmp()
+        emit(f"{t2} = a_call({dv}, 1, &{c}, NULL);")
+        store(F(s, 0), t2)
+        i -= 1
+
+fn s_yield(value, from_):
+    if from_:
+        let src = hold(expr(value))
+        let it = tmp()
+        let cur = tmp()
+        emit(f"{it} = a_iter({src});")
+        emit(f"while (a_next({it}, &{cur})) a_yield({cur});")
+        return
+    let v = expr(value) if value != none else "A_NONE"
+    emit(f"a_yield({v});")
+
+fn s_match(s):
+    let subj = hold(expr(F(s, 0)))
+    let end = label("mend")
+    for c in F(s, 1):
+        let fail = label("mfail")
+        let t0 = G_fn["t"]
+        emit("{")
+        G_fn["ind"] += 1
+        pmatch(c[1], subj, fail)
+        if c[2] != none:
+            let cc = cond(c[2])
+            emit(f"if (!({cc})) goto {fail};")
+        block(c[3])
+        emit(f"goto {end};")
+        G_fn["ind"] -= 1
+        emit("}")
+        emit(f"{fail}:;")
+        G_fn["t"] = t0
+    emit(f"{end}:;")
+
+fn dotted(name):
+    let parts = name.split(".")
+    var v = load(parts[0])
+    for a in parts[1:]:
+        v = hold(f"a_attrk({v}, {k_str(a)})")
+    return v
+
+fn pmatch(p, v, fail):
+    let k = p[1]
+    if k == "wild":
+        return
+    if k == "capture":
+        store(p[2], v)
+        return
+    if k == "as":
+        pmatch(p[2], v, fail)
+        store(p[3], v)
+        return
+    if k == "lit":
+        let lit = hold(expr(p[2]))
+        let op = "a_compare(OP_IS, " if KS(p[2], {"NoneLit", "Bool"}) else "a_eq("
+        emit(f"if (!{op}{v}, {lit})) goto {fail};")
+        return
+    if k == "value":
+        let val = dotted(p[2])
+        emit(f"if (!a_eq({v}, {val})) goto {fail};")
+        return
+    if k == "or":
+        let ok = label("mor")
+        for alt in p[2]:
+            let nxt_ = label("malt")
+            pmatch(alt, v, nxt_)
+            emit(f"goto {ok};")
+            emit(f"{nxt_}:;")
+        emit(f"goto {fail};")
+        emit(f"{ok}:;")
+        return
+    if k == "seq":
+        let items = p[2]
+        var star = []
+        var i = 0
+        for x in items:
+            if x[1] == "star":
+                star.append(i)
+            i += 1
+        let n = len(items) - len(star)
+        emit(f"if (!(a_is({v}, O_LIST) || a_is({v}, O_TUPLE))) goto {fail};")
+        let ln = f"((AList *){v}.o)->len"
+        emit(f"if ({ln} {'<' if len(star) > 0 else '!='} {n}) goto {fail};")
+        i = 0
+        for x in items:
+            if x[1] == "star":
+                if x[2] != none and x[2] != "":
+                    let after = len(items) - i - 1
+                    let sl = hold(f"a_slice(a_int({i}), a_int({ln} - {after}), A_NONE)")
+                    store(x[2], f"a_list_of(a_getitem({v}, {sl}))")
+                i += 1
+                continue
+            let idx = f"a_int({i})" if len(star) == 0 or i < star[0] else f"a_int({ln} - {len(items) - i})"
+            let el = hold(f"a_getitem({v}, {idx})")
+            pmatch(x, el, fail)
+            i += 1
+        return
+    if k == "map":
+        emit(f"if (!a_is({v}, O_DICT)) goto {fail};")
+        var keys = []
+        for kv in p[2]:
+            let key = kv[1]
+            let kval = hold(dotted(key[2]) if is_tup(key) else expr(key))
+            keys.append(kval)
+            let el = tmp()
+            emit(f"if (!a_dict_get((ADict *){v}.o, {kval}, &{el})) goto {fail};")
+            pmatch(kv[2], el, fail)
+        if p[3] != none and p[3] != "":
+            let rest = tmp()
+            emit(f"{rest} = a_call(a_attrk({v}, {k_str('copy')}), 0, NULL, NULL);")
+            for kval in keys:
+                emit(f"a_dict_del((ADict *){rest}.o, {kval});")
+            store(p[3], rest)
+        return
+    if k == "class":
+        let name = p[2]
+        if name in PTYPES and where_(name)[0] == "builtin":
+            emit(f"if (!a_match_type({v}, {cstr(name)})) goto {fail};")
+            if len(p[3]) > 0:
+                pmatch(p[3][0], v, fail)
+            return
+        if name == "object" and not ("object" in G_mod_scope["bound_set"]):
+            pass
+        else:
+            let cls = dotted(name)
+            emit(f"if (!a_isinstance({v}, {cls})) goto {fail};")
+        var i = 0
+        for sub in p[3]:
+            let el = hold(f"a_match_field({v}, {i})")
+            pmatch(sub, el, fail)
+            i += 1
+        for kv in p[4]:
+            let el = tmp()
+            emit(f"{el} = a_getattr({v}, {cstr(kv[1])}); if ({el}.t == 255) goto {fail};")
+            pmatch(kv[2], el, fail)
+        return
+    raise NativeError(f"unknown pattern {k}")
+
+fn s_assert(s):
+    let c0 = F(s, 0)
+    if F(s, 1) == none and K(c0, "Binary") and F(c0, 0) in ("==", "!=", "<", "<=", ">", ">=", "~="):
+        let l = hold(expr(F(c0, 1)))
+        let r = hold(expr(F(c0, 2)))
+        var test = ""
+        if F(c0, 0) == "~=":
+            let t = hold(f"a_call(a_global_builtin(\"op_approx\"), 2, (AV[]){{{l}, {r}}}, NULL)")
+            test = f"a_test({t})"
+        else:
+            test = f"a_test(a_cmpv({CMPOPS[F(c0, 0)]}, {l}, {r}))"
+        emit(f"if (!({test})) {{")
+        G_fn["ind"] += 1
+        var m = hold("a_str(\"assertion failed: \")")
+        m = hold(f"a_binop(OP_ADD, {m}, a_to_str({l}))")
+        m = hold(f"a_binop(OP_ADD, {m}, a_str(\" {F(c0, 0)} \"))")
+        m = hold(f"a_binop(OP_ADD, {m}, a_to_str({r}))")
+        emit(f"a_raise(a_call(a_global_builtin(\"AssertionError\"), 1, (AV[]){{{m}}}, NULL));")
+        G_fn["ind"] -= 1
+        emit("}")
+        return
+    let c = cond(c0)
+    if F(s, 1) != none:
+        emit(f"if (!({c})) {{")
+        G_fn["ind"] += 1
+        let m = expr(F(s, 1))
+        emit(f"a_raise(a_call(a_global_builtin(\"AssertionError\"), 1, (AV[]){{a_to_str({m})}}, NULL));")
+        G_fn["ind"] -= 1
+        emit("}")
+    else:
+        emit(f"if (!({c})) a_error(\"AssertionError\", \"assertion failed\");")
+
+fn s_del(s):
+    for t in F(s, 0):
+        if K(t, "Index"):
+            let o = hold(expr(F(t, 0)))
+            let i = index(F(t, 1))
+            emit(f"a_delitem({o}, {i});")
+        elif K(t, "Name"):
+            store(F(t, 0), "A_NONE")
+        else:
+            raise NativeError("cannot delete this", t)
+
+fn s_try(s):
+    let f = G_fn
+    let final = F(s, 3) if F(s, 3) != none and len(F(s, 3)) > 0 else none
+    if final != none:
+        let hf = label("hf")
+        let saved = tmp()
+        emit(f"AHandler {hf};")
+        emit(f"if (!A_TRY({hf})) {{")
+        f["ind"] += 1
+        f["trys"].append([hf, final, "final"])
+        try_except(s)
+        f["trys"].pop()
+        emit(f"a_handler = {hf}.prev;")
+        f["ind"] -= 1
+        emit("} else {")
+        f["ind"] += 1
+        emit(f"{saved} = a_exc;")
+        block(final)
+        emit(f"a_raise({saved});")
+        f["ind"] -= 1
+        emit("}")
+        block(final)
+    else:
+        try_except(s)
+
+fn try_except(s):
+    let f = G_fn
+    let handlers = F(s, 1)
+    if len(handlers) == 0:
+        block(F(s, 0))
+        block(F(s, 2) ?? [])
+        return
+    let h = label("h")
+    emit(f"AHandler {h};")
+    emit(f"if (!A_TRY({h})) {{")
+    f["ind"] += 1
+    f["trys"].append([h, none, "except"])
+    block(F(s, 0))
+    f["trys"].pop()
+    emit(f"a_handler = {h}.prev;")
+    block(F(s, 2) ?? [])
+    f["ind"] -= 1
+    emit("} else {")
+    f["ind"] += 1
+    let exc = tmp()
+    emit(f"{exc} = a_exc;")
+    var first = true
+    let kpos = F(s, 5) ?? []
+    var hi = 0
+    for hd in handlers:
+        let kinds = hd[1]
+        var cnd = "1"
+        if kinds != none and len(kinds) > 0:
+            var parts = []
+            var ki = 0
+            for k in kinds:
+                var kv = ""
+                if type(k) == type("") and "." in k:
+                    let segs = k.split(".")
+                    var node = mk0("Name", [segs[0]])
+                    for a in segs[1:]:
+                        node = mk0("Attr", [node, a, none])
+                    kv = hold(expr(node))
+                else:
+                    kv = load(k) if type(k) == type("") else expr(k)
+                if type(k) == type("") and where_(k.split(".")[0])[0] != "builtin":
+                    var at = [0, 0]
+                    if hi < len(kpos) and ki < len(kpos[hi]):
+                        at = [kpos[hi][ki][1], kpos[hi][ki][2]]
+                    parts.append(f"a_exc_matches_named({exc}, {kv}, {cstr(k)}, {pos_of(at[0], at[1])})")
+                else:
+                    parts.append(f"a_exc_matches({exc}, {kv})")
+                ki += 1
+            cnd = " || ".join(parts)
+        let kw_if = "if" if first else "} else if"
+        emit(f"{kw_if} ({cnd}) {{")
+        f["ind"] += 1
+        if hd[2] != none and hd[2] != "":
+            store(hd[2], exc)
+        emit(f"a_exc = {exc};")
+        block(hd[3])
+        f["ind"] -= 1
+        first = false
+        hi += 1
+    emit("} else {")
+    emit(f"    a_raise({exc});")
+    emit("}")
+    f["ind"] -= 1
+    emit("}")
+
+fn s_with(s):
+    let items = F(s, 0)
+    if len(items) != 1:
+        var body = F(s, 1)
+        var i = len(items) - 1
+        while i >= 1:
+            body = [mk0("With", [[items[i]], body, F(s, 2)])]
+            i -= 1
+        s_with(mk0("With", [[items[0]], body, F(s, 2)]))
+        return
+    let e = items[0][1]
+    let target = items[0][2]
+    G_n_with += 1
+    let k = G_n_with
+    let m = f"__with_mgr{k}"
+    let ok = f"__with_ok{k}"
+    let ex = f"__with_exc{k}"
+    for nm in [m, ok, ex]:
+        bind(G_fn["scope"], nm)
+    let mgr = hold(expr(e))
+    store(m, mgr)
+    let val = tmp()
+    let is_async = F(s, 2) == true
+    let aw = "await " if is_async else ""
+    let enter = "__aenter__" if is_async else "__enter__"
+    let leave = "__aexit__" if is_async else "__exit__"
+    let call = f"a_call(a_attrk({mgr}, {k_str(enter)}), 0, NULL, NULL)"
+    emit(f"{val} = {'a_await(' + call + ')' if is_async else call};")
+    if target != none:
+        if is_node(target):
+            assign_target(target, val)
+        else:
+            assign_pattern(target, val)
+    var tmpl = without_declares(F(parse(f"{ok} = true\ntry:\n    pass\nexcept BaseException as {ex}:\n    {ok} = false\n    if not ({aw}{m}.{leave}({ex}.__class__, {ex}, none)):\n        raise\nfinally:\n    if {ok}:\n        {aw}{m}.{leave}(none, none, none)\n"), 0))
+    setF(tmpl[1], 0, F(s, 1))
+    for st in tmpl:
+        stmt(st)
+
+# ---------------------------------------------------------------- expressions: each gives a C expression
+fn expr(e):
+    if not is_node(e):
+        raise NativeError(f"'{type(e)}' is not supported by the native backend yet", e)
+    let k = e[0]
+    if k == "Num":
+        return e_num(F(e, 0), F(e, 2))
+    if k == "Str":
+        return k_str(F(e, 0))
+    if k == "Bytes":
+        return e_bytes(F(e, 0))
+    if k == "Bool":
+        return f"a_bool({1 if F(e, 0) else 0})"
+    if k == "NoneLit":
+        return "A_NONE"
+    if k == "Name":
+        return e_name(e)
+    if k == "FStr":
+        return e_fstr(e)
+    if k == "As":
+        let v = expr(F(e, 0))
+        let text = F(e, 1)
+        let sd = parse_unit(text)
+        return hold(f"a_as_unit({v}, (const int16_t[]){dim_c(sd[1])}, {cstr(text)}, {repr(float(sd[0]))})")
+    if k == "Unary":
+        return e_unary(e)
+    if k == "Binary":
+        let a = hold(expr(F(e, 1)))
+        let b = expr(F(e, 2))
+        return e_binary(e, a, b)
+    if k == "Chain":
+        return e_chain(e)
+    if k == "Logic":
+        return e_logic(e)
+    if k == "IfExpr":
+        return e_ifexpr(e)
+    if k == "NamedExpr":
+        let v = hold(expr(F(e, 1)))
+        store(F(e, 0), v)
+        return v
+    if k == "ListLit":
+        return seq(F(e, 0), "a_list")
+    if k == "TupleLit":
+        return seq(F(e, 0), "a_tuple")
+    if k == "SetLit":
+        return e_setlit(e)
+    if k == "DictLit":
+        return e_dictlit(F(e, 0))
+    if k == "ListComp" or k == "GenExp":
+        let r = tmp()
+        emit(f"{r} = a_list(0, NULL);")
+        comp_loops(e, fn() => emit(f"a_list_append((AList *){r}.o, {expr(F(e, 0))});"))
+        return r
+    if k == "SetComp":
+        let r = tmp()
+        emit(f"{r} = a_set();")
+        comp_loops(e, fn() => emit(f"a_dict_set((ADict *){r}.o, {expr(F(e, 0))}, A_NONE);"))
+        return r
+    if k == "DictComp":
+        let r = tmp()
+        emit(f"{r} = a_dict();")
+        fn inner():
+            let kk = hold(expr(F(e, 0)))
+            let v = expr(F(e, 1))
+            emit(f"a_dict_set((ADict *){r}.o, {kk}, {v});")
+        comp_loops(e, inner)
+        return r
+    if k == "Lambda":
+        return make_function(e, F(e, 0), none, F(e, 1), "<lambda>")
+    if k == "Range":
+        let a = hold(expr(F(e, 0)))
+        let b = expr(F(e, 1))
+        return hold(f"a_range_val({a}, {b}, {1 if F(e, 2) else 0})")
+    if k == "Attr":
+        return e_attr(e)
+    if k == "Index":
+        let o = hold(expr(F(e, 0)))
+        if is_pair(F(e, 1)):
+            let items = F(F(e, 1), 0)
+            let i = hold(expr(items[0]))
+            let j = hold(expr(items[1]))
+            return hold_at(e, f"a_getitem2({o}, {i}, {j})")
+        let i = index(F(e, 1))
+        return hold_at(e, f"a_getitem({o}, {i})")
+    if k == "Slice":
+        return index(e)
+    if k == "Call":
+        return e_call(e)
+    if k == "Await":
+        return hold(f"a_await({expr(F(e, 0))})")
+    if k == "YieldExpr":
+        if F(e, 1):
+            s_yield(F(e, 0), true)
+            return "A_NONE"
+        let v = expr(F(e, 0)) if F(e, 0) != none else "A_NONE"
+        return hold(f"a_yield({v})")
+    if k == "Spread":
+        raise NativeError("*x is only allowed in calls and literals", e)
+    raise NativeError(f"'{k}' is not supported by the native backend yet", e)
+
+let I64_MIN = -9223372036854775807 - 1
+fn e_num(v, unit):
+    if unit != none:
+        let sd = parse_unit(unit)
+        let scale = sd[0]
+        let dim = sd[1]
+        let val = float(v * scale)
+        if d_dimless(dim):
+            return f"a_float({repr(val)})"
+        let dc = dim_c(dim)
+        let key = f"q|{repr(val)}|{dc}|{unit}|{repr(float(scale))}"
+        return k_const(key, fn(i) => f"K[{i}] = a_qty({repr(val)}, (const int16_t[]){dc}, {cstr(unit)}, {repr(float(scale))});")
+    if type(v) == type(true):
+        return f"a_bool({1 if v else 0})"
+    if type(v) == type(0):
+        return f"a_int({v}LL)" if abs(v) > 2147483648 else f"a_int({v})"
+    let f = float(v)
+    if f != f:
+        return "a_float(NAN)"
+    if f > 1.7976931348623157e308:
+        return "a_float(INFINITY)"
+    if f < -1.7976931348623157e308:
+        return "a_float(-INFINITY)"
+    return f"a_float({repr(f)})"
+
+fn e_bytes(b):
+    let key = "y|" + b
+    fn init(i):
+        var lit = []
+        for ch in b:
+            lit.append("\\" + octal3(ord(ch)))
+        return f"K[{i}] = a_bytes(\"{''.join(lit)}\", {len(b)});"
+    return k_const(key, init)
+
+fn e_name(e):
+    if F(e, 0) == "__name__" and where_("__name__")[0] in ("builtin", "global") and not ("__name__" in G_mod_scope["bound_set"]):
+        if G_mod_id == 0 or G_mod_id == none:
+            return k_str("__main__")
+        return k_str(splitext_root(basename(G_mod_info[G_mod_id][0])))
+    return load(F(e, 0), e)
+
+fn e_fstr(e):
+    var parts = []
+    for p in F(e, 0):
+        if type(p) == type(""):
+            parts.append(k_str(p))
+            continue
+        let ex = p[1]
+        let spec = p[2]
+        let conv = p[3] if len(p) > 3 else none
+        var v = hold(expr(ex))
+        if conv == "r":
+            v = hold(f"a_repr({v})")
+        elif conv == "s":
+            v = hold(f"a_to_str({v})")
+        if K(spec, "FStr"):
+            let sv = hold(expr(spec))
+            v = hold(f"a_fmt_spec({v}, {sv})")
+        elif spec != none and spec != "":
+            v = hold(f"a_format({v}, {cstr(spec)})")
+        parts.append(v)
+    if len(parts) == 0:
+        return k_str("")
+    let base = block_of(parts)
+    let t = tmp()
+    emit(f"{t} = a_concat_strs({len(parts)}, &{base});")
+    return t
+
+fn block_of(vals):
+    let f = G_fn
+    let base = f["t"]
+    f["t"] += len(vals)
+    f["tmax"] = max(f["tmax"], f["t"])
+    var i = 0
+    for v in vals:
+        emit(f"S[T+{base + i}] = {v};")
+        i += 1
+    return f"S[T+{base}]"
+
+fn e_unary(e):
+    let v = expr(F(e, 1))
+    let op = F(e, 0)
+    if op == "not":
+        return f"a_bool(!a_test({v}))"
+    let cop = {"-": "OP_NEG", "+": "OP_POS", "~": "OP_INV"}[op]
+    if op == "-" and K(F(e, 1), "Num") and F(F(e, 1), 2) == none:
+        return e_num(-F(F(e, 1), 0), none)
+    return hold(f"a_unop({cop}, {v})")
+
+fn e_binary(e, a, b):
+    let op = F(e, 0)
+    let at = op in BINOPS or op in ("<", "<=", ">", ">=")
+    fn h(v) = hold_at(e, v) if at else hold(v)
+    let left = F(e, 1)
+    let fresh = (K(left, "Binary") and F(left, 0) in ("+", "-", "*", "/")) or (K(left, "Unary") and F(left, 0) == "-" and not K(F(left, 1), "Num"))
+    if fresh and op in ("+", "-", "*", "/"):
+        return h(f"a_binop_tmp({BINOPS[op]}, {a}, {b})")
+    if op in FAST_BIN:
+        return h(f"{FAST_BIN[op]}({a}, {b})")
+    if op in ("<", "<=", ">", ">=", "==", "!="):
+        return h(f"a_cmpv({CMPOPS[op]}, {a}, {b})")
+    if op in CMPOPS:
+        return h(f"a_bool({cmp_code(op, a, b)})")
+    if op == "~=" or op == "±":
+        let c = mk("Call", [mk("Name", ["op_approx" if op == "~=" else "plusminus"], LN(e), CL(e)), [F(e, 1), F(e, 2)], []], LN(e), CL(e))
+        return expr(c)
+    if not (op in BINOPS):
+        raise NativeError(f"operator {op} is not supported natively", e)
+    return h(f"a_binop({BINOPS[op]}, {a}, {b})")
+
+fn cmp_code(op, a, b):
+    if op in FAST_CMP:
+        return f"{FAST_CMP[op]}({a}, {b})"
+    return f"a_compare({CMPOPS[op]}, {a}, {b})"
+
+fn e_chain(e):
+    let r = tmp()
+    label("ch")
+    emit(f"{r} = a_bool(0);")
+    emit("do {")
+    G_fn["ind"] += 1
+    let operands = F(e, 1)
+    var a = hold(expr(operands[0]))
+    var i = 0
+    for op in F(e, 0):
+        let b = hold(expr(operands[i + 1]))
+        emit(f"if (!{cmp_code(op, a, b)}) break;")
+        a = b
+        i += 1
+    emit(f"{r} = a_bool(1);")
+    G_fn["ind"] -= 1
+    emit("} while (0);")
+    return r
+
+fn e_logic(e):
+    let r = tmp()
+    let a = expr(F(e, 1))
+    emit(f"{r} = {a};")
+    emit(f"if ({'' if F(e, 0) == 'and' else '!'}a_test({r})) {{")
+    G_fn["ind"] += 1
+    let t0 = G_fn["t"]
+    let b = expr(F(e, 2))
+    emit(f"{r} = {b};")
+    G_fn["t"] = t0
+    G_fn["ind"] -= 1
+    emit("}")
+    return r
+
+fn e_ifexpr(e):
+    let r = tmp()
+    let c = cond(F(e, 0))
+    emit(f"if ({c}) {{")
+    G_fn["ind"] += 1
+    let t0 = G_fn["t"]
+    emit(f"{r} = {expr(F(e, 1))};")
+    G_fn["t"] = t0
+    G_fn["ind"] -= 1
+    emit("} else {")
+    G_fn["ind"] += 1
+    emit(f"{r} = {expr(F(e, 2))};")
+    G_fn["t"] = t0
+    G_fn["ind"] -= 1
+    emit("}")
+    return r
+
+fn cond(e):
+    if K(e, "Binary") and F(e, 0) in CMPOPS:
+        let a = hold(expr(F(e, 1)))
+        let b = expr(F(e, 2))
+        return cmp_code(F(e, 0), a, b)
+    if K(e, "Unary") and F(e, 0) == "not":
+        return f"!({cond(F(e, 1))})"
+    if K(e, "Bool"):
+        return "1" if F(e, 0) else "0"
+    return f"a_test({expr(e)})"
+
+fn seq(items, ctor):
+    if has_spread(items):
+        let t = tmp()
+        emit(f"{t} = a_list(0, NULL);")
+        for x in items:
+            if K(x, "Spread"):
+                let v = expr(F(x, 0))
+                emit(f"a_inplace(OP_ADD, {t}, {v});")
+            else:
+                let v = expr(x)
+                emit(f"a_list_append((AList *){t}.o, {v});")
+        if ctor == "a_tuple":
+            emit(f"{t}.o->kind = O_TUPLE;")
+        return t
+    if len(items) == 0:
+        return hold(f"{ctor}(0, NULL)")
+    let vals = [hold(expr(x)) for x in items]
+    let base = block_of(vals)
+    return hold(f"{ctor}({len(items)}, &{base})")
+
+fn e_setlit(e):
+    let t = tmp()
+    emit(f"{t} = a_set();")
+    for x in F(e, 0):
+        if K(x, "Spread"):
+            let v = hold(expr(F(x, 0)))
+            let it = tmp()
+            let cur = tmp()
+            emit(f"{it} = a_iter({v}); while (a_next({it}, &{cur})) a_dict_set((ADict *){t}.o, {cur}, A_NONE);")
+        else:
+            let v = expr(x)
+            emit(f"a_dict_set((ADict *){t}.o, {v}, A_NONE);")
+    return t
+
+# pairs: [k, v] items (k none, or a Spread node, for **other)
+fn e_dictlit(pairs):
+    let t = tmp()
+    emit(f"{t} = a_dict();")
+    for kv in pairs:
+        let k = kv[1]
+        let v = kv[2]
+        if k == none or K(k, "Spread"):
+            var src = v if k == none else F(k, 0)
+            if K(src, "Spread"):
+                src = F(src, 0)
+            let sv = expr(src)
+            emit(f"a_inplace(OP_OR, {t}, {sv});")
+            continue
+        let kval = hold(expr(k))
+        let vv = expr(v)
+        emit(f"a_dict_set((ADict *){t}.o, {kval}, {vv});")
+    return t
+
+fn comp_loops(e, inner):
+    let at = comp_at(e)
+    var clauses = [[F(e, at), F(e, at + 1), F(e, at + 2)]]
+    for c in F(e, at + 3) ?? []:
+        clauses.append([c[1], c[2], c[3]])
+    var opened = 0
+    for cl in clauses:
+        let src = hold(expr(cl[1]))
+        let itv = tmp()
+        let cur = tmp()
+        emit(f"{itv} = a_iter({src});")
+        emit("for (;;) {")
+        G_fn["ind"] += 1
+        opened += 1
+        emit(f"if (!a_next({itv}, &{cur})) break;")
+        bind_for(cl[0], cur)
+        if cl[2] != none:
+            let c = cond(cl[2])
+            emit(f"if (!({c})) continue;")
+    let t0 = G_fn["t"]
+    inner()
+    G_fn["t"] = t0
+    for x in range(opened):
+        G_fn["ind"] -= 1
+        emit("}")
+
+fn e_attr(e):
+    let obj = F(e, 0)
+    let sc = G_fn["scope"]
+    if K(obj, "Name") and F(obj, 0) == "u" and not ("u" in G_mod_scope["bound_set"]) and (sc["kind"] != "fn" or (not ("u" in sc["bound_set"]) and not ("u" in sc["free"]))):
+        let found = lookup_unit(F(e, 1))
+        return e_num(1, F(e, 1))
+    let o = expr(obj)
+    let nc = F(e, 2)
+    return hold_at(e, f"a_attrk({o}, {k_str(F(e, 1))})", nc if nc != none and nc != 0 else CL(e))
+
+fn index(ix):
+    if K(ix, "Slice"):
+        let lo = hold(expr(F(ix, 0)) if F(ix, 0) != none else "A_NONE")
+        let hi = hold(expr(F(ix, 1)) if F(ix, 1) != none else "A_NONE")
+        let st = expr(F(ix, 2)) if F(ix, 2) != none else "A_NONE"
+        return hold(f"a_slice({lo}, {hi}, {st})")
+    if K(ix, "TupleLit"):
+        return seq(F(ix, 0), "a_tuple")
+    return expr(ix)
+
+fn is_pair(ix):
+    if not (K(ix, "TupleLit") and len(F(ix, 0)) == 2):
+        return false
+    for x in F(ix, 0):
+        if KS(x, {"Slice", "Spread"}):
+            return false
+    return true
+
+fn ffi_types(node) = K(node, "Name") and F(node, 0) in FFI and where_(F(node, 0))[0] in ("builtin", "global") and not (F(node, 0) in G_mod_scope["bound_set"])
+
+fn e_call(e):
+    let lc = err_pos(e)
+    let pos = pos_of(lc[0], lc[1]) if lc[0] != 0 else none
+    let n0 = len(G_fn["lines"])
+    let r = e_call_inner(e)
+    if pos != none and G_stmt_pos != none and pos != G_stmt_pos and len(G_fn["lines"]) > n0:
+        let last = G_fn["lines"].pop()
+        let ind = "    " * G_fn["ind"]
+        G_fn["lines"].append(f"{ind}fr.pos = {pos};")
+        G_fn["lines"].append(last)
+        G_fn["lines"].append(f"{ind}fr.pos = {G_stmt_pos};")
+    return r
+
+fn py_repr_str(s):
+    let q = "\"" if ("'" in s and not ("\"" in s)) else "'"
+    var out = [q]
+    for ch in s:
+        if ch == q or ch == "\\":
+            out.append("\\" + ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ord(ch) < 32 or ord(ch) == 127:
+            out.append("\\x" + "0123456789abcdef"[ord(ch) // 16] + "0123456789abcdef"[ord(ch) % 16])
+        else:
+            out.append(ch)
+    out.append(q)
+    return "".join(out)
+
+fn e_call_inner(e):
+    let f = F(e, 0)
+    let args = F(e, 1)
+    let kwargs = F(e, 2)
+    let fid = F(f, 0) if K(f, "Name") else none
+    if fid != none and (fid == "pyimport" or fid == "pyfrom") and not (fid in G_mod_scope["bound_set"]) and len(args) >= 1 and K(args[0], "Str") and F(args[0], 0) in PY_NATIVE and ((fid == "pyimport" and len(args) == 1) or (fid == "pyfrom" and len(args) == 2 and K(args[1], "Str"))):
+        let modname = F(args[0], 0)
+        let r = resolve_use(mk0("Use", [modname, none, none, true]))
+        py_need(modname, e)
+        let lm = local_module(r[1])
+        let mid = lm[0]
+        mod_init(mid, lm[1])
+        if fid == "pyfrom":
+            let n = F(args[1], 0)
+            if not (n in lm[2]):
+                raise NativeError(f"cannot import name '{n}' from '{modname}' in a native program", e)
+            return hold(gload_of(n, mid))
+        return module_obj(modname, [[n, gload_of(n, mid)] for n in lm[2]])
+    if fid != none and fid in ("pyimport", "pyfrom", "pymodule") and not (fid in G_mod_scope["bound_set"]):
+        let what = py_repr_str(F(args[0], 0)) if len(args) > 0 and K(args[0], "Str") else "'a module'"
+        for x in args:
+            expr(x)
+        G_py_needed.append(f"{fid}({what})")
+        let msg = f"{fid}({what}) uses a Python module: a native program has none; run it with apsi run"
+        return hold(f"(a_error(\"RuntimeError\", \"%s\", {cstr(msg)}), A_NONE)")
+    if fid == "cload" and not ("cload" in G_mod_scope["bound_set"]) and len(args) == 1 and K(args[0], "Str"):
+        let path = F(args[0], 0)
+        let low = path.lower()
+        if low.endswith(".c") or low.endswith(".cc") or low.endswith(".cpp") or low.endswith(".cxx") or low.endswith(".c++"):
+            let full = path if is_abs(path) else join_path(G_base_dir, path)
+            if not is_file(full):
+                raise NativeError(f"cload: no such C/C++ file '{path}'", e)
+            if not (full in G_c_sources):
+                G_c_sources.append(abspath(full))
+            return hold(f"(a_need(A_PERM_FFI, {cstr('cload(' + chr(34) + path + chr(34) + ')')}), a_cload(NULL))")
+        return hold(f"a_cload({cstr(path)})")
+    if K(f, "Attr") and F(f, 1) == "fn" and len(args) >= 2 and K(args[0], "Str") and K(args[1], "ListLit") and all_ffi(F(args[1], 0)) and (len(args) < 3 or ffi_types(args[2])):
+        let argt = [F(x, 0) for x in F(args[1], 0)]
+        let rett = F(args[2], 0) if len(args) >= 3 else "f64"
+        if "void" in argt:
+            raise NativeError("void is only a result type", e)
+        let k = len(G_thunks)
+        let proto = ", ".join([FFI[t][0] for t in argt]) if len(argt) > 0 else "void"
+        var convs = []
+        var i = 0
+        for t in argt:
+            convs.append(ffi_fmt(FFI[t][1], f"a[{i}]"))
+            i += 1
+        let conv = ", ".join(convs)
+        let name = F(args[0], 0)
+        var lines = [f"static A_CC AV cthunk{k}(int n, AV *a, ADict *kw, AV self) {{",
+                     f"    (void)kw; if (n != {len(argt)}) a_error(\"TypeError\", \"{name}() takes {len(argt)} arguments, %d given\", n);",
+                     f"    {FFI[rett][0]} (*fp)({proto}) = ({FFI[rett][0]} (*)({proto}))(intptr_t)self.i;"]
+        if rett == "void":
+            lines = lines + [f"    fp({conv});", "    return A_NONE;", "}"]
+        else:
+            lines = lines + [f"    {FFI[rett][0]} r = fp({conv});", f"    return {ffi_fmt(FFI[rett][2], 'r')};", "}"]
+        G_thunks.append("\n".join(lines))
+        let lib = hold(expr(F(f, 0)))
+        return hold(f"a_builtin({cstr(name)}, cthunk{k}, a_int((int64_t)(intptr_t)a_csym({lib}, {cstr(name)})))")
+    var meth = none
+    var fv = none
+    if K(f, "Attr") and K(F(f, 0), "Call") and K(F(F(f, 0), 0), "Name") and F(F(F(f, 0), 0), 0) == "super" and len(F(F(f, 0), 1)) == 0:
+        let ow = method_owner(e)
+        fv = hold(f"a_super_attr({load(ow[1])}, {load(ow[0])}, {cstr(F(f, 1))})")
+    elif K(f, "Attr") and not (K(F(f, 0), "Name") and F(F(f, 0), 0) == "u"):
+        meth = [hold(expr(F(f, 0))), k_str(F(f, 1))]
+    else:
+        fv = hold(expr(f))
+    var kw_none = false
+    for kv in kwargs:
+        if kv[1] == none:
+            kw_none = true
+    if fv == none and (has_spread(args) or kw_none):
+        fv = hold(f"a_attrk({meth[0]}, {meth[1]})")
+        meth = none
+    let dspread = [F(a, 0) for a in args if K(a, "Spread") and F(a, 1)]
+    let pargs = [a for a in args if not (K(a, "Spread") and F(a, 1))]
+    let spread = has_spread(pargs) or kw_none or len(dspread) > 0
+    if spread:
+        let lst = seq(pargs, "a_tuple") if len(pargs) > 0 else hold("a_tuple(0, NULL)")
+        var kw = "A_NONE"
+        if len(kwargs) > 0 or len(dspread) > 0:
+            var pairs = [T([none if kv[1] == none else mk0("Str", [kv[1]]), kv[2]]) for kv in kwargs]
+            for d in dspread:
+                pairs.append(T([none, d]))
+            kw = e_dictlit(pairs)
+        return hold(f"a_call_spread({fv}, {lst}, {kw})")
+    var kw = "NULL"
+    if len(kwargs) > 0:
+        let d = e_dictlit([T([mk0("Str", [kv[1]]), kv[2]]) for kv in kwargs])
+        kw = f"(ADict *){d}.o"
+    if len(args) == 0:
+        if meth != none:
+            return hold(f"a_callattr({meth[0]}, {meth[1]}, 0, NULL, {kw})")
+        return hold(f"a_call({fv}, 0, NULL, {kw})")
+    let fr_ = G_fn
+    let base = fr_["t"]
+    fr_["t"] += len(args)
+    fr_["tmax"] = max(fr_["tmax"], fr_["t"])
+    var i = 0
+    for a in args:
+        let v = expr(a)
+        emit(f"S[T+{base + i}] = {v};")
+        i += 1
+    if meth != none:
+        return hold(f"a_callattr({meth[0]}, {meth[1]}, {len(args)}, &S[T+{base}], {kw})")
+    return hold(f"a_call({fv}, {len(args)}, &S[T+{base}], {kw})")
+
+fn all_ffi(items):
+    for x in items:
+        if not ffi_types(x):
+            return false
+    return true
+
+fn method_owner(node):
+    let sc = G_fn["scope"]
+    let n = sc["node"]
+    var owner = none
+    for key in AN_scopes.keys():
+        let s = AN_scopes[key]
+        if s["kind"] == "class":
+            let body = F(s["node"], 3) if K(s["node"], "ClassDef") else F(s["node"], 2)
+            for x in body:
+                if x is n:
+                    owner = F(s["node"], 0)
+    let ps = F(n, 2) if K(n, "FnDef") else (F(n, 0) if K(n, "Lambda") else none)
+    if owner == none or ps == none or len(ps) == 0:
+        raise NativeError("super() outside a method", node)
+    return [owner, F(ps[0], 0)]
+
+# ---------------------------------------------------------------- the whole build
+# C source for a program; aot: the folder of the reference's aot package (its prelude.apsi and lib/)
+fn compile_c(src, filename, aot):
+    AOT = aot
+    EV = 0
+    G_filename = filename
+    G_source = src
+    G_fns = []
+    G_consts = {}
+    G_const_init = []
+    G_globals = {}
+    G_fn = none
+    G_fn_n = 0
+    G_mod_scope = none
+    G_mod_id = 0
+    G_mod_info = {}
+    G_base_dir = dirname(abspath(filename)) if filename != "" else "."
+    G_local_mods = {}
+    G_compiling = set()
+    G_c_sources = []
+    G_thunks = []
+    G_gemm_done = set()
+    G_n_mods = 0
+    G_stmt_pos = none
+    G_for_tpos = none
+    G_n_with = 0
+    G_py_needed = []
+    var c = program(parse(src))
+    if len(G_py_needed) > 0:
+        c = f"/* apsi: needs-python {G_py_needed[0]} */\n" + c
+    return c
+
+# the C / C++ files cload() builds into the last program
+fn c_sources() = G_c_sources

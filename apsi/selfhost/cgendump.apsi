@@ -1,0 +1,11 @@
+# Writes the C code of a program (or ["NativeError", message] as JSON when it cannot be compiled natively), as
+# tests/test_selfhost.py compares it with apsi/aot/cgen.py's.
+#   cgendump FILE AOT_DIR OUT_FILE        (AOT_DIR: apsi/aot, where prelude.apsi and lib/ are)
+use cgen
+let path = args()[0]
+let aot = args()[1] if len(args()) > 1 else "apsi/aot"
+let out = args()[2] if len(args()) > 2 else "out.c"
+try:
+    write_text(out, compile_c(read_text(path), path, aot))
+except ValueError as e:
+    write_text(out, json_str(["NativeError", str(e)], ensure_ascii=true))

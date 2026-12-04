@@ -1,0 +1,3 @@
+let lib = cload("libm.so")
+let f = lib.fn("cos", [f64], void)
+let g = lib.fn("sin", [void], f64)

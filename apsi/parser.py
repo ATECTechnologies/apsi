@@ -2049,8 +2049,12 @@ def parse(source, cache=False):
     """Parse Apsi source. The same source is parsed once per process; with cache=True (program files) the
     result is also kept in the signed on-disk compile cache, so later runs skip parsing."""
     from . import compile_cache
+    global _QIDS, _DESTR_IDS
     prog = compile_cache.load(source, disk=cache)
     if prog is None:
+        # the hidden names (__q1, __d1 …) numbered from 1 in every file: the same source gives the same tree (and the
+        # same C code) whatever was parsed before it in this process
+        _QIDS, _DESTR_IDS = itertools.count(1), itertools.count(1)
         prog = Parser(tokenize(source)).parse_program()
         compile_cache.store(source, prog, disk=cache)
     elif cache:

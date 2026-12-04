@@ -79,7 +79,7 @@ def exact_rewrite(prog):
                 setattr(n, f, fix(getattr(n, f), keep))
         elif isinstance(n, list):
             return [fix(x, keep) for x in n]
-        elif isinstance(n, tuple):
+        elif type(n) is tuple:                       # not a Dim (a unit's dimension is a tuple of its own kind)
             return tuple(fix(x, keep) for x in n)
         return n
 
@@ -127,7 +127,7 @@ def ffi_rewrite(prog):
                 setattr(n, f, fix(getattr(n, f)))
         elif isinstance(n, list):
             return [fix(x) for x in n]
-        elif isinstance(n, tuple):
+        elif type(n) is tuple:                       # not a Dim (a unit's dimension is a tuple of its own kind)
             return tuple(fix(x) for x in n)
         return n
     return fix(prog)
@@ -1158,6 +1158,8 @@ class CGen:
                 arr = ", ".join(cstr(x) for x in names) or "NULL"
                 self.emit(f"{{ static const char *nm[] = {{{arr}}}; S[{slot}] = a_obj(a_rest_kw(kw, {len(names)}, nm)); }}")
             else:
+                if p.name is None:
+                    raise NativeError("a '/' marker in the parameters is not supported natively", p)
                 key = self.k_str(p.name)
                 pos_part = f"if (n > {pos}) S[{slot}] = args[{pos}]; else " if not kwonly else ""
                 if p.default is not None:
@@ -2661,6 +2663,7 @@ def _own_parse(text):
 
 
 def compile_c(src, filename="<program>", sources_out=None):
+    _EV[0] = 0                               # evolve_deriv_1 … numbered per program: the same source, the same C
     prog = _own_parse(src)
     g = CGen(filename, src)
     g.py_needed = []

@@ -1,0 +1,2 @@
+let v = [*a for a in b]
+let w = (*a)

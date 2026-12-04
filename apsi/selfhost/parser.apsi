@@ -50,7 +50,8 @@ fn unit_info(text, line, col):
 
 # ---------------------------------------------------------------- nodes, tuples, patterns
 fn is_list(x) = type(x) == type([])
-fn is_node(x) = is_list(x) and len(x) > 0 and type(x[0]) == type("") and x[0] in NODE_KINDS
+# a node: [kind, fields..., line, col] (a list of target names such as ["Name", "x"] is not one: no position)
+fn is_node(x) = is_list(x) and len(x) >= 3 and type(x[0]) == type("") and x[0] in NODE_KINDS and type(x[-1]) == type(0) and type(x[-2]) == type(0)
 fn K(x, kind) = is_node(x) and x[0] == kind
 fn KS(x, kinds) = is_node(x) and x[0] in kinds
 fn T(items) = ["$t"] + items

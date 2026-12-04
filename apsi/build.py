@@ -274,6 +274,8 @@ def cmd_build_native(args):
     name = args.name or os.path.splitext(os.path.basename(entry))[0]
     target = getattr(args, "target", None)
     exe = os.path.join(out_dir, name + (".exe" if os.name == "nt" or (target or "").endswith("windows-msvc") else ""))
+    if getattr(args, "selfhost", False):
+        os.environ["APSI_FRONTEND"] = "selfhost"
     try:
         from .aot.build import perms_of_args
         build(entry, exe, keep_c=getattr(args, "emit_c", False), target=target, perms=perms_of_args(args))
@@ -542,6 +544,9 @@ def register(sub, perm_flags):
                    help="compile to machine code (no Python inside): Apsi -> C -> clang/gcc")
     p.add_argument("--target", help="with --native: a clang target triple (e.g. x86_64-pc-windows-msvc)")
     p.add_argument("--emit-c", action="store_true", help="with --native: keep the generated C next to the program")
+    p.add_argument("--selfhost", action="store_true",
+                   help="with --native: the self-hosted front-end (Apsi's front-end written in Apsi) checks the program "
+                        "and writes the C (APSI_FRONTEND=selfhost does it for every native build)")
     perm_flags(p)
     p.set_defaults(fn=cmd_build)
 

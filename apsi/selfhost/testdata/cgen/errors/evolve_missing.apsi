@@ -1,0 +1,4 @@
+var x = 1[m]
+var v = 0[m/s]
+evolve x, v over t in 0[s]..1[s] step 1[ms]:
+    x' = v

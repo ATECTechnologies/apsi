@@ -1,0 +1,2 @@
+let x = pymodule("os")
+let y = pyimport("numpy")
