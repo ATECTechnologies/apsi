@@ -1,0 +1,17 @@
+use env
+print(permissions())
+write_text("a.txt", "1")
+print(drop_permissions("write", "env"))
+try:
+    write_text("b.txt", "2")
+except PermissionError as e:
+    print("W", e)
+try:
+    print(env.get("HOME"))
+except PermissionError as e:
+    print("E", e)
+print(read_text("a.txt"))
+try:
+    drop_permissions("nett")
+except ValueError as e:
+    print("V", e)

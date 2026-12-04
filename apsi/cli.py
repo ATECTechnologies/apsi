@@ -249,6 +249,10 @@ def _run_aot(args):
             quick = exe + ".quick" + (".exe" if os.name == "nt" else "")
             try:
                 build(entry, quick, opt="-O1", perms=perms)
+                from .aot import build as _b
+                if _b.LAST_NEEDS_PYTHON:
+                    os.remove(quick)
+                    raise NativeError(f"{_b.LAST_NEEDS_PYTHON} uses a Python module")
             except CheckError as e:
                 _report(e.err, e.src, args.file)
                 return 1
@@ -322,6 +326,9 @@ def _aot_build(argv):
     try:
         try:
             build(entry, quick, opt="-O1", perms=perms)
+            from .aot import build as _b
+            if _b.LAST_NEEDS_PYTHON:
+                raise NativeError(f"{_b.LAST_NEEDS_PYTHON} uses a Python module")
         except CheckError:
             return 3
         except (NativeError, OSError) as e:
@@ -347,6 +354,14 @@ def cmd_run(args):
                   "(usage: apsi run FILE.apsi, or create a project with `apsi new NAME`)", file=sys.stderr)
             return 2
         args.file = os.path.relpath(main)
+    if args.file != "-":
+        _project_defaults(args)                               # apsi.toml [run], for every engine
+        from .security import policy_from_args, PermissionErr
+        try:
+            policy_from_args(args, args.file)                 # a bad policy file stops here, on every engine
+        except PermissionErr as e:
+            print(_red(f"apsi run: {e.msg if hasattr(e, 'msg') else e}"), file=sys.stderr)
+            return 2
     if _aot_wanted(args) and os.path.isfile(args.file):
         src = _read(args.file)
         if not _guard(args, src, args.file):                  # Apsi Guard scans first, on every engine
@@ -717,6 +732,63 @@ def cmd_scan(args):
     return 1 if level >= SEVERITY[args.fail_on] else 0
 
 
+_POLICY_TEMPLATE = """# Your rules for every Apsi program (apsi run, on the own runtime and on the Python host alike).
+# Relative paths are from your home folder. Remove the # in front of a line to use it.
+
+[grant]            # what every program may do without flags (not under --sandbox)
+# read = ["~/data"]
+# write = ["~/apsi-out"]
+# net = ["api.example.com"]
+# env = ["HOME", "LANG"]
+# python = "safe"            # or "all"
+# ffi = true
+
+[protect]          # closed for good, whatever a flag or a profile grants
+# write = ["~/Documents", "~/Pictures"]
+# read = ["~/private"]
+# net = ["*.ads.example"]
+
+[guard]            # the ransomware / wiper monitor
+# max_overwrites = 150       # existing files changed or deleted ...
+# window = 20                # ... within this many seconds stop the program
+# block_private_net = false  # true: a wildcard --allow-net does not reach private addresses
+"""
+
+
+def cmd_policy(args):
+    """apsi policy [show] [FILE] | apsi policy init: the rules a run gets, and your own policy file."""
+    from .security import policy_from_args, user_policy_path, PermissionErr, ALL
+    if args.action == "init":
+        path = user_policy_path()
+        if os.path.exists(path):
+            print(f"apsi policy: {path} exists already (edit it, or remove it first)", file=sys.stderr)
+            return 1
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(_POLICY_TEMPLATE)
+        print(f"wrote {path}")
+        return 0
+    prog = args.file
+    if prog:
+        _project_defaults(args)
+    try:
+        pol = policy_from_args(args, prog)
+    except PermissionErr as e:
+        print(_red(f"apsi policy: {e.msg if hasattr(e, 'msg') else e}"), file=sys.stderr)
+        return 2
+    print(f"policy file: {user_policy_path()}" + ("" if os.path.exists(user_policy_path()) else " (none; apsi policy init)"))
+    for k, v in pol.describe().items():
+        print(f"  {k:8} {v}")
+    for title, items in (("never written", pol.no_write), ("never read", pol.no_read), ("never reached", pol.net_deny)):
+        for x, src in items:
+            print(f"  {title}: {x}  ({src})")
+    from .guard import BehaviourMonitor
+    m = BehaviourMonitor(pol.guard_limit, pol.guard_window)
+    print(f"  guard    stops a program that changes {m.limit} existing files within {m.window:g} s"
+          + ("; a wildcard --allow-net does not reach private addresses" if pol.block_private else ""))
+    return 0
+
+
 def cmd_audit(args):
     """What each program uses and the exact flags it needs to run (beyond the standard profile, which already
     allows reading and writing files); values only known when the program runs are named with their line."""
@@ -1033,6 +1105,19 @@ def _parser(light=False):
     p = sub.add_parser("audit", help="list the capabilities a program uses and the minimal flags it needs")
     p.add_argument("files", nargs="+")
     p.set_defaults(fn=cmd_audit)
+
+    p = sub.add_parser("policy", help="show the rules a run gets (profile, flags, your ~/.apsi/policy.toml, the "
+                                      "project's apsi.toml [policy]); `apsi policy init` writes a policy file to edit")
+    p.add_argument("action", nargs="?", choices=["show", "init"], default="show")
+    p.add_argument("file", nargs="?", help="the program (its folder's apsi.toml counts too)")
+    p.add_argument("--profile", choices=["sandbox", "strict", "standard", "developer"])
+    p.add_argument("--sandbox", action="store_true")
+    for f in ("read", "write", "net", "env"):
+        p.add_argument(f"--allow-{f}", nargs="?", const="*")
+    p.add_argument("--allow-python", nargs="?", const="safe")
+    p.add_argument("--allow-ffi", nargs="?", const=True)
+    p.add_argument("--allow-all", action="store_true")
+    p.set_defaults(fn=cmd_policy)
 
     p = sub.add_parser("scan", help="scan programs, folders and companion files for malware patterns")
     p.add_argument("paths", nargs="+")

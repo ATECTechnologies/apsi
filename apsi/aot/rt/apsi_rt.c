@@ -3824,6 +3824,23 @@ static A_CC AV b_slice_new(int n, AV *a, ADict *kw, AV self) {       /* slice(st
     return a_slice(n > 0 ? a[0] : A_NONE, n > 1 ? a[1] : A_NONE, n > 2 ? a[2] : A_NONE);
 }
 static A_CC AV b_permissions(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; return a_permissions(); }
+void a_policy_drop(const char *name);
+static A_CC AV b_drop_permissions(int n, AV *a, ADict *kw, AV self) {   /* give up permissions for the rest of the run */
+    (void)kw; (void)self;
+    static const char *known[] = {"read", "write", "net", "env", "python", "ffi", "all"};
+    for (int i = 0; i < n; i++) {
+        const char *nm = STR(a_to_str(a[i]))->s; int ok = 0;
+        for (size_t k = 0; k < sizeof known / sizeof *known; k++) ok |= !strcmp(nm, known[k]);
+        if (!ok) {
+            const char *h = NULL; int bd = 1 << 30;
+            for (size_t k = 0; k < sizeof known / sizeof *known; k++) consider(nm, known[k], &h, &bd);
+            a_error("ValueError", "drop_permissions: unknown permission '%s' (use one of read, write, net, env, python, ffi, all)%s%s%s", nm,
+                    h ? " (did you mean '" : "", h ? h : "", h ? "'?)" : "");
+        }
+        a_policy_drop(nm);
+    }
+    return a_permissions();
+}
 static A_CC AV b_write_out(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; for (int i = 0; i < n; i++) { AV s = a_to_str(a[i]); fwrite(STR(s)->s, 1, (size_t)STR(s)->len, stdout); } return A_NONE; }
 static A_CC AV b_write_err(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; fflush(stdout); for (int i = 0; i < n; i++) { AV s = a_to_str(a[i]); fwrite(STR(s)->s, 1, (size_t)STR(s)->len, stderr); } return A_NONE; }
 static A_CC AV b_flush_out(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; fflush(stdout); return A_NONE; }
@@ -3900,7 +3917,7 @@ static const BEnt a_builtins[] = {
     {"rand", b_rand}, {"randn", b_randn}, {"randint", b_randint}, {"permutation", b_permutation}, {"seed_push", b_seed_push}, {"seed_pop", b_seed_pop}, {"__rng_get", b_rng_get}, {"__rng_put", b_rng_put},
     {"exists", b_exists}, {"read_text", b_read_text}, {"write_text", b_write_text}, {"read_bytes", b_read_bytes}, {"__at", b_at}, {"write_bytes", b_write_bytes}, {"json_str", b_json_str},
     {"json_parse", b_json_parse}, {"__unit_str", b_unit_str}, {"load_json", b_load_json}, {"save_json", b_save_json},
-    {"cpu_threads", b_cpu_threads}, {"clock", b_clock}, {"getenv", b_getenv}, {"__getenv", b_getenv_lib}, {"__program_dir", b_program_dir}, {"__unit_one", b_unit_one}, {"__dim_strs", b_dim_strs}, {"__unit_from_text", b_unit_from_text}, {"__with_dims", b_with_dims}, {"__with_unit_of", b_with_unit_of}, {"__qty_dim", b_qty_dim}, {"permissions", b_permissions}, {"slice", b_slice_new}, {"write_out", b_write_out},
+    {"cpu_threads", b_cpu_threads}, {"clock", b_clock}, {"getenv", b_getenv}, {"__getenv", b_getenv_lib}, {"__program_dir", b_program_dir}, {"__unit_one", b_unit_one}, {"__dim_strs", b_dim_strs}, {"__unit_from_text", b_unit_from_text}, {"__with_dims", b_with_dims}, {"__with_unit_of", b_with_unit_of}, {"__qty_dim", b_qty_dim}, {"permissions", b_permissions}, {"drop_permissions", b_drop_permissions}, {"slice", b_slice_new}, {"write_out", b_write_out},
     {"write_err", b_write_err}, {"flush_out", b_flush_out}, {"isnan", b_isnan}, {"isfinite", b_isfinite},
     {"hex", b_hex}, {"oct", b_oct}, {"bin", b_bin}, {"callable", b_callable}, {"getattr", b_getattr},
     {"hasattr", b_hasattr}, {"setattr", b_setattr}, {"iter", b_iter}, {"next", b_next},
@@ -3972,9 +3989,14 @@ void a_need(int bit, const char *what) {
     const char *name = "fs"; for (int i = 0; i < 5; i++) if (bit == (1 << i)) name = perm_names[i];
     a_error("PermissionError", "%s needs permission '%s'; run with --allow-%s or --allow-all", what, name, name);
 }
-AV a_permissions(void) {
+int a_policy_python(void);
+AV a_permissions(void) {                                     /* sorted, as apsi run gives them */
     AV l = a_list(0, NULL); int sp = a_ntmp; A_PUSH(l);
-    for (int i = 0; i < 5; i++) if (a_perm & (1 << i)) a_list_append((AList *)l.o, a_str(perm_names[i]));
+    if (a_perm & A_PERM_ENV) a_list_append((AList *)l.o, a_str("env"));
+    if (a_perm & A_PERM_FFI) a_list_append((AList *)l.o, a_str("ffi"));
+    if (a_perm & A_PERM_FS) a_list_append((AList *)l.o, a_str("fs"));
+    if (a_perm & A_PERM_NET) a_list_append((AList *)l.o, a_str("net"));
+    if (a_policy_python()) a_list_append((AList *)l.o, a_str("python"));
     a_ntmp = sp; return l;
 }
 /* ---- deep recursion: a RuntimeError, as apsi run gives, instead of a crash when the stack runs out */
@@ -4235,7 +4257,7 @@ general:;
 #endif
 typedef struct { int all, n; char **v; } AScope;           /* all: anywhere; n == 0 and !all: denied */
 static struct {
-    int on, guard, priv, ffi, python, gl; double gw; char base[4096]; AScope read, write, net, env; char **prot, **secret, **own; int nprot, nsecret, nown;
+    int on, guard, priv, ffi, python, gl; double gw; char base[4096]; AScope read, write, net, env; char **prot, **secret, **own, **nowr, **nord, **ndeny; int nprot, nsecret, nown, nnowr, nnord, nndeny;
     char audit[4096];
 } pol;
 static void scope_add(AScope *s, const char *x) {
@@ -4265,6 +4287,9 @@ void a_policy_init(void) {
         else if (!strcmp(ln, "ffi")) pol.ffi = 1;
         else if (!strcmp(ln, "own")) list_add(&pol.own, &pol.nown, arg);
         else if (!strcmp(ln, "python")) pol.python = !strcmp(arg, "all") ? 2 : 1;
+        else if (!strcmp(ln, "nowrite")) list_add(&pol.nowr, &pol.nnowr, arg);   /* "SOURCE\tROOT": your policy files */
+        else if (!strcmp(ln, "noread")) list_add(&pol.nord, &pol.nnord, arg);
+        else if (!strcmp(ln, "netdeny")) list_add(&pol.ndeny, &pol.nndeny, arg);
         else if (!strcmp(ln, "audit")) snprintf(pol.audit, sizeof pol.audit, "%s", arg);
     }
     free(all);
@@ -4421,6 +4446,16 @@ const char *a_fs_path(const char *path, int mode, const char *what) {
             if (!ok) { char t[2048]; scope_text(sc[i], t, sizeof t); a_error("PermissionError", "%s: '%s' is outside the allowed folders (%s)", what, path, t); }
         }
     }
+    for (int i = 0; (mode & 1) && i < pol.nnord; i++) {        /* your policy: [protect] read / write */
+        const char *tab = strchr(pol.nord[i], '\t'); if (!tab || !within(full, tab + 1)) continue;
+        pol_record("denied-read", full);
+        a_error("PermissionError", "%s: '%s' is closed to programs by your policy (%.*s)", what, path, (int)(tab - pol.nord[i]), pol.nord[i]);
+    }
+    for (int i = 0; (mode & 2) && i < pol.nnowr; i++) {
+        const char *tab = strchr(pol.nowr[i], '\t'); if (!tab || !within(full, tab + 1)) continue;
+        pol_record("denied-write", full);
+        a_error("PermissionError", "%s: '%s' is protected by your policy (%.*s); programs can never write there", what, path, (int)(tab - pol.nowr[i]), pol.nowr[i]);
+    }
     if ((mode & 2) && pol.guard) destructive(full, what);
     if (mode & 2) for (int i = 0; i < pol.nprot; i++) if (within(full, pol.prot[i])) {
         pol_record("denied-write", full);
@@ -4438,6 +4473,18 @@ void a_net_check(const char *host, int64_t port, const char *what) {
     if (!pol.on) { a_need(A_PERM_NET, what ? what : "network access"); return; }
     if (!what) what = "network access";
     if (!pol.net.all && !pol.net.n) a_error("PermissionError", "%s needs permission 'net'; run with --allow-net or --allow-net=%s", what, host);
+    for (int i = 0; i < pol.nndeny; i++) {                        /* your policy: [protect] net */
+        const char *tab = strchr(pol.ndeny[i], '\t'); if (!tab) continue;
+        char pat[512]; snprintf(pat, sizeof pat, "%s", tab + 1); char *c = strchr(pat, ':'); if (c) *c = 0;
+        size_t lp = strlen(pat), lh = strlen(host ? host : "");
+        int hit = !strcasecmp(pat, host ? host : "") || !strcmp(pat, "*")
+                  || (pat[0] == '*' && pat[1] == '.' && ((lh >= lp - 1 && !strcasecmp(host + lh - (lp - 1), pat + 1)) || !strcasecmp(host, pat + 2)));
+        if (hit) {
+            char d[600]; snprintf(d, sizeof d, "%s:%lld", host, (long long)port); pol_record("denied-net", d);
+            char lowh[512]; snprintf(lowh, sizeof lowh, "%s", host); for (char *q = lowh; *q; q++) *q = (char)tolower((unsigned char)*q);
+            a_error("PermissionError", "%s: '%s' is blocked by your policy (%.*s)", what, lowh, (int)(tab - pol.ndeny[i]), pol.ndeny[i]);
+        }
+    }
     if (pol.net.all) return;
     char h[512]; snprintf(h, sizeof h, "%s", host ? host : ""); for (char *c = h; *c; c++) *c = (char)tolower((unsigned char)*c);
     for (int i = 0; i < pol.net.n; i++) {
@@ -4482,4 +4529,21 @@ void a_py_need(const char *what, int all) {
     const char *flag = all ? "--allow-python=all" : "--allow-python";
     if (!pol.python) a_error("PermissionError", "%s uses Python and needs %s (or --allow-all)", what, flag);
     if (all && pol.python != 2) a_error("PermissionError", "%s would bypass Apsi's permissions; it needs %s (or the developer profile)", what, flag);
+}
+/* drop_permissions(): gone for the rest of the run, on every engine */
+int a_policy_python(void) { return pol.on && pol.python; }
+void a_policy_drop(const char *name) {
+    int all = !strcmp(name, "all");
+    if (!pol.on) {                                            /* a built program started by hand: its permissions, */
+        pol.read.all = pol.write.all = !!(a_perm & A_PERM_FS);   /* now enforced here too */
+        pol.net.all = !!(a_perm & A_PERM_NET); pol.env.all = !!(a_perm & A_PERM_ENV); pol.ffi = !!(a_perm & A_PERM_FFI);
+        pol.on = 1;
+    }
+    if (all || !strcmp(name, "read")) { pol.read.all = 0; pol.read.n = 0; }
+    if (all || !strcmp(name, "write")) { pol.write.all = 0; pol.write.n = 0; }
+    if (all || !strcmp(name, "net")) { pol.net.all = 0; pol.net.n = 0; a_perm &= ~A_PERM_NET; }
+    if (all || !strcmp(name, "env")) { pol.env.all = 0; pol.env.n = 0; a_perm &= ~A_PERM_ENV; }
+    if (all || !strcmp(name, "python")) pol.python = 0;
+    if (all || !strcmp(name, "ffi")) { pol.ffi = 0; a_perm &= ~A_PERM_FFI; }
+    if (!pol.read.all && !pol.read.n && !pol.write.all && !pol.write.n) a_perm &= ~A_PERM_FS;
 }

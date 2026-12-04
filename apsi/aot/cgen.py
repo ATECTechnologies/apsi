@@ -770,6 +770,8 @@ class Fn:
 
 
 class CGen:
+    py_needed = ()                        # pyimport of a Python module: the program needs the Python host
+
     def __init__(self, filename="<program>", source=""):
         self.filename = filename
         self.source = source
@@ -2382,8 +2384,13 @@ finally:
                 return self.hold(f"a_gload(G[{self.gslot(n, mid)}], {cstr(n)})")
             return self.module_obj(e.args[0].value, [(n, f"a_gload(G[{self.gslot(n, mid)}], {cstr(n)})") for n in pub])
         if isinstance(f, A.Name) and f.id in ("pyimport", "pyfrom", "pymodule") and f.id not in self.mod_scope.bound:
+            # a Python module: an error if the built program gets here; apsi run gives such a program to the host
             what = e.args[0].value if e.args and isinstance(e.args[0], A.Str) else "a module"
-            raise NativeError(f"{f.id}({what!r}) uses a Python module, which only the Python host has", e)
+            for x in e.args:
+                self.expr(x)
+            self.py_needed.append(f"{f.id}({what!r})")
+            msg = f"{f.id}({what!r}) uses a Python module: a native program has none; run it with apsi run"
+            return self.hold(f"(a_error(\"RuntimeError\", \"%s\", {cstr(msg)}), A_NONE)")
         # cload("file.c"): a C / C++ source next to the program is compiled into it
         if isinstance(f, A.Name) and f.id == "cload" and "cload" not in self.mod_scope.bound and len(e.args) == 1 \
                 and isinstance(e.args[0], A.Str):
@@ -2493,7 +2500,10 @@ def _own_parse(text):
 def compile_c(src, filename="<program>", sources_out=None):
     prog = _own_parse(src)
     g = CGen(filename, src)
+    g.py_needed = []
     c = g.program(prog)
+    if g.py_needed:                       # read by build(): `apsi run` gives this program to the Python host
+        c = f"/* apsi: needs-python {g.py_needed[0]} */\n" + c
     if sources_out is not None:
         sources_out.extend(g.c_sources)
     return c

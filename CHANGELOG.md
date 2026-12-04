@@ -10,6 +10,9 @@
   protected and credential locations, `--allow-net` hosts and blocked addresses, `--allow-env` names, the wiper
   monitor, `--timeout`) and print the same error reports (file as given, line, column of the operator / `[` / key /
   attribute, words, folded call trace).
+- **Your own policy** in `~/.apsi/policy.toml` (`apsi policy init`, `apsi policy show`): grants for every program,
+  folders and hosts closed for good, the wiper monitor's limit; a project's `apsi.toml [policy]` can only make a run
+  stricter (a grant there is refused). `drop_permissions()` gives permissions up for the rest of a run. Both engines.
 - **Large native builds in parallel parts** with a per-part cache: a one-line change rebuilds only its part.
 - **One `device=` / `precision=` setting** for training (`"gpu"`, `"cpu"`, `"auto"`; `"fp32"`, `"bf16"` …) in
   `use llm` (create, train, finetune; saved with the model), `layers.fit` and `pinn_fit`, with `device()`,

@@ -464,12 +464,12 @@ def test_native_permissions(tmp_path):
     assert out[2].startswith("refused:") and "net" in out[2]
     out = subprocess.run([exe, "--allow-env", "--allow-net", "y"], capture_output=True, text=True,
                          cwd=tmp_path).stdout.splitlines()
-    assert out[0] == '["fs", "net", "env"] ["y"]' and out[1] == "true" and out[2] == "network tried"
+    assert out[0] == '["env", "fs", "net"] ["y"]' and out[1] == "true" and out[2] == "network tried"
     out = subprocess.run([exe, "--sandbox"], capture_output=True, text=True, cwd=tmp_path).stdout.splitlines()
     assert out[0] == "[] []"
     exe2 = build(str(prog), str(tmp_path / "perm2"), perms=15)           # apsi build --native --allow-all
     out = subprocess.run([exe2], capture_output=True, text=True, cwd=tmp_path).stdout.splitlines()
-    assert out[0] == '["fs", "net", "env", "ffi"] []'
+    assert out[0] == '["env", "ffi", "fs", "net"] []'
 
 
 def _mingw_cc():

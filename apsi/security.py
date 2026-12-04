@@ -42,6 +42,11 @@ class Policy:
         self.block_private = False   # wildcard --allow-net may not reach private/loopback addresses
         self.unguarded = False       # True only for internal tooling, never from the command line
         self.ffi_pins = {}           # library name or path -> sha256 (from --allow-ffi=lib@sha256)
+        self.no_write = []           # (root, source): never written (policy files: [protect] write)
+        self.no_read = []            # (root, source): never read (policy files: [protect] read)
+        self.net_deny = []           # (host pattern, source): never reached (policy files: [protect] net)
+        self.guard_limit = None      # the wiper monitor's limit and window (policy files: [guard])
+        self.guard_window = None
 
     # -- legacy set view: {"fs", "net", "python", "ffi", "env"} for older code and permissions()
     def as_set(self):
@@ -201,6 +206,14 @@ def check_path(interp, path, mode, what="file access"):
                                 f"(or a profile that allows it)")
         if sc is not ALL and not _within(full, sc):
             raise PermissionErr(f"{what}: '{path}' is outside the allowed folders ({', '.join(sc)})")
+    for root, src in (getattr(pol, "no_read", []) if mode in ("read", "rw") else []):
+        if _within(full, [root]):
+            _record(interp, "denied-read", full)
+            raise PermissionErr(f"{what}: '{path}' is closed to programs by your policy ({src})")
+    for root, src in (getattr(pol, "no_write", []) if mode in ("write", "rw") else []):
+        if _within(full, [root]):
+            _record(interp, "denied-write", full)
+            raise PermissionErr(f"{what}: '{path}' is protected by your policy ({src}); programs can never write there")
     if mode in ("write", "rw") and interp is not None and not getattr(pol, "unguarded", False):
         from .guard import monitor_for
         monitor_for(interp).destructive(os.path.realpath(full), what)
@@ -275,9 +288,13 @@ def check_net(interp, host, port=None, what="network access"):
     pol = _policy(interp)
     if pol.net == []:
         raise PermissionErr(f"{what} needs permission 'net'; run with --allow-net or --allow-net={host}")
+    host = (host or "").lower()
+    for pat, src in getattr(pol, "net_deny", []):
+        if _host_matches(pat, host):
+            _record(interp, "denied-net", f"{host}:{port}")
+            raise PermissionErr(f"{what}: '{host}' is blocked by your policy ({src})")
     if pol.net is ALL:
         return
-    host = (host or "").lower()
     for entry in pol.net:
         e = entry.lower()
         h, _, p = e.rpartition(":") if e.count(":") == 1 else (e, "", "")
@@ -292,6 +309,11 @@ def check_net(interp, host, port=None, what="network access"):
     _record(interp, "denied-net", f"{host}:{port}")
     raise PermissionErr(f"{what}: '{host}{':' + str(port) if port else ''}' is not in --allow-net "
                         f"({', '.join(pol.net)})")
+
+
+def _host_matches(pat, host):
+    p = pat.lower().split(":")[0]
+    return p == host or p == "*" or (p.startswith("*.") and (host.endswith(p[1:]) or host == p[2:]))
 
 
 def check_env(interp, name):
@@ -345,6 +367,108 @@ def _split(v):
     return [x.strip() for x in str(v).split(",") if x.strip()]
 
 
+POLICY_FILE = "policy.toml"
+
+
+def user_policy_path():
+    return os.environ.get("APSI_POLICY_FILE") or os.path.join(config_dir(), POLICY_FILE)
+
+
+def _read_policy_toml(path):
+    from .project import read_toml
+    try:
+        data = read_toml(path)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise PermissionErr(f"cannot read the policy file '{path}': {e}")
+    return data if isinstance(data, dict) else {}
+
+
+def _list(v, where):
+    if v is None:
+        return []
+    if isinstance(v, str):
+        return [v]
+    if isinstance(v, list) and all(isinstance(x, str) for x in v):
+        return v
+    raise PermissionErr(f"{where} must be a text or a list of texts")
+
+
+def apply_policy_files(pol, program_path=None, sandboxed=False):
+    """Your own rules on top of the profile and the flags, the same on every engine.
+
+    ~/.apsi/policy.toml (or APSI_POLICY_FILE) is yours: [grant] gives every program more (read, write, net, env,
+    python = "safe" | "all", ffi = true) unless the run is --sandbox; [protect] closes places for good (write =
+    folders never written, read = folders never read, net = hosts never reached); [guard] sets the wiper monitor
+    (max_overwrites, window) and block_private_net. A project's apsi.toml [policy] can only make things stricter:
+    its [protect] entries are added, its [guard] can only lower the limit or turn block_private_net on, and a
+    [grant] there is refused (a downloaded project must not give itself permissions)."""
+    home = os.path.expanduser("~")
+
+    def path_of(x, base):
+        x = os.path.expanduser(x)
+        return os.path.realpath(x if os.path.isabs(x) else os.path.join(base, x))
+
+    upath = user_policy_path()
+    user = _read_policy_toml(upath)
+    shown = upath.replace(home, "~", 1) if upath.startswith(home) else upath
+    grant = user.get("grant") or {}
+    if grant and not sandboxed:
+        for name in ("read", "write"):
+            items = _list(grant.get(name), f"{shown} [grant] {name}")
+            if "*" in items:
+                setattr(pol, name, ALL)
+            elif items and getattr(pol, name) is not ALL:
+                setattr(pol, name, list(getattr(pol, name)) + [path_of(x, home) for x in items])
+        for name in ("net", "env"):
+            items = _list(grant.get(name), f"{shown} [grant] {name}")
+            if "*" in items:
+                setattr(pol, name, ALL)
+            elif items and getattr(pol, name) is not ALL:
+                setattr(pol, name, list(getattr(pol, name)) + items)
+        py = grant.get("python")
+        if py in ("safe", "all", True) and pol.python != "all":
+            pol.python = "all" if py == "all" else "safe"
+        if grant.get("ffi") is True:
+            pol.ffi = True
+    sources = [(user, shown, home, True)]
+    if program_path:
+        from .project import find_project, read_toml, CONFIG
+        root = find_project(os.path.dirname(os.path.abspath(program_path)))
+        if root:
+            try:
+                proj = (read_toml(os.path.join(root, CONFIG)).get("policy") or {})
+            except (OSError, ValueError):
+                proj = {}
+            if proj.get("grant"):
+                raise PermissionErr(f"{os.path.join(root, CONFIG)}: [policy.grant] is not allowed in a project; "
+                                    f"grants come from the command line or {shown}")
+            sources.append((proj, "apsi.toml", root, False))
+    for data, src, base, mine in sources:
+        prot = data.get("protect") or {}
+        pol.no_write += [(path_of(x, base), src) for x in _list(prot.get("write"), f"{src} [protect] write")]
+        pol.no_read += [(path_of(x, base), src) for x in _list(prot.get("read"), f"{src} [protect] read")]
+        pol.net_deny += [(x, src) for x in _list(prot.get("net"), f"{src} [protect] net")]
+        g = data.get("guard") or {}
+        lim, win = g.get("max_overwrites"), g.get("window")
+        if lim is not None:
+            if not isinstance(lim, int) or isinstance(lim, bool) or lim < 1:
+                raise PermissionErr(f"{src} [guard] max_overwrites must be a whole number of at least 1")
+            pol.guard_limit = lim if mine or pol.guard_limit is None else min(pol.guard_limit, lim)
+            if not mine:
+                from .guard import BehaviourMonitor
+                pol.guard_limit = min(pol.guard_limit, BehaviourMonitor().limit)
+        if win is not None:
+            if not isinstance(win, (int, float)) or isinstance(win, bool) or win <= 0:
+                raise PermissionErr(f"{src} [guard] window must be a number of seconds above 0")
+            pol.guard_window = float(win) if mine or pol.guard_window is None else max(pol.guard_window, float(win))
+        bp = g.get("block_private_net")
+        if bp is True or (bp is False and mine):
+            pol.block_private = bp
+    return pol
+
+
 def policy_from_args(args, program_path=None):
     """Build the policy for a CLI run: profile (config or --profile) + explicit flags."""
     cfg = load_config()
@@ -356,7 +480,7 @@ def policy_from_args(args, program_path=None):
         name = "sandbox"
     pol = Policy.profile(name, base)
     if getattr(args, "allow_all", False):
-        return Policy.profile("developer")
+        return apply_policy_files(Policy.profile("developer"), program_path)
 
     def apply(attr, value):
         if value is None:
@@ -383,7 +507,7 @@ def policy_from_args(args, program_path=None):
                 name, _, h = item.partition("@")
                 if h:
                     pol.ffi_pins[name] = h.lower()
-    return pol
+    return apply_policy_files(pol, program_path, sandboxed=name == "sandbox")
 
 
 def policy_env(args, program_path):
@@ -402,11 +526,14 @@ def policy_env(args, program_path):
             out += [f"{name} {x}" for x in v]
     out += [f"protect {os.path.realpath(r)}" for r in protected_write_roots()]
     out += [f"secret {os.path.realpath(r)}" for r in secret_read_roots()]
+    out += [f"nowrite {src}\t{r}" for r, src in pol.no_write]
+    out += [f"noread {src}\t{r}" for r, src in pol.no_read]
+    out += [f"netdeny {src}\t{h}" for h, src in pol.net_deny]
     own = [config_dir(), os.environ.get("APSI_HUB_CACHE"), os.environ.get("APSI_CACHE")]
     out += [f"own {os.path.realpath(r)}" for r in own if r]
     if not getattr(pol, "unguarded", False):
         from .guard import BehaviourMonitor
-        m = BehaviourMonitor()
+        m = BehaviourMonitor(pol.guard_limit, pol.guard_window)
         out.append(f"guard {m.limit} {m.window:g}")
     if getattr(pol, "block_private", False):
         out.append("private")

@@ -171,6 +171,7 @@ def split_c(c, parts):
     return ["\n".join(unit0)] + ["\n".join(u) for u in units]
 
 
+LAST_NEEDS_PYTHON = None   # the last build calls a Python module (pyimport): apsi run uses the host for it
 LAST_REPORT = []       # what the last build did: [(part, "rebuilt" | "from the cache", seconds)]
 
 
@@ -192,6 +193,9 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     t0 = _t.perf_counter()
     extra = []
     c = compile_c(src, path, extra)
+    global LAST_NEEDS_PYTHON
+    LAST_NEEDS_PYTHON = c[len("/* apsi: needs-python "):c.index(" */")] if c.startswith("/* apsi: needs-python ") \
+        else None                       # apsi run gives such a program to the Python host
     LAST_REPORT.append(("C code", "rebuilt", _t.perf_counter() - t0))
     if perms is not None:                       # the permissions the program starts with
         c = c.replace("    a_init(argc, argv);", f"    a_perm = {int(perms)};\n    a_init(argc, argv);", 1)

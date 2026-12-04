@@ -22,6 +22,9 @@
 - The same rules on both engines: Apsi Guard, file scopes (paths are read from the program's folder), protected and
   credential locations, `--allow-net` hosts and blocked addresses, `--allow-env` names, the wiper monitor,
   `--timeout`. The same error reports. See [Native code](NATIVE.md).
+- Your own rules for every program in `~/.apsi/policy.toml` (`apsi policy init` / `apsi policy show`): grants,
+  folders and hosts closed for good, the wiper monitor's limit. A project's `apsi.toml [policy]` can only make a run
+  stricter. `drop_permissions("net", ...)` gives permissions up for the rest of a run. See [Security](SECURITY.md).
 - A large native build is compiled in parts on all cores, each part cached: a one-line change rebuilds its part only.
 
 ## The language

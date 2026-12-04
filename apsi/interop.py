@@ -482,6 +482,30 @@ def install(interp):
         check_env(interp, str(name))
         return os.environ.get(str(name), default)
 
+    def drop_permissions(*names):
+        """drop_permissions(name, ...) -> List
+    Give up permissions for the rest of the run: "read", "write", "net", "env", "python", "ffi", or "all". A
+    program can do this after it has read its configuration or opened what it needs, so a bug or a bad input later
+    cannot use them. Nothing can give them back. Returns the permissions still held, as permissions() does.
+
+    Example
+      drop_permissions("net", "env")
+      print(permissions())                    # ["fs"]
+
+    Module: built-in
+    See also: permissions, security_policy"""
+        known = ("read", "write", "net", "env", "python", "ffi", "all")
+        pol = interp.policy
+        for n in names:
+            n = str(n)
+            if n not in known:
+                from .errors import did_you_mean
+                raise ValueError(f"drop_permissions: unknown permission '{n}' (use one of {', '.join(known)})"
+                               + did_you_mean(n, known))
+            for k in (("read", "write", "net", "env", "python", "ffi") if n == "all" else (n,)):
+                setattr(pol, k, False if k in ("python", "ffi") else [])
+        return sorted(interp.permissions)
+
     def security_policy():
         from .values import Record
         return Record(**interp.policy.describe())
@@ -491,7 +515,7 @@ def install(interp):
                  read_bytes=read_bytes, write_bytes=write_bytes, save_npy=save_npy, load_npy=load_npy,
                  load_json=load_json, save_json=save_json, load_csv=load_csv, save_csv=save_csv,
                  http_get=http_get, http_post_json=http_post_json, json_parse=json_parse,
-                 json_str=json_str, permissions=permissions, getenv=getenv,
+                 json_str=json_str, permissions=permissions, drop_permissions=drop_permissions, getenv=getenv,
                  security_policy=security_policy)
     g.update(funcs)
     for t in ("ptr_f64", "ptr_f32", "ptr_i32", "ptr_i64", "ptr_u8", "ptr_void", "void"):

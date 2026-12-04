@@ -618,7 +618,8 @@ class BehaviourMonitor:
 def monitor_for(interp):
     m = getattr(interp, "_guard", None)
     if m is None:
-        m = BehaviourMonitor()
+        pol = getattr(interp, "policy", None)
+        m = BehaviourMonitor(getattr(pol, "guard_limit", None), getattr(pol, "guard_window", None))
         try:
             interp._guard = m
         except Exception:

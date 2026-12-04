@@ -228,6 +228,40 @@ apsi audit app.apsi                            # which capabilities a program us
 
 \* Except the guarded locations below. † Cloud metadata and link-local addresses stay blocked.
 
+### Your own rules: `~/.apsi/policy.toml`
+
+`apsi policy init` writes a policy file to edit; `apsi policy show app.apsi` prints the rules a run of that program
+gets. The rules are the same on Apsi's own runtime and on the Python host.
+
+```toml
+[grant]            # what every program may do without flags (not under --sandbox)
+read = ["~/data"]
+net = ["api.example.com"]
+env = ["HOME"]
+
+[protect]          # closed for good, whatever a flag or a profile grants
+write = ["~/Documents", "~/Pictures"]
+read = ["~/private"]
+net = ["*.ads.example"]
+
+[guard]
+max_overwrites = 50
+block_private_net = true
+```
+
+Relative paths are from your home folder. `APSI_POLICY_FILE` names another file. A project's `apsi.toml` may have a
+`[policy]` table too, but it can only make a run stricter: its `[policy.protect]` entries are added (paths from the
+project's folder), its `[policy.guard]` can only lower `max_overwrites` or turn `block_private_net` on, and a
+`[policy.grant]` there is refused, so a downloaded project cannot give itself permissions.
+
+A program can also give up what it no longer needs, for the rest of the run, on both engines:
+
+```
+let cfg = load_json("config.json")
+drop_permissions("read", "env")       # "read", "write", "net", "env", "python", "ffi" or "all"
+print(permissions())                  # what is left
+```
+
 ## 2. Guarded locations
 
 - **Never writable, under any profile:** `~/.apsi` (so a program cannot raise its own
