@@ -1,0 +1,379 @@
+{
+ "mix": "60:/api/item/{n},20:/api/search?cat={cat},15:/page/{n},5:/static/app.js",
+ "rounds": 3,
+ "pause_s": 10.0,
+ "secs": 8,
+ "cpus": 2,
+ "rows": [
+  {
+   "server": "Apsi, one process",
+   "load": "normal",
+   "conns": 32,
+   "rate": 200,
+   "rps": 200.0,
+   "p50": 0.96,
+   "p90": 1.5,
+   "p99": 2.48,
+   "p999": 4.25,
+   "mbps": 0.4,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    2.03,
+    2.48
+   ]
+  },
+  {
+   "server": "Apsi, one process",
+   "load": "normal",
+   "conns": 32,
+   "rate": 1000,
+   "rps": 1000.0,
+   "p50": 0.83,
+   "p90": 1.57,
+   "p99": 6.16,
+   "p999": 18.75,
+   "mbps": 2.3,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    4.16,
+    6.16
+   ]
+  },
+  {
+   "server": "Apsi, one process",
+   "load": "normal",
+   "conns": 32,
+   "rate": 3000,
+   "rps": 2998.0,
+   "p50": 0.9,
+   "p90": 1.86,
+   "p99": 4.87,
+   "p999": 8.75,
+   "mbps": 7.2,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    4.12,
+    4.87
+   ]
+  },
+  {
+   "server": "Apsi, one process",
+   "load": "full",
+   "conns": 64,
+   "rate": null,
+   "rps": 15040.0,
+   "p50": 4.04,
+   "p90": 5.91,
+   "p99": 8.15,
+   "p999": 10.38,
+   "mbps": 38.2,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    14794.0,
+    15040.0
+   ]
+  },
+  {
+   "server": "Apsi, one process",
+   "load": "full",
+   "conns": 256,
+   "rate": null,
+   "rps": 13831.0,
+   "p50": 17.33,
+   "p90": 24.21,
+   "p99": 33.84,
+   "p999": 51.77,
+   "mbps": 34.8,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    13138.0,
+    13831.0
+   ]
+  },
+  {
+   "server": "Apsi, one process per core",
+   "load": "normal",
+   "conns": 32,
+   "rate": 200,
+   "rps": 200.0,
+   "p50": 0.94,
+   "p90": 1.49,
+   "p99": 2.31,
+   "p999": 3.53,
+   "mbps": 0.4,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    2.27,
+    2.31,
+    3.22
+   ]
+  },
+  {
+   "server": "Apsi, one process per core",
+   "load": "normal",
+   "conns": 32,
+   "rate": 1000,
+   "rps": 1000.0,
+   "p50": 0.79,
+   "p90": 1.44,
+   "p99": 2.77,
+   "p999": 7.4,
+   "mbps": 2.3,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    2.65,
+    2.77,
+    3.67
+   ]
+  },
+  {
+   "server": "Apsi, one process per core",
+   "load": "normal",
+   "conns": 32,
+   "rate": 3000,
+   "rps": 2998.0,
+   "p50": 0.88,
+   "p90": 1.83,
+   "p99": 4.02,
+   "p999": 5.93,
+   "mbps": 7.2,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    3.75,
+    4.02,
+    4.66
+   ]
+  },
+  {
+   "server": "Apsi, one process per core",
+   "load": "full",
+   "conns": 64,
+   "rate": null,
+   "rps": 21221.0,
+   "p50": 2.88,
+   "p90": 5.01,
+   "p99": 7.74,
+   "p999": 12.71,
+   "mbps": 53.2,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    20852.0,
+    21221.0,
+    21254.0
+   ]
+  },
+  {
+   "server": "Apsi, one process per core",
+   "load": "full",
+   "conns": 256,
+   "rate": null,
+   "rps": 23920.0,
+   "p50": 10.12,
+   "p90": 16.04,
+   "p99": 24.38,
+   "p999": 43.35,
+   "mbps": 59.7,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    23272.0,
+    23920.0,
+    24355.0
+   ]
+  },
+  {
+   "server": "Apsi on the Python host",
+   "load": "normal",
+   "conns": 32,
+   "rate": 200,
+   "rps": 200.0,
+   "p50": 1.02,
+   "p90": 1.52,
+   "p99": 2.16,
+   "p999": 4.21,
+   "mbps": 0.4,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    1.97,
+    2.16,
+    2.19
+   ]
+  },
+  {
+   "server": "Apsi on the Python host",
+   "load": "normal",
+   "conns": 32,
+   "rate": 1000,
+   "rps": 1000.0,
+   "p50": 0.87,
+   "p90": 1.6,
+   "p99": 2.72,
+   "p999": 8.68,
+   "mbps": 2.3,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    2.57,
+    2.72,
+    2.73
+   ]
+  },
+  {
+   "server": "Apsi on the Python host",
+   "load": "normal",
+   "conns": 32,
+   "rate": 3000,
+   "rps": 2999.0,
+   "p50": 0.87,
+   "p90": 1.85,
+   "p99": 4.0,
+   "p999": 7.41,
+   "mbps": 7.1,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    3.9,
+    4.0,
+    4.26
+   ]
+  },
+  {
+   "server": "Apsi on the Python host",
+   "load": "full",
+   "conns": 64,
+   "rate": null,
+   "rps": 7926.0,
+   "p50": 6.96,
+   "p90": 12.28,
+   "p99": 22.26,
+   "p999": 30.82,
+   "mbps": 20.3,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    7800.0,
+    7926.0,
+    8266.0
+   ]
+  },
+  {
+   "server": "Apsi on the Python host",
+   "load": "full",
+   "conns": 256,
+   "rate": null,
+   "rps": 7580.0,
+   "p50": 29.1,
+   "p90": 46.43,
+   "p99": 87.55,
+   "p999": 114.92,
+   "mbps": 18.9,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    7449.0,
+    7580.0,
+    7665.0
+   ]
+  },
+  {
+   "server": "Node.js",
+   "load": "normal",
+   "conns": 32,
+   "rate": 200,
+   "rps": 200.0,
+   "p50": 0.95,
+   "p90": 1.43,
+   "p99": 2.6,
+   "p999": 3.68,
+   "mbps": 0.4,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    1.87,
+    2.6
+   ]
+  },
+  {
+   "server": "Node.js",
+   "load": "normal",
+   "conns": 32,
+   "rate": 1000,
+   "rps": 1000.0,
+   "p50": 0.78,
+   "p90": 1.47,
+   "p99": 6.65,
+   "p999": 60.03,
+   "mbps": 2.3,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    2.6,
+    6.65
+   ]
+  },
+  {
+   "server": "Node.js",
+   "load": "normal",
+   "conns": 32,
+   "rate": 3000,
+   "rps": 3000.0,
+   "p50": 0.75,
+   "p90": 1.55,
+   "p99": 3.35,
+   "p999": 9.53,
+   "mbps": 7.1,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    2.38,
+    3.35
+   ]
+  },
+  {
+   "server": "Node.js",
+   "load": "full",
+   "conns": 64,
+   "rate": null,
+   "rps": 14234.0,
+   "p50": 4.25,
+   "p90": 6.33,
+   "p99": 10.21,
+   "p999": 13.77,
+   "mbps": 35.8,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    13376.0,
+    14234.0
+   ]
+  },
+  {
+   "server": "Node.js",
+   "load": "full",
+   "conns": 256,
+   "rate": null,
+   "rps": 12499.0,
+   "p50": 18.8,
+   "p90": 29.65,
+   "p99": 39.2,
+   "p999": 47.06,
+   "mbps": 31.2,
+   "errors": 0.0,
+   "non2xx": 0.0,
+   "rounds": [
+    11855.0,
+    12499.0
+   ]
+  }
+ ]
+}
