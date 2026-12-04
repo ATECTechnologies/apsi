@@ -4111,7 +4111,25 @@ static void stack_init(void) {
 #endif
     a_stack_lo = &here - (room - ((size_t)1 << 20));
 }
+#ifdef _WIN32
+/* a crash (access violation and the like) ends the program with a line on stderr and exit code 3: no Windows
+   error box or debugger prompt that would stop a test run until someone clicks it */
+static LONG WINAPI a_crash_filter(EXCEPTION_POINTERS *ep) {
+    HMODULE self = GetModuleHandleA(NULL);
+    void *at = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : NULL;
+    fprintf(stderr, "apsi: the program crashed (Windows exception 0x%08lx at program+0x%llx); please report it with "
+            "the program\n", ep && ep->ExceptionRecord ? (unsigned long)ep->ExceptionRecord->ExceptionCode : 0UL,
+            (unsigned long long)((char *)at - (char *)self));
+    fflush(stderr);
+    _exit(3);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
 void a_init(int argc, char **argv) {
+#ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    SetUnhandledExceptionFilter(a_crash_filter);
+#endif
     stack_init();
     a_policy_init();
     int keep = 1;

@@ -105,6 +105,8 @@ class _Ops:
 
     def _sr_seed(self):
         self._srs = (getattr(self, "_srs", 0x2545F491) * 1103515245 + 12345) & 0x7FFFFFFF
+        if getattr(self, "_rec", None) is not None:
+            self._sr_draws = getattr(self, "_sr_draws", 0) + 1
         return self._srs
 
     def _ring_ready(self):                               # pinned staging memory: the real card only
@@ -1042,12 +1044,16 @@ class Gpu(_Ops):
         self._lib.cuStreamWaitEvent(self.side, ev, 0)
         self._lib.cuEventDestroy_v2(ev)
         self.cur = self.side
+        if self._rec is not None:
+            self._rec.append(("fork",))
         return True
 
     def join(self, token):
         """Back to the default stream, which waits for the side stream's work before its next launch."""
         if not token:
             return
+        if self._rec is not None:
+            self._rec.append(("join",))
         ev = self._event()
         self._lib.cuEventRecord(ev, self.side)
         self.cur = None
@@ -1056,9 +1062,13 @@ class Gpu(_Ops):
 
     _CT = {"p": ctypes.c_uint64, "u": ctypes.c_uint32, "i": ctypes.c_int32, "f": ctypes.c_float}
 
+    _rec = None                                          # a training step being recorded (StepReplay)
+
     def _go(self, name, grid, block, *args):
         self.launches += 1
         gx, gy, gz = (tuple(grid) + (1, 1))[:3] if isinstance(grid, tuple) else (grid, 1, 1)
+        if self._rec is not None:
+            self._rec.append(("k", name, gx, gy, gz, block, args, self.cur is not None))
         key = (name, gx, gy, gz, block, args)
         hit = self._calls.get(key)
         if hit is None:
@@ -1182,6 +1192,8 @@ class Gpu(_Ops):
         """Host -> card without waiting: the values go through pinned memory and a copy queued behind the kernels
         already launched, so the processor prepares the next batch while the card works (the order on the card is
         the order of the calls, as before). Large arrays (over a quarter of the ring) copy directly."""
+        if self._rec is not None:
+            self._rec.append(("bad", "put"))
         a = np.ascontiguousarray(a)
         if a.dtype not in (np.float32, np.int32, np.uint32):
             a = a.astype(np.float32)
@@ -1255,11 +1267,15 @@ class Gpu(_Ops):
         return e
 
     def get(self, b, n, off=0):
+        if self._rec is not None:
+            self._rec.append(("bad", "get"))
         out = np.empty(n, np.float32)
         self.dev.to_host(out.ctypes.data, b.ptr + 4 * off, out.nbytes)
         return out
 
     def sync(self):
+        if self._rec is not None:
+            self._rec.append(("bad", "sync"))
         self.dev.ensure()
         self.dev.drv.check(self.dev.drv.lib.cuCtxSynchronize(), "cuCtxSynchronize")
 
@@ -1281,6 +1297,8 @@ class Gpu(_Ops):
         """dst (on this card) <- src (on src_ops' card): n float32, card to card (NVLink / PCIe peer access) when the
         driver allows it, else through the processor's memory. Queued on this card after its earlier work; the
         source must be finished (the caller syncs it)."""
+        if self._rec is not None:
+            self._rec.append(("bad", "pull"))
         self.dev.ensure()
         dptr, sptr = self.p(dst)[1], src_ops.p(src)[1]
         wr = self._wrange
@@ -1308,6 +1326,8 @@ class Gpu(_Ops):
             self._wgen += 1
         self._twin.pop(d_, None)                         # dst holds new values: an old twin of it is stale
         self._only16.discard(d_)
+        if self._rec is not None:
+            self._rec.append(("copy", d_, s_, n, self.cur is not None))
         self.dev.drv.check(self._lib.cuMemcpyDtoDAsync_v2(ctypes.c_uint64(d_), ctypes.c_uint64(s_),
                                                           ctypes.c_size_t(4 * n), None), "cuMemcpyDtoDAsync")
 
@@ -7480,6 +7500,156 @@ def _check_size(ops, params, opt, shards=1):
                       RuntimeWarning, stacklevel=3)
 
 
+class StepReplay:
+    """One training step as the list of what it launched, replayed without running the layers' Python again.
+
+    The 10.9 M GPT spends most of each step in the processor's Python (which kernel, which buffer, which size):
+    the same work every step. Two steps of an epoch are recorded as they run; when both launched the same kernels
+    on the same buffers with the same sizes, and every number that differs is one of the step's known values (the
+    learning rate, Adam's bias corrections, the gather offset, the loss weights), later steps of the epoch replay
+    the list with those values put in. Anything else in a step (a copy to or from the processor, a sync, another
+    card) or any difference not explained: no replay. Every REVERIFY replayed steps one step runs normally again
+    and must record the same list, else replay stops for the rest of the training. APSI_GPU_REPLAY=0 turns it off."""
+
+    REVERIFY = 64
+
+    def __init__(self, ops):
+        self.ops = ops
+        self.a = self.b = None
+        self.ka = self.kb = None
+        self.plan = None
+        self.off = os.environ.get("APSI_GPU_REPLAY", "1").strip().lower() in ("0", "off", "no", "false") \
+            or not isinstance(ops, Gpu)
+        self.since = 0
+        self.replayed = 0
+
+    @staticmethod
+    def seeds(ops, n=8):
+        """The next n stochastic-rounding seeds (the step's known values sr0, sr1, ...), without drawing them."""
+        out, x = {}, getattr(ops, "_srs", 0x2545F491)
+        for i in range(n):
+            x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+            out[f"sr{i}"] = x
+        return out
+
+    def start(self):
+        if not self.off:
+            self.ops._rec = []
+            self.ops._sr_draws = 0
+
+    def stop(self, known):
+        if self.off or self.ops._rec is None:
+            return
+        rec, self.ops._rec = self.ops._rec, None
+        self.draws = getattr(self.ops, "_sr_draws", 0)
+        self.w16_synced = getattr(self.ops, "_w16_gen", -1) == getattr(self.ops, "_wgen", 0)
+        if any(e[0] == "bad" for e in rec) or self.draws > 8:
+            self.off = True
+            return
+        if self.plan is not None:                       # a check step: the same launches as the plan
+            if self._diff(self.a, self.ka, rec, known) is None:
+                self.off, self.plan = True, None
+            return
+        self.a, self.ka, self.b, self.kb = self.b, self.kb, rec, dict(known)
+        if self.a is not None:
+            self.plan = self._diff(self.a, self.ka, self.b, self.kb)
+
+    def reset(self):
+        """A new epoch (the loss slot moves): record two steps again."""
+        self.a = self.b = self.ka = self.kb = None
+        self.plan = None
+        self.since = 0
+
+    def due(self):
+        """True when this step can be replayed (False: run it normally, recording when useful)."""
+        if self.off or self.plan is None:
+            return False
+        if self.since >= self.REVERIFY:
+            self.since = 0
+            return False
+        return True
+
+    @staticmethod
+    def _same(x, y, kind):
+        if kind == "f":
+            return np.float32(x) == np.float32(y)
+        return int(x) == int(y)
+
+    def _diff(self, A, KA, B, KB):
+        """The replay plan [(entry, ctypes args, {arg index: known key})] or None when A and B do not agree."""
+        if len(A) != len(B):
+            return None
+        plan = []
+        for ea, eb in zip(A, B):
+            if ea[0] != eb[0]:
+                return None
+            if ea[0] != "k":
+                if ea != eb:
+                    return None
+                plan.append((ea, None, None))
+                continue
+            if ea[1:6] != eb[1:6] or ea[7] != eb[7] or len(ea[6]) != len(eb[6]):
+                return None
+            patch = {}
+            for i, ((ka_, va), (kb_, vb)) in enumerate(zip(ea[6], eb[6])):
+                if ka_ != kb_:
+                    return None
+                if self._same(va, vb, ka_):
+                    continue
+                if ka_ == "p":
+                    return None                          # another buffer: not the same step
+                key = next((k for k in KA if k in KB and self._same(KA[k], va, ka_) and self._same(KB[k], vb, ka_)),
+                           None)
+                if key is None:
+                    return None
+                patch[i] = key
+            objs = [self.ops._CT[k](v) for k, v in eb[6]]
+            arr = (ctypes.c_void_p * len(objs))(*[ctypes.addressof(o) for o in objs])
+            plan.append((eb, (objs, arr), patch))
+        return plan
+
+    def run(self, known):
+        """Replay the step with this step's known values."""
+        ops = self.ops
+        lib = ops._lib
+        ops.dev.ensure()
+        token = None
+        for e, ca, patch in self.plan:
+            kind = e[0]
+            if kind == "k":
+                objs, arr = ca
+                for i, key in patch.items():
+                    objs[i].value = known[key]
+                name, gx, gy, gz, block = e[1:6]
+                ops.launches += 1
+                r = ops._launch(ops.fn[name], max(1, gx), max(1, gy), max(1, gz), block, 1, 1, ops._dyn.get(name, 0),
+                                ops.side if e[7] else None, arr, None)
+                if r:
+                    ops.dev.drv.check(r, f"launching {name}")
+                if ops._flush_every:
+                    ops._since_flush += 1
+                    if ops._since_flush >= ops._flush_every:
+                        ops._since_flush = 0
+                        ops._query(ops.cur)
+            elif kind == "fork":
+                token = ops.fork()
+            elif kind == "join":
+                ops.join(token)
+                token = None
+            elif kind == "copy":
+                d_, s_, n = e[1], e[2], e[3]
+                ops.dev.drv.check(lib.cuMemcpyDtoDAsync_v2(ctypes.c_uint64(d_), ctypes.c_uint64(s_),
+                                                           ctypes.c_size_t(4 * n), ops.side if e[4] else None),
+                                  "cuMemcpyDtoDAsync")
+        ops._wgen += 1                                   # what the step's Python did: the weights changed,
+        if self.w16_synced:                              # their bfloat16 copy written by the update (or not),
+            ops._w16_gen = ops._wgen
+        for _ in range(self.draws):                      # the same stochastic-rounding seeds used
+            ops._srs = (getattr(ops, "_srs", 0x2545F491) * 1103515245 + 12345) & 0x7FFFFFFF
+        self.since += 1
+        self.replayed += 1
+
+
 @_keeps_frozen
 def fit(model, params, X, y=None, loss="mse", opt=None, epochs=10, batch_size=None, seed=0, verbose=True,
         clip=None, schedule=None, val=None, device="cuda", precision="auto", ops=None, ema=None, ewc=None,
@@ -7656,10 +7826,14 @@ def fit(model, params, X, y=None, loss="mse", opt=None, epochs=10, batch_size=No
               "; precision=\"fp32\" or APSI_PRECISION=fp32 for float32-exact products"))
     wd = float(getattr(opt, "wd", 0.0)) if isinstance(opt, AdamW) else 0.0
     ep_seconds, ep_temp, ep_t0 = [], [], time.perf_counter()
+    rp = StepReplay(ops)
+    replay_ok = (not custom and graph is None and sel is None and EWC_A is None and not fz.ranges
+                 and native_opt(opt) and getattr(ops, "profile", None) is None)
     try:
         for ep in range(E):
             order = orders[ep]
             lossv = (LOSSE, ep)
+            rp.reset()
             for s in range(0, n, bs):
                 b = order[s:s + bs]
                 xb, yb = Xa[b], (Ya[b] if graph is None else Ya)
@@ -7674,6 +7848,24 @@ def fit(model, params, X, y=None, loss="mse", opt=None, epochs=10, batch_size=No
                     ops.put(Xd[0], xb.reshape(-1))
                     ops.put(Yd[0], yb.reshape(-1))
                 lr = float(aops.raw(schedule(step))) if schedule is not None else float(opt.lr)
+                rec = replay_ok and len(b) == bs
+                if rec:                                     # the step's own numbers (StepReplay)
+                    known = {"lr": lr, "off": ep * n + s, "t": t_step + 1}
+                    if adam:
+                        known.update(c1=1 - opt.b1 ** (t_step + 1), c2=1 - opt.b2 ** (t_step + 1))
+                    if ce:
+                        wv = 1.0 / max(int((yb >= 0).sum()), 1)
+                        known.update(wg=wv, wl=wv * len(b) / n)
+                    else:
+                        known.update(wm=1.0 / max(1, len(b) * int(np.prod(yb.shape[1:]) or 1)), wn=len(b) / n)
+                    known.update(StepReplay.seeds(ops))
+                    if rp.due():
+                        rp.run(known)
+                        t_step += 1
+                        step += 1
+                        gov.tick(ops.sync)
+                        continue
+                    rp.start()
                 net.round_weights()                         # (the optimizer kernel left the gradient cleared)
                 net.train = True
                 out, shape = net.forward(Xd, xb.shape)
@@ -7754,6 +7946,8 @@ def fit(model, params, X, y=None, loss="mse", opt=None, epochs=10, batch_size=No
                 if EMA is not None:                         # ema <- d ema + (1 - d) w
                     ops.axpy((EMA, 0), (EMA, 0), net.n, ema - 1.0)
                     ops.axpy((EMA, 0), (net.P, 0), net.n, 1.0 - ema)
+                if rec:
+                    rp.stop(known)
                 gov.tick(ops.sync)
             if can_mark:
                 ev = ops._event()
