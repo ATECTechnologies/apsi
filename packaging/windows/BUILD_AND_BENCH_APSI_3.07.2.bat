@@ -12,10 +12,17 @@ rem It asks for administrator rights itself, so the fans and the power limit hol
 setlocal EnableExtensions EnableDelayedExpansion
 set "MODE=%~1"
 
+set "APSI_BAT=%~f0"
 net session >nul 2>&1
 if errorlevel 1 (
   echo Asking for administrator rights ^(the GPU bench holds the card's temperature with the fans and power limit^)...
-  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList '%MODE%' -Verb RunAs"
+  rem an empty -ArgumentList is an error in PowerShell: pass it only for "bench"
+  if defined MODE (
+    powershell -NoProfile -Command "Start-Process -FilePath $env:APSI_BAT -ArgumentList '%MODE%' -Verb RunAs"
+  ) else (
+    powershell -NoProfile -Command "Start-Process -FilePath $env:APSI_BAT -Verb RunAs"
+  )
+  if errorlevel 1 ( echo Could not get administrator rights: answer Yes in the Windows prompt and run it again.& pause )
   exit /b
 )
 
