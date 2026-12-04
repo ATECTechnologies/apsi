@@ -113,20 +113,28 @@ fn _ident(name):
         return "\"" + n.replace("\"", "\"\"") + "\""
     return ".".join([("\"" + p + "\"" if p.lower() != p else p) for p in n.split(".")])
 
+var _DOLLARS = {}
 fn _dollars(sql):
-    # $1 -> ?1 (SQLite's numbered parameters), outside quotes as apsi run's regex does everywhere
-    var out = ""
+    # $1 -> ?1 (SQLite's numbered parameters), as apsi run's regex does; each SQL text is converted once
+    if not ("$" in sql):
+        return sql
+    let hit = _DOLLARS.get(sql)
+    if hit != none:
+        return hit
+    var out = []
     var i = 0
     let n = len(sql)
     while i < n:
         let c = sql[i]
         if c == "$" and i + 1 < n and "0" <= sql[i + 1] and sql[i + 1] <= "9":
-            out = out + "?"
-            i = i + 1
-            continue
-        out = out + c
+            out.append("?")
+        else:
+            out.append(c)
         i = i + 1
-    return out
+    let r = "".join(out)
+    if len(_DOLLARS) < 1000:
+        _DOLLARS[sql] = r
+    return r
 
 fn _ok(r):
     if isinstance(r, tuple) and len(r) == 2 and r[0] == "error":

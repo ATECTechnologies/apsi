@@ -27,6 +27,11 @@ static int sock_err(void) { return WSAGetLastError(); }
 #include <netdb.h>
 #include <poll.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
+#include <signal.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <fcntl.h>
 #include <unistd.h>
 typedef int sock_t;
@@ -1090,12 +1095,14 @@ static void set_nonblock(sock_t fd) {
 #endif
 }
 #include "apsi_h2.c"
+static const char *nkids_note(int nproc) { return nproc > 1 ? " (in this process; the others stopped with it)" : ""; }
 /* __http_serve(host, port, handler, options): runs until Ctrl+C (or SIGTERM); returns the number of requests served */
 BI(lb_http_serve) {
     (void)self; (void)kw; const char *host = lib_str(a[0], "serve")->s; int64_t port = a[1].i; AV opt = n > 3 ? a[3] : A_NONE;
     if (a_policy_on()) a_net_check(host, port, "app.run() (listening)");     /* as apsi run */
     else a_need(A_PERM_NET, "serving HTTP");
     Srv S = {a[2], 1 << 20, 10, 30, 15, 1, 0, A_NONE, 20.0, 16 << 20}; int64_t maxc = 10000; const char *tls_cert = NULL, *tls_key = NULL; int tls_on = 0;
+    int nproc = 1, is_child = 0;
     if (a_is(opt, O_DICT)) {
         AV v; ADict *o = (ADict *)opt.o;
         if (a_dict_get(o, a_str("max_body"), &v)) S.max_body = v.i;
@@ -1108,6 +1115,7 @@ BI(lb_http_serve) {
         if (a_dict_get(o, a_str("ping"), &v)) S.ping = a_c_f64(v);
         if (a_dict_get(o, a_str("max_message"), &v)) S.max_message = v.i;
         if (a_dict_get(o, a_str("tls_cert"), &v) && a_is(v, O_STR)) { AV k2; tls_cert = STR(v)->s; if (a_dict_get(o, a_str("tls_key"), &k2) && a_is(k2, O_STR)) tls_key = STR(k2)->s; }
+        if (a_dict_get(o, a_str("processes"), &v) && v.t == T_INT && v.i > 1) nproc = (int)(v.i > 256 ? 256 : v.i);
     }
     int sp = a_ntmp; A_PUSH(S.handler); A_PUSH(S.ws_handler); A_PUSH(opt);
     if (tls_cert) { char err[300]; if (!srv_tls_setup(tls_cert, tls_key ? tls_key : tls_cert, err, sizeof err)) a_error("OSError", "serve: %s", err); tls_on = 1; }
@@ -1137,7 +1145,27 @@ BI(lb_http_serve) {
 #ifdef SIGTERM
     void (*old_term)(int) = signal(SIGTERM, http_on_signal);
 #endif
-    fprintf(stderr, "[apsi web] listening on %s://%s:%lld  (Ctrl+C stops)\n", tls_on ? "https" : "http", *host ? host : "0.0.0.0", (long long)port);
+    fprintf(stderr, "[apsi web] listening on %s://%s:%lld  (%d process%s, Ctrl+C stops)\n", tls_on ? "https" : "http", *host ? host : "0.0.0.0", (long long)port,
+            nproc, nproc > 1 ? "es" : "");
+#ifndef _WIN32
+    /* processes=N: N copies of the program from this point on share the listening socket (each its own event loop,
+       its own memory), as apsi run's processes= does; the first one stops the others when it stops */
+    pid_t kids[256]; int nkids = 0;
+    if (nproc > 1) {
+        fflush(stdout); fflush(stderr);
+        for (int k = 1; k < nproc; k++) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                is_child = 1;
+#ifdef __linux__
+                prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
+                break;
+            }
+            if (pid > 0) kids[nkids++] = pid;
+        }
+    }
+#endif
     int cap = 64; srv_cs = (Conn *)calloc((size_t)cap, sizeof(Conn)); srv_nc = 0;
     struct pollfd *pf = (struct pollfd *)calloc((size_t)cap + 1, sizeof(struct pollfd));
     while (!http_stop || srv_nc) {
@@ -1247,11 +1275,16 @@ BI(lb_http_serve) {
         a_gc_safe();
     }
     sock_close(L); free(srv_cs); srv_cs = NULL; srv_nc = 0; free(pf);
+#ifndef _WIN32
+    if (is_child) { fflush(stdout); fflush(stderr); _exit(0); }        /* a copy ends here: the program goes on once */
+    for (int k = 0; k < nkids; k++) kill(kids[k], SIGTERM);
+    for (int k = 0; k < nkids; k++) waitpid(kids[k], NULL, 0);
+#endif
     signal(SIGINT, old_int);
 #ifdef SIGTERM
     signal(SIGTERM, old_term);
 #endif
-    fprintf(stderr, "[apsi web] stopped after %lld requests\n", (long long)S.served);
+    fprintf(stderr, "[apsi web] stopped after %lld requests%s\n", (long long)S.served, nkids_note(nproc));
     a_ntmp = sp;
     return a_int(S.served);
 }

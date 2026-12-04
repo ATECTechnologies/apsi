@@ -184,17 +184,37 @@ class Route:
         self.handler = handler
         self.parts = [p for p in pattern.split("/")]
         self.dynamic = "{" in pattern
+        # each part worked out once: [literal text, none, none] or [none, parameter name, kind]
+        var spec = []
+        for p in self.parts:
+            if p.startswith("{") and p.endswith("}"):
+                let sp = p[1:len(p) - 1].partition(":")
+                spec.append([none, sp[0], sp[2] if sp[2] != "" else "str"])
+            else:
+                spec.append([p, none, none])
+        self.spec = spec
+        # the first literal part, when there is one before any parameter: a quick reason to say no
+        self.n_parts = len(spec)
+        self.has_path = false
+        for x in spec:
+            if x[2] == "path":
+                self.has_path = true
 
     fn match(self, path):
         let segs = path.split("/")
+        if not self.has_path and len(segs) != self.n_parts:
+            return none
+        for k in range(self.n_parts):
+            let x = self.spec[k]
+            if x[0] != none and (k >= len(segs) or segs[k] != x[0]):
+                if not self.has_path:
+                    return none
         var params = {}
         var i = 0
-        for k in range(len(self.parts)):
-            let p = self.parts[k]
-            if p.startswith("{") and p.endswith("}"):
-                let spec = p[1:len(p) - 1].partition(":")
-                let name = spec[0]
-                let kind = spec[2] if spec[2] != "" else "str"
+        for x in self.spec:
+            if x[0] == none:
+                let name = x[1]
+                let kind = x[2]
                 if kind == "path":
                     if i >= len(segs):
                         return none
@@ -203,7 +223,7 @@ class Route:
                     continue
                 if i >= len(segs) or segs[i] == "":
                     return none
-                let raw = _unquote(segs[i])
+                let raw = _unquote(segs[i]) if "%" in segs[i] or "+" in segs[i] else segs[i]
                 if kind == "int":
                     let body = raw[1:] if raw.startswith("-") else raw
                     if body == "" or not body.isdigit():
@@ -218,7 +238,7 @@ class Route:
                     params[name] = raw
                 i = i + 1
             else:
-                if i >= len(segs) or segs[i] != p:
+                if i >= len(segs) or segs[i] != x[0]:
                     return none
                 i = i + 1
         if i != len(segs):
@@ -279,6 +299,7 @@ class App:
         self.after_hooks = []
         self.cors_origins = none
         self.static_dirs = []
+        self.static_cache = {}          # file -> [checked at, mtime, size, body, ETag, Content-Type]
         self.limiter = none
         self.hosts = none
         self.trusted = none
@@ -367,18 +388,32 @@ class App:
                     if seg == ".." or ":" in seg:
                         raise HTTPError(403, "forbidden")
                 var full = root + "/" + rel
-                if __fs("isdir", full, none):
-                    full = full + "/index.html"
-                if not __fs("isfile", full, none):
-                    return none
-                let data = read_text(full)
-                let ext = full.rsplit(".", 1)[1].lower() if "." in full else ""
-                let etag = "\"" + hash(data)[0:16] + "\""
+                let now = __time()
+                var hit = self.static_cache.get(full)
+                if hit != none and now - hit[0] >= 1.0:
+                    # looked at again at most once a second: a changed file (time or size) is read again
+                    if __fs("isfile", full, none) and __fs("mtime", full, none) == hit[1] and __fs("size", full, none) == hit[2]:
+                        hit[0] = now
+                    else:
+                        self.static_cache.pop(full, none)
+                        hit = none
+                if hit == none:
+                    if __fs("isdir", full, none):
+                        full = full + "/index.html"
+                    if not __fs("isfile", full, none):
+                        return none
+                    let data = read_text(full)
+                    let ext = full.rsplit(".", 1)[1].lower() if "." in full else ""
+                    let etag = "\"" + hash(data)[0:16] + "\""
+                    hit = [now, __fs("mtime", full, none), __fs("size", full, none), data, etag,
+                           _MIME.get(ext, "application/octet-stream")]
+                    if len(data) <= 4194304:                        # files up to 4 MB stay in memory
+                        self.static_cache[root + "/" + rel] = hit
+                let etag = hit[4]
                 if req.headers.get("if-none-match") == etag:
                     return Response("", 304, {"ETag": etag})
-                return Response(data, 200, {"Content-Type": _MIME.get(ext, "application/octet-stream"), "ETag": etag,
-                                            "Cache-Control": "public, max-age=300",
-                                            "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'"})
+                return Response(hit[3], 200, {"Content-Type": hit[5], "ETag": etag, "Cache-Control": "public, max-age=300",
+                                              "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'"})
         return none
 
     fn dispatch(self, req):
@@ -580,6 +615,10 @@ class App:
         if tls_cert != none:
             opts["tls_cert"] = str(tls_cert)
             opts["tls_key"] = str(tls_key) if tls_key != none else str(tls_cert)
+        if str(processes).lower() == "auto":
+            opts["processes"] = __cpu_count()
+        elif processes != none and int(processes) > 1:
+            opts["processes"] = int(processes)
         if len(self.ws_routes) > 0:
             opts["ws"] = fn(kind, num, data) => self._ws_event(kind, num, data)
             opts["ping"] = min([r.options["ping"] for r in self.ws_routes])

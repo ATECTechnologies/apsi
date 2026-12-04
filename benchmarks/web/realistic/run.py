@@ -1,5 +1,6 @@
 """A realistic web server test: the shop API of app.apsi (SQLite lookups, a search, an HTML page, a static file) under
-the load of real visitors, Apsi against the same server in Node.js (node_app.js).
+the load of real visitors, Apsi (its own runtime, one process and one per core, and the Python host) against the same
+server in Node.js (node_app.js).
 
     python benchmarks/web/realistic/run.py [--rounds 3] [--pause 20] [--out DIR]
 
@@ -65,10 +66,18 @@ def main():
     auto = os.path.join(HERE, "app_auto.apsi")
     open(auto, "w").write(open(os.path.join(HERE, "app.apsi")).read().replace("app.run(port=PORT)",
                                                                              'app.run(port=PORT, processes="auto")'))
+    exes = {}
+    for src in ("app.apsi", "app_auto.apsi"):              # Apsi's own runtime: built once, then run as a program
+        name = src[:-5]
+        subprocess.run([sys.executable, "-m", "apsi", "build", "--native", "--allow-net", "--allow-read", src, "-o", tmp,
+                        "--name", name], cwd=HERE, check=True, env=dict(os.environ, PYTHONPATH=ROOT),
+                       stdout=subprocess.DEVNULL)
+        exes[name] = os.path.join(tmp, name + (".exe" if os.name == "nt" else ""))
     servers = [
-        ("Apsi, one process", [sys.executable, "-m", "apsi", "run", "app.apsi", "--allow-net", "--allow-read"], 58190),
-        ("Apsi, one process per core", [sys.executable, "-m", "apsi", "run", "app_auto.apsi", "--allow-net",
-                                        "--allow-read"], 58190),
+        ("Apsi, one process", [exes["app"]], 58190),
+        ("Apsi, one process per core", [exes["app_auto"]], 58190),
+        ("Apsi on the Python host", [sys.executable, "-m", "apsi", "run", "--python", "app.apsi", "--allow-net",
+                                     "--allow-read"], 58190),
         ("Node.js", ["node", "node_app.js"], 58192),
     ]
     cases = [("normal", 32, r) for r in (200, 1000, 3000)] + [("full", c, None) for c in (64, 256)]

@@ -24,6 +24,7 @@ static struct {
     const char *(*errmsg)(sqlite3 *); int (*changes)(sqlite3 *);
     int (*exec)(sqlite3 *, const char *, void *, void *, char **); void (*free_)(void *);
     int (*busy_timeout)(sqlite3 *, int);
+    int (*reset)(sqlite3_stmt *); int (*clear_bindings)(sqlite3_stmt *);
 } sq;
 
 static void *sq_try(const char *p) {
@@ -64,7 +65,7 @@ static int sq_load(void) {
     SQ(column_bytes, "column_bytes"); SQ(column_blob, "column_blob"); SQ(bind_int64, "bind_int64");
     SQ(bind_double, "bind_double"); SQ(bind_text, "bind_text"); SQ(bind_null, "bind_null"); SQ(bind_blob, "bind_blob");
     SQ(bind_parameter_count, "bind_parameter_count"); SQ(errmsg, "errmsg"); SQ(changes, "changes"); SQ(exec, "exec");
-    SQ(free_, "free"); SQ(busy_timeout, "busy_timeout");
+    SQ(free_, "free"); SQ(busy_timeout, "busy_timeout"); SQ(reset, "reset"); SQ(clear_bindings, "clear_bindings");
     #undef SQ
     if (!sq.open_v2 || !sq.prepare_v2 || !sq.step || !sq.finalize || !sq.column_text || !sq.bind_text || !sq.exec || !sq.errmsg) return 0;
     sq.state = 1; return 1;
@@ -80,11 +81,57 @@ static int sq_is_dml(const char *s) {
     return 0;
 }
 
+/* Prepared statements kept for the next query with the same SQL on the same connection (each thread its own few):
+   a server asks the same few queries again and again, and preparing (parsing and planning) cost about as much as
+   running them. A statement is reset, not finalized, after use; closing any connection drops every kept statement
+   (sq_gen), so a new connection at the same address never meets an old statement. */
+#define SQ_KEEP 64
+typedef struct { sqlite3 *db; char *sql; size_t len; uint64_t h, used, gen; sqlite3_stmt *st; } SqKept;
+static _Thread_local SqKept sq_kept[SQ_KEEP];
+static _Thread_local uint64_t sq_tick;
+static volatile uint64_t sq_gen = 1;
+static uint64_t sq_hash(const char *s, size_t n) { uint64_t h = 1469598103934665603ULL; for (size_t i = 0; i < n; i++) h = (h ^ (unsigned char)s[i]) * 1099511628211ULL; return h; }
+static void sq_drop(SqKept *k) { if (k->st) sq.finalize(k->st); free(k->sql); memset(k, 0, sizeof *k); }
+static sqlite3_stmt *sq_take(sqlite3 *db, const char *sql, size_t len, uint64_t h) {
+    for (int i = 0; i < SQ_KEEP; i++) {
+        SqKept *k = &sq_kept[i];
+        if (!k->st) continue;
+        if (k->gen != sq_gen) { sq_drop(k); continue; }
+        if (k->db == db && k->h == h && k->len == len && !memcmp(k->sql, sql, len)) {
+            sqlite3_stmt *st = k->st; k->st = NULL; free(k->sql); memset(k, 0, sizeof *k);   /* in use: out of the list */
+            return st;
+        }
+    }
+    return NULL;
+}
+static void sq_keep(sqlite3 *db, const char *sql, size_t len, uint64_t h, sqlite3_stmt *st) {
+    if (!sq.reset || sq.reset(st) != 0) { sq.finalize(st); return; }
+    if (sq.clear_bindings) sq.clear_bindings(st);
+    int slot = 0;
+    for (int i = 0; i < SQ_KEEP; i++) {
+        if (!sq_kept[i].st) { slot = i; break; }
+        if (sq_kept[i].used < sq_kept[slot].used) slot = i;
+    }
+    SqKept *k = &sq_kept[slot];
+    if (k->st) sq_drop(k);
+    char *copy = (char *)malloc(len + 1);
+    if (!copy) { sq.finalize(st); return; }
+    memcpy(copy, sql, len + 1);
+    k->db = db; k->sql = copy; k->len = len; k->h = h; k->st = st; k->used = ++sq_tick; k->gen = sq_gen;
+}
+static void sq_forget(void) {
+    sq_gen++;
+    for (int i = 0; i < SQ_KEEP; i++) if (sq_kept[i].st) sq_drop(&sq_kept[i]);
+}
+
 static AV sq_query(AV hv, AV sqlv, AV params) {
-    sqlite3 *db = sq_handle(hv); const char *sql = ((AStr *)sqlv.o)->s;
-    sqlite3_stmt *st = NULL; const char *tail = NULL;
-    if (sq.prepare_v2(db, sql, -1, &st, &tail) != 0) return sq_err(sq.errmsg(db));
-    if (tail) { const char *t = tail; while (*t == ' ' || *t == '\t' || *t == '\n' || *t == '\r' || *t == ';') t++; if (*t) { sq.finalize(st); return sq_err("You can only execute one statement at a time."); } }
+    sqlite3 *db = sq_handle(hv); const char *sql = ((AStr *)sqlv.o)->s; size_t sql_len = ((AStr *)sqlv.o)->len;
+    uint64_t sql_h = sq_hash(sql, sql_len);
+    sqlite3_stmt *st = sq_take(db, sql, sql_len, sql_h); const char *tail = NULL;
+    if (!st) {
+        if (sq.prepare_v2(db, sql, -1, &st, &tail) != 0) return sq_err(sq.errmsg(db));
+        if (tail) { const char *t = tail; while (*t == ' ' || *t == '\t' || *t == '\n' || *t == '\r' || *t == ';') t++; if (*t) { sq.finalize(st); return sq_err("You can only execute one statement at a time."); } }
+    }
     if (!st) { AV parts[4] = {a_list(0, NULL), a_list(0, NULL), a_int(-1), a_bool(0)}; return a_tuple(4, parts); }
     AList *pl = a_is(params, O_LIST) || a_is(params, O_TUPLE) ? (AList *)params.o : NULL;
     int np = sq.bind_parameter_count ? sq.bind_parameter_count(st) : 0;
@@ -124,9 +171,10 @@ static AV sq_query(AV hv, AV sqlv, AV params) {
         }
         a_list_append((AList *)rows.o, row); a_ntmp--;
     }
-    sq.finalize(st);
     int dml = sq_is_dml(sql);
-    AV parts[4] = {cols, rows, a_int(dml && sq.changes ? sq.changes(db) : -1), a_bool(dml)};
+    int changed = dml && sq.changes ? sq.changes(db) : -1;
+    sq_keep(db, sql, sql_len, sql_h, st);
+    AV parts[4] = {cols, rows, a_int(changed), a_bool(dml)};
     AV r = a_tuple(4, parts); a_ntmp = sp; return r;
 }
 
@@ -148,6 +196,6 @@ BI(lb_sqlite) {
         if (rc) { AV e = sq_err(err ? err : sq.errmsg(sq_handle(a[1]))); if (err && sq.free_) sq.free_(err); return e; }
         return A_NONE;
     }
-    if (!strcmp(op, "close")) { if (a[1].t == T_INT && a[1].i) sq.close_v2((sqlite3 *)(intptr_t)a[1].i); return A_NONE; }
+    if (!strcmp(op, "close")) { if (a[1].t == T_INT && a[1].i) { sq_forget(); sq.close_v2((sqlite3 *)(intptr_t)a[1].i); } return A_NONE; }
     a_error("ValueError", "unknown sqlite operation '%s'", op);
 }

@@ -14,7 +14,7 @@
 /* =================================================================== memory: mark and sweep at safe points */
 AFrame *a_frame = NULL;
 static AObj *a_objects = NULL;
-size_t a_allocated = 0, a_threshold = 64u << 20;
+size_t a_allocated = 0, a_threshold = 4u << 20;      /* small: short pauses (a server's p99); grows to 2x the live heap */
 typedef struct ARoots { AV *slots; int n; struct ARoots *next; } ARoots;
 static ARoots *a_roots = NULL;
 AHandler *a_handler = NULL;
@@ -178,6 +178,8 @@ static void a_collect(void) {
     if (a_threshold < live * 2) a_threshold = live * 2;
 }
 void a_gc_full(void) { a_collect(); }
+/* APSI_GC_MB: megabytes allocated between collections (the floor; it grows to twice the live heap) */
+void a_gc_config(void) { const char *e = getenv("APSI_GC_MB"); if (e && atoi(e) > 0) a_threshold = (size_t)atoi(e) << 20; }
 extern size_t a_dev_since, a_dev_limit;
 void a_gc_now(void) { a_collect(); a_dev_since = 0; }
 
@@ -4157,7 +4159,9 @@ static LONG WINAPI a_crash_filter(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 #endif
+void a_gc_config(void);
 void a_init(int argc, char **argv) {
+    a_gc_config();
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     SetUnhandledExceptionFilter(a_crash_filter);
