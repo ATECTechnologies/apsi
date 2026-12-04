@@ -130,6 +130,59 @@ class Detection(unittest.TestCase):
         x0, y0, x1, y1 = r.objects[0].box
         self.assertTrue(abs(x0 - 150) <= 2 and abs(y0 - 100) <= 2 and abs(x1 - 199) <= 2 and abs(y1 - 139) <= 2)
 
+    def test_people_side_by_side_are_two(self):
+        m = np.zeros((240, 320), bool)
+        m[100:180, 100:132] = True                  # two people shoulder to shoulder: one wide group
+        m[102:180, 133:163] = True
+        self.assertEqual(len(rt.blobs(m, split=False)), 1)
+        self.assertEqual(len(rt.blobs(m, aspect=0.4)), 2)
+        v = m.copy()
+        v[100:140, 128:136] = False                 # a narrow place between them: split without an aspect
+        b = rt.blobs(v)
+        self.assertEqual(len(b), 2)
+
+    def test_parts_of_one_body_stay_one(self):
+        m = np.zeros((240, 320), bool)
+        m[60:80, 150:166] = True                    # a head
+        m[84:160, 144:172] = True                   # the body, the neck lost in the mask
+        self.assertEqual(len(rt.blobs(m, cell=4)), 1)
+        self.assertEqual(len(rt.blobs(m, cell=4, join=0)), 2)
+
+    def test_shadow_and_local_light_are_not_objects(self):
+        rng = np.random.default_rng(3)
+        base = rng.integers(60, 120, (240, 320, 3)).astype(np.float32)
+        bg = rt.background(warmup=5)
+        for _ in range(10):
+            r = bg.update(base)
+        f = base.copy()
+        f[150:200, 50:150] *= 0.65                  # a shadow
+        f[:, 200:] += 40                            # a lamp on the right
+        r = bg.update(f)
+        self.assertEqual(r.objects, [])
+        self.assertFalse(r.relearned)
+        f[60:100, 230:260] = 250                    # a real thing in the lit part
+        r = bg.update(f)
+        self.assertEqual(len(r.objects), 1)
+        r = bg.update(base * 0.4)                   # the lights dim: every pixel scaled, nothing moved
+        self.assertEqual(r.objects, [])
+        moved = rng.integers(0, 256, (240, 320, 3)).astype(np.float32)
+        r = bg.update(moved)                        # the camera moved: learned again, not one giant object
+        self.assertTrue(r.relearned)
+        self.assertEqual(r.objects, [])
+
+    def test_tracker_keeps_hidden_track(self):
+        tr = rt.tracker(min_hits=2, max_missed=2)
+        for k in range(5):
+            out = tr.update([[10 + 5 * k, 50], [100 - 5 * k, 50]])
+        ids = sorted(t.id for t in out)
+        big = rt._record(box=[40, 30, 80, 70], cx=60, cy=50)
+        for k in range(5):                          # one walks behind the other: only one thing is seen
+            out = tr.update([big])
+        self.assertTrue(any(t.occluded for t in out))
+        for k in range(3):
+            out = tr.update([[70 + 5 * k, 50], [40 - 5 * k, 50]])
+        self.assertEqual(sorted(t.id for t in out), ids)
+
     def test_tracker_keeps_ids_and_velocity(self):
         tr = rt.tracker(min_hits=2)
         out = []

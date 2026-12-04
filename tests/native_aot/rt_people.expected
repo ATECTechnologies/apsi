@@ -1,0 +1,8 @@
+1 2 [[100, 100, 131, 179], [133, 102, 162, 179]]
+2 [[100, 100, 131, 179], [133, 102, 162, 179]]
+1 2
+shadow and lamp 0 false
+a thing in the lamp light [[230, 60, 259, 99]]
+dimmed 0 false -54
+camera moved 0 true 1
+hidden [false, true] 2

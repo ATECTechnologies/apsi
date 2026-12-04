@@ -816,9 +816,17 @@ BI(lb_npz_load) {
 }
 
 /* ------------------------------------------------------------------ the HTTP server */
-typedef struct { sock_t fd; char *in; size_t inl, incap; char *out; size_t outl, outpos; double deadline; int state, close_after; char peer[64];
+typedef struct { sock_t fd; char *in; size_t inl, incap; char *out; size_t outl, outpos, outcap; double deadline; int state, close_after; char peer[64];
                  int ws, ws_open, ws_pinged, fragop; int64_t wsid; char *frag; size_t fragl; double ws_seen;
                  void *tls; int hs; void *h2; int pfi; } Conn;     /* pfi: its entry in this round's poll list, -1 none */
+/* idle connections give their 8 KB input buffer back to a small pool, so a busy keep-alive connection does not
+   malloc and free 8 KB per request while 10k idle ones still hold no buffer */
+static _Thread_local char *buf_pool[256]; static _Thread_local int buf_pool_n;
+static void pool_give(char *b, size_t cap) { if (b && cap == 8192 && buf_pool_n < 256) buf_pool[buf_pool_n++] = b; else free(b); }
+static void conn_park(Conn *c) {          /* every pooled block is 8193 bytes: 8 KB plus a NUL */
+    pool_give(c->in, c->incap); c->in = NULL; c->incap = 0;
+    pool_give(c->out, c->outcap); c->out = NULL; c->outcap = 0;
+}
 /* TLS for the server (OpenSSL, in apsi_net.c): io returns bytes, 0 when closed, -1 to wait, -2 on an error;
    hs returns 1 when the handshake is done, 0 / 2 to wait for reading / writing, -1 on an error */
 static int srv_tls_setup(const char *cert, const char *key, char *err, size_t errn);
@@ -843,6 +851,7 @@ static long conn_send(Conn *c, const char *b, size_t n) {
 static int conn_fill(Conn *c) {
     int any = 0;
     for (;;) {
+        if (!c->in && buf_pool_n) { c->in = buf_pool[--buf_pool_n]; c->incap = 8192; }
         if (c->incap - c->inl < 4096) { size_t n2 = c->incap ? c->incap * 2 : 8192; char *q = (char *)realloc(c->in, n2 + 1); if (!q) return -1; c->in = q; c->incap = n2; }
         long got = conn_recv(c, c->in + c->inl, c->incap - c->inl);
         if (got == -1) return any;
@@ -867,7 +876,18 @@ static const char *reason(int st) {
 }
 static void out_add(Conn *c, const char *s, size_t n) {
     if (c->outl + n + 1 > (size_t)-1 / 2) return;
-    char *p = (char *)realloc(c->out, c->outl + n + 1); if (!p) return; c->out = p; memcpy(c->out + c->outl, s, n); c->outl += n;
+    if (c->outl + n + 1 > c->outcap || !c->out) {          /* grows by doubling: one answer is a few appends, not a realloc each */
+        if (!c->out && buf_pool_n) { c->out = buf_pool[--buf_pool_n]; c->outcap = 8192; }
+        size_t cap = c->outcap < 8192 ? 8192 : c->outcap;
+        while (cap < c->outl + n + 1) cap *= 2;
+        if (cap != c->outcap || !c->out) { char *p = (char *)realloc(c->out, cap + 1); if (!p) return; c->out = p; c->outcap = cap; }
+    }
+    memcpy(c->out + c->outl, s, n); c->outl += n;
+}
+/* an answer was sent: a small buffer stays for the next one, a big one goes back */
+static void out_done(Conn *c) {
+    if (c->outcap > 65536) { free(c->out); c->out = NULL; c->outcap = 0; }
+    c->outl = c->outpos = 0;
 }
 static void respond_raw(Conn *c, int status, const char *ctype, const char *body, size_t bl, int close_after, const char *extra) {
     char h[512]; int k = snprintf(h, sizeof h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%sConnection: %s\r\n\r\n",
@@ -880,7 +900,9 @@ static void respond_error(Conn *c, int status, const char *msg) {
     respond_raw(c, status, "application/json", b, (size_t)k, 1, "X-Content-Type-Options: nosniff\r\n");
 }
 static int tok_char(int ch) { return ch > 32 && ch < 127 && !strchr("()<>@,;:\\\"/[]?={}", ch); }
-typedef struct { AV handler; int64_t max_body; double t_head, t_body, t_idle; int log; int64_t served; AV ws_handler; double ping; int64_t max_message; } Srv;
+typedef struct { AV handler; int64_t max_body; double t_head, t_body, t_idle; int log; int64_t served; AV ws_handler; double ping; int64_t max_message;
+                 double shed, round_start; int64_t shed_count, per_ip;
+                 AV defaults; } Srv;   /* defaults: [name, value] pairs every answer gets unless it set that header itself */
 /* the server's connections (one server runs at a time): __ws_send / __ws_close reach a WebSocket by its id */
 static Conn *srv_cs = NULL; static int srv_nc = 0;
 static void ws_frame(Conn *c, int op, const char *data, size_t n) {
@@ -1051,10 +1073,30 @@ static size_t http_request(Srv *S, Conn *c) {
     /* the request, to the program */
     AV req = a_dict(); A_PUSH(req); ADict *R = (ADict *)req.o;
     char *qm = strchr(target, '?'); AV path = a_strn(target, qm ? qm - target : (int64_t)strlen(target)); A_PUSH(path);
-    a_dict_set(R, a_str("method"), a_str(method)); a_dict_set(R, a_str("path"), path); a_dict_set(R, a_str("query"), a_str(qm ? qm + 1 : ""));
-    a_dict_set(R, a_str("target"), a_str(target)); a_dict_set(R, a_str("headers"), hd); a_dict_set(R, a_str("peer"), a_str(c->peer));
-    a_dict_set(R, a_str("version"), a_str(ver)); a_dict_set(R, a_str("body"), chunked ? cbody : a_strn(c->in + hlen, clen));
+    /* the keys and the usual values made once (a request allocates only what is its own) */
+    static AV rk[14]; static int rk_ready;
+    if (!rk_ready) {
+        const char *names[14] = {"method", "path", "query", "target", "headers", "peer", "version", "body",
+                                 "GET", "POST", "HTTP/1.1", "HTTP/1.0", "", "127.0.0.1"};
+        for (int i = 0; i < 14; i++) rk[i] = a_str(names[i]);
+        a_root(rk, 14); rk_ready = 1;
+    }
+    AV mv = !strcmp(method, "GET") ? rk[8] : !strcmp(method, "POST") ? rk[9] : a_str(method);
+    a_dict_set(R, rk[0], mv); a_dict_set(R, rk[1], path); a_dict_set(R, rk[2], qm && qm[1] ? a_str(qm + 1) : rk[12]);
+    a_dict_set(R, rk[3], qm ? a_str(target) : path); a_dict_set(R, rk[4], hd);
+    a_dict_set(R, rk[5], !strcmp(c->peer, "127.0.0.1") ? rk[13] : a_str(c->peer));
+    a_dict_set(R, rk[6], !strcmp(ver, "HTTP/1.1") ? rk[10] : !strcmp(ver, "HTTP/1.0") ? rk[11] : a_str(ver));
+    a_dict_set(R, rk[7], chunked ? cbody : (clen > 0 ? a_strn(c->in + hlen, clen) : rk[12]));
     AV res = A_NONE; AHandler h; double t0 = now_s(); int failed = 0;
+    if (S->shed > 0 && t0 - S->round_start > S->shed) {
+        /* overloaded: this round of the event loop has run longer than shed_after, so the requests still waiting in
+           it get a quick 503 with Retry-After instead of an answer that comes too late (and the server stays quick
+           for the requests after) */
+        a_ntmp = sp; S->shed_count++;
+        const char *b = "{\"error\":\"the server is overloaded, try again\",\"status\":503}";
+        respond_raw(c, 503, "application/json", b, strlen(b), 0, "Retry-After: 1\r\nX-Content-Type-Options: nosniff\r\n");
+        return hlen + (size_t)clen;
+    }
     if (!A_TRY(h)) { res = a_call(S->handler, 1, &req, NULL); a_handler = h.prev; }
     else { failed = 1; AV m = a_to_str(a_exc); fprintf(stderr, "[apsi web] %s %s: %s\n", method, target, STR(m)->s); }
     A_PUSH(res);
@@ -1064,6 +1106,21 @@ static size_t http_request(Srv *S, Conn *c) {
         AV body = t->v[2]; if (!a_is(body, O_STR)) body = a_to_str(body); A_PUSH(body);
         char line[160]; int k = snprintf(line, sizeof line, "HTTP/1.1 %d %s\r\n", status, reason(status)); out_add(c, line, (size_t)k);
         AV hs = t->v[1];
+        if (a_is(hs, O_DICT)) {       /* the response's own headers as a dict, then the server's defaults it lacks */
+            ADict *d = (ADict *)hs.o;
+            for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) {
+                AV hk = a_to_str(d->e[i].k); A_PUSH(hk); AV hv = a_to_str(d->e[i].v); A_PUSH(hv);
+                if (strpbrk(STR(hk)->s, "\r\n:") || strpbrk(STR(hv)->s, "\r\n") || !strcmp(STR(hk)->s, "X-Apsi-WS-Id")) continue;
+                out_add(c, STR(hk)->s, (size_t)STR(hk)->len); out_add(c, ": ", 2); out_add(c, STR(hv)->s, (size_t)STR(hv)->len); out_add(c, "\r\n", 2);
+            }
+            if (a_is(S->defaults, O_LIST)) for (int64_t i = 0; i < ((AList *)S->defaults.o)->len; i++) {
+                AV pr = ((AList *)S->defaults.o)->v[i]; AV dv;
+                if (!a_is(pr, O_LIST) || ((AList *)pr.o)->len != 2) continue;
+                AV hk = ((AList *)pr.o)->v[0], hv = ((AList *)pr.o)->v[1];
+                if (!a_is(hk, O_STR) || !a_is(hv, O_STR) || a_dict_get((ADict *)hs.o, hk, &dv)) continue;
+                out_add(c, STR(hk)->s, (size_t)STR(hk)->len); out_add(c, ": ", 2); out_add(c, STR(hv)->s, (size_t)STR(hv)->len); out_add(c, "\r\n", 2);
+            }
+        }
         if (a_is(hs, O_LIST) || a_is(hs, O_TUPLE)) for (int64_t i = 0; i < ((AList *)hs.o)->len; i++) {
             AV pr = ((AList *)hs.o)->v[i]; if (!(a_is(pr, O_LIST) || a_is(pr, O_TUPLE)) || ((AList *)pr.o)->len != 2) continue;
             AV hk = a_to_str(((AList *)pr.o)->v[0]); A_PUSH(hk); AV hv = a_to_str(((AList *)pr.o)->v[1]); A_PUSH(hv);
@@ -1094,14 +1151,41 @@ static void set_nonblock(sock_t fd) {
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
 #endif
 }
+/* a response's headers as [name, value] pairs: a dict comes with the server's defaults it lacks (for HTTP/2) */
+static AV hs_pairs(Srv *S, AV hs) {
+    if (!a_is(hs, O_DICT)) return hs;
+    AV out = a_list(0, NULL); A_PUSH(out); ADict *d = (ADict *)hs.o;
+    for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { AV kv[2] = {d->e[i].k, d->e[i].v}; a_list_append((AList *)out.o, a_list(2, kv)); }
+    if (a_is(S->defaults, O_LIST)) for (int64_t i = 0; i < ((AList *)S->defaults.o)->len; i++) {
+        AV pr = ((AList *)S->defaults.o)->v[i]; AV dv;
+        if (a_is(pr, O_LIST) && ((AList *)pr.o)->len == 2 && !a_dict_get(d, ((AList *)pr.o)->v[0], &dv)) a_list_append((AList *)out.o, pr);
+    }
+    return out;
+}
 #include "apsi_h2.c"
+/* connections per client address: an open-addressing table of (address hash, count) */
+static uint64_t *pc_key; static int64_t *pc_n; static size_t pc_cap;
+static int peer_local(const char *ip) { return !strncmp(ip, "127.", 4) || !strcmp(ip, "::1") || !strncmp(ip, "::ffff:127.", 11); }
+static int64_t peer_count(const char *ip, int delta) {
+    uint64_t h = 1469598103934665603ULL; for (const char *q = ip; *q; q++) h = (h ^ (unsigned char)*q) * 1099511628211ULL;
+    if (!h) h = 1;
+    if (!pc_cap) { pc_cap = 1 << 14; pc_key = (uint64_t *)calloc(pc_cap, 8); pc_n = (int64_t *)calloc(pc_cap, 8); if (!pc_key || !pc_n) { pc_cap = 0; return 0; } }
+    size_t i = (size_t)h & (pc_cap - 1), first_free = (size_t)-1;
+    for (size_t k = 0; k < pc_cap; k++, i = (i + 1) & (pc_cap - 1)) {
+        if (pc_key[i] == h) { pc_n[i] += delta; if (pc_n[i] <= 0) { pc_n[i] = 0; } return pc_n[i]; }
+        if (!pc_key[i]) { if (first_free == (size_t)-1) first_free = i; break; }
+        if (!pc_n[i] && first_free == (size_t)-1) first_free = i;
+    }
+    if (delta <= 0 || first_free == (size_t)-1) return 0;
+    pc_key[first_free] = h; pc_n[first_free] = delta; return delta;
+}
 static const char *nkids_note(int nproc) { return nproc > 1 ? " (in this process; the others stopped with it)" : ""; }
 /* __http_serve(host, port, handler, options): runs until Ctrl+C (or SIGTERM); returns the number of requests served */
 BI(lb_http_serve) {
     (void)self; (void)kw; const char *host = lib_str(a[0], "serve")->s; int64_t port = a[1].i; AV opt = n > 3 ? a[3] : A_NONE;
     if (a_policy_on()) a_net_check(host, port, "app.run() (listening)");     /* as apsi run */
     else a_need(A_PERM_NET, "serving HTTP");
-    Srv S = {a[2], 1 << 20, 10, 30, 15, 1, 0, A_NONE, 20.0, 16 << 20}; int64_t maxc = 10000; const char *tls_cert = NULL, *tls_key = NULL; int tls_on = 0;
+    Srv S = {a[2], 1 << 20, 10, 30, 15, 1, 0, A_NONE, 20.0, 16 << 20, 0.5, 0, 0, 1000}; int64_t maxc = 10000; const char *tls_cert = NULL, *tls_key = NULL; int tls_on = 0;
     int nproc = 1, is_child = 0;
     if (a_is(opt, O_DICT)) {
         AV v; ADict *o = (ADict *)opt.o;
@@ -1110,6 +1194,9 @@ BI(lb_http_serve) {
         if (a_dict_get(o, a_str("body_timeout"), &v)) S.t_body = a_c_f64(v);
         if (a_dict_get(o, a_str("keepalive_timeout"), &v)) S.t_idle = a_c_f64(v);
         if (a_dict_get(o, a_str("max_connections"), &v)) maxc = v.i;
+        if (a_dict_get(o, a_str("shed_after"), &v) && (v.t == T_FLOAT || v.t == T_INT)) S.shed = v.t == T_FLOAT ? v.f : (double)v.i;
+        if (a_dict_get(o, a_str("max_per_client"), &v) && v.t == T_INT) S.per_ip = v.i;
+        if (a_dict_get(o, a_str("default_headers"), &v) && a_is(v, O_LIST)) S.defaults = v;
         if (a_dict_get(o, a_str("log"), &v)) S.log = a_truthy(v);
         if (a_dict_get(o, a_str("ws"), &v)) S.ws_handler = v;
         if (a_dict_get(o, a_str("ping"), &v)) S.ping = a_c_f64(v);
@@ -1174,7 +1261,7 @@ BI(lb_http_serve) {
         int base = np;
         for (int i = 0; i < srv_nc; i++) { srv_cs[i].pfi = np; pf[np].fd = srv_cs[i].fd; pf[np].events = srv_cs[i].hs ? (short)(srv_cs[i].hs == 3 ? POLLOUT : POLLIN) : srv_cs[i].state == C_WRITE ? POLLOUT : (srv_cs[i].state == C_WS || srv_cs[i].state == C_H2) ? (short)(POLLIN | (srv_cs[i].outl > srv_cs[i].outpos ? POLLOUT : 0)) : POLLIN; pf[np].revents = 0; np++; }
         int r = sock_poll(pf, (unsigned)np, 250);
-        double t = now_s();
+        double t = now_s(); S.round_start = t;
         if (http_stop) for (int i = 0; i < srv_nc; i++) if (srv_cs[i].state != C_WRITE) srv_cs[i].deadline = 0;     /* shutting down: finish answers only */
         if (r > 0 && base && (pf[0].revents & POLLIN)) for (int acc = 0; acc < 64 && srv_nc < maxc; acc++) {
             struct sockaddr_storage sa; socklen_t sl = sizeof sa; sock_t fd = accept(L, (struct sockaddr *)&sa, &sl);
@@ -1185,6 +1272,15 @@ BI(lb_http_serve) {
             if (tls_on) { c->tls = srv_tls_new(fd); if (!c->tls) { sock_close(fd); srv_nc--; continue; } c->hs = 1; }
             if (sa.ss_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)&sa)->sin_addr, c->peer, sizeof c->peer);
             else inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&sa)->sin6_addr, c->peer, sizeof c->peer);
+            if (S.per_ip > 0 && !peer_local(c->peer) && peer_count(c->peer, 1) > S.per_ip) {
+                /* one address holding more than max_per_client connections (a flood from one machine): refused,
+                   so it cannot take the connections every other client needs */
+                peer_count(c->peer, -1);
+                static const char busy[] = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 5\r\nConnection: close\r\n\r\n";
+                (void)send(fd, busy, sizeof busy - 1, 0);
+                if (c->tls) srv_tls_free(c->tls);
+                sock_close(fd); srv_nc--; continue;
+            }
         }
         for (int i = 0; i < srv_nc; i++) {
             Conn *c = &srv_cs[i]; short ev = c->pfi >= base && c->pfi < np && pf[c->pfi].fd == c->fd ? pf[c->pfi].revents : 0;
@@ -1200,7 +1296,7 @@ BI(lb_http_serve) {
                     long put = conn_send(c, c->out + c->outpos, c->outl - c->outpos);
                     if (put < 0) { if (put == -2) drop = 1; goto next; }
                     c->outpos += (size_t)put;
-                    if (c->outpos == c->outl) { free(c->out); c->out = NULL; c->outl = c->outpos = 0; if (c->close_after) { drop = 1; goto next; } }
+                    if (c->outpos == c->outl) { out_done(c); if (c->close_after) { drop = 1; goto next; } }
                 }
                 if (ev & (POLLIN | POLLHUP)) {
                     int f = conn_fill(c);
@@ -1220,7 +1316,7 @@ BI(lb_http_serve) {
                     long put = conn_send(c, c->out + c->outpos, c->outl - c->outpos);
                     if (put < 0) { if (put == -2) drop = 1; goto next; }
                     c->outpos += (size_t)put;
-                    if (c->outpos == c->outl) { free(c->out); c->out = NULL; c->outl = c->outpos = 0; }
+                    if (c->outpos == c->outl) out_done(c);
                 }
                 if (ev & (POLLIN | POLLHUP)) {
                     int f = conn_fill(c);
@@ -1243,14 +1339,16 @@ BI(lb_http_serve) {
                 }
                 if (c->state == C_IDLE) { c->state = C_HEAD; c->deadline = t + S.t_head; }
                 if (c->inl > 16384 + (size_t)S.max_body + 64) { respond_error(c, 413, "request too large"); goto next; }
-                size_t used = http_request(&S, c);
+                size_t used = http_request(&S, c); c = &srv_cs[i];
                 if (used) { memmove(c->in, c->in + used, c->inl - used); c->inl -= used; }
-            } else if (c->state == C_WRITE && (ev & POLLOUT)) {
+                if (c->state == C_WRITE) ev |= POLLOUT;   /* the answer goes out now, not one poll later */
+            }
+            if (c->state == C_WRITE && (ev & POLLOUT)) {
                 long put = conn_send(c, c->out + c->outpos, c->outl - c->outpos);
                 if (put < 0) { if (put == -2) drop = 1; goto next; }
                 c->outpos += (size_t)put;
                 if (c->outpos == c->outl) {
-                    free(c->out); c->out = NULL; c->outl = c->outpos = 0;
+                    out_done(c);
                     if (c->ws) {                       /* the upgrade is answered: the socket is open */
                         c->state = C_WS; c->ws_open = 1; c->ws_seen = t; c->deadline = 1e300;
                         ws_event(&S, "open", c, A_NONE); c = &srv_cs[i];
@@ -1259,7 +1357,7 @@ BI(lb_http_serve) {
                     }
                     if (c->close_after || http_stop) { drop = 1; goto next; }
                     c->state = C_IDLE; c->deadline = t + S.t_idle;
-                    if (!c->inl && c->in) { free(c->in); c->in = NULL; c->incap = 0; }   /* idle: memory stays flat */
+                    if (!c->inl && c->in) conn_park(c);   /* idle: memory stays flat */
                     if (c->inl) { c->state = C_HEAD; size_t used = http_request(&S, c); if (used) { memmove(c->in, c->in + used, c->inl - used); c->inl -= used; } }   /* a pipelined request */
                 }
             }
@@ -1270,7 +1368,8 @@ BI(lb_http_serve) {
             if (drop) {
                 if (c->ws && c->ws_open) { c->ws_open = 0; ws_event(&S, "close", c, a_int(1006)); c = &srv_cs[i]; }
                 if (c->h2) h2_free(c);
-                if (c->tls) srv_tls_free(c->tls); sock_close(c->fd); free(c->in); free(c->out); free(c->frag); srv_cs[i] = srv_cs[--srv_nc]; i--; }
+                if (S.per_ip > 0 && !peer_local(c->peer)) peer_count(c->peer, -1);
+                if (c->tls) srv_tls_free(c->tls); sock_close(c->fd); conn_park(c); free(c->frag); srv_cs[i] = srv_cs[--srv_nc]; i--; }
         }
         a_gc_safe();
     }
@@ -1284,7 +1383,9 @@ BI(lb_http_serve) {
 #ifdef SIGTERM
     signal(SIGTERM, old_term);
 #endif
-    fprintf(stderr, "[apsi web] stopped after %lld requests%s\n", (long long)S.served, nkids_note(nproc));
+    fprintf(stderr, "[apsi web] stopped after %lld requests%s", (long long)S.served, nkids_note(nproc));
+    if (S.shed_count) fprintf(stderr, " (%lld answered 503 while overloaded)", (long long)S.shed_count);
+    fputc('\n', stderr);
     a_ntmp = sp;
     return a_int(S.served);
 }

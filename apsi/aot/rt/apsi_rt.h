@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <setjmp.h>
 #include <stdio.h>
+#include <string.h>
 /* Windows x64 passes a 16-byte value (AV) through memory and returns it through a hidden pointer; the System V
    convention keeps it in two registers. Clang can use System V on Windows: every runtime function, builtin and
    compiled function uses it there (A_CC), calls into Windows and the C library keep the Windows convention. */
@@ -277,6 +278,18 @@ static inline int a_eqf(AV a, AV b) { if (a.t == T_INT && b.t == T_INT) return a
 static inline AV a_cmpv(int op, AV a, AV b) {
     if (a.t == T_INT && b.t == T_INT) switch (op) { case OP_LT: return a_bool(a.i < b.i); case OP_LE: return a_bool(a.i <= b.i); case OP_GT: return a_bool(a.i > b.i); case OP_GE: return a_bool(a.i >= b.i); case OP_EQ: return a_bool(a.i == b.i); case OP_NE: return a_bool(a.i != b.i); default: break; }
     if (a.t == T_FLOAT && b.t == T_FLOAT) switch (op) { case OP_LT: return a_bool(a.f < b.f); case OP_LE: return a_bool(a.f <= b.f); case OP_GT: return a_bool(a.f > b.f); case OP_GE: return a_bool(a.f >= b.f); case OP_EQ: return a_bool(a.f == b.f); case OP_NE: return a_bool(a.f != b.f); default: break; }
+    if (op == OP_EQ || op == OP_NE) {                     /* text against text, and none against plain values: no call */
+        int ne = op == OP_NE;
+        if (a.t == T_OBJ && b.t == T_OBJ && a.o->kind == O_STR && b.o->kind == O_STR) {
+            const struct AStr *x = (const struct AStr *)a.o, *y = (const struct AStr *)b.o;
+            return a_bool((x == y || (x->len == y->len && !memcmp(x->s, y->s, (size_t)x->len))) != ne);
+        }
+        if (a.t == T_NONE || b.t == T_NONE) {
+            AV o = a.t == T_NONE ? b : a;
+            if (o.t == T_NONE) return a_bool(!ne);
+            if (o.t != T_OBJ || o.o->kind == O_STR || o.o->kind == O_LIST || o.o->kind == O_DICT || o.o->kind == O_TUPLE) return a_bool(ne);
+        }
+    }
     return a_cmp_slow(op, a, b);
 }
 /* The same operations with the place they are written at (line << 12 | column): the fast paths are unchanged; only
@@ -304,6 +317,10 @@ static inline AV a_binop_tmp_at(int op, AV a, AV b, int pos) {
 }
 static inline AV a_cmpv_at(int op, AV a, AV b, int pos) {
     if ((a.t == T_INT && b.t == T_INT) || (a.t == T_FLOAT && b.t == T_FLOAT)) return a_cmpv(op, a, b);
+    if ((op == OP_EQ || op == OP_NE) && ((a.t == T_OBJ && b.t == T_OBJ && a.o->kind == O_STR && b.o->kind == O_STR) || a.t == T_NONE || b.t == T_NONE)) {
+        AV o = a.t == T_NONE ? b : a;
+        if (o.t != T_OBJ || o.o->kind == O_STR || o.o->kind == O_LIST || o.o->kind == O_DICT || o.o->kind == O_TUPLE) return a_cmpv(op, a, b);
+    }
     return a_cmp_at(op, a, b, pos);
 }
 static inline AV a_getitem_at(AV o, AV i, int pos) {      /* a list or tuple read with a whole number: no call */

@@ -43,6 +43,7 @@ import sys
 import threading
 import time
 
+import math
 import numpy as np
 
 from .units import Quantity
@@ -1194,8 +1195,9 @@ def video(source, process, fps=None, seconds=None, frames=None, adapt=False, min
 
 
 # ------------------------------------------------------------------------------------------- detection
-def _label_cells(active):
-    """Connected groups (8-neighbour) of True cells in a small 2-D grid: a list of index arrays."""
+def _label_cells(active, reach_y=1):
+    """Connected groups of True cells in a small 2-D grid (8 neighbours; cells up to `reach_y` rows apart also
+    join): a list of index arrays, in the order the native runtime finds them."""
     h, w = active.shape
     flat = active.ravel()
     seen = np.zeros(flat.size, bool)
@@ -1209,7 +1211,7 @@ def _label_cells(active):
             i = stack.pop()
             members.append(i)
             y, x = divmod(i, w)
-            for dy in (-1, 0, 1):
+            for dy in range(-reach_y, reach_y + 1):
                 yy = y + dy
                 if yy < 0 or yy >= h:
                     continue
@@ -1224,16 +1226,70 @@ def _label_cells(active):
     return groups
 
 
-def blobs(mask, min_area=0.0005, cell=None, max_blobs=32, scale=1):
+def _valley(p, x0, x1):
+    """The column where two side-by-side things touch, or -1 (as the native runtime): two humps of at least half
+    the highest column and between them a valley at most half the lower hump."""
+    if x1 - x0 + 1 < 5:
+        return -1
+    M = max(p[x0:x1 + 1])
+    best, bs = -1, 0.0
+    for v in range(x0 + 2, x1 - 1):
+        L = max(p[x0:v])
+        R = max(p[v + 1:x1 + 1])
+        lo = min(L, R)
+        if L < 0.5 * M or R < 0.5 * M or lo <= 0 or p[v] > 0.5 * lo:
+            continue
+        sc = p[v] / lo
+        if best < 0 or sc < bs:
+            best, bs = v, sc
+    return best
+
+
+def _split(cnt, w, idx, depth=0, aspect=0.0):
+    """Split sorted cell indices at valleys (or, with an aspect, where a group is k things wide), depth first: a
+    list of index lists, as the native runtime."""
+    xs = [i % w for i in idx]
+    ys = [i // w for i in idx]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    v = -1
+    left_valley = False
+    prof = [0.0] * w
+    if depth < 6 and len(idx) >= 5:
+        for i in idx:
+            prof[i % w] += cnt[i]
+        v = _valley(prof, x0, x1)
+        if v >= 0:
+            left_valley = prof[v - 1] >= prof[v + 1]
+        elif aspect > 0:
+            wc, one = float(x1 - x0 + 1), aspect * float(y1 - y0 + 1)
+            if wc > 1.6 * one:
+                k = min(8, max(2, int(math.floor(wc / one + 0.5))))
+                t, r = x0 + wc / k, 0.25 * wc / k
+                lo, hi = max(x0 + 1, int(math.ceil(t - r))), min(x1, int(math.floor(t + r)))
+                for x in range(lo, hi + 1):
+                    if v < 0 or prof[x] < prof[v]:
+                        v = x
+    if v < 0:
+        return [idx]
+    left = [i for i in idx if i % w < v or (i % w == v and left_valley)]
+    right = [i for i in idx if not (i % w < v or (i % w == v and left_valley))]
+    return _split(cnt, w, left, depth + 1, aspect) + _split(cnt, w, right, depth + 1, aspect)
+
+
+def blobs(mask, min_area=0.0005, cell=None, max_blobs=32, scale=1, split=True, join=1, aspect=None):
     """The separate moving things in a mask: a list of record(box, cx, cy, area, fraction), largest first.
     box = [x0, y0, x1, y1] in pixels; min_area is a share of the frame (0.0005 = 0.05 %) or a pixel count (≥ 1).
     Pixels are grouped in cells of `cell` pixels (auto: 4 up to 640×480, 8 up to 1920×1080, 16 above), so the cost
-    stays a few milliseconds even at 4K; nearby parts of one object (an arm and a body) join into one blob."""
+    stays a few milliseconds even at 4K. Parts of one body up to `join` cells apart one above the other (a head and
+    a torso the mask lost the neck of) stay one thing; things side by side that touch (two people walking together)
+    are split at the narrow place between them (split=False keeps them whole). aspect = the width / height of one
+    thing (about 0.4 for people standing): a group much wider than that is cut into as many things as fit, even
+    when no narrow place shows (people walking shoulder to shoulder)."""
     m = _a(mask)
     if m.ndim == 3:
         m = m.max(axis=2)
     if m.dtype != bool:
-        m = m > 0
+        m = m != 0
     H, W = m.shape
     c = int(cell) if cell else (4 if H * W <= 320 * 240 else (8 if H * W <= 1280 * 1024 else 16))
     mv = m.view(np.uint8)
@@ -1252,129 +1308,200 @@ def blobs(mask, min_area=0.0005, cell=None, max_blobs=32, scale=1):
     need = float(min_area) if float(min_area) >= 1 else float(min_area) * total
     out = []
     ww = counts.shape[1]
-    for g in _label_cells(active):
-        cnt = counts.ravel()[g].astype(np.float64)
-        area = float(cnt.sum())
-        if area < need:
-            continue
-        ys, xs = np.divmod(g, ww)
-        # exact pixels inside the group's cells: a tight box and the true centre, not cell-sized steps
-        y0, y1, x0, x1 = int(ys.min()) * c, (int(ys.max()) + 1) * c, int(xs.min()) * c, (int(xs.max()) + 1) * c
-        sub = m[y0:y1, x0:x1]
-        rows = np.count_nonzero(sub, axis=1)
-        cols = np.count_nonzero(sub, axis=0)
-        ry, rx = np.flatnonzero(rows), np.flatnonzero(cols)
-        px = float(rows.sum())
-        cx = x0 + float(cols @ np.arange(cols.size)) / px
-        cy = y0 + float(rows @ np.arange(rows.size)) / px
-        s = float(scale)
-        out.append(_record(box=[int((x0 + rx[0]) * s), int((y0 + ry[0]) * s), int(((x0 + rx[-1] + 1) * s) - 1),
-                                int(((y0 + ry[-1] + 1) * s) - 1)],
-                           cx=cx * s, cy=cy * s, area=area * s * s, fraction=area / total))
+    cnt = counts.ravel().astype(np.float64)
+    s = float(scale)
+    for g in _label_cells(active, 1 + max(0, int(join))):
+        idx = sorted(int(i) for i in g)
+        for part in (_split(cnt, ww, idx, 0, float(aspect) if aspect else 0.0) if split else [idx]):
+            pa = np.asarray(part, np.intp)
+            area = float(cnt[pa].sum())
+            ys, xs = np.divmod(pa, ww)
+            cy0, cy1, cx0, cx1 = int(ys.min()), int(ys.max()), int(xs.min()), int(xs.max())
+            grid = np.zeros((cy1 - cy0 + 1, cx1 - cx0 + 1), bool)
+            grid[ys - cy0, xs - cx0] = True
+            pm = np.repeat(np.repeat(grid, c, axis=0), c, axis=1) & m[cy0 * c:(cy1 + 1) * c, cx0 * c:(cx1 + 1) * c]
+            py, px = np.nonzero(pm)
+            if py.size == 0 or area < need:
+                continue
+            py = py + cy0 * c
+            px = px + cx0 * c
+            n = float(py.size)
+            out.append(_record(box=[int(int(px.min()) * s), int(int(py.min()) * s), int((int(px.max()) + 1) * s) - 1,
+                                    int((int(py.max()) + 1) * s) - 1],
+                               cx=float(px.sum()) / n * s, cy=float(py.sum()) / n * s, area=area * s * s,
+                               fraction=area / total))
     out.sort(key=lambda b: -b.fields["area"])
     return out[:int(max_blobs)]
+
+
+def _median_at(v):
+    """The element a full sort puts at len // 2 (the native runtime's median)."""
+    return float(np.partition(v, v.size // 2)[v.size // 2])
 
 
 class Background:
     """A per-pixel model of the empty scene that learns as it watches: mean and spread of every pixel, so a pixel
     counts as foreground only when it differs by more than `k` × its own usual noise (and at least `min_diff`).
-    A change of lighting over the whole frame is taken out first, so switching on a lamp or a camera's
-    auto-exposure does not light up the whole mask. Things that stop moving fade into the background after about
-    `absorb` frames of standing still (none = never); this also clears "ghosts", the places an object stood while the
-    model was learning. Moving things are never learned into the scene."""
+    A change of lighting is taken out tile by tile (`tile` pixels; the median change of the tile's pixels that were
+    background in the last frame), so a lamp on one side, a cloud over half the scene or a camera's auto-exposure
+    does not light up the mask. shadows: a pixel darker by a steady factor whose texture is unchanged is a shadow,
+    not an object. ghost: what the scene had in it while learning (a person standing there) goes after this many
+    frames of standing still. aspect: see rt.blobs (0.4 for people). clean: a 3×3 majority vote takes out single noisy pixels and closes pinholes. relearn: when more
+    than this share of the frame changes at once (the lights went off, the camera moved) the scene is learned again
+    instead of reporting one giant object. Things that stop moving fade into the background after about `absorb`
+    frames of standing still (none = never); this also clears "ghosts", the places an object stood while the model
+    was learning. Moving things are never learned into the scene."""
 
-    def __init__(self, alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=60, step=None):
+    def __init__(self, alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=60, step=None, tile=32, shadows=True,
+                 clean=True, relearn=0.6, ghost=8, aspect=None):
         self.alpha, self.k, self.min_diff = float(alpha), float(k), float(min_diff)
         self.warmup, self.absorb, self.step = int(warmup), absorb, step
-        self.mean = self.var = self.prev = self.still = None
+        self.tile, self.shadows, self.clean, self.relearn = tile, shadows, clean, relearn
+        self.ghost, self.aspect = ghost, aspect
+        self.mean = self.var = self.prev = self.still = self.fgprev = None
         self.n = 0
         self.light = 0.0
+        self.relearns = 0
 
     def reset(self):
-        self.mean = self.var = self.prev = self.still = None
+        self.mean = self.var = self.prev = self.still = self.fgprev = None
         self.n = 0
 
     def update(self, frame, min_area=0.0005):
-        """Learn from one frame; returns record(moving, fraction, mask, objects, light). objects = rt.blobs of the
-        mask in full-frame pixels; light = the brightness change that was compensated."""
+        """Learn from one frame; returns record(moving, fraction, mask, objects, light, relearned). objects =
+        rt.blobs of the mask in full-frame pixels; light = the brightness change of the whole frame."""
         g = gray(frame)
         H, W = g.shape[:2]
         st = self.step if self.step is not None else (2 if H * W > 640 * 480 else 1)
         st = max(1, int(st))
-        x = (g[::st, ::st] if st > 1 else g).astype(np.float32)
+        x = np.ascontiguousarray((g[::st, ::st] if st > 1 else g), dtype=np.float32)
         if self.mean is None or self.mean.shape != x.shape:
             self.mean, self.var = x.copy(), np.full(x.shape, 25.0, np.float32)
-            self.prev, self.still = x.copy(), np.zeros(x.shape, np.int32)
+            self.prev, self.still = x.copy(), np.zeros(x.shape, np.float32)
+            self.fgprev = None
             self.n = 1
-            return _record(moving=False, fraction=0.0, mask=np.zeros(x.shape, bool), objects=[], light=0.0)
-        d = x - self.mean
-        smp = d[::4, ::4].ravel()                            # whole-frame brightness change (most pixels are scene):
-        shift = float(np.partition(smp, smp.size // 2)[smp.size // 2]) if smp.size else 0.0   # the median
-        self.light = shift
-        a = 1.0 / (self.n + 1) if self.n < self.warmup else self.alpha
-        hold = int(self.absorb) if self.absorb else 0
-        k2, md2 = self.k * self.k, self.min_diff * self.min_diff
-        fg = np.empty(x.shape, bool)
-        learning = self.n < self.warmup
+            return _record(moving=False, fraction=0.0, mask=np.zeros(x.shape, bool), objects=[], light=0.0,
+                           relearned=False)
         mean, var, prev, still = self.mean, self.var, self.prev, self.still
-
-        def band(r0, r1):                                  # all in place, one band of rows per core
-            dd = d[r0:r1]
-            dd -= shift
-            sq = dd * dd
-            v = var[r0:r1]
-            f = fg[r0:r1]
-            xx = x[r0:r1]
-            lim = v * k2
-            np.maximum(lim, md2, out=lim)
-            if learning:
-                f[:] = False
-            else:
-                np.greater(sq, lim, out=f)
-            # background pixels learn; foreground never does, but foreground that stands still for `absorb` frames
-            # becomes background at once (a parked object, or a ghost where something stood during learning)
-            st = still[r0:r1]
-            if hold:
-                moved = np.subtract(xx, prev[r0:r1])
-                moved -= shift
-                np.multiply(moved, moved, out=moved)
-                lim *= 0.25
-                fs = np.less_equal(moved, lim)
-                fs &= f
-                st += fs
-                st *= fs
-            keep = ~f
-            dd *= keep
-            dd *= np.float32(a)
-            dd += shift
-            mean[r0:r1] += dd
-            sq -= v
-            sq *= keep
-            sq *= np.float32(a)
-            v += sq
-            np.maximum(v, 4.0, out=v)
-            if hold and st.max(initial=0) >= hold:
-                snap = st >= hold
-                mean[r0:r1][snap] = xx[snap]
-                st[snap] = 0
-                f[snap] = False
-            prev[r0:r1] = xx
-        _par_rows(x.shape[0], band, min_rows=max(16, 65536 // max(1, x.shape[1])))
+        Hh, Ww = x.shape
+        d0 = x - mean
+        smp = d0[::4, ::4].ravel()                          # the whole frame's change: the median of every 4th pixel
+        shift = _median_at(smp) if smp.size else 0.0
+        self.light = shift
+        T = int(self.tile) if self.tile else 0
+        if T <= 0 or T % 4:
+            T = 0
+        s = np.float32(shift)
+        if T:                                               # each tile's own change, from pixels that were scene
+            fp = self.fgprev
+            ts = np.empty(((Hh + T - 1) // T, (Ww + T - 1) // T), np.float32)
+            for ty in range(0, Hh, T):
+                for tx in range(0, Ww, T):
+                    v = d0[ty:ty + T:4, tx:tx + T:4]
+                    if fp is not None:
+                        v = v[~fp[ty:ty + T:4, tx:tx + T:4]]
+                    v = np.ascontiguousarray(v).ravel()
+                    ts[ty // T, tx // T] = np.float32(_median_at(v)) if v.size >= 8 else np.float32(shift)
+            gh, gw = ts.shape
+            if gh * gw > 1:                                 # light changes over areas, an object is local:
+                t2 = np.empty_like(ts)                      # the median of each tile and its neighbours
+                for ty in range(gh):
+                    for tx in range(gw):
+                        t2[ty, tx] = _median_at(np.ascontiguousarray(ts[max(0, ty - 1):ty + 2, max(0, tx - 1):tx + 2]).ravel())
+                ts = t2
+                # a tile follows its own light only when it differs from the whole frame by min_diff or more
+                md = np.sqrt(np.float32(self.min_diff * self.min_diff))
+                ts = np.where(np.abs(ts - np.float32(shift)) < md, np.float32(shift), ts).astype(np.float32)
+            def up(t):
+                return np.repeat(np.repeat(t, T, axis=0), T, axis=1)[:Hh, :Ww]
+            # the light level that explains each pixel best: its tile's or a neighbouring tile's (a light edge
+            # inside a tile), tried in the native runtime's order
+            s = up(ts)
+            e = np.abs(d0 - s)
+            for c in (np.concatenate([ts[:, :1], ts[:, :-1]], axis=1), np.concatenate([ts[:, 1:], ts[:, -1:]], axis=1),
+                      np.concatenate([ts[:1], ts[:-1]], axis=0), np.concatenate([ts[1:], ts[-1:]], axis=0)):
+                cu = up(c)
+                ec = np.abs(d0 - cu)
+                better = ec < e
+                s = np.where(better, cu, s)
+                e = np.where(better, ec, e)
+            gain = _median_at(np.ascontiguousarray((x[::4, ::4] + np.float32(1)) / (mean[::4, ::4] + np.float32(1))).ravel())
+            if abs(np.float32(gain) - np.float32(1)) >= np.float32(0.03):     # light that scales every pixel
+                cg = (np.float32(gain) - np.float32(1)) * mean
+                s = np.where(np.abs(d0 - cg) < e, cg, s)
+        learning = self.n < self.warmup
+        a = np.float32(1.0 / (self.n + 1) if learning else self.alpha)
+        hold = int(self.absorb) if self.absorb else 0
+        k2, md2 = np.float32(self.k * self.k), np.float32(self.min_diff * self.min_diff)
+        d = d0 - s
+        sq = d * d
+        lim = np.maximum(var * k2, md2)
+        fg = np.zeros(x.shape, bool) if learning else sq > lim
+        shadow = np.zeros(x.shape, bool)
+        if self.shadows and fg.any():
+            xs = x - s
+            r = (xs + np.float32(1)) / (mean + np.float32(1))
+            xr = np.concatenate([x[:, 1:], x[:, -1:]], axis=1)
+            mr = np.concatenate([mean[:, 1:], mean[:, -1:]], axis=1)
+            xd = np.concatenate([x[1:], x[-1:]], axis=0)
+            md = np.concatenate([mean[1:], mean[-1:]], axis=0)
+            gx = (xr - x) - r * (mr - mean)
+            gy = (xd - x) - r * (md - mean)
+            shadow = fg & (r >= np.float32(0.45)) & (r <= np.float32(0.95)) & ((np.abs(gx) + np.abs(gy)) < np.float32(10))
+            fg = fg & ~shadow
+        moved = x - prev - s
+        slim = np.maximum(var * (k2 / np.float32(4)), md2 / np.float32(4))
+        fs = fg & (moved * moved <= slim)
+        still[...] = np.where(fs, still + np.float32(1), np.float32(0))
+        if hold and self.ghost and self.n == self.warmup:   # what learning left behind (ghosts) goes after `ghost` frames
+            g0 = np.float32(hold - int(self.ghost))
+            if g0 > 0:
+                still[...] = np.where(fg & (still < g0), g0, still)
+        rr = np.where(fg | shadow, np.float32(0), a)
+        mean[...] = mean + (rr * d + s)
+        nv = var + rr * (sq - var)
+        var[...] = np.maximum(nv, np.float32(4))
+        if hold:
+            snap = still >= hold
+            if snap.any():
+                mean[snap] = x[snap]
+                still[snap] = 0
+                fg = fg & ~snap
+        prev[...] = x
+        raw_share = float(np.count_nonzero(fg)) / fg.size
+        if self.clean:                                      # a 3×3 majority vote
+            p = np.pad(fg.view(np.uint8), 1)
+            n9 = sum(p[1 + dy:1 + dy + Hh, 1 + dx:1 + dx + Ww].astype(np.uint8) for dy in (-1, 0, 1) for dx in (-1, 0, 1))
+            fg = n9 >= 5
+        if self.relearn is not None and not learning and raw_share > float(self.relearn):
+            self.mean, self.var = x.copy(), np.full(x.shape, 25.0, np.float32)
+            self.still = np.zeros(x.shape, np.float32)
+            self.fgprev = None
+            self.n = 1
+            self.relearns += 1
+            return _record(moving=False, fraction=0.0, mask=np.zeros(x.shape, bool), objects=[], light=shift,
+                           relearned=True)
+        self.fgprev = fg
         self.n += 1
-        objs = blobs(fg, min_area=min_area, scale=st)
+        objs = blobs(fg, min_area=min_area, scale=st, aspect=self.aspect)
         frac = float(np.count_nonzero(fg)) / fg.size
-        return _record(moving=bool(objs), fraction=frac, mask=fg, objects=objs, light=shift)
+        return _record(moving=bool(objs), fraction=frac, mask=fg, objects=objs, light=shift, relearned=False)
 
 
-def background(alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=60, step=None):
-    return Background(alpha, k, min_diff, warmup, absorb, step)
+def background(alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=60, step=None, tile=32, shadows=True, clean=True,
+               relearn=0.6, ghost=8, aspect=None):
+    return Background(alpha, k, min_diff, warmup, absorb, step, tile, shadows, clean, relearn, ghost, aspect)
 
 
 class Tracker:
     """Keeps an identity on each moving thing from frame to frame: the same id while it moves, its velocity in
-    pixels per frame, and a predicted position while it is hidden for a few frames. Each track is a constant-velocity
-    Kalman filter per axis (position and velocity with their uncertainty), so noisy detections give a smooth, unbiased
-    position and an accurate velocity; matching is by distance to each track's prediction (closest pairs first).
+    pixels per frame, and a predicted position while it is hidden. Each track is a constant-velocity Kalman filter
+    per axis (position and velocity with their uncertainty), so noisy detections give a smooth, unbiased position
+    and an accurate velocity; matching is by distance to each track's prediction (closest pairs first).
+    A track that disappears inside another thing's box (one person walking behind another) is occluded, not gone:
+    it keeps its prediction three times longer and comes back with its own id. A detection far outside a track's
+    expected spread (a sudden turn or a burst of speed) makes that track more agile for a few frames, so fast
+    things are not lost. update(objects, dt=...) takes the time since the last frame in frames, for dropped frames.
     noise = how far a detection may be off (pixels, standard deviation); agility = how quickly things can change
     speed (pixels per frame², standard deviation)."""
 
@@ -1386,27 +1513,33 @@ class Tracker:
         self.tracks = []
         self.next_id = 1
 
-    def _predict(self, t):
+    def _predict(self, t, dt):
+        q = self.q
+        if t["boost"] > 0:
+            q = q * 4.0
+            t["boost"] -= 1
         for ax in ("x", "y"):
-            p, v = t[ax], t["v" + ax]
             P = t["P" + ax]
-            a, b, d = P[0] + 2 * P[1] + P[2] + self.q / 4, P[1] + P[2] + self.q / 2, P[2] + self.q
-            t["p" + ax] = p + v
-            t["Q" + ax] = [a, b, d]
+            t["p" + ax] = t[ax] + t["v" + ax] * dt
+            t["Q" + ax] = [P[0] + 2 * dt * P[1] + dt * dt * P[2] + q * dt ** 4 / 4, P[1] + dt * P[2] + q * dt ** 3 / 2,
+                           P[2] + q * dt * dt]
 
     def _correct(self, t, ax, z):
         a, b, d = t["Q" + ax]
         S = a + self.R
         k0, k1 = a / S, b / S
         y = z - t["p" + ax]
+        if y * y > 9.0 * S:
+            t["boost"] = 3
         t[ax] = t["p" + ax] + k0 * y
         t["v" + ax] = t["v" + ax] + k1 * y
         t["P" + ax] = [(1 - k0) * a, (1 - k0) * b, d - k1 * b]
 
-    def update(self, objects):
+    def update(self, objects, dt=1.0):
         """objects: rt.blobs / background.update(...).objects (records with cx, cy, box), or [x, y] points.
-        Returns the confirmed tracks: record(id, cx, cy, vx, vy, box, age, missed, speed, error) — error is the
-        standard deviation of the position estimate in pixels."""
+        Returns the confirmed tracks: record(id, cx, cy, vx, vy, box, age, missed, speed, error, occluded) — error is
+        the standard deviation of the position estimate in pixels."""
+        dt = float(dt)
         pts = []
         for o in objects or []:
             if isinstance(o, (list, tuple)):
@@ -1419,11 +1552,11 @@ class Tracker:
                 else:
                     pts.append((float(f["cx"]), float(f["cy"]), None))
         for t in self.tracks:
-            self._predict(t)
+            self._predict(t, dt)
         gate0 = self.max_distance
         if gate0 is None:
-            spans = [max(b[2] - b[0], b[3] - b[1]) for _, _, b in pts if b] or [40.0]
-            gate0 = max(40.0, 2.0 * float(np.median(spans)))
+            spans = [max(b[2] - b[0], b[3] - b[1]) for _, _, b in pts if b]
+            gate0 = max(40.0, 2.0 * (float(sorted(spans)[len(spans) // 2]) if spans else 40.0))
         pairs = []
         for i, t in enumerate(self.tracks):
             gate = max(gate0, 4.0 * (t["Qx"][0] + t["Qy"][0] + 2 * self.R) ** 0.5) if self.max_distance is None \
@@ -1432,7 +1565,7 @@ class Tracker:
                 dd = ((t["px"] - x) ** 2 + (t["py"] - y) ** 2) ** 0.5
                 if dd <= gate:
                     pairs.append((dd, i, j))
-        pairs.sort()
+        pairs.sort(key=lambda q: q[0])
         ti, pj = set(), set()
         for dd, i, j in pairs:
             if i in ti or j in pj:
@@ -1445,24 +1578,36 @@ class Tracker:
             self._correct(t, "y", y)
             t["box"], t["hits"], t["missed"] = b, t["hits"] + 1, 0
             t["age"] += 1
+            t["occluded"] = False
         for i, t in enumerate(self.tracks):
             if i not in ti:                                  # hidden: keep the prediction and its growing doubt
                 t["x"], t["y"], t["Px"], t["Py"] = t["px"], t["py"], t["Qx"], t["Qy"]
                 t["missed"] += 1
                 t["age"] += 1
-        self.tracks = [t for t in self.tracks if t["missed"] <= self.max_missed]
+                hid = False
+                if t["hits"] >= self.min_hits:               # behind something that was seen: inside its box (+10 %)
+                    for j in pj:
+                        b = pts[j][2]
+                        if b is not None:
+                            mx, my = 0.1 * (b[2] - b[0]), 0.1 * (b[3] - b[1])
+                            if b[0] - mx <= t["px"] <= b[2] + mx and b[1] - my <= t["py"] <= b[3] + my:
+                                hid = True
+                t["occluded"] = hid
+        self.tracks = [t for t in self.tracks
+                       if t["missed"] <= (self.max_missed * 3 if t["occluded"] else self.max_missed)]
         for j, (x, y, b) in enumerate(pts):
             if j not in pj:
                 P0 = [self.R, 0.0, 100.0]
-                self.tracks.append({"id": self.next_id, "x": x, "y": y, "vx": 0.0, "vy": 0.0, "Px": list(P0),
-                                    "Py": list(P0), "box": b, "hits": 1, "missed": 0, "age": 1})
+                self.tracks.append({"id": self.next_id, "x": x, "y": y, "vx": 0.0, "vy": 0.0, "px": x, "py": y,
+                                    "Px": list(P0), "Py": list(P0), "Qx": list(P0), "Qy": list(P0), "box": b,
+                                    "hits": 1, "missed": 0, "age": 1, "boost": 0, "occluded": False})
                 self.next_id += 1
         out = []
         for t in self.tracks:
             if t["hits"] >= self.min_hits:
                 out.append(_record(id=t["id"], cx=t["x"], cy=t["y"], vx=t["vx"], vy=t["vy"], box=t["box"],
                                    age=t["age"], missed=t["missed"], speed=(t["vx"] ** 2 + t["vy"] ** 2) ** 0.5,
-                                   error=((t["Px"][0] + t["Py"][0]) / 2) ** 0.5))
+                                   error=((t["Px"][0] + t["Py"][0]) / 2) ** 0.5, occluded=t["occluded"]))
         return out
 
 

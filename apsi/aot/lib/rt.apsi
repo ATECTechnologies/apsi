@@ -651,8 +651,11 @@ fn _sub(a, st):
         return a
     return __rt_sub(a, st)
 
-fn blobs(mask, min_area=0.0005, cell=none, max_blobs=32, scale=1):
-    # the separate moving things in a mask: record(box, cx, cy, area, fraction), largest first
+fn blobs(mask, min_area=0.0005, cell=none, max_blobs=32, scale=1, split=true, join=1, aspect=none):
+    # the separate moving things in a mask: record(box, cx, cy, area, fraction), largest first. Parts of one body
+    # up to `join` cells apart one above the other stay one thing; things side by side that touch (two people
+    # walking together) are split at the narrow place between them (split=false keeps them whole); aspect = the
+    # width / height of one thing (0.4 for people): a group much wider than that is cut into as many as fit
     var m = _f32(mask)
     if ndim(m) == 3:
         m = max(m, axis=2)
@@ -678,57 +681,36 @@ fn blobs(mask, min_area=0.0005, cell=none, max_blobs=32, scale=1):
     let need = float(min_area) if float(min_area) >= 1 else float(min_area) * total
     let s = float(scale)
     var out = []
-    for grp in __rt_label(cells, float(need_px)):
-        let area = grp[4]
+    for g in __rt_label(cells, float(need_px), m, c, bool(split), max(0, int(join)), float(aspect) if aspect else 0.0):
+        let area = g[4]
         if area < need:
             continue
-        let x0 = grp[0]
-        let y0 = grp[1]
-        let x1 = grp[2]
-        let y1 = grp[3]
-        # exact pixels inside the group's cells: a tight box and the true centre
-        let py0 = y0 * c
-        let px0 = x0 * c
-        let sub = tensor(m[py0:(y1 + 1) * c, px0:(x1 + 1) * c] != 0.0, "float32")
-        let rows = sum(sub, axis=1).tolist()
-        let cols = sum(sub, axis=0).tolist()
-        var tot = 0.0
-        var sy = 0.0
-        var ry0 = -1
-        var ry1 = -1
-        for i in range(len(rows)):
-            tot = tot + rows[i]
-            sy = sy + rows[i] * i
-            if rows[i] > 0:
-                ry1 = i
-                if ry0 < 0:
-                    ry0 = i
-        var sx = 0.0
-        var rx0 = -1
-        var rx1 = -1
-        for i in range(len(cols)):
-            sx = sx + cols[i] * i
-            if cols[i] > 0:
-                rx1 = i
-                if rx0 < 0:
-                    rx0 = i
-        out.append(record(box=[int((px0 + rx0) * s), int((py0 + ry0) * s), int((px0 + rx1 + 1) * s) - 1, int((py0 + ry1 + 1) * s) - 1],
-                          cx=(px0 + sx / tot) * s, cy=(py0 + sy / tot) * s, area=area * s * s, fraction=area / total))
+        out.append(record(box=[int(g[0] * s), int(g[1] * s), int((g[2] + 1) * s) - 1, int((g[3] + 1) * s) - 1],
+                          cx=g[5] * s, cy=g[6] * s, area=area * s * s, fraction=area / total))
     let ordered = sorted(out, key=lambda b: -b.area)
     return ordered[0:min(len(ordered), int(max_blobs))]
 
 class Background:
-    # a per-pixel model of the empty scene (mean and spread), lighting changes taken out, learns as it watches
+    # a per-pixel model of the empty scene (mean and spread), lighting changes taken out tile by tile, shadows told
+    # apart from objects, learns as it watches
     var alpha = 0.03
     var k = 3.0
     var min_diff = 12.0
     var warmup = 10
     var absorb = 60
     var step = none
+    var tile = 32
+    var shadows = true
+    var clean = true
+    var relearn = 0.6
+    var relearns = 0
+    var ghost = 8
+    var aspect = none
     var mean = none
     var var_ = none
     var prev = none
     var still = none
+    var fgprev = none
     var n = 0
     var light = 0.0
     fn reset(self):
@@ -736,33 +718,50 @@ class Background:
         self.var_ = none
         self.prev = none
         self.still = none
+        self.fgprev = none
         self.n = 0
     fn update(self, frame, min_area=0.0005):
-        let g = gray(frame)
-        let sh = shape(g)
+        let sh = shape(frame)
         var st = self.step if self.step != none else (2 if sh[0] * sh[1] > 640 * 480 else 1)
         st = max(1, int(st))
-        let x = _f32(_sub(g, st))
+        # a colour frame: the gray of only the pixels kept, in one pass (no full-size gray image on the way)
+        let x = _f32(__rt_sub(_f32(frame), st)) if len(sh) == 3 and not (_MEMO[0] != none and frame is _MEMO[0]) else _f32(_sub(gray(frame), st))
         if self.mean == none or shape(self.mean) != shape(x):
             self.mean = x + 0.0
             self.var_ = x * 0.0 + 25.0
             self.prev = x + 0.0
             self.still = x * 0.0
+            self.fgprev = none
             self.n = 1
-            return record(moving=false, fraction=0.0, mask=x * 0.0, objects=[], light=0.0)
-        let a = 1.0 / (self.n + 1) if self.n < self.warmup else self.alpha
+            return record(moving=false, fraction=0.0, mask=x * 0.0, objects=[], light=0.0, relearned=false)
+        let learning = self.n < self.warmup
+        let a = 1.0 / (self.n + 1) if learning else self.alpha
         let hold = float(self.absorb) if self.absorb else 0.0
+        let tl = int(self.tile) if self.tile else 0
+        # what learning left behind (a ghost of something that stood there) goes after `ghost` frames
+        let g0 = hold - float(self.ghost) if hold > 0 and self.ghost and self.n == self.warmup else 0.0
         let r = __rt_bg(x, self.mean, self.var_, self.prev, self.still, a, hold, self.k * self.k, self.min_diff * self.min_diff,
-                        self.n < self.warmup)
+                        learning, self.fgprev, tl, bool(self.shadows), bool(self.clean), g0)
         let fg = r[0]
         let shift = r[1]
         self.light = shift
+        if self.relearn != none and not learning and r[2] > float(self.relearn):
+            # the whole scene changed at once (the lights went off, the camera moved): learn it again
+            self.mean = x + 0.0
+            self.var_ = x * 0.0 + 25.0
+            self.still = x * 0.0
+            self.fgprev = none
+            self.n = 1
+            self.relearns = self.relearns + 1
+            return record(moving=false, fraction=0.0, mask=x * 0.0, objects=[], light=shift, relearned=true)
+        self.fgprev = fg
         self.n = self.n + 1
-        let objs = blobs(fg, min_area=min_area, scale=st)
-        let frac = float(sum(fg)) / (shape(fg)[0] * shape(fg)[1])
-        return record(moving=len(objs) > 0, fraction=frac, mask=fg, objects=objs, light=shift)
+        let objs = blobs(fg, min_area=min_area, scale=st, aspect=self.aspect)
+        let frac = r[3]
+        return record(moving=len(objs) > 0, fraction=frac, mask=fg, objects=objs, light=shift, relearned=false)
 
-fn background(alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=60, step=none):
+fn background(alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=60, step=none, tile=32, shadows=true, clean=true,
+              relearn=0.6, ghost=8, aspect=none):
     var b = Background()
     b.alpha = float(alpha)
     b.k = float(k)
@@ -770,6 +769,12 @@ fn background(alpha=0.03, k=3.0, min_diff=12.0, warmup=10, absorb=60, step=none)
     b.warmup = int(warmup)
     b.absorb = absorb
     b.step = step
+    b.tile = tile
+    b.shadows = shadows
+    b.clean = clean
+    b.relearn = relearn
+    b.ghost = ghost
+    b.aspect = aspect
     return b
 
 fn _median(xs):
@@ -779,7 +784,10 @@ fn _median(xs):
     return float(a[len(a) // 2])
 
 class Tracker:
-    # an identity per moving thing from frame to frame: a constant-velocity Kalman filter per axis (as apsi run)
+    # an identity per moving thing from frame to frame: a constant-velocity Kalman filter per axis (as apsi run).
+    # A track that disappears inside another thing's box is hidden (occluded), not gone: it keeps its prediction
+    # three times longer. A sudden turn (a detection far outside the expected spread) makes that track more agile
+    # for a few frames, so fast things are not lost.
     var max_distance = none
     var max_missed = 10
     var min_hits = 2
@@ -787,21 +795,29 @@ class Tracker:
     var q = 0.09
     var tracks = []
     var next_id = 1
-    fn _predict(self, t):
+    fn _predict(self, t, dt):
+        var q = self.q
+        if t["boost"] > 0:
+            q = q * 4.0
+            t["boost"] = t["boost"] - 1
         for ax in ["x", "y"]:
             let P = t["P" + ax]
-            t["p" + ax] = t[ax] + t["v" + ax]
-            t["Q" + ax] = [P[0] + 2 * P[1] + P[2] + self.q / 4, P[1] + P[2] + self.q / 2, P[2] + self.q]
+            t["p" + ax] = t[ax] + t["v" + ax] * dt
+            t["Q" + ax] = [P[0] + 2 * dt * P[1] + dt * dt * P[2] + q * dt ** 4 / 4, P[1] + dt * P[2] + q * dt ** 3 / 2,
+                           P[2] + q * dt * dt]
     fn _correct(self, t, ax, z):
         let Q = t["Q" + ax]
         let S = Q[0] + self.R
         let k0 = Q[0] / S
         let k1 = Q[1] / S
         let y = z - t["p" + ax]
+        if y * y > 9.0 * S:
+            t["boost"] = 3
         t[ax] = t["p" + ax] + k0 * y
         t["v" + ax] = t["v" + ax] + k1 * y
         t["P" + ax] = [(1 - k0) * Q[0], (1 - k0) * Q[1], Q[2] - k1 * Q[1]]
-    fn update(self, objects):
+    fn update(self, objects, dt=1.0):
+        let dt_ = float(dt)
         var pts = []
         for o in (objects if objects != none else []):
             if isinstance(o, list) or isinstance(o, tuple):
@@ -810,7 +826,7 @@ class Tracker:
                 let b = list(o.box)
                 pts.append([(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0, b])     # the box centre: steadier than the centroid
         for t in self.tracks:
-            self._predict(t)
+            self._predict(t, dt_)
         var gate0 = self.max_distance
         if gate0 == none:
             var spans = []
@@ -843,6 +859,7 @@ class Tracker:
             t["hits"] = t["hits"] + 1
             t["missed"] = 0
             t["age"] = t["age"] + 1
+            t["occluded"] = false
         for i in range(len(self.tracks)):
             if not (i in ti):
                 var t = self.tracks[i]
@@ -852,20 +869,30 @@ class Tracker:
                 t["Py"] = t["Qy"]
                 t["missed"] = t["missed"] + 1
                 t["age"] = t["age"] + 1
-        self.tracks = [t for t in self.tracks if t["missed"] <= self.max_missed]
+                var hid = false
+                if t["hits"] >= self.min_hits:        # behind something that was seen: inside its (10 % larger) box
+                    for j in pj:
+                        let b = pts[j][2]
+                        if b != none:
+                            let mx = 0.1 * (b[2] - b[0])
+                            let my = 0.1 * (b[3] - b[1])
+                            if b[0] - mx <= t["px"] and t["px"] <= b[2] + mx and b[1] - my <= t["py"] and t["py"] <= b[3] + my:
+                                hid = true
+                t["occluded"] = hid
+        self.tracks = [t for t in self.tracks if t["missed"] <= (self.max_missed * 3 if t["occluded"] else self.max_missed)]
         for j in range(len(pts)):
             if not (j in pj):
                 self.tracks.append({"id": self.next_id, "x": pts[j][0], "y": pts[j][1], "vx": 0.0, "vy": 0.0,
                                     "px": pts[j][0], "py": pts[j][1], "Px": [self.R, 0.0, 100.0], "Py": [self.R, 0.0, 100.0],
                                     "Qx": [self.R, 0.0, 100.0], "Qy": [self.R, 0.0, 100.0],
-                                    "box": pts[j][2], "hits": 1, "missed": 0, "age": 1})
+                                    "box": pts[j][2], "hits": 1, "missed": 0, "age": 1, "boost": 0, "occluded": false})
                 self.next_id = self.next_id + 1
         var out = []
         for t in self.tracks:
             if t["hits"] >= self.min_hits:
                 out.append(record(id=t["id"], cx=t["x"], cy=t["y"], vx=t["vx"], vy=t["vy"], box=t["box"], age=t["age"],
                                   missed=t["missed"], speed=sqrt(t["vx"] ** 2 + t["vy"] ** 2),
-                                  error=sqrt((t["Px"][0] + t["Py"][0]) / 2)))
+                                  error=sqrt((t["Px"][0] + t["Py"][0]) / 2), occluded=t["occluded"]))
         return out
 
 fn tracker(max_distance=none, max_missed=10, min_hits=2, noise=1.5, agility=0.3):
@@ -878,7 +905,6 @@ fn tracker(max_distance=none, max_missed=10, min_hits=2, noise=1.5, agility=0.3)
     t.tracks = []
     return t
 
-# ------------------------------------------------------------------------------------------- 3-D
 fn intrinsics(width=640, height=none, fov=60.0, fx=none, fy=none, cx=none, cy=none):
     # the 3 × 3 camera matrix K from a horizontal field of view in degrees, or calibrated fx, fy, cx, cy
     let wh = size(width, height) if (height == none or isinstance(width, str)) else [int(width), int(height)]

@@ -1,0 +1,51 @@
+# use rt: people side by side split, parts of one body joined, shadows, a lamp, dimmed light, a moved camera and a
+# hidden track (the same answers natively and under apsi run)
+use rt
+var m = zeros(240, 320)
+m[100:180, 100:132] = 1.0
+m[102:180, 133:163] = 1.0
+print(len(rt.blobs(m, split=false)), len(rt.blobs(m, aspect=0.4)), [b.box for b in rt.blobs(m, aspect=0.4)])
+var v = m + 0.0
+v[100:140, 128:136] = 0.0
+print(len(rt.blobs(v)), [b.box for b in rt.blobs(v)])
+var p = zeros(240, 320)
+p[60:80, 150:166] = 1.0
+p[84:160, 144:172] = 1.0
+print(len(rt.blobs(p, cell=4)), len(rt.blobs(p, cell=4, join=0)))
+let W = 320
+let H = 240
+let xs = reshape(arange(W) * 1.0, [1, W])
+let ys = reshape(arange(H) * 1.0, [H, 1])
+let g = 60.0 + ((xs * 37.0 + ys * 91.0 + xs * ys * 3.0) % 61.0)
+let base = tensor(stack([g, g, g], axis=2), "float32")
+let bg = rt.background(warmup=5)
+var r = none
+for i in 0..10:
+    r = bg.update(base)
+var f = base + 0.0
+f[150:200, 50:150] = f[150:200, 50:150] * 0.65
+f[:, 200:320] = f[:, 200:320] + 40.0
+r = bg.update(f)
+print("shadow and lamp", len(r.objects), r.relearned)
+f[60:100, 230:260] = 250.0
+r = bg.update(f)
+print("a thing in the lamp light", [o.box for o in r.objects])
+let bg2 = rt.background(warmup=5)
+for i in 0..10:
+    r = bg2.update(base)
+r = bg2.update(base * 0.4)
+print("dimmed", len(r.objects), r.relearned, round(r.light))
+let g2 = 255.0 - ((xs * 53.0 + ys * 29.0 + xs * ys * 7.0) % 251.0)
+r = bg.update(tensor(stack([g2, g2, g2], axis=2), "float32"))
+print("camera moved", len(r.objects), r.relearned, bg.relearns)
+let tr = rt.tracker(min_hits=2, max_missed=2)
+var out = []
+for k in 0..5:
+    out = tr.update([[10 + 5 * k, 50], [100 - 5 * k, 50]])
+let ids = sorted([t.id for t in out])
+var hb = zeros(240, 320)
+hb[30:70, 25:85] = 1.0
+let big = rt.blobs(hb, split=false)
+for k in 0..2:
+    out = tr.update(big)
+print("hidden", sorted([t.occluded for t in out]), len(tr.tracks))

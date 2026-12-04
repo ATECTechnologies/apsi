@@ -230,6 +230,7 @@ static void h2_answer(Srv *S, Conn *c, H2 *h, H2Stream *s) {
         AList *t = (AList *)res.o; status = t->v[0].t == T_INT ? (int)t->v[0].i : 500;
         body = t->v[2]; if (!a_is(body, O_STR)) body = a_to_str(body); hs = t->v[1];
     }
+    A_PUSH(body); hs = hs_pairs(S, hs); A_PUSH(hs);
     A_PUSH(body);
     if (status == 101) { status = 501; body = a_str("{\"error\":\"WebSocket needs HTTP/1.1\",\"status\":501}"); A_PUSH(body); hs = A_NONE; }
     char *o = NULL; size_t ol = 0, cap = 0; char st[8]; int sl = snprintf(st, sizeof st, "%d", status);

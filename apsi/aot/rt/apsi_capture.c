@@ -178,6 +178,11 @@ static RtCap *rt_cap_get(AV h) {
     if (i < 0 || i >= RT_CAPS || !rt_caps[i].used) a_error("ValueError", "rt: this video source is closed");
     return &rt_caps[i];
 }
+typedef struct { const uint8_t *b; float *r; int64_t n, per; } RtConv;
+static void rt_conv_part(void *p, int64_t q) {
+    RtConv *C = (RtConv *)p; int64_t i0 = q * C->per, i1 = i0 + C->per; if (i1 > C->n) i1 = C->n;
+    for (int64_t i = i0; i < i1; i++) C->r[i] = (float)C->b[i];
+}
 BI(tb_rt_cap_read) {
     UNUSED;
     RtCap *c = rt_cap_get(a[0]);
@@ -211,8 +216,10 @@ BI(tb_rt_cap_read) {
     AV fr = A_NONE;
     if (tmp) {
         o = t_new(DT_F32, 3, sh);
-        float *r = (float *)o->p;
-        for (int64_t i = 0; i < c->bytes; i++) r[i] = (float)tmp[i];
+        RtConv cv = {tmp, (float *)o->p, c->bytes, 0};
+        int64_t parts = c->bytes > (1 << 18) ? a_threads() * 2 : 1; if (parts < 1) parts = 1;
+        cv.per = (c->bytes + parts - 1) / parts;
+        if (parts > 1) a_parallel(rt_conv_part, &cv, parts); else rt_conv_part(&cv, 0);   /* bytes to floats on every core */
         free(tmp);
         fr = a_obj(o);
     }

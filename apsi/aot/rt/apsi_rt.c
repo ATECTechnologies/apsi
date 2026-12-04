@@ -59,8 +59,24 @@ static void pool_refill(unsigned cls) {
     }
     pool_n[cls] += (int)n;
 }
+/* Lazy sweeping: a collection marks, then hands the old object list to sweep_list; each allocation sweeps a few
+   of those objects (freeing the dead, putting the living back), so a program never waits for one long sweep — a
+   server's slowest requests were the ones a sweep of a few megabytes of garbage happened to stop. The next
+   collection, or one asked for memory's sake, finishes the sweep first. */
+static AObj *sweep_list = NULL; static size_t sweep_live = 0;
+static void free_obj(AObj *o);
+static void sweep_some(long k) {
+    while (k-- > 0 && sweep_list) {
+        AObj *o = sweep_list; sweep_list = o->gcnext;
+        if (o->mark) { o->mark = 0; o->gcnext = a_objects; a_objects = o; sweep_live += 64; }
+        else free_obj(o);
+    }
+    if (!sweep_list && sweep_live) { if (a_threshold < sweep_live * 2) a_threshold = sweep_live * 2; sweep_live = 0; }
+}
+static void sweep_all(void) { while (sweep_list) sweep_some(1L << 30); }
 void *a_alloc(size_t size, AKind kind) {
     AObj *o;
+    if (sweep_list) sweep_some(16 + (long)(size >> 5));     /* in step with the bytes allocated: done well before the next collection */
     unsigned cls = size <= 16 * POOL_CLASSES ? (unsigned)((size + 15) / 16) : 0;
     if (cls && !pool_free[cls]) pool_refill(cls);
     int slab = 0;
@@ -76,7 +92,7 @@ void *a_alloc(size_t size, AKind kind) {
     return o;
 }
 
-void a_note_alloc(size_t bytes) { a_allocated += bytes; }
+void a_note_alloc(size_t bytes) { a_allocated += bytes; if (sweep_list) sweep_some((long)(bytes >> 5)); }
 void a_root(AV *slots, int n) {
     ARoots *r = (ARoots *)xmalloc(sizeof(ARoots));
     r->slots = slots; r->n = n; r->next = a_roots; a_roots = r;
@@ -160,28 +176,38 @@ static void free_obj(AObj *o) {
     free(o);
 }
 
+static double gc_now_s(void);
+static int gc_stats = -1, gc_lazy = -1; static double gc_total, gc_max, gc_sw; static size_t gc_left; static long gc_count; static size_t gc_live_last, gc_objs_last;
+static void gc_report(void) { fprintf(stderr, "[apsi gc] %ld collections, %.1f ms in all, longest %.2f ms (mark; the sweep is spread over allocations), %zu found the last sweep unfinished (%.1f ms to finish them)\n", gc_count, gc_total * 1e3, gc_max * 1e3, gc_left, gc_sw * 1e3); (void)gc_live_last; (void)gc_objs_last; }
 static void a_collect(void) {
+    if (gc_stats < 0) { const char *e = getenv("APSI_GC_STATS"); gc_stats = e && *e && *e != '0'; if (gc_stats) atexit(gc_report); }
+    double gc_t0 = gc_stats ? gc_now_s() : 0;
+    if (gc_lazy < 0) { const char *e = getenv("APSI_GC_LAZY"); gc_lazy = !(e && *e == '0'); }
+    if (gc_stats && sweep_list) gc_left++;          /* (collections that found the last sweep unfinished) */
+    sweep_all();                                    /* the last collection's sweep, finished: every mark is clear */
+    double gc_t1 = gc_stats ? gc_now_s() : 0; gc_sw += gc_t1 - gc_t0;
     for (AFrame *f = a_frame; f; f = f->prev) for (int i = 0; i < f->n; i++) mark(f->slots[i]);
     for (ARoots *r = a_roots; r; r = r->next) for (int i = 0; i < r->n; i++) mark(r->slots[i]);
     for (int i = 0; i < A_NEXC; i++) mark(a_exc_classes[i]);
     mark(a_exc);
     for (int i = 0; i < a_ntmp; i++) mark(a_tmp[i]);
     gen_mark_callers();
-    AObj **pp = &a_objects;
+    sweep_list = a_objects; a_objects = NULL; sweep_live = 0;   /* swept a little at each allocation from now on */
     size_t live = 0;
-    while (*pp) {
-        AObj *o = *pp;
-        if (o->mark) { o->mark = 0; live += 64; pp = &o->gcnext; }
-        else { *pp = o->gcnext; free_obj(o); }
-    }
+    if (gc_lazy == 0) { sweep_all(); live = 1; }
     a_allocated = 0;
-    if (a_threshold < live * 2) a_threshold = live * 2;
+    if (gc_stats) {
+        size_t all = 0;
+        double dt = gc_now_s() - gc_t0; gc_total += dt; if (dt > gc_max) gc_max = dt; gc_count++; gc_live_last = live; gc_objs_last = all; (void)all;
+    }
 }
-void a_gc_full(void) { a_collect(); }
+#include <time.h>
+static double gc_now_s(void) { struct timespec ts; timespec_get(&ts, TIME_UTC); return ts.tv_sec + ts.tv_nsec * 1e-9; }
+void a_gc_full(void) { a_collect(); sweep_all(); }
 /* APSI_GC_MB: megabytes allocated between collections (the floor; it grows to twice the live heap) */
 void a_gc_config(void) { const char *e = getenv("APSI_GC_MB"); if (e && atoi(e) > 0) a_threshold = (size_t)atoi(e) << 20; }
 extern size_t a_dev_since, a_dev_limit;
-void a_gc_now(void) { a_collect(); a_dev_since = 0; }
+void a_gc_now(void) { int dev = a_dev_since > a_dev_limit; a_collect(); if (dev) sweep_all(); a_dev_since = 0; }
 
 static _Noreturn void a_key_error(AV k);
 #define QTY(v) ((AQty *)(v).o)
@@ -827,6 +853,25 @@ static void float_repr(double f, char *out, size_t n) {
     if (isnan(f)) { snprintf(out, n, "nan"); return; }
     if (isinf(f)) { snprintf(out, n, f > 0 ? "inf" : "-inf"); return; }
     if (f == 0.0) { snprintf(out, n, signbit(f) ? "-0.0" : "0.0"); return; }
+    {   /* the usual case first: a number with a few decimals (12.99, 0.25, 1500.0) is the integer m over 10^k with
+           the smallest k that reads back as f — the digits Python's repr gives, without trying 17 precisions */
+        static const double p10[9] = {1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8};
+        double a = fabs(f);
+        if (a >= 1e-4 && a < 1e15 && n >= 32) for (int k = 0; k <= 8; k++) {
+            double m = nearbyint(a * p10[k]);
+            if (m >= 9007199254740992.0) break;
+            if (m / p10[k] != a) continue;
+            uint64_t im = (uint64_t)m, ip = (uint64_t)p10[k], whole = im / ip, frac = im % ip;
+            char *o = out; if (f < 0) *o++ = '-';
+            o += sprintf(o, "%llu", (unsigned long long)whole);
+            *o++ = '.';
+            if (k == 0 || frac == 0) { *o++ = '0'; *o = 0; return; }
+            char fd[16]; int w = k; fd[w] = 0;
+            for (int i = w - 1; i >= 0; i--) { fd[i] = (char)('0' + frac % 10); frac /= 10; }
+            while (w > 1 && fd[w - 1] == '0') fd[--w] = 0;
+            memcpy(o, fd, (size_t)w + 1); return;
+        }
+    }
     char e[64]; int p;
     for (p = 0; p < 17; p++) { snprintf(e, sizeof e, "%.*e", p, f); if (strtod(e, NULL) == f) break; }
     /* e = [-]d.ddddde[+-]XX : the shortest digits and the exponent, laid out the way Python's repr does */
@@ -3760,8 +3805,13 @@ static void json_out(SB *b, AV v, int indent, int depth) {
     #define NLEND() do { if (indent) { sb_puts(b, "\n"); for (int _i = 0; _i < indent * depth; _i++) sb_puts(b, " "); } } while (0)
     switch (v.o->kind) {
     case O_STR: {
-        AStr *s = STR(v); sb_puts(b, "\"");
+        AStr *s = STR(v); sb_put(b, "\"", 1);
         for (int64_t i = 0; i < s->len; i++) {
+            {   /* a run of characters that need no escape goes in with one copy */
+                int64_t j = i;
+                while (j < s->len) { unsigned char c2 = (unsigned char)s->s[j]; if (c2 < 0x20 || c2 == '"' || c2 == '\\' || (c2 >= 0x80 && js_ascii)) break; j++; }
+                if (j > i) { sb_put(b, s->s + i, j - i); i = j; if (i >= s->len) break; }
+            }
             unsigned char ch = (unsigned char)s->s[i];
             if (ch == '"') sb_puts(b, "\\\""); else if (ch == '\\') sb_puts(b, "\\\\"); else if (ch == '\n') sb_puts(b, "\\n");
             else if (ch == '\t') sb_puts(b, "\\t"); else if (ch == '\r') sb_puts(b, "\\r");
@@ -3777,7 +3827,7 @@ static void json_out(SB *b, AV v, int indent, int depth) {
             }
             else sb_put(b, (char *)&ch, 1);
         }
-        sb_puts(b, "\""); return;
+        sb_put(b, "\"", 1); return;
     }
     case O_LIST: case O_TUPLE: {
         AList *l = LIST(v); sb_puts(b, "[");
@@ -3789,7 +3839,7 @@ static void json_out(SB *b, AV v, int indent, int depth) {
         ADict *d = DICT(v); sb_puts(b, "{");
         if (!d->len) { sb_puts(b, "}"); return; }
         int sp = a_ntmp; int64_t m = 0;
-        AV *kv = (AV *)malloc(sizeof(AV) * 2 * (size_t)d->len);
+        AV kv_small[32]; AV *kv = d->len <= 16 ? kv_small : (AV *)malloc(sizeof(AV) * 2 * (size_t)d->len);
         for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { kv[2 * m] = a_to_str(d->e[i].k); A_PUSH(kv[2 * m]); kv[2 * m + 1] = d->e[i].v; m++; }
         if (js_sort) qsort(kv, (size_t)m, 2 * sizeof(AV), js_key_cmp);
         for (int64_t i = 0; i < m; i++) {
@@ -3797,7 +3847,7 @@ static void json_out(SB *b, AV v, int indent, int depth) {
             NL();
             json_out(b, kv[2 * i], indent, depth + 1); sb_puts(b, ksep); json_out(b, kv[2 * i + 1], indent, depth + 1);
         }
-        free(kv); a_ntmp = sp;
+        if (kv != kv_small) free(kv); a_ntmp = sp;
         NLEND(); sb_puts(b, "}"); return;
     }
     default: a_error("TypeError", "cannot write a %s as JSON", tname(v));

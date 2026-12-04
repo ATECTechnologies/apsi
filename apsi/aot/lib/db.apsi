@@ -58,19 +58,29 @@ class Row:
         if isinstance(o, Row):
             return self._vals == o._vals
         return isinstance(o, tuple) and list(o) == self._vals or isinstance(o, list) and o == self._vals
-    fn as_dict(self):
-        var d = {}
-        for i in range(len(self._names)):
-            d[self._names[i]] = self._vals[i]
-        return d
+    fn as_dict(self) = dict(zip(self._names, self._vals))
     fn __str__(self) = str(tuple(self._vals))         # printed as apsi run prints it: a tuple
 
 class Result:
-    var rows = []
+    var _raw = []
     var columns = []
     var status = ""
     var rowcount = 0
-    fn __len__(self) = len(self.rows)
+    # the Row objects are made the first time .rows is read: dicts(), scalar() and len() work from the raw values
+    fn __getattr__(self, k):
+        if k == "rows":
+            let idx = dict(zip(self.columns, range(len(self.columns))))
+            var out = []
+            for vals in self._raw:
+                var row = Row()
+                row._cols = idx
+                row._names = self.columns
+                row._vals = vals
+                out.append(row)
+            self.rows = out
+            return out
+        raise AttributeError(f"'Result' object has no attribute '{k}'")
+    fn __len__(self) = len(self._raw)
     fn __getitem__(self, i) = self.rows[i]
     fn __iter__(self) = iter(self.rows)
     fn __str__(self) = "[" + ", ".join([str(r) for r in self.rows]) + "]"
@@ -78,8 +88,8 @@ class Result:
         if len(self.rows) != 1:
             raise DatabaseError(f"expected exactly one row, got {len(self.rows)}")
         return self.rows[0]
-    fn scalar(self) = self.rows[0][0] if len(self.rows) > 0 else none
-    fn dicts(self) = [r.as_dict() for r in self.rows]
+    fn scalar(self) = self._raw[0][0] if len(self._raw) > 0 else none
+    fn dicts(self) = __sqlite("dicts", self.columns, self._raw)
     fn column(self, name):
         let i = self.columns.index(name)
         return [r[i] for r in self.rows]
@@ -91,17 +101,7 @@ class Result:
 
 fn _result(cols, rows, status, rowcount):
     var r = Result()
-    var idx = {}
-    for i in range(len(cols)):
-        idx[cols[i]] = i
-    var out = []
-    for vals in rows:
-        var row = Row()
-        row._cols = idx
-        row._names = cols
-        row._vals = vals
-        out.append(row)
-    r.rows = out
+    r._raw = rows
     r.columns = list(cols)
     r.status = status
     r.rowcount = rowcount

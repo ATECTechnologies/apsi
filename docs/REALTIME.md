@@ -86,25 +86,46 @@ fn process(frame, info):
 rt.video(rt.camera(0, "fhd", fps=60), process, fps=60, seconds=30)
 ```
 
-* **`rt.background(alpha=0.03, k=3.0, min_diff=12, warmup=10, absorb=60)`** keeps the mean and the spread of every
-  pixel. A pixel is foreground only when it differs by more than `k` times *its own* usual noise (and at least
-  `min_diff`), so a flickering screen or leaves in the wind do not count as motion while a still wall reacts to small
-  changes. A brightness change over the whole frame (a lamp, the camera's auto-exposure) is measured and taken out
-  first (`r.light`). Moving things are never learned into the scene, so they do not leave a smear in it; something
-  that stands still for `absorb` frames becomes scene at once (`absorb=none`: never). That also clears **ghosts**,
-  the places where something stood while the model was still learning. Above 640×480 it works on every second pixel:
-  the same objects, 4× less work.
-* **`rt.blobs(mask, min_area=0.0005)`** splits a mask into separate objects, largest first: `box` (tight, in pixels),
-  `cx`, `cy` (true centre), `area`, `fraction`. Parts of one object that are a few pixels apart join into one blob.
-  The cost stays a few milliseconds even at 4K.
+* **`rt.background(alpha=0.03, k=3.0, min_diff=12, warmup=10, absorb=60, tile=32, shadows=true, clean=true,
+  relearn=0.6, ghost=8, aspect=none)`** keeps the mean and the spread of every pixel. A pixel is foreground only when
+  it differs by more than `k` times *its own* usual noise (and at least `min_diff`), so a flickering screen or leaves
+  in the wind do not count as motion while a still wall reacts to small changes. Light is taken out before that test:
+  the change of the whole frame (`r.light`), the change of each `tile` (pixels that were scene in the last frame
+  only, so a person does not count as light), the tile next to it (a light edge inside a tile) and a gain for light
+  that scales every pixel (exposure, a dimmer) — a pixel is foreground only when none of them explains it. So a lamp
+  on one side, a cloud over half the scene or the camera's auto-exposure does not light up the mask. **Shadows**: a
+  pixel darker by a steady factor whose texture is still there is a shadow, not an object. **clean**: a 3×3 majority
+  vote takes out single noisy pixels and closes pinholes. **relearn**: when more than this share of the frame changes
+  at once (the camera moved, the lights went off in a way no light model explains), the scene is learned again
+  (`r.relearned`) instead of one giant object. Moving things are never learned into the scene, so they do not leave
+  a smear in it; something that stands still for `absorb` frames becomes scene at once (`absorb=none`: never), and
+  what stood in the scene while the model was learning (a **ghost**) goes after `ghost` frames. `aspect` is passed
+  to `rt.blobs`. Above 640×480 it works on every second pixel (the gray of only those pixels is made): the same
+  objects, 4× less work.
+* **`rt.blobs(mask, min_area=0.0005, split=true, join=1, aspect=none)`** splits a mask into separate objects,
+  largest first: `box` (tight, in pixels, from the object's own pixels), `cx`, `cy` (true centre), `area`,
+  `fraction`. Parts of one body up to `join` cells apart one above the other (a head and a body the mask lost the
+  neck of) stay one object. Things side by side that touch (two people walking together) are **split** at the
+  narrow place between them; with `aspect` (the width / height of one thing, about 0.4 for people standing) a group
+  much wider than that is cut into as many things as fit even when no narrow place shows. The cost stays a few
+  milliseconds even at 4K.
 * **`rt.tracker(max_distance=none, max_missed=10, min_hits=2, noise=1.5, agility=0.3)`** runs a constant-velocity
   Kalman filter per axis for every track: position and velocity with their uncertainty, so noisy detections give a
   smooth, unbiased position and an accurate velocity (`t.error` is the position's standard deviation in pixels).
   `noise` is how far a detection may be off and `agility` how quickly things change speed (pixels per frame²).
   Objects are matched to the closest predicted positions, a hidden object is kept for `max_missed` frames where it
-  should be, and a track is reported only after `min_hits` frames (no flicker from a single noisy frame). It measures
-  each object at the centre of its box, which holes in the mask do not move. It also takes plain `[x, y]` points,
-  for example from your own detector or a model.
+  should be, and a track is reported only after `min_hits` frames (no flicker from a single noisy frame). A track
+  that disappears inside another object's box (one person walking behind another) is **occluded** (`t.occluded`),
+  not lost: it is kept three times longer and comes back with its own id. A detection far outside a track's expected
+  spread (a sudden turn, a burst of speed) makes that track more agile for a few frames. `tr.update(objects, dt=2)`
+  takes the time since the last frame in frames, for dropped frames. It measures each object at the centre of its
+  box, which holes in the mask do not move. It also takes plain `[x, y]` points, for example from your own detector
+  or a model.
+
+On a harder synthetic scene (tests/native_aot/rt_scene.apsi: two people crossing, one behind the other, a shadow,
+a lamp on one half, two people walking shoulder to shoulder, sensor noise), the two crossing people keep their ids
+through the crossing, the lamp gives no false object, frames with a false extra object up top went from 23 to 6 of
+46, and the shoulder-to-shoulder pair is reported as two people in 13 of 20 frames (0 before; `aspect=0.4`).
 
 On the synthetic square (7 pixels per frame, 1280×720), the tracker reports 7.00 ± 0.05 pixels per frame and a box
 exact to the pixel (± 1 pixel from the 2× grid above 640×480); the ghost of where the square stood while the model

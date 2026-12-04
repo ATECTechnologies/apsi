@@ -10,6 +10,15 @@ let SECURITY_HEADERS = {"X-Content-Type-Options": "nosniff", "X-Frame-Options": 
                         "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
                         "Permissions-Policy": "camera=(), microphone=(), geolocation=()"}
 
+let _SECURITY_LIST = [[k, SECURITY_HEADERS[k]] for k in SECURITY_HEADERS]
+
+# the default security headers under the ones a response set itself (they win)
+fn _merge_security(resp):
+    var merged = dict(SECURITY_HEADERS)
+    for k in resp.headers:
+        merged[k] = resp.headers[k]
+    resp.headers = merged
+
 var _ids = 0
 
 class HTTPError(Exception):
@@ -199,16 +208,47 @@ class Route:
         for x in spec:
             if x[2] == "path":
                 self.has_path = true
+        # without a {name:path} part every piece has a fixed place: literal ones are checked last first (the most
+        # telling), then each parameter is read straight from its place
+        var lits = []
+        var pars = []
+        for k in range(len(spec)):
+            if spec[k][0] != none:
+                lits.insert(0, [k, spec[k][0]])
+            else:
+                pars.append([k, spec[k][1], spec[k][2]])
+        self.lits = lits
+        self.pars = pars
 
-    fn match(self, path):
-        let segs = path.split("/")
-        if not self.has_path and len(segs) != self.n_parts:
-            return none
-        for k in range(self.n_parts):
-            let x = self.spec[k]
-            if x[0] != none and (k >= len(segs) or segs[k] != x[0]):
-                if not self.has_path:
+    fn match(self, path) = self.match_segs(path.split("/"))
+
+    fn match_segs(self, segs):
+        if not self.has_path:
+            if len(segs) != self.n_parts:
+                return none
+            for l in self.lits:
+                if segs[l[0]] != l[1]:
                     return none
+            var found = {}
+            for p in self.pars:
+                let raw0 = segs[p[0]]
+                if raw0 == "":
+                    return none
+                let raw = _unquote(raw0) if "%" in raw0 or "+" in raw0 else raw0
+                let kind = p[2]
+                if kind == "int":
+                    let body = raw[1:] if raw.startswith("-") else raw
+                    if body == "" or not body.isdigit():
+                        return none
+                    found[p[1]] = int(raw)
+                elif kind == "float":
+                    try:
+                        found[p[1]] = float(raw)
+                    except ValueError:
+                        return none
+                else:
+                    found[p[1]] = raw
+            return found
         var params = {}
         var i = 0
         for x in self.spec:
@@ -446,8 +486,12 @@ class App:
                 if route.method == req.method or (route.method == "GET" and req.method == "HEAD"):
                     return self._finish(req, _to_response(route.handler(req)))
             var allowed = []
+            let segs = req.path.split("/")
+            let nseg = len(segs)
             for route in self.routes:
-                let params = route.match(req.path)
+                if route.n_parts != nseg and not route.has_path:
+                    continue
+                let params = route.match_segs(segs)
                 if params == none:
                     continue
                 if route.method != req.method and not (route.method == "GET" and req.method == "HEAD"):
@@ -481,11 +525,8 @@ class App:
                 resp.headers.setdefault("Vary", "Origin")
             resp.headers.setdefault("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
             resp.headers.setdefault("Access-Control-Allow-Headers", "Content-Type, Authorization")
-        if self.security_headers:
-            var merged = dict(SECURITY_HEADERS)
-            for k in resp.headers:
-                merged[k] = resp.headers[k]
-            resp.headers = merged
+        if self.security_headers and len(self.after_hooks) > 0:
+            _merge_security(resp)                 # the hooks see every header
         if "X-Request-Id" not in resp.headers:
             resp.headers["X-Request-Id"] = req.id
         for hook in self.after_hooks:
@@ -513,6 +554,8 @@ class App:
             for k in headers:
                 hd[k.lower()] = str(headers[k])
         let resp = self.dispatch(Request(method.upper(), pq[0], _query(pq[2]), hd, b, client))
+        if self.security_headers:
+            _merge_security(resp)
         let ctype = resp.headers.get("Content-Type", "")
         var data = resp.body
         if ctype.startswith("application/json") and data != "":
@@ -604,7 +647,14 @@ class App:
         let pq = raw["target"].partition("?")
         let req = Request(raw["method"], raw["path"], _query(pq[2]), raw["headers"], raw["body"], raw["peer"])
         let resp = self.dispatch(req)
+        if isinstance(resp.headers, dict):
+            return (resp.status, resp.headers, resp.body)     # the server adds the default headers it lacks
         var hs = []
+        if self.security_headers:
+            let own = resp.headers
+            for kv in _SECURITY_LIST:            # the defaults a response did not set itself
+                if not (kv[0] in own):
+                    hs.append(kv)
         for k in resp.headers:
             hs.append([k, resp.headers[k]])
         return (resp.status, hs, resp.body)
@@ -612,6 +662,8 @@ class App:
     fn run(self, host="127.0.0.1", port=8080, tls_cert=none, tls_key=none, processes=1, workers=none):
         let opts = {"max_body": self.max_body, "header_timeout": float(self.header_timeout), "body_timeout": float(self.body_timeout),
                     "keepalive_timeout": float(self.keepalive_timeout), "max_connections": self.max_connections, "log": false}
+        if self.security_headers:
+            opts["default_headers"] = _SECURITY_LIST
         if tls_cert != none:
             opts["tls_cert"] = str(tls_cert)
             opts["tls_key"] = str(tls_key) if tls_key != none else str(tls_cert)

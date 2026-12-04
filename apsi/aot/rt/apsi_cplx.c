@@ -469,7 +469,8 @@ AV a_cplx_builtin(const char *name, int n, AV *a, ADict *kw) {
 }
 int a_cplx_wants(const char *name, int n, AV *a, ADict *kw) {
     for (int i = 0; i < n && i < 2; i++) if (is_ct(a[i]) || is_cx(a[i])) return 1;
-    AV dt = kwget(kw, "dtype"); if (a_is(dt, O_STR) && !strncmp(((AStr *)dt.o)->s, "complex", 7)) return 1;
+    if (kw) { AV dt = kwget(kw, "dtype"); if (a_is(dt, O_STR) && !strncmp(((AStr *)dt.o)->s, "complex", 7)) return 1; }
+    if (name[0] != 't' && name[0] != 'a' && name[0] != 'c' && name[0] != 's') return 0;   /* none of the names below */
     if (n > 1 && a_is(a[1], O_STR) && !strncmp(((AStr *)a[1].o)->s, "complex", 7) && (!strcmp(name, "tensor") || !strcmp(name, "array"))) return 1;
     if (n >= 1 && (a_is(a[0], O_LIST) || a_is(a[0], O_TUPLE)) && (!strcmp(name, "tensor") || !strcmp(name, "array") || !strcmp(name, "concat") || !strcmp(name, "stack") || !strcmp(name, "concatenate") || !strcmp(name, "sum"))) {
         AList *l = (AList *)a[0].o; int64_t k = l->len < 64 ? l->len : 64;

@@ -2515,33 +2515,162 @@ static AV rt_f32_host(AV v) {             /* a float32 tensor on the host (pushe
 }
 static int64_t rt_int(AV v) { return v.t == T_INT ? v.i : (int64_t)v.f; }
 static double rt_num(AV v) { return v.t == T_INT ? (double)v.i : v.f; }
-BI(tb_rt_sub) {               /* __rt_sub(img, step): every step-th row and column of a 2-D image */
+typedef struct { const float *x; float *r; int64_t W, C, st, w, rows_per, h; } RtSub;
+static void rt_sub_part(void *p, int64_t q) {
+    RtSub *S = (RtSub *)p; int64_t r0 = q * S->rows_per, r1 = r0 + S->rows_per; if (r1 > S->h) r1 = S->h;
+    for (int64_t i = r0; i < r1; i++) {
+        float *rr = S->r + i * S->w;
+        if (S->C == 1) { const float *xr = S->x + i * S->st * S->W; for (int64_t j = 0; j < S->w; j++) rr[j] = xr[j * S->st]; }
+        else {                    /* the luminance of just the pixels kept: no full-size gray image on the way */
+            const float *xr = S->x + i * S->st * S->W * S->C;
+            for (int64_t j = 0; j < S->w; j++) { const float *px = xr + j * S->st * S->C; rr[j] = px[0] * 0.299f + px[1] * 0.587f + px[2] * 0.114f; }
+        }
+    }
+}
+BI(tb_rt_sub) {               /* __rt_sub(img, step): every step-th row and column of a 2-D image, or the BT.601 gray of
+                                 every step-th pixel of an H x W x 3 (or x 4) image */
     UNUSED;
     int sp = a_ntmp; AV v = rt_f32_host(a[0]); A_PUSH(v);
     ATensor *t = TT(v); int64_t st = rt_int(a[1]); if (st < 1) st = 1;
-    if (t->nd != 2) a_error("ValueError", "rt: a 2-D image is needed");
+    int64_t C = t->nd == 3 ? t->sh[2] : 1;
+    if (t->nd != 2 && !(t->nd == 3 && C >= 3)) a_error("ValueError", "rt: a 2-D image or an H x W x 3 image is needed");
     int64_t H = t->sh[0], W = t->sh[1], sh[2] = {(H + st - 1) / st, (W + st - 1) / st};
-    ATensor *o = t_new(DT_F32, 2, sh); const float *x = (const float *)t->p; float *r = (float *)o->p;
-    for (int64_t i = 0; i < sh[0]; i++) for (int64_t j = 0; j < sh[1]; j++) r[i * sh[1] + j] = x[i * st * W + j * st];
+    ATensor *o = t_new(DT_F32, 2, sh);
+    RtSub S = {(const float *)t->p, (float *)o->p, W, C, st, sh[1], 0, sh[0]};
+    int64_t parts = sh[0] * sh[1] * C > (1 << 17) ? a_threads() * 2 : 1; if (parts < 1) parts = 1;
+    S.rows_per = (sh[0] + parts - 1) / parts; if (S.rows_per < 1) S.rows_per = 1;
+    parts = (sh[0] + S.rows_per - 1) / S.rows_per;
+    if (parts > 1) a_parallel(rt_sub_part, &S, parts); else rt_sub_part(&S, 0);
     a_ntmp = sp; return a_obj(o);
+}
+typedef struct { const float *x; float *r; int64_t W, c, w, rows_per, h; } RtCells;
+static void rt_cells_part(void *p, int64_t q) {
+    RtCells *C = (RtCells *)p; int64_t r0 = q * C->rows_per, r1 = r0 + C->rows_per; if (r1 > C->h) r1 = C->h;
+    for (int64_t cy = r0; cy < r1; cy++) {
+        float *rr = C->r + cy * C->w;
+        for (int64_t j = 0; j < C->w; j++) rr[j] = 0;
+        for (int64_t i = cy * C->c; i < (cy + 1) * C->c; i++) {
+            const float *xr = C->x + i * C->W;
+            for (int64_t j = 0; j < C->w; j++) { int n = 0; const float *px = xr + j * C->c; for (int64_t k = 0; k < C->c; k++) n += px[k] != 0.0f; rr[j] += (float)n; }
+        }
+    }
 }
 BI(tb_rt_cells) {             /* __rt_cells(mask, c): the number of nonzero pixels in each c×c cell (float32 h×w) */
     UNUSED;
     int sp = a_ntmp; AV v = rt_f32_host(a[0]); A_PUSH(v);
     ATensor *t = TT(v); int64_t c = rt_int(a[1]); if (c < 1) c = 1;
     if (t->nd != 2) a_error("ValueError", "rt.blobs: a 2-D mask is needed");
-    int64_t W = t->sh[1], sh[2] = {t->sh[0] / c, t->sh[1] / c};
-    ATensor *o = t_new(DT_F32, 2, sh); float *r = (float *)o->p; const float *x = (const float *)t->p;
-    memset(r, 0, (size_t)(sh[0] * sh[1]) * sizeof(float));
-    for (int64_t i = 0; i < sh[0] * c; i++) {
-        float *rr = r + (i / c) * sh[1]; const float *xr = x + i * W;
-        for (int64_t j = 0; j < sh[1] * c; j++) rr[j / c] += xr[j] != 0.0f;
-    }
+    int64_t sh[2] = {t->sh[0] / c, t->sh[1] / c};
+    ATensor *o = t_new(DT_F32, 2, sh);
+    RtCells C = {(const float *)t->p, (float *)o->p, t->sh[1], c, sh[1], 0, sh[0]};
+    int64_t parts = t->n > (1 << 18) ? a_threads() * 2 : 1; if (parts < 1) parts = 1;
+    C.rows_per = (sh[0] + parts - 1) / parts; if (C.rows_per < 1) C.rows_per = 1;
+    parts = sh[0] ? (sh[0] + C.rows_per - 1) / C.rows_per : 0;
+    if (parts > 1) a_parallel(rt_cells_part, &C, parts); else if (parts == 1) rt_cells_part(&C, 0);
     a_ntmp = sp; return a_obj(o);
 }
-BI(tb_rt_bg) {   /* __rt_bg(x, mean, var, prev, still, rate, hold, k2, min2, learning): one background step in place
-                   -> [mask, light]. Foreground is never learned; foreground standing still for `hold` frames becomes
-                   background at once (parked objects, ghosts of where something stood while learning). */
+/* the median of n floats by selection (Hoare): the element a full sort would put at n/2 */
+static float rt_median(float *v, int64_t n) {
+    int64_t lo = 0, hi = n - 1, k = n / 2;
+    while (lo < hi) {
+        float piv = v[(lo + hi) / 2]; int64_t i = lo, j = hi;
+        while (i <= j) { while (v[i] < piv) i++; while (v[j] > piv) j--; if (i <= j) { float t = v[i]; v[i] = v[j]; v[j] = t; i++; j--; } }
+        if (k <= j) hi = j; else if (k >= i) lo = i; else break;
+    }
+    return v[k];
+}
+typedef struct {
+    const float *x; float *m, *va, *pv, *st, *f; const float *ts; uint8_t *raw;
+    int64_t H, W, T, gw, rows_per; float rate, hold, k2, md2; int learning, shadows; int64_t nraw[256]; float ghost0; int local; float gain;
+} RtBg;
+/* the light level that explains a pixel best: its own tile's, a neighbouring tile's (a light edge inside a tile),
+   tried in a fixed order so both runtimes choose alike */
+static inline float rt_pick_shift(const RtBg *B, int64_t y, int64_t tix, float dm, float m) {
+    int64_t ty = y / B->T, gh = (B->H + B->T - 1) / B->T;
+    const float *t = B->ts + ty * B->gw;
+    float best = t[tix], e = fabsf(dm - best), c;
+    if (!B->local) return best;   /* (no tiles: the gain below is not tried either) */
+    if (tix > 0) { c = t[tix - 1]; if (fabsf(dm - c) < e) { e = fabsf(dm - c); best = c; } }
+    if (tix + 1 < B->gw) { c = t[tix + 1]; if (fabsf(dm - c) < e) { e = fabsf(dm - c); best = c; } }
+    if (ty > 0) { c = t[tix - B->gw]; if (fabsf(dm - c) < e) { e = fabsf(dm - c); best = c; } }
+    if (ty + 1 < gh) { c = t[tix + B->gw]; if (fabsf(dm - c) < e) { e = fabsf(dm - c); best = c; } }
+    if (B->gain != 1.0f) { c = (B->gain - 1.0f) * m; if (fabsf(dm - c) < e) best = c; }   /* light that scales the scene */
+    return best;
+}
+/* pass 1 reads the model and marks each pixel (bit 0 foreground, bit 1 shadow); pass 2 then learns. Two passes, so
+   the shadow test's neighbours are always the model before this frame, whichever core runs which rows. */
+static void rt_bg_mark(void *p, int64_t q) {
+    RtBg *B = (RtBg *)p; int64_t r0 = q * B->rows_per, r1 = r0 + B->rows_per; if (r1 > B->H) r1 = B->H;
+    int64_t W = B->W;
+    for (int64_t y = r0; y < r1; y++) {
+        for (int64_t xb = 0, tix = 0; xb < W; xb += B->T, tix++) {      /* tile by tile: no division per pixel */
+          const int64_t xe = xb + B->T < W ? xb + B->T : W;
+          for (int64_t xx = xb; xx < xe; xx++) {
+            int64_t i = y * W + xx;
+            float x = B->x[i], m = B->m[i], s = rt_pick_shift(B, y, tix, x - m, m);
+            float d = x - m - s, sq = d * d, lim = B->va[i] * B->k2; if (lim < B->md2) lim = B->md2;
+            int fg = !B->learning && sq > lim, shadow = 0;
+            if (fg && B->shadows) {        /* darker by a steady factor with the scene's texture still there: a shadow */
+                float xs = x - s, r = (xs + 1.0f) / (m + 1.0f);
+                if (r >= 0.45f && r <= 0.95f) {
+                    int64_t ir = xx + 1 < W ? i + 1 : i, id = y + 1 < B->H ? i + W : i;
+                    float gx = (B->x[ir] - x) - r * (B->m[ir] - m), gy = (B->x[id] - x) - r * (B->m[id] - m);
+                    if (fabsf(gx) + fabsf(gy) < 10.0f) { fg = 0; shadow = 1; }
+                }
+            }
+            B->raw[i] = (uint8_t)(fg | (shadow << 1));
+          }
+        }
+    }
+}
+static void rt_bg_part(void *p, int64_t q) {
+    RtBg *B = (RtBg *)p; int64_t r0 = q * B->rows_per, r1 = r0 + B->rows_per; if (r1 > B->H) r1 = B->H;
+    int64_t W = B->W, cnt = 0;
+    for (int64_t y = r0; y < r1; y++) {
+        for (int64_t xb = 0, tix = 0; xb < W; xb += B->T, tix++) {      /* tile by tile: no division per pixel */
+          const int64_t xe = xb + B->T < W ? xb + B->T : W;
+          for (int64_t xx = xb; xx < xe; xx++) {
+            int64_t i = y * W + xx;
+            float x = B->x[i], m = B->m[i], va = B->va[i], s = rt_pick_shift(B, y, tix, x - m, m);
+            float d = x - m - s, sq = d * d;
+            int fg = B->raw[i] & 1, shadow = (B->raw[i] >> 1) & 1;
+            float mv = x - B->pv[i] - s, slim = va * (B->k2 / 4); if (slim < B->md2 / 4) slim = B->md2 / 4;
+            int still = fg && mv * mv <= slim;
+            B->st[i] = still ? B->st[i] + 1.0f : 0.0f;
+            if (B->ghost0 > 0 && fg && B->st[i] < B->ghost0) B->st[i] = B->ghost0;   /* left from learning: goes soon */
+            float rr = (fg || shadow) ? 0.0f : B->rate;
+            float nm = m + (rr * d + s); B->m[i] = nm;
+            float nv = va + rr * (sq - va); B->va[i] = nv > 4.0f ? nv : 4.0f;
+            if (B->hold > 0 && B->st[i] >= B->hold) { B->m[i] = x; B->st[i] = 0.0f; fg = 0; }
+            B->raw[i] = (uint8_t)fg; cnt += fg;
+            B->pv[i] = x;
+          }
+        }
+    }
+    B->nraw[q] = cnt;
+}
+typedef struct { const uint8_t *raw; float *f; int64_t H, W, rows_per; int64_t on[256]; } RtClean;
+static void rt_clean_part(void *p, int64_t q) {    /* 3x3 majority: a lone pixel goes, a pinhole closes */
+    RtClean *C = (RtClean *)p; int64_t r0 = q * C->rows_per, r1 = r0 + C->rows_per; if (r1 > C->H) r1 = C->H;
+    int64_t W = C->W, on = 0;
+    uint8_t *vs = (uint8_t *)malloc((size_t)(W + 2));      /* column sums of three rows, with a zero at each end */
+    for (int64_t y = r0; y < r1; y++) {
+        const uint8_t *a0 = y > 0 ? C->raw + (y - 1) * W : NULL, *a1 = C->raw + y * W, *a2 = y + 1 < C->H ? C->raw + (y + 1) * W : NULL;
+        vs[0] = 0; vs[W + 1] = 0;
+        for (int64_t x = 0; x < W; x++) vs[x + 1] = (uint8_t)(a1[x] + (a0 ? a0[x] : 0) + (a2 ? a2[x] : 0));
+        float *f = C->f + y * W;
+        for (int64_t x = 0; x < W; x++) { int n = vs[x] + vs[x + 1] + vs[x + 2]; f[x] = n >= 5 ? 1.0f : 0.0f; on += n >= 5; }
+    }
+    free(vs);
+    C->on[q] = on;
+}
+BI(tb_rt_bg) {   /* __rt_bg(x, mean, var, prev, still, rate, hold, k2, min2, learning[, fgprev, tile, shadows, clean]):
+                   one background step in place -> [mask, light, raw foreground share]. The lighting change is taken
+                   out per tile of `tile` pixels (the median change of the tile's pixels that were background in the
+                   last frame), so a lamp on one side or a cloud over half the scene does not light up the mask.
+                   Foreground is never learned; foreground standing still for `hold` frames becomes background at
+                   once (parked objects, ghosts of where something stood while learning). shadows: a pixel darker by
+                   a steady factor whose texture is unchanged is a shadow, not an object. clean: a 3x3 majority vote. */
     UNUSED;
     int sp = a_ntmp; AV vx = rt_f32_host(a[0]); A_PUSH(vx);
     ATensor *X = TT(vx), *M = TT(a[1]), *V = TT(a[2]), *Pv = TT(a[3]), *St = TT(a[4]);
@@ -2550,63 +2679,189 @@ BI(tb_rt_bg) {   /* __rt_bg(x, mean, var, prev, still, rate, hold, k2, min2, lea
         a_error("ValueError", "rt.background: the model does not match the frame");
     float rate = (float)rt_num(a[5]), hold = (float)rt_num(a[6]), k2 = (float)rt_num(a[7]), md2 = (float)rt_num(a[8]);
     int learning = a[9].t == T_BOOL ? a[9].i != 0 : rt_int(a[9]) != 0;
-    const float *x = (const float *)X->p; float *m = (float *)M->p, *va = (float *)V->p, *pv = (float *)Pv->p, *st = (float *)St->p;
+    const float *fp = NULL;
+    if (n > 10 && a[10].t == T_OBJ) { ATensor *F = TT(a[10]); if (F->dt == DT_F32 && same_shape(X, F) && !F->dev) fp = (const float *)F->p; }
+    int64_t T = n > 11 ? rt_int(a[11]) : 0; int shadows = n > 12 && a_truthy(a[12]), clean = n > 13 && a_truthy(a[13]);
+    const float *x = (const float *)X->p; float *m = (float *)M->p;
     int64_t nn = X->n, H = X->nd == 2 ? X->sh[0] : 1, W = X->nd == 2 ? X->sh[1] : nn, ns = 0;
+    if (T <= 0 || T % 4) T = 0;
+    /* the whole frame's change: the median over every 4th pixel both ways */
     float *smp = (float *)malloc((size_t)(((H + 3) / 4) * ((W + 3) / 4) + 1) * sizeof(float));
     for (int64_t i = 0; i < H; i += 4) for (int64_t j = 0; j < W; j += 4) smp[ns++] = x[i * W + j] - m[i * W + j];
-    float shift = 0.0f;
-    if (ns) {                                  /* the median by selection (Hoare), not a full sort */
-        int64_t lo = 0, hi = ns - 1, k = ns / 2;
-        while (lo < hi) {
-            float piv = smp[(lo + hi) / 2]; int64_t i = lo, j = hi;
-            while (i <= j) { while (smp[i] < piv) i++; while (smp[j] > piv) j--; if (i <= j) { float t = smp[i]; smp[i] = smp[j]; smp[j] = t; i++; j--; } }
-            if (k <= j) hi = j; else if (k >= i) lo = i; else break;
+    float shift = ns ? rt_median(smp, ns) : 0.0f, gain = 1.0f;
+    if (T && ns) {                 /* the whole frame's gain, for light that scales every pixel (exposure, a dimmer) */
+        ns = 0;
+        for (int64_t i = 0; i < H; i += 4) for (int64_t j = 0; j < W; j += 4) smp[ns++] = (x[i * W + j] + 1.0f) / (m[i * W + j] + 1.0f);
+        gain = rt_median(smp, ns);
+        if (fabsf(gain - 1.0f) < 0.03f) gain = 1.0f;
+    }
+    int64_t Tt = T ? T : (H > W ? H : W) + 4, gh = (H + Tt - 1) / Tt, gw = (W + Tt - 1) / Tt;
+    float *ts = (float *)malloc((size_t)(gh * gw) * sizeof(float));
+    for (int64_t k = 0; k < gh * gw; k++) ts[k] = shift;
+    if (T) for (int64_t ty = 0; ty < gh; ty++) for (int64_t tx = 0; tx < gw; tx++) {   /* each tile's own change */
+        int64_t c = 0;
+        for (int64_t i = ty * T; i < H && i < (ty + 1) * T; i += 4) for (int64_t j = tx * T; j < W && j < (tx + 1) * T; j += 4)
+            if (!fp || fp[i * W + j] == 0.0f) smp[c++] = x[i * W + j] - m[i * W + j];
+        if (c >= 8) ts[ty * gw + tx] = rt_median(smp, c);
+    }
+    if (T && gh * gw > 1) {        /* light changes over areas, an object is local: the median of each tile and its neighbours */
+        float *t2 = (float *)malloc((size_t)(gh * gw) * sizeof(float)), nb[9];
+        for (int64_t ty = 0; ty < gh; ty++) for (int64_t tx = 0; tx < gw; tx++) {
+            int k = 0;
+            for (int64_t yy = ty - 1; yy <= ty + 1; yy++) for (int64_t xx = tx - 1; xx <= tx + 1; xx++)
+                if (yy >= 0 && yy < gh && xx >= 0 && xx < gw) nb[k++] = ts[yy * gw + xx];
+            t2[ty * gw + tx] = rt_median(nb, k);
         }
-        shift = smp[k];
+        memcpy(ts, t2, (size_t)(gh * gw) * sizeof(float)); free(t2);
+        /* a tile follows its own light only when it differs from the whole frame by min_diff or more: smaller
+           differences are noise and patterns the per-pixel test already allows for */
+        float md = sqrtf(md2);
+        for (int64_t k = 0; k < gh * gw; k++) if (fabsf(ts[k] - shift) < md) ts[k] = shift;
     }
     free(smp);
-    ATensor *o = t_new(DT_F32, X->nd, X->sh); float *f = (float *)o->p;
-    for (int64_t i = 0; i < nn; i++) {
-        float d = x[i] - m[i] - shift, sq = d * d, lim = va[i] * k2; if (lim < md2) lim = md2;
-        int fg = !learning && sq > lim;
-        float mv = x[i] - pv[i] - shift, slim = va[i] * (k2 / 4); if (slim < md2 / 4) slim = md2 / 4;
-        int still = fg && mv * mv <= slim;
-        st[i] = still ? st[i] + 1.0f : 0.0f;
-        float r = fg ? 0.0f : rate;
-        m[i] += r * d + shift;
-        float nv = va[i] + r * (sq - va[i]); va[i] = nv > 4.0f ? nv : 4.0f;
-        if (hold > 0 && st[i] >= hold) { m[i] = x[i]; st[i] = 0.0f; fg = 0; }
-        f[i] = fg ? 1.0f : 0.0f;
-        pv[i] = x[i];
-    }
-    AV items[2] = {a_obj(o), a_float(shift)}; A_PUSH(items[0]);
-    AV out = a_list(2, items);
+    ATensor *o = t_new(DT_F32, X->nd, X->sh); AV ov = a_obj(o); A_PUSH(ov);
+    uint8_t *raw = (uint8_t *)malloc((size_t)(nn ? nn : 1));
+    RtBg B = {x, m, (float *)V->p, (float *)Pv->p, (float *)St->p, (float *)o->p, ts, raw, H, W, Tt, gw, 0, rate, hold, k2, md2,
+              learning, shadows, {0}, n > 14 ? (float)rt_num(a[14]) : 0.0f, T > 0, gain};
+    int64_t parts = nn > (1 << 17) ? a_threads() * 2 : 1; if (parts < 1) parts = 1; if (parts > 256) parts = 256;
+    B.rows_per = (H + parts - 1) / parts; if (B.rows_per < 1) B.rows_per = 1;
+    parts = (H + B.rows_per - 1) / B.rows_per;
+    if (parts > 1) { a_parallel(rt_bg_mark, &B, parts); a_parallel(rt_bg_part, &B, parts); }
+    else { rt_bg_mark(&B, 0); rt_bg_part(&B, 0); }
+    int64_t nraw = 0; for (int64_t q = 0; q < parts; q++) nraw += B.nraw[q];
+    int64_t non = nraw;
+    if (clean) {
+        RtClean C; memset(&C, 0, sizeof C);
+        C.raw = raw; C.f = (float *)o->p; C.H = H; C.W = W; C.rows_per = B.rows_per;
+        if (parts > 1) a_parallel(rt_clean_part, &C, parts); else rt_clean_part(&C, 0);
+        non = 0; for (int64_t q = 0; q < parts; q++) non += C.on[q];
+    } else for (int64_t i = 0; i < nn; i++) ((float *)o->p)[i] = raw[i];
+    free(raw); free(ts);
+    AV items[4] = {ov, a_float(shift), a_float(nn ? (double)nraw / (double)nn : 0.0), a_float(nn ? (double)non / (double)nn : 0.0)};
+    AV out = a_list(4, items);
     a_ntmp = sp; return out;
 }
-BI(tb_rt_label) {   /* __rt_label(cells, need_px): 8-connected groups of cells with >= need_px pixels -> [[x0, y0, x1, y1, area], ...] */
+static int rt_cmp_i64(const void *a, const void *b) { int64_t x = *(const int64_t *)a, y = *(const int64_t *)b; return x < y ? -1 : x > y; }
+/* one group of cells -> the column where two side-by-side things touch, or -1: the column profile (pixels per
+   column) has two humps of at least half the highest one, and between them a valley at most half the lower hump */
+static int64_t rt_valley(const double *p, int64_t x0, int64_t x1) {
+    if (x1 - x0 + 1 < 5) return -1;
+    double M = 0; for (int64_t x = x0; x <= x1; x++) if (p[x] > M) M = p[x];
+    int64_t best = -1; double bs = 0;
+    for (int64_t v = x0 + 2; v <= x1 - 2; v++) {
+        double L = 0, R = 0;
+        for (int64_t x = x0; x < v; x++) if (p[x] > L) L = p[x];
+        for (int64_t x = v + 1; x <= x1; x++) if (p[x] > R) R = p[x];
+        double lo = L < R ? L : R;
+        if (L < 0.5 * M || R < 0.5 * M || lo <= 0 || p[v] > 0.5 * lo) continue;
+        double sc = p[v] / lo;
+        if (best < 0 || sc < bs) { best = v; bs = sc; }
+    }
+    return best;
+}
+/* split the cells idx[0..n) (indices into the w-wide grid) at valleys, depth first; parts go to out as runs
+   separated by -1 */
+static void rt_split(const float *c, int64_t w, int64_t *idx, int64_t n, int depth, int64_t *out, int64_t *no, double *prof,
+                     double aspect) {
+    int64_t x0 = w, x1 = -1, y0 = -1, y1 = -1;
+    for (int64_t k = 0; k < n; k++) {
+        int64_t x = idx[k] % w, y = idx[k] / w; if (x < x0) x0 = x; if (x > x1) x1 = x;
+        if (y0 < 0 || y < y0) y0 = y; if (y > y1) y1 = y;
+    }
+    int64_t v = -1; int left_valley = 0;
+    if (depth < 6 && n >= 5) {
+        for (int64_t x = x0; x <= x1; x++) prof[x] = 0;
+        for (int64_t k = 0; k < n; k++) prof[idx[k] % w] += c[idx[k]];
+        v = rt_valley(prof, x0, x1);
+        if (v >= 0) left_valley = prof[v - 1] >= prof[v + 1];       /* the valley column joins the higher side */
+        else if (aspect > 0) {
+            /* no valley, but far wider than one thing of this height (people walking shoulder to shoulder): cut
+               at the lowest column near where the first of k equal parts would end */
+            double wc = (double)(x1 - x0 + 1), one = aspect * (double)(y1 - y0 + 1);
+            if (wc > 1.6 * one) {
+                int64_t k = (int64_t)floor(wc / one + 0.5); if (k < 2) k = 2; if (k > 8) k = 8;
+                double t = (double)x0 + wc / (double)k, r = 0.25 * wc / (double)k;
+                int64_t lo = (int64_t)ceil(t - r), hi = (int64_t)floor(t + r);
+                if (lo < x0 + 1) lo = x0 + 1; if (hi > x1) hi = x1;
+                for (int64_t x = lo; x <= hi; x++) if (v < 0 || prof[x] < prof[v]) v = x;
+            }
+        }
+    }
+    if (v < 0) { for (int64_t k = 0; k < n; k++) out[(*no)++] = idx[k]; out[(*no)++] = -1; return; }
+    int64_t nl = 0, nr = 0, *tmp = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    for (int64_t k = 0; k < n; k++) {                   /* stable partition: left cells first, each side in order */
+        int64_t x = idx[k] % w;
+        if (x < v || (x == v && left_valley)) idx[nl++] = idx[k]; else tmp[nr++] = idx[k];
+    }
+    memcpy(idx + nl, tmp, (size_t)nr * sizeof(int64_t)); free(tmp);
+    rt_split(c, w, idx, nl, depth + 1, out, no, prof, aspect);
+    rt_split(c, w, idx + nl, n - nl, depth + 1, out, no, prof, aspect);
+}
+BI(tb_rt_label) {   /* __rt_label(cells, need_px[, mask, c, split, join]): groups of cells with >= need_px pixels.
+                       Without a mask: 8-connected groups -> [[x0, y0, x1, y1, area], ...] in cells.
+                       With the mask: cells `join` rows apart still join (the parts of one body), groups of things
+                       side by side are split at the valley between them (split), and each part comes back in
+                       pixels: [x0, y0, x1, y1, area, cx, cy] (the tight box and centre of its own pixels). */
     UNUSED;
     int sp = a_ntmp; AV v = rt_f32_host(a[0]); A_PUSH(v);
     ATensor *t = TT(v);
     if (t->nd != 2) a_error("ValueError", "rt.blobs: cells must be 2-D");
     int64_t h = t->sh[0], w = t->sh[1], nc = h * w; double need = rt_num(a[1]);
     const float *c = (const float *)t->p;
+    const float *mk = NULL; int64_t MW = 0, MH = 0, cs = 1; int split = 0, ry = 1; double aspect = 0.0;
+    if (n > 3 && a[2].t == T_OBJ) {
+        AV mv = rt_f32_host(a[2]); A_PUSH(mv); ATensor *Mt = TT(mv);
+        if (Mt->nd != 2) a_error("ValueError", "rt.blobs: a 2-D mask is needed");
+        mk = (const float *)Mt->p; MH = Mt->sh[0]; MW = Mt->sh[1]; cs = rt_int(a[3]); if (cs < 1) cs = 1;
+        split = n > 4 && a_truthy(a[4]); ry = 1 + (n > 5 ? (int)rt_int(a[5]) : 0); if (ry < 1) ry = 1;
+        aspect = n > 6 && (a[6].t == T_INT || a[6].t == T_FLOAT) ? rt_num(a[6]) : 0.0;
+    }
     uint8_t *seen = (uint8_t *)calloc((size_t)(nc ? nc : 1), 1); int64_t *stack = (int64_t *)malloc((size_t)(nc ? nc : 1) * sizeof(int64_t));
+    int64_t *mem = (int64_t *)malloc((size_t)(nc ? nc : 1) * sizeof(int64_t)), *parts = (int64_t *)malloc((size_t)(2 * nc + 2) * sizeof(int64_t));
+    double *prof = (double *)malloc((size_t)(w ? w : 1) * sizeof(double));
     AV out = a_list(0, NULL); A_PUSH(out);
     for (int64_t s0 = 0; s0 < nc; s0++) {
         if (seen[s0] || c[s0] < need) continue;
-        int64_t top = 0, x0 = w, y0 = h, x1 = -1, y1 = -1; double area = 0;
+        int64_t top = 0, nm = 0, x0 = w, y0 = h, x1 = -1, y1 = -1; double area = 0;
         stack[top++] = s0; seen[s0] = 1;
         while (top) {
             int64_t i = stack[--top], y = i / w, x = i % w;
+            mem[nm++] = i;
             area += c[i]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
-            for (int dy = -1; dy <= 1; dy++) { int64_t yy = y + dy; if (yy < 0 || yy >= h) continue;
+            for (int dy = -ry; dy <= ry; dy++) { int64_t yy = y + dy; if (yy < 0 || yy >= h) continue;
                 for (int dx = -1; dx <= 1; dx++) { int64_t xx = x + dx; if (xx < 0 || xx >= w) continue;
                     int64_t j = yy * w + xx; if (!seen[j] && c[j] >= need) { seen[j] = 1; stack[top++] = j; } } }
         }
-        AV it[5] = {a_int(x0), a_int(y0), a_int(x1), a_int(y1), a_float(area)};
-        AV g = a_list(5, it); A_PUSH(g); a_list_append((AList *)out.o, g); a_ntmp--;
+        if (!mk) {
+            AV it[5] = {a_int(x0), a_int(y0), a_int(x1), a_int(y1), a_float(area)};
+            AV g = a_list(5, it); A_PUSH(g); a_list_append((AList *)out.o, g); a_ntmp--;
+            continue;
+        }
+        /* the cells in the order they were found, sorted by index so both runtimes split them alike */
+        qsort(mem, (size_t)nm, sizeof(int64_t), rt_cmp_i64);
+        int64_t np = 0;
+        if (split) rt_split(c, w, mem, nm, 0, parts, &np, prof, aspect);
+        else { for (int64_t k = 0; k < nm; k++) parts[np++] = mem[k]; parts[np++] = -1; }
+        int64_t k = 0;
+        while (k < np) {
+            int64_t bx0 = MW, by0 = MH, bx1 = -1, by1 = -1; double sx = 0, sy = 0, npx = 0, ar = 0;
+            for (; parts[k] >= 0; k++) {
+                int64_t i = parts[k], cy = i / w, cx = i % w; ar += c[i];
+                for (int64_t yy = cy * cs; yy < (cy + 1) * cs && yy < MH; yy++) {
+                    const float *row = mk + yy * MW;
+                    for (int64_t xx = cx * cs; xx < (cx + 1) * cs && xx < MW; xx++) if (row[xx] != 0.0f) {
+                        if (xx < bx0) bx0 = xx; if (xx > bx1) bx1 = xx; if (yy < by0) by0 = yy; if (yy > by1) by1 = yy;
+                        sx += (double)xx; sy += (double)yy; npx += 1;
+                    }
+                }
+            }
+            k++;
+            if (npx <= 0) continue;
+            AV it[7] = {a_int(bx0), a_int(by0), a_int(bx1), a_int(by1), a_float(ar), a_float(sx / npx), a_float(sy / npx)};
+            AV g = a_list(7, it); A_PUSH(g); a_list_append((AList *)out.o, g); a_ntmp--;
+        }
     }
-    free(seen); free(stack);
+    free(seen); free(stack); free(mem); free(parts); free(prof);
     a_ntmp = sp; return out;
 }
 BI(tb_rt_cap_open); BI(tb_rt_cap_read); BI(tb_rt_cap_close); BI(tb_rt_run);     /* apsi_capture.c */
