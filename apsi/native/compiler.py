@@ -447,7 +447,8 @@ def lltype(t):
 
 
 # ============================================================================= resolver of free names
-NATIVE_BUILTINS = {"sqrt", "cbrt", "exp", "log", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan",
+NATIVE_BUILTINS = {"sqrt", "cbrt", "exp", "log", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "expm1",
+                   "log1p",
                    "atan2", "sinh", "cosh", "tanh", "abs", "floor", "ceil", "round", "min", "max", "sum", "mean",
                    "prod", "len", "float", "int", "bool", "pow", "zeros", "ones", "full", "zeros_like",
                    "ones_like", "range", "print", "dot", "norm", "clip", "where", "relu", "sigmoid", "shape",
@@ -3031,7 +3032,7 @@ class FnEmitter:
         unary = {"sqrt": "sqrt", "exp": "exp", "log": "log", "log10": "log10", "log2": "log2", "sin": "sin",
                  "cos": "cos", "tan": "tan", "asin": "asin", "acos": "acos", "atan": "atan", "sinh": "sinh",
                  "cosh": "cosh", "tanh": "tanh", "floor": "floor", "ceil": "ceil", "cbrt": "cbrt", "abs": "abs",
-                 "relu": "relu", "sigmoid": "sigmoid"}
+                 "relu": "relu", "sigmoid": "sigmoid", "expm1": "expm1", "log1p": "log1p"}
         if name in unary:
             v = one()
             if is_arrish(v.t):

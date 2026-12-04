@@ -42,7 +42,8 @@ from . import engine as _eng
 BLOCK = 256
 ALLOWED_DECL = ("llvm.sqrt.", "llvm.fabs.", "llvm.floor.", "llvm.ceil.", "llvm.copysign.", "llvm.minnum.",
                 "llvm.maxnum.", "llvm.minimum.", "llvm.maximum.", "llvm.sadd.with.overflow", "llvm.ssub.with.overflow",
-                "llvm.smul.with.overflow", "llvm.fptosi.sat.", "llvm.roundeven.", "llvm.nvvm.")
+                "llvm.smul.with.overflow", "llvm.fptosi.sat.", "llvm.roundeven.", "llvm.nvvm.", "llvm.rint.",
+                "llvm.fma.", "llvm.trunc.", "llvm.is.fpclass.", "llvm.smax.", "llvm.smin.")
 _lock = threading.RLock()
 STATS = {"gpu_calls": 0, "cpu_calls": 0, "blas_calls": 0}
 _NO_GPU_NOTED = False
@@ -564,24 +565,61 @@ def build_kernel(gf, key):
     b.call(root.fn, vals)
     b.ret_void()
     mc.seal()
-    text = str(mc.module)
+    text, math_used = _gpu_math_names(str(mc.module))
     for line in text.splitlines():
         if line.startswith("declare"):
             name = line.split("@", 1)[1].split("(", 1)[0].strip('"')
-            if not name.startswith(ALLOWED_DECL):
+            if not name.startswith(ALLOWED_DECL) and not name.startswith("apsi_gpu_"):
                 what = name.replace("llvm.", "").split(".")[0]
                 raise Unsupported_(f"{what}() is not available inside GPU kernels yet")
     _eng.engine()                           # initialises LLVM
     llvm.initialize_all_targets()
     llvm.initialize_all_asmprinters()
     mod = llvm.parse_assembly(text)
-    mod.verify()
     tm = llvm.Target.from_triple("nvptx64-nvidia-cuda").create_target_machine(cpu="sm_75", opt=3)
     mod.data_layout = str(tm.target_data)
+    if math_used:                           # exp, log, sin ... : Apsi's own (gpu_math.c), there is no libm on the card
+        from .gpu_math_ll import LL
+        m2 = llvm.parse_assembly(LL)
+        m2.triple = mod.triple
+        m2.data_layout = mod.data_layout
+        mod.link_in(m2)
+        for f in mod.functions:
+            if f.name.startswith("apsi_gpu_") and not f.is_declaration:
+                f.linkage = llvm.Linkage.internal
+    mod.verify()
     pto = llvm.create_pipeline_tuning_options(speed_level=3)
     pb = llvm.create_pass_builder(tm, pto)
     pb.getModulePassManager().run(mod, pb)
     return tm.emit_assembly(mod), root, mc, targs
+
+
+_MATH1 = ("exp", "log", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "cbrt",
+          "expm1", "log1p", "exp2")
+
+
+def _gpu_math_names(text):
+    """The kernel's calls of math functions renamed to Apsi's GPU versions (LLVM intrinsics and C library names);
+    (text, whether any was used)."""
+    import re
+    ren = {}
+    for n in _MATH1:
+        ren[f"llvm.{n}.f64"] = f"apsi_gpu_{n}"
+        ren[f"llvm.{n}.f32"] = f"apsi_gpu_{n}f"
+        ren[n] = f"apsi_gpu_{n}"
+        ren[n + "f"] = f"apsi_gpu_{n}f"
+    ren.update({"llvm.pow.f64": "apsi_gpu_pow", "llvm.pow.f32": "apsi_gpu_powf", "pow": "apsi_gpu_pow",
+                "powf": "apsi_gpu_powf", "atan2": "apsi_gpu_atan2", "atan2f": "apsi_gpu_atan2f"})
+    used = [False]
+
+    def sub(m):
+        name = m.group(1) or m.group(2)
+        if name in ren:
+            used[0] = True
+            return "@" + ren[name]
+        return m.group(0)
+    text = re.sub(r'@"([\w.]+)"|@([A-Za-z_][\w.]*)\b', sub, text)
+    return text, used[0]
 
 
 def Unsupported_(msg):

@@ -629,9 +629,8 @@ class Gpu(unittest.TestCase):
 
     def test_unsupported_kernels_are_refused_with_a_reason(self):
         from apsi.native.compiler import Unsupported
-        with self.assertRaises(Unsupported) as cm:
-            self.g("uses_exp").ptx(np.zeros(4))
-        self.assertIn("exp", str(cm.exception))
+        # exp has no C library on the card: Apsi's own (gpu_math.c) is linked into the kernel
+        self.assertIn("apsi_gpu_exp", self.g("uses_exp").ptx(np.zeros(4)))
         with self.assertRaises(Unsupported):
             self.g("no_loop").ptx(np.zeros(4))
 

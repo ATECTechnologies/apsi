@@ -16,6 +16,8 @@ CONV = ("this loop nest slides a window over an array (a convolution); conv2d (u
         "products on every core or on the card")
 MATMUL = "this loop nest multiplies matrices; a @ b runs on the tuned product kernel (all cores, or the card)"
 REDUCE = "this loop adds up a tensor element by element; sum(x) (or sum(a * b), dot(a, b)) works on the whole tensor"
+PARALLEL = ("this parallel for runs one iteration at a time here (ordinary code shares one interpreter state); in a "
+            "top-level function with @native, or with every parameter typed (Int, Float, Bool), it runs on every core")
 MAP = ("this loop sets every element from the same expression; one whole-tensor expression (y = f(x)) or @native "
        "on the function avoids a step of the interpreter per element")
 
@@ -168,6 +170,9 @@ def hints(prog):
             if isinstance(s, A.FnDef):
                 if not _compiled(s) and not s.is_expr:
                     visit(s.body)
+                continue
+            if isinstance(s, A.For) and s.parallel:
+                out.append((s.line, s.col, PARALLEL))
                 continue
             if isinstance(s, A.For):
                 h = loop_hint(s)

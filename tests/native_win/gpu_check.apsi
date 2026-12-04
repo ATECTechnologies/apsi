@@ -136,3 +136,13 @@ var ty = zeros(100001)
 var tz = zeros(100001)
 let ts = g_two(tx, ty, tz)
 print("@gpu two parallel fors:", "PASS" if float(max(abs(ty - 2.0 * tx))) < 1e-12 and abs(ts - float(sum(tz))) < 1e-6 * (1.0 + abs(ts)) else "FAIL")
+# exp, log, trigonometric functions and any power inside @gpu kernels (Apsi's own math on the card)
+@gpu
+fn g_math(x, y):
+    parallel for i in 0..len(x):
+        y[i] = exp(-x[i] * x[i]) * cos(3.0 * x[i]) + tanh(x[i]) + log1p(abs(x[i])) + abs(x[i]) ** 1.7 + atan(x[i])
+let mx = randn(200003, seed=12)
+var my = zeros(200003)
+g_math(mx, my)
+let mref = exp(-mx * mx) * cos(3.0 * mx) + tanh(mx) + log(1.0 + abs(mx)) + abs(mx) ** 1.7 + atan(mx)
+print("@gpu math functions float64:", "PASS" if float(max(abs(my - mref))) < 1e-12 * (1.0 + float(max(abs(mref)))) else f"FAIL {float(max(abs(my - mref)))}")

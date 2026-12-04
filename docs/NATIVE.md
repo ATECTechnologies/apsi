@@ -530,10 +530,12 @@ A `@gpu` function runs its `parallel for` with one GPU thread per iteration.
   `let`/`var` lines between them: one kernel per loop, run in order, all on the card or all on the processor), then
   optionally `return` of a `+=` reduction variable of the last loop. Programs on the own runtime carry the kernels'
   PTX inside them (made at build time, float32 and float64 variants): no Python and no CUDA toolkit at run time. The loop body may use arithmetic, comparisons, `if`/`while`/`for`, tensor
-  element reads and writes, `sqrt abs floor ceil min max where clip round int float` and functions that follow the
-  same rules. `exp`, `log`, trigonometric functions, `**` with exponents other than 1 and 2 (any integer up to 16
-  with `@gpu("fast")`), Float `//` and `%`, `print`
-  and creating tensors are not available inside GPU kernels yet.
+  element reads and writes, `sqrt abs floor ceil min max where clip round int float`, `exp log log2 log10 expm1
+  log1p sin cos tan asin acos atan sinh cosh tanh cbrt`, `**` with any exponent, and functions that follow the same
+  rules. The card has no C math library: these come with Apsi (apsi/native/gpu_math.c, fdlibm's algorithms; within
+  1 ulp for exp, log, sin, cos, atan and within 4 ulp for the others, measured against glibc over 2 million
+  arguments), the same in float64 and float32 kernels. Float `//` and `%`, `print` and creating tensors are not
+  available inside GPU kernels.
 - **Always runs:** without a usable GPU, or for a function outside these rules, the same function runs as native
   code on all CPU cores, with the same results; one note says why.
 - **One thread per element:** when the body of the `parallel for` over rows is a single inner loop whose
