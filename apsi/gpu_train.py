@@ -7500,6 +7500,9 @@ def _check_size(ops, params, opt, shards=1):
                       RuntimeWarning, stacklevel=3)
 
 
+LAST_REPLAY = None                                       # {"replayed", "steps", "off"} of the last fit
+
+
 class StepReplay:
     """One training step as the list of what it launched, replayed without running the layers' Python again.
 
@@ -7972,6 +7975,8 @@ def fit(model, params, X, y=None, loss="mse", opt=None, epochs=10, batch_size=No
                 extra = f"  val {vl:.5f}"
             if show:
                 print(f"epoch {ep:4}  loss {float(ops.get(LOSSE, 1, ep)[0]):.5f}{extra}")
+        global LAST_REPLAY
+        LAST_REPLAY = {"replayed": rp.replayed, "steps": step, "off": rp.off}
         history = [float(v) for v in ops.get(LOSSE, max(1, E))[:E]] if not custom else list(host_loss)
         if can_mark:
             ops.sync()

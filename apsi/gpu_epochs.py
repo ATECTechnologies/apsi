@@ -129,7 +129,9 @@ def run(which="127m", epochs=2, repeats=3, precision="auto", out=None):
         ep_txt = ", ".join(f"epoch {k + 1} {v:,.0f}" for k, v in enumerate(per))
         print(f"run {i + 1}: {tps:,.0f} tokens/s over {wall:.1f} s for {epochs} whole epochs"
               + (f" ({ep_txt} tokens/s)" if ep_txt else "")
-              + f", loss {res.history[0]:.3f} -> {res.history[-1]:.3f}", file=out, flush=True)
+              + f", loss {res.history[0]:.3f} -> {res.history[-1]:.3f}"
+              + (f", {GT.LAST_REPLAY['replayed']} of {GT.LAST_REPLAY['steps']} steps replayed"
+                 if getattr(GT, "LAST_REPLAY", None) else ""), file=out, flush=True)
     med = sorted(runs)[len(runs) // 2]
     print(f"\n{which}: {med:,.0f} tokens/s, median of {len(runs)} whole {epochs}-epoch trainings "
           f"(runs {min(runs):,.0f} to {max(runs):,.0f})", file=out)
