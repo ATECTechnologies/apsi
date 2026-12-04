@@ -1193,6 +1193,7 @@ static int gk_match(const char *kinds, int np, AV *a) {
         char k = *c++;
         if (k == 'i') { if (a[i].t != T_INT) return 0; }
         else if (k == 'f') { if (a[i].t != T_FLOAT && a[i].t != T_INT) return 0; }
+        else if (k == 'F') { if (a[i].t != T_FLOAT) return 0; }
         else if (k == 'b') { if (a[i].t != T_BOOL) return 0; }
         else {
             int nd = *c++ - '0';
@@ -1280,6 +1281,35 @@ int a_gpu_kernel_run(const AGk *g, AV *a, AV ranger, AV *out) {
         else { double d; memcpy(&d, &red[j], 8); *out = a_float((init.t == T_INT ? (double)init.i : init.f) + d); }
     }
     a_ntmp = sp;
+    return 1;
+}
+
+extern int64_t apsi_err[8];
+int a_native_loop(int nvar, const ANLoopVar *vars, int n, AV *a, AV *red) {
+    const ANLoopVar *v = NULL;
+    for (int i = 0; i < nvar && !v; i++) if (gk_match(vars[i].kinds, n, a)) v = &vars[i];
+    if (!v) return 0;
+    int64_t nslots = 0;
+    for (int i = 0; i < n; i++) { if (is_t(a[i]) && TT(a[i])->dev) return 0; nslots += is_t(a[i]) ? 2 + 2 * TT(a[i])->nd : 1; }
+    int64_t stack[64], *slots = nslots <= 64 ? stack : (int64_t *)malloc(sizeof(int64_t) * (size_t)nslots), q = 0;
+    const char *c = v->kinds;
+    for (int i = 0; i < n; i++) {
+        char k = *c++;
+        if (k == 'S' || k == 'D') {
+            c++; ATensor *t = TT(a[i]);
+            slots[q++] = (int64_t)(size_t)t->p; slots[q++] = 0;
+            for (int d = 0; d < t->nd; d++) slots[q++] = t->sh[d];
+            int64_t st = 1, strides[MAXD];
+            for (int d = t->nd - 1; d >= 0; d--) { strides[d] = st; st *= t->sh[d]; }
+            for (int d = 0; d < t->nd; d++) slots[q++] = strides[d];
+        } else if (k == 'i') slots[q++] = a[i].i;
+        else { double d = a[i].t == T_INT ? (double)a[i].i : a[i].f; memcpy(&slots[q++], &d, 8); }
+    }
+    apsi_err[0] = 0;
+    int64_t r = v->fn(slots);
+    if (slots != stack) free(slots);
+    if (apsi_err[0]) { apsi_err[0] = 0; return 0; }      /* an error: the ordinary loop runs and reports it */
+    double d; memcpy(&d, &r, 8); *red = a_float(d);
     return 1;
 }
 

@@ -16,8 +16,9 @@ CONV = ("this loop nest slides a window over an array (a convolution); conv2d (u
         "products on every core or on the card")
 MATMUL = "this loop nest multiplies matrices; a @ b runs on the tuned product kernel (all cores, or the card)"
 REDUCE = "this loop adds up a tensor element by element; sum(x) (or sum(a * b), dot(a, b)) works on the whole tensor"
-PARALLEL = ("this parallel for runs one iteration at a time here (ordinary code shares one interpreter state); in a "
-            "top-level function with @native, or with every parameter typed (Int, Float, Bool), it runs on every core")
+PARALLEL = ("this parallel for cannot become machine code (it calls a function or uses values native code does not "
+            "take, or assigns names other than one += total), so it runs one iteration at a time; with tensors, "
+            "numbers and one += total it runs on every core")
 MAP = ("this loop sets every element from the same expression; one whole-tensor expression (y = f(x)) or @native "
        "on the function avoids a step of the interpreter per element")
 
@@ -166,13 +167,18 @@ def hints(prog):
     out = []
 
     def visit(stmts):
+        if not isinstance(stmts, list):
+            return
         for s in stmts:
             if isinstance(s, A.FnDef):
                 if not _compiled(s) and not s.is_expr:
                     visit(s.body)
                 continue
             if isinstance(s, A.For) and s.parallel:
-                out.append((s.line, s.col, PARALLEL))
+                from .aot.native_loops import analyse
+                from .aot.llvm_native import program_table
+                if analyse(s, program_table(prog.body)) is None:
+                    out.append((s.line, s.col, PARALLEL))
                 continue
             if isinstance(s, A.For):
                 h = loop_hint(s)
@@ -186,7 +192,7 @@ def hints(prog):
                 if isinstance(sub, list):
                     visit([x for x in sub if isinstance(x, A.AST)])
             for m in getattr(s, "methods", None) or []:
-                if isinstance(m, A.FnDef) and not _compiled(m):
+                if isinstance(m, A.FnDef) and not _compiled(m) and not m.is_expr:
                     visit(m.body)
     visit(prog.body)
     return out

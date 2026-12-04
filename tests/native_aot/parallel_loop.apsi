@@ -1,0 +1,15 @@
+# parallel for in ordinary code: machine code on every core when the values fit, the ordinary loop otherwise
+let n = 1000
+let x = linspace(0.0, 1.0, n)
+var y = zeros(n)
+parallel for i in 0..n:
+    y[i] = sqrt(x[i]) * 2.0
+print(round(float(sum(y)), 9))
+var ys = [0.0] * 4
+parallel for i in 0..4:
+    ys[i] = i * 1.5
+print(ys)
+var tot = 0
+parallel for i in 0..10:
+    tot += i
+print(tot)

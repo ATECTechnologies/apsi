@@ -378,6 +378,7 @@ cases there is no choice to make by hand:
 | a matrix times a vector as two loops (`y[i] += a[i, j] * x[j]`, also `a[j, i]`) | the product kernel instead (both engines) |
 | a sum or a dot product as one loop over a float64 vector (`s += x[i]`, `s += a[i] * b[i]`) | one compiled pass, the same additions in the same order: the loop's result to the last bit (both engines) |
 | any loop inside a `@native` or `@gpu` function | machine code (processor or card), no hint; a `parallel for` there uses every core |
+| a `parallel for` in ordinary code that reads tensors and numbers and adds into at most one `+=` total | also built as machine code on every core (own runtime); it runs when the values have the types compiled for (float64 / float32 tensors on the processor, Int / Float), the ordinary loop otherwise or after an error inside. A `+=` total adds per chunk, so its last digits can differ from one-at-a-time adding, as in any parallel sum |
 | a softmax, a layer norm, a convolution, a sum or an element-by-element loop elsewhere | the loop runs; `apsi check` and `apsi build` print a hint naming the function to call |
 
 ```text

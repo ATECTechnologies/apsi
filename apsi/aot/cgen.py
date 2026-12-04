@@ -792,6 +792,7 @@ class CGen:
         self.thunks = []             # C code: one caller per C function signature
         self.llvm_natives = {}       # id(FnDef) -> @native machine code (aot/llvm_native.py)
         self.gpu_kernels = {}        # id(FnDef) -> @gpu PTX variants (aot/gpu_kernels.py)
+        self.native_loops = {}       # id(For) -> parallel for of ordinary code as machine code (aot/native_loops.py)
         self.native_support = False
         self.gemm_done = set()       # loop nests already given their matrix-product fast path
         self.n_mods = 0
@@ -1492,6 +1493,30 @@ if {done}:
     def s_For(self, s):
         if getattr(s, "is_async", False):
             return self._async_for(s)
+        nl = self.native_loops.get(id(s))
+        if nl is not None and id(s) not in self.gemm_done:
+            k = len(self.thunks)
+            self.thunks.append("\n".join(f"extern int64_t {sym}(int64_t *);" for sym, _ in nl["variants"]) +
+                               f"\nstatic const ANLoopVar nl_{k}[] = {{" +
+                               ", ".join(f"{{{sym}, {cstr(code)}}}" for sym, code in nl["variants"]) + "};")
+            vals = [self.hold(self.expr(A.Name(n, line=s.line, col=s.col))) for n in nl["names"]]
+            r = self.tmp()
+            self.emit(f"if (({{ AV nv[{len(vals)}] = {{{', '.join(vals)}}}; a_native_loop({len(nl['variants'])}, nl_{k}, "
+                      f"{len(vals)}, nv, &{r}); }})) {{")
+            self.fn.ind += 1
+            if nl["red"]:
+                self.store(nl["red"], r)
+            self.fn.ind -= 1
+            self.emit("} else {")
+            self.fn.ind += 1
+            self.gemm_done.add(id(s))
+            try:
+                self.s_For(s)
+            finally:
+                self.gemm_done.discard(id(s))
+            self.fn.ind -= 1
+            self.emit("}")
+            return
         if id(s) not in self.gemm_done:
             from ..idioms import match_gemm, ENABLED
             g = match_gemm(s) if ENABLED else None
@@ -2653,6 +2678,13 @@ def compile_c(src, filename="<program>", sources_out=None):
                     g.gpu_kernels[id(st)] = parts
             body.append(st)
         prog.body[:] = body
+        if os.environ.get("APSI_NATIVE_LOOPS", "1") != "0":
+            from . import native_loops as NL
+            for lp in NL.parallel_loops(prog.body, table):    # parallel for in ordinary code: on every core
+                nl = NL.compile_loop(lp, table, os.path.join(cache_dir(), "aot", "native-objects"))
+                if nl is not None:
+                    g.native_loops[id(lp)] = nl
+                    sources_out.extend(nl["objs"])
         for st in prog.body:                 # top-level functions with Int / Float / Bool parameters
             if not isinstance(st, A.FnDef):
                 continue
