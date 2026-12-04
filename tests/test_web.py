@@ -117,7 +117,10 @@ class WebServer(unittest.TestCase):
 
     def test_request_smuggling_rejected(self):
         self.assertEqual(self.status(b"POST /echo HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nab"), 400)
-        self.assertEqual(self.status(b"POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"), 411)
+        self.assertEqual(self.status(b"POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"), 200)
+        self.assertEqual(self.status(b"POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n0\r\n\r\n"), 400)
+        self.assertEqual(self.status(b"POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"), 400)
+        self.assertEqual(self.status(b"POST /echo HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n"), 501)
 
     def test_garbage_request_line(self):
         self.assertEqual(self.status(b"HELLO\r\n\r\n"), 400)

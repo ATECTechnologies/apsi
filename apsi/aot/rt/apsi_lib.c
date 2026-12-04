@@ -979,7 +979,7 @@ static size_t http_request(Srv *S, Conn *c) {
     if (target[0] != '/' && strcmp(method, "OPTIONS")) { respond_error(c, 400, "bad target"); return 0; }
     for (char *t = target; *t; t++) if ((unsigned char)*t <= 32 || *t == 127) { respond_error(c, 400, "bad target"); return 0; }
     /* the headers */
-    int sp = a_ntmp; AV hd = a_dict(); A_PUSH(hd); int nh = 0; int64_t clen = -1; int keep = !strcmp(ver, "HTTP/1.1");
+    int sp = a_ntmp; AV hd = a_dict(); A_PUSH(hd); int nh = 0; int64_t clen = -1; int keep = !strcmp(ver, "HTTP/1.1"); int chunked = 0;
     for (char *q = le + 2; q < end - 2; ) {
         char *e = strstr(q, "\r\n"); if (!e || e > end - 2) break;
         if (*q == ' ' || *q == '\t') { a_ntmp = sp; respond_error(c, 400, "folded headers are not accepted"); return 0; }
@@ -993,21 +993,61 @@ static size_t http_request(Srv *S, Conn *c) {
             char *z; long long L = strtoll(STR(val)->s, &z, 10); if (*z || L < 0 || STR(val)->len == 0) { a_ntmp = sp; respond_error(c, 400, "bad Content-Length"); return 0; }
             clen = L;
         }
-        if (!strcmp(STR(key)->s, "transfer-encoding")) { a_ntmp = sp; respond_error(c, 501, "chunked request bodies are not accepted; send Content-Length"); return 0; }
+        if (!strcmp(STR(key)->s, "transfer-encoding")) {
+            const char *te = STR(val)->s;
+            if (strcmp(te, "chunked") && strcmp(te, "Chunked")) { a_ntmp = sp; respond_error(c, 501, "only the chunked transfer coding is accepted"); return 0; }
+            if (chunked) { a_ntmp = sp; respond_error(c, 400, "duplicate Transfer-Encoding"); return 0; }
+            chunked = 1;
+        }
         if (!strcmp(STR(key)->s, "connection")) { if (strstr(STR(val)->s, "close") || strstr(STR(val)->s, "Close")) keep = 0; else if (strstr(STR(val)->s, "eep-alive")) keep = 1; }
         AV old; if (a_dict_get((ADict *)hd.o, key, &old)) { AV parts[3] = {old, a_str(", "), val}; val = a_concat_strs(3, parts); A_PUSH(val); }
         a_dict_set((ADict *)hd.o, key, val); a_ntmp = sp + 1;
         q = e + 2;
     }
+    AV cbody = A_NONE; size_t used_raw = 0;
+    if (chunked) {                    /* a chunked body: decoded here; with Content-Length too it is refused (smuggling) */
+        if (clen >= 0) { a_ntmp = sp; respond_error(c, 400, "both Content-Length and Transfer-Encoding"); return 0; }
+        size_t pos = hlen, total = 0; int done = 0;
+        char *buf = NULL; size_t cap = 0;
+        for (;;) {
+            char *e = NULL;
+            for (size_t i = pos; i + 1 < c->inl; i++) if (c->in[i] == '\r' && c->in[i + 1] == '\n') { e = c->in + i; break; }
+            if (!e) break;                                            /* the size line is not all here */
+            if (e - (c->in + pos) > 64) { free(buf); a_ntmp = sp; respond_error(c, 400, "bad chunk size"); return 0; }
+            char *z; unsigned long long sz = strtoull(c->in + pos, &z, 16);
+            if (z == c->in + pos || (*z != '\r' && *z != ';')) { free(buf); a_ntmp = sp; respond_error(c, 400, "bad chunk size"); return 0; }
+            size_t at = (size_t)(e - c->in) + 2;
+            if (sz == 0) {                                            /* trailers (ignored) up to an empty line */
+                size_t q = at; int ok = 0;
+                while (q + 1 < c->inl) {
+                    char *le2 = NULL; for (size_t i = q; i + 1 < c->inl; i++) if (c->in[i] == '\r' && c->in[i + 1] == '\n') { le2 = c->in + i; break; }
+                    if (!le2) break;
+                    if (le2 == c->in + q) { q += 2; ok = 1; break; }
+                    q = (size_t)(le2 - c->in) + 2;
+                }
+                if (ok) { used_raw = q - hlen; done = 1; }
+                break;
+            }
+            if (sz > (unsigned long long)S->max_body || total + sz > (size_t)S->max_body) { free(buf); a_ntmp = sp; respond_error(c, 413, "body too large"); return 0; }
+            if (at + sz + 2 > c->inl) break;                          /* the chunk is not all here */
+            if (c->in[at + sz] != '\r' || c->in[at + sz + 1] != '\n') { free(buf); a_ntmp = sp; respond_error(c, 400, "bad chunk"); return 0; }
+            if (total + sz > cap) { cap = (total + sz) * 2 + 64; buf = realloc(buf, cap); }
+            memcpy(buf + total, c->in + at, sz); total += sz;
+            pos = at + sz + 2;
+        }
+        if (!done) { free(buf); a_ntmp = sp; if (c->state == C_HEAD) { c->state = C_BODY; c->deadline = now_s() + S->t_body; } return 0; }
+        cbody = a_strn(buf ? buf : "", (int64_t)total); free(buf); A_PUSH(cbody);
+        clen = (int64_t)used_raw;
+    }
     if (clen < 0) clen = 0;
-    if (clen > S->max_body) { a_ntmp = sp; respond_error(c, 413, "body too large"); return 0; }
+    if (!chunked && clen > S->max_body) { a_ntmp = sp; respond_error(c, 413, "body too large"); return 0; }
     if (c->inl < hlen + (size_t)clen) { a_ntmp = sp; if (c->state == C_HEAD) { c->state = C_BODY; c->deadline = now_s() + S->t_body; } return 0; }
     /* the request, to the program */
     AV req = a_dict(); A_PUSH(req); ADict *R = (ADict *)req.o;
     char *qm = strchr(target, '?'); AV path = a_strn(target, qm ? qm - target : (int64_t)strlen(target)); A_PUSH(path);
     a_dict_set(R, a_str("method"), a_str(method)); a_dict_set(R, a_str("path"), path); a_dict_set(R, a_str("query"), a_str(qm ? qm + 1 : ""));
     a_dict_set(R, a_str("target"), a_str(target)); a_dict_set(R, a_str("headers"), hd); a_dict_set(R, a_str("peer"), a_str(c->peer));
-    a_dict_set(R, a_str("version"), a_str(ver)); a_dict_set(R, a_str("body"), a_strn(c->in + hlen, clen));
+    a_dict_set(R, a_str("version"), a_str(ver)); a_dict_set(R, a_str("body"), chunked ? cbody : a_strn(c->in + hlen, clen));
     AV res = A_NONE; AHandler h; double t0 = now_s(); int failed = 0;
     if (!A_TRY(h)) { res = a_call(S->handler, 1, &req, NULL); a_handler = h.prev; }
     else { failed = 1; AV m = a_to_str(a_exc); fprintf(stderr, "[apsi web] %s %s: %s\n", method, target, STR(m)->s); }

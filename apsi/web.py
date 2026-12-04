@@ -964,24 +964,47 @@ class App:
                             await _ws.serve(self, wr, req, reader, writer, headers)
                             return
                 keep = version == "HTTP/1.1" and headers.get("connection", "").lower() != "close"
-                if headers.get("transfer-encoding", "").lower() not in ("", "identity"):
-                    await self._send(writer, _json_response({"error": "chunked request bodies are not supported"}, 411), False)
+                te = headers.get("transfer-encoding", "").lower()
+                if te not in ("", "identity", "chunked"):
+                    await self._send(writer, _json_response({"error": "only the chunked transfer coding is accepted"}, 501), False)
                     break
-                try:
-                    n = int(headers.get("content-length", "0") or 0)
-                except ValueError:
-                    n = -1
-                if n < 0:
-                    await self._send(writer, _json_response({"error": "bad Content-Length"}, 400), False)
-                    break
-                if n > self.max_body:
-                    await self._send(writer, _json_response({"error": "payload too large"}, 413), False)
-                    break
-                try:
-                    body = await asyncio.wait_for(reader.readexactly(n), self.body_timeout) if n else b""
-                except (asyncio.TimeoutError, asyncio.IncompleteReadError):
-                    await self._send(writer, _json_response({"error": "request timeout"}, 408), False)
-                    break
+                if te == "chunked":                    # a chunked body (with Content-Length too: refused)
+                    if "content-length" in headers:
+                        await self._send(writer, _json_response({"error": "both Content-Length and Transfer-Encoding"}, 400), False)
+                        break
+                    got, body = bytearray(), None
+                    try:
+                        while body is None:
+                            r = _dechunk(got, 0, self.max_body)
+                            if r is not None:
+                                body = r[0]
+                                break
+                            more = await asyncio.wait_for(reader.read(65536), self.body_timeout)
+                            if not more:
+                                raise asyncio.IncompleteReadError(bytes(got), None)
+                            got += more
+                    except HTTPError as e:
+                        await self._send(writer, _json_response({"error": e.message}, e.status), False)
+                        break
+                    except (asyncio.TimeoutError, asyncio.IncompleteReadError):
+                        await self._send(writer, _json_response({"error": "request timeout"}, 408), False)
+                        break
+                else:
+                    try:
+                        n = int(headers.get("content-length", "0") or 0)
+                    except ValueError:
+                        n = -1
+                    if n < 0:
+                        await self._send(writer, _json_response({"error": "bad Content-Length"}, 400), False)
+                        break
+                    if n > self.max_body:
+                        await self._send(writer, _json_response({"error": "payload too large"}, 413), False)
+                        break
+                    try:
+                        body = await asyncio.wait_for(reader.readexactly(n), self.body_timeout) if n else b""
+                    except (asyncio.TimeoutError, asyncio.IncompleteReadError):
+                        await self._send(writer, _json_response({"error": "request timeout"}, 408), False)
+                        break
                 path, _, qs = target.partition("?")
                 if not path.startswith("/") or "\x00" in path:
                     await self._send(writer, _json_response({"error": "bad request target"}, 400), False)
@@ -1123,27 +1146,45 @@ class _HTTPProtocol(asyncio.Protocol):
                     return
                 method, target, version, headers = parsed
                 self.last_head, self.last_parsed = head, (method, target, version, headers.copy())
-            if headers.get("transfer-encoding", "").lower() not in ("", "identity"):
-                self._write(_json_response({"error": "chunked request bodies are not supported"}, 411), False)
+            te = headers.get("transfer-encoding", "").lower()
+            if te not in ("", "identity", "chunked"):
+                self._write(_json_response({"error": "only the chunked transfer coding is accepted"}, 501), False)
                 self._close()
                 return
-            try:
-                n = int(headers.get("content-length", "0") or 0)
-            except ValueError:
-                n = -1
-            if n < 0:
-                self._write(_json_response({"error": "bad Content-Length"}, 400), False)
-                self._close()
-                return
-            if n > app.max_body:
-                self._write(_json_response({"error": "payload too large"}, 413), False)
-                self._close()
-                return
-            if len(self.buf) < end + 4 + n:
-                self._arm(app.body_timeout)
-                return                                         # wait for the rest of the body
-            body = bytes(self.buf[end + 4:end + 4 + n])
-            del self.buf[:end + 4 + n]
+            if te == "chunked":                                # a chunked body (with Content-Length too: refused)
+                if "content-length" in headers:
+                    self._write(_json_response({"error": "both Content-Length and Transfer-Encoding"}, 400), False)
+                    self._close()
+                    return
+                try:
+                    r = _dechunk(self.buf, end + 4, app.max_body)
+                except HTTPError as e:
+                    self._write(_json_response({"error": e.message}, e.status), False)
+                    self._close()
+                    return
+                if r is None:
+                    self._arm(app.body_timeout)
+                    return                                     # wait for the rest of the body
+                body, used = r
+                del self.buf[:end + 4 + used]
+            else:
+                try:
+                    n = int(headers.get("content-length", "0") or 0)
+                except ValueError:
+                    n = -1
+                if n < 0:
+                    self._write(_json_response({"error": "bad Content-Length"}, 400), False)
+                    self._close()
+                    return
+                if n > app.max_body:
+                    self._write(_json_response({"error": "payload too large"}, 413), False)
+                    self._close()
+                    return
+                if len(self.buf) < end + 4 + n:
+                    self._arm(app.body_timeout)
+                    return                                     # wait for the rest of the body
+                body = bytes(self.buf[end + 4:end + 4 + n])
+                del self.buf[:end + 4 + n]
             self.first = False
             path, _, qs = target.partition("?")
             if not path.startswith("/") or "\x00" in path:
@@ -1371,6 +1412,42 @@ _TOKEN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _HDR_BLOCK = re.compile(r"(?:[!#$%&'*+\-.^_`|~0-9A-Za-z]+:[^\r\n]*\r\n)*")
 _HDR_LINE = re.compile(r"([!#$%&'*+\-.^_`|~0-9A-Za-z]+):[ \t]*([^\r\n]*?)[ \t]*\r\n")
 _GUARDED = ("content-length", "host", "transfer-encoding")
+
+
+def _dechunk(buf, start, max_body):
+    """A chunked request body in buf from start: (body, bytes used), or None when it is not all here yet.
+    Raises HTTPError(400) for a malformed body and HTTPError(413) past max_body (the native server does the same)."""
+    pos, out = start, []
+    total = 0
+    while True:
+        e = buf.find(b"\r\n", pos)
+        if e < 0:
+            if len(buf) - pos > 64:
+                raise HTTPError(400, "bad chunk size")
+            return None
+        line = bytes(buf[pos:e]).split(b";", 1)[0].strip()
+        if len(line) > 16 or not line or any(ch not in b"0123456789abcdefABCDEF" for ch in line):
+            raise HTTPError(400, "bad chunk size")
+        size = int(line, 16)
+        at = e + 2
+        if size == 0:                                  # trailers (ignored) up to an empty line
+            q = at
+            while True:
+                le = buf.find(b"\r\n", q)
+                if le < 0:
+                    return None
+                if le == q:
+                    return b"".join(out), le + 2 - start
+                q = le + 2
+        total += size
+        if total > max_body:
+            raise HTTPError(413, "payload too large")
+        if len(buf) < at + size + 2:
+            return None
+        if buf[at + size:at + size + 2] != b"\r\n":
+            raise HTTPError(400, "bad chunk")
+        out.append(bytes(buf[at:at + size]))
+        pos = at + size + 2
 
 
 def _parse_head(head, limit):

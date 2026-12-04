@@ -125,7 +125,10 @@ def test_http_server_native(tmp_path):
         assert line == b"HTTP/1.1 200 OK" and body == b'{"hi": "x y", "q": {"a": "1"}}'
         line, body = ask(b"POST /sum HTTP/1.1\r\nHost: t\r\nContent-Length: 14\r\n\r\n{\"xs\":[1,2,3]}")
         assert body == b'{"sum": 6}'
-        line, _ = ask(b"POST /sum HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n")
+        line, body = ask(b"POST /sum HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                         b"6\r\n{\"xs\":\r\n8;ext=1\r\n[1,2,3]}\r\n0\r\nX-T: 1\r\n\r\n")
+        assert body == b'{"sum": 6}'
+        line, _ = ask(b"POST /sum HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: gzip\r\n\r\n")
         assert line.startswith(b"HTTP/1.1 501")
         c.close()
         slow = socket.create_connection(("127.0.0.1", port), timeout=5)
