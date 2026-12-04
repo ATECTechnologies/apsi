@@ -13,6 +13,13 @@
 - **Your own policy** in `~/.apsi/policy.toml` (`apsi policy init`, `apsi policy show`): grants for every program,
   folders and hosts closed for good, the wiper monitor's limit; a project's `apsi.toml [policy]` can only make a run
   stricter (a grant there is refused). `drop_permissions()` gives permissions up for the rest of a run. Both engines.
+- **A new matrix product on the processor** (one implementation for float64 and float32, chosen by shape): B is
+  packed by every core; a row of A times B, A times a column, a thin inner size and products with a few columns are
+  streamed without packing on all cores; A and B can be transposed or strided and C strided, so backpropagation's
+  `g @ B^T` and `A^T @ g` make no transposed copy; batches of products of any sizes share the cores
+  (`a_gemm_batch_*`). Checked against a plain triple loop on 591 random shapes (tests/test_gemm.py).
+- **On the card**, large products use 128 x 128 tiles with 8 x 8 results a thread (`k_gemm128`); small and thin ones
+  keep 64 x 64 tiles.
 - **Large native builds in parallel parts** with a per-part cache: a one-line change rebuilds only its part.
 - **One `device=` / `precision=` setting** for training (`"gpu"`, `"cpu"`, `"auto"`; `"fp32"`, `"bf16"` …) in
   `use llm` (create, train, finetune; saved with the model), `layers.fit` and `pinn_fit`, with `device()`,

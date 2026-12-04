@@ -58,7 +58,7 @@ def main():
     nat, run, chk_n, chk_r = {}, {}, {}, {}
     for rnd in range(a.rounds):
         for kind in (("native", "run") if rnd % 2 == 0 else ("run", "native")):
-            cmd = [exe] if kind == "native" else [sys.executable, "-m", "apsi", "run", src]
+            cmd = [exe] if kind == "native" else [sys.executable, "-m", "apsi", "run", "--python", src]
             r = subprocess.run(cmd, env=env, capture_output=True, text=True, cwd=tmp, timeout=3600)
             for name, (ms, chk) in rows(r.stdout).items():
                 (nat if kind == "native" else run).setdefault(name, []).append(ms)

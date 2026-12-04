@@ -208,6 +208,45 @@ KERNEL void k_gemm(KArgs k) {
         if (gm < k.M && gn < k.N) C[gm * k.N + gn] = acc[i][j];
     }
 }
+/* the same product for large shapes: 128 x 128 tiles of C, 8 deep, each of 256 threads makes an 8 x 8 block (64
+   results in registers: 8 times the work per value read from shared memory of k_gemm). Rows and columns are split
+   into two halves 64 apart so the threads of a warp read neighbouring words (no bank conflicts) */
+KERNEL void k_gemm128(KArgs k) {
+    SHARED float As[8][128];
+    SHARED float Bs[8][128];
+    long long tiles_n = (k.N + 127) / 128, tiles_m = (k.M + 127) / 128;
+    long long t = BID % (tiles_m * tiles_n), batch = BID / (tiles_m * tiles_n);
+    long long tm = t / tiles_n, tn = t % tiles_n;
+    const float *A = k.a + batch * k.sa[0], *B = k.b + batch * k.sb[0];
+    float *C = k.c + batch * k.M * k.N;
+    int tid = TID, tx = tid % 16, ty = tid / 16;
+    float acc[8][8];
+    for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) acc[i][j] = 0;
+    int ar = tid / 2, ak = (tid % 2) * 4;          /* this thread's 4 values of the A tile and of the B tile */
+    int bk = tid / 32, bc = (tid % 32) * 4;
+    long long gma = tm * 128 + ar;
+    for (long long k0 = 0; k0 < k.K; k0 += 8) {
+        for (int q = 0; q < 4; q++) {
+            long long gk = k0 + ak + q;
+            As[ak + q][ar] = (gma < k.M && gk < k.K) ? A[gma * k.K + gk] : 0.0f;
+            long long gkb = k0 + bk, gn = tn * 128 + bc + q;
+            Bs[bk][bc + q] = (gkb < k.K && gn < k.N) ? B[gkb * k.N + gn] : 0.0f;
+        }
+        SYNC();
+        for (int kk = 0; kk < 8; kk++) {
+            float av[8], bv[8];
+            for (int i = 0; i < 4; i++) { av[i] = As[kk][ty * 4 + i]; av[i + 4] = As[kk][64 + ty * 4 + i]; }
+            for (int j = 0; j < 4; j++) { bv[j] = Bs[kk][tx * 4 + j]; bv[j + 4] = Bs[kk][64 + tx * 4 + j]; }
+            for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) acc[i][j] += av[i] * bv[j];
+        }
+        SYNC();
+    }
+    for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) {
+        long long gm = tm * 128 + (i < 4 ? ty * 4 + i : 64 + ty * 4 + i - 4);
+        long long gn = tn * 128 + (j < 4 ? tx * 4 + j : 64 + tx * 4 + j - 4);
+        if (gm < k.M && gn < k.N) C[gm * k.N + gn] = acc[i][j];
+    }
+}
 /* gather rows: c[i, :] = a[idx[i], :] (row length k.len); idx are floats holding whole numbers */
 KERNEL void k_gather(KArgs k) {
     long long i = (long long)BID * NTID + TID;

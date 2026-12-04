@@ -618,7 +618,22 @@ static AV unary(int op, AV v) {
 /* ------------------------------------------------------------------ matrix products (apsi_gemm.c) */
 void a_gemm_d(const double *A, const double *B, double *C, int64_t M, int64_t N, int64_t K, int parallel, int add);
 void a_gemm_f(const float *A, const float *B, float *C, int64_t M, int64_t N, int64_t K, int parallel, int add);
+void a_gemm_ex_d(int ta, int tb, int64_t M, int64_t N, int64_t K, const double *A, int64_t lda, const double *B, int64_t ldb, double *C, int64_t ldc, int add, int parallel);
+void a_gemm_ex_f(int ta, int tb, int64_t M, int64_t N, int64_t K, const float *A, int64_t lda, const float *B, int64_t ldb, float *C, int64_t ldc, int add, int parallel);
 int a_threads(void);
+/* op(x) @ op(y) of two host 2-d tensors of one dtype with either transposed in place (no transposed copy):
+   the products of backpropagation, g @ B^T and A^T @ g. A_NONE when they do not qualify */
+static AV mm_trans(int tx, AV xv, int ty, AV yv) {
+    if (!is_t(xv) || !is_t(yv)) return A_NONE;
+    ATensor *x = TT(xv), *y = TT(yv);
+    if (x->dev || y->dev || x->nd != 2 || y->nd != 2 || x->dt != y->dt || (x->dt != DT_F64 && x->dt != DT_F32)) return A_NONE;
+    int64_t M = tx ? x->sh[1] : x->sh[0], K = tx ? x->sh[0] : x->sh[1], K2 = ty ? y->sh[1] : y->sh[0], N = ty ? y->sh[0] : y->sh[1];
+    if (K != K2) return A_NONE;
+    int64_t sh[2] = {M, N}; ATensor *o = t_new(x->dt, 2, sh);
+    if (x->dt == DT_F64) a_gemm_ex_d(tx, ty, M, N, K, (const double *)x->p, x->sh[1], (const double *)y->p, y->sh[1], (double *)o->p, N, 0, 1);
+    else a_gemm_ex_f(tx, ty, M, N, K, (const float *)x->p, x->sh[1], (const float *)y->p, y->sh[1], (float *)o->p, N, 0, 1);
+    return a_obj(o);
+}
 void a_parallel(void (*fn)(void *, int64_t), void *ctx, int64_t ntasks);
 typedef struct { ATensor *a, *b, *o; int64_t M, N, K; int nb, ba, bb; const int64_t *bsh; int dt; int par; } MMJob;
 static void mm_one(void *p, int64_t q) {
@@ -1310,8 +1325,11 @@ static AV d_matmul(AV av, AV bv) {
     ATensor *o = d_new(DT_F32, ond, osh);
     if (a_gpu_gemm_blas((const float *)a->p, (const float *)b->p, (float *)o->p, M, N, K, batch, sa0, sb0)) { a_ntmp = sp; return a_obj(o); }
     KArgs k = kargs(); k.M = M; k.N = N; k.K = K; k.a = (float *)a->p; k.b = (float *)b->p; k.c = (float *)o->p; k.sa[0] = sa0; k.sb[0] = sb0;
-    int64_t tiles = ((M + 63) / 64) * ((N + 63) / 64);
-    a_gpu_launch("k_gemm", &k, (unsigned)(tiles * batch), 256);
+    /* large products: 128 x 128 tiles (8 x 8 a thread); small or thin ones: 64 x 64 tiles, so the card has blocks
+       enough to fill it and no tile is mostly padding */
+    int64_t big = ((M + 127) / 128) * ((N + 127) / 128) * batch;
+    if (M >= 128 && N >= 128 && big >= 24) a_gpu_launch("k_gemm128", &k, (unsigned)big, 256);
+    else a_gpu_launch("k_gemm", &k, (unsigned)(((M + 63) / 64) * ((N + 63) / 64) * batch), 256);
     a_ntmp = sp;
     return a_obj(o);
 }
@@ -1543,14 +1561,14 @@ static void backward_one(ANode *n) {
             else if (A->nd == 1) { AV bt = t_transpose_any(vb); A_PUSH(bt); ga = a_tensor_binop(OP_MATMUL, bt, g); }
             else if (B->nd == 1) { AV gg = is_n(g) ? g : as_tensor(g); A_PUSH(gg); ATensor *GT = TT(deepval(gg)); int64_t sh[MAXD]; int nd = GT->nd; memcpy(sh, GT->sh, sizeof(int64_t) * (size_t)nd); sh[nd] = 1; AV g2 = t_reshape_any(gg, nd + 1, sh); A_PUSH(g2);
                 int64_t bs[2] = {1, B->sh[0]}; AV b2 = t_reshape_any(vb, 2, bs); A_PUSH(b2); ga = a_tensor_binop(OP_MATMUL, g2, b2); }
-            else { AV bt = t_transpose_any(vb); A_PUSH(bt); ga = a_tensor_binop(OP_MATMUL, g, bt); }
+            else if ((ga = mm_trans(0, g, 1, vb)).t == T_NONE) { AV bt = t_transpose_any(vb); A_PUSH(bt); ga = a_tensor_binop(OP_MATMUL, g, bt); }
             A_PUSH(ga); acc_grad(a, unbroadcast(ga, va));
         }
         if (is_n(b)) {
             AV gb;
             if (A->nd == 1 && B->nd == 1) gb = a_binop(OP_MUL, g, va);
             else if (A->nd == 1) { int64_t as[2] = {A->sh[0], 1}; AV a2 = t_reshape_any(va, 2, as); A_PUSH(a2); AV gg = is_n(g) ? g : as_tensor(g); A_PUSH(gg); int64_t gs[2] = {1, TT(deepval(gg))->n}; AV g2 = t_reshape_any(gg, 2, gs); A_PUSH(g2); gb = a_tensor_binop(OP_MATMUL, a2, g2); }
-            else { AV at = t_transpose_any(va); A_PUSH(at); gb = a_tensor_binop(OP_MATMUL, at, g); }
+            else if ((gb = mm_trans(1, va, 0, g)).t == T_NONE) { AV at = t_transpose_any(va); A_PUSH(at); gb = a_tensor_binop(OP_MATMUL, at, g); }
             A_PUSH(gb); acc_grad(b, unbroadcast(gb, vb));
         }
         break;

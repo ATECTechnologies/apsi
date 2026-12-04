@@ -129,173 +129,210 @@ void a_parallel(PoolFn fn, void *ctx, int64_t ntasks) {
 #define ALLOC64(n) aligned_alloc(64, (((n) + 63) / 64) * 64)
 #define FREE64(p) free(p)
 #endif
-/* ================================================================== the packed product, float64 */
+/* ================================================================== the matrix product
+   One implementation for float64 and float32 (GEMM_T below), chosen by shape rather than one path for all:
+   - packed (as in BLIS / OpenBLAS): B in KC x NR column panels (packed by every core in parallel), A in MR x KC row
+     panels, a register-blocked micro-kernel written with vector types (clang makes AVX2 / AVX-512 FMA code of it
+     with -march=native); rows and columns are split over the cores so a short and wide product keeps them all busy
+   - a row of A times B (M = 1) and A times a column (N = 1): streamed at memory speed, split over the cores
+   - a thin inner size (K <= 16): no packing at all, each core updates its rows
+   - any layout: A and B can be transposed or strided (lda / ldb), C strided (ldc), so views and transposes need
+     no copy; batches of products of any sizes share the cores as one list of tiles (a_gemm_batch_*) */
 #define MR 6
 #define KC 256
 #define MC 96
 #define NC 2048
-#ifdef __AVX512F__                  /* 512-bit registers: twice the columns per micro-tile */
+#ifdef __AVX512F__
 #define VB 64
 #else
 #define VB 32
 #endif
-#define VD (VB / 8)                 /* doubles per vector */
-#define VF (VB / 4)                 /* floats per vector */
-#define NR (2 * VD)
-typedef double v4d __attribute__((vector_size(VB), aligned(8)));
-typedef float v8f __attribute__((vector_size(VB), aligned(4)));
+typedef double vd_t __attribute__((vector_size(VB), aligned(8)));
+typedef float vf_t __attribute__((vector_size(VB), aligned(4)));
 
-static inline void kernel_d(int64_t kc, const double *a, const double *b, double *c, int64_t ldc, int mr, int nr, int add) {
-    v4d c0[MR], c1[MR];
-    for (int i = 0; i < MR; i++) { c0[i] = (v4d){0}; c1[i] = (v4d){0}; }
-    for (int64_t p = 0; p < kc; p++) {
-        v4d b0, b1; memcpy(&b0, b + p * NR, VB); memcpy(&b1, b + p * NR + VD, VB);
-        const double *ap = a + p * MR;
-        for (int i = 0; i < MR; i++) { v4d x = (v4d){0} + ap[i]; c0[i] += x * b0; c1[i] += x * b1; }
-    }
-    if (mr == MR && nr == NR) {
-        for (int i = 0; i < MR; i++) {
-            double *ci = c + i * ldc; v4d o0 = c0[i], o1 = c1[i];
-            if (add) { v4d p0, p1; memcpy(&p0, ci, VB); memcpy(&p1, ci + VD, VB); o0 += p0; o1 += p1; }
-            memcpy(ci, &o0, VB); memcpy(ci + VD, &o1, VB);
-        }
-    } else {
-        for (int i = 0; i < mr; i++) for (int j = 0; j < nr; j++) { double v = j < VD ? c0[i][j] : c1[i][j - VD]; c[i * ldc + j] = add ? c[i * ldc + j] + v : v; }
-    }
-}
-static void pack_b_d(const double *B, int64_t ldb, int64_t kc, int64_t nc, double *out) {
-    for (int64_t j = 0; j < nc; j += NR) {
-        int64_t w = nc - j < NR ? nc - j : NR;
-        for (int64_t p = 0; p < kc; p++) {
-            const double *src = B + p * ldb + j;
-            for (int64_t q = 0; q < NR; q++) out[q] = q < w ? src[q] : 0.0;
-            out += NR;
-        }
-    }
-}
-static void pack_a_d(const double *A, int64_t lda, int64_t mc, int64_t kc, double *out) {
-    for (int64_t i = 0; i < mc; i += MR) {
-        int64_t h = mc - i < MR ? mc - i : MR;
-        for (int64_t p = 0; p < kc; p++) {
-            for (int64_t q = 0; q < MR; q++) out[q] = q < h ? A[(i + q) * lda + p] : 0.0;
-            out += MR;
-        }
-    }
-}
-typedef struct { const double *A, *B; double *C; int64_t M, N, K, lda, ldb, ldc; const double *Bp; int64_t kc, pc, jc, nc; int add; int64_t nsplit, nchunk; } GD;
-static void gd_task(void *p, int64_t t) {          /* one MC block of rows against the packed B panel */
-    GD *g = (GD *)p;
-    int64_t ib = t / g->nsplit, js = t % g->nsplit;              /* a block of rows x a range of columns */
-    int64_t ic = ib * MC, mc = g->M - ic < MC ? g->M - ic : MC;
-    int64_t j0 = js * g->nchunk, j1 = j0 + g->nchunk < g->nc ? j0 + g->nchunk : g->nc;
-    static _Thread_local double Ap[MC * KC] __attribute__((aligned(64)));
-    pack_a_d(g->A + ic * g->lda + g->pc, g->lda, mc, g->kc, Ap);
-    for (int64_t jr = j0; jr < j1; jr += NR)
-        for (int64_t ir = 0; ir < mc; ir += MR)
-            kernel_d(g->kc, Ap + ir * g->kc, g->Bp + jr * g->kc, g->C + (ic + ir) * g->ldc + g->jc + jr, g->ldc,
-                     (int)(mc - ir < MR ? mc - ir : MR), (int)(g->nc - jr < NR ? g->nc - jr : NR), g->add);
-}
-static void small_d(const double *A, const double *B, double *C, int64_t M, int64_t N, int64_t K, int add) {
-    for (int64_t i = 0; i < M; i++) {
-        double *c = C + i * N; const double *a = A + i * K;
-        if (!add) memset(c, 0, sizeof(double) * (size_t)N);
-        for (int64_t k = 0; k < K; k++) { double x = a[k]; const double *b = B + k * N; for (int64_t j = 0; j < N; j++) c[j] += x * b[j]; }
-    }
-}
-/* C = A (M x K) @ B (K x N), or C += with add; all row-major and contiguous */
-void a_gemm_d(const double *A, const double *B, double *C, int64_t M, int64_t N, int64_t K, int parallel, int add) {
-    if (K == 0) { if (!add) memset(C, 0, sizeof(double) * (size_t)(M * N)); return; }
-    if (M * N * K <= 32 * 32 * 32 || M < 4) { small_d(A, B, C, M, N, K, add); return; }
-    double *Bp = (double *)ALLOC64(sizeof(double) * (size_t)KC * (size_t)((NC + NR - 1) / NR * NR) + 64);
-    for (int64_t jc = 0; jc < N; jc += NC) {
-        int64_t nc = N - jc < NC ? N - jc : NC;
-        for (int64_t pc = 0; pc < K; pc += KC) {
-            int64_t kc = K - pc < KC ? K - pc : KC;
-            pack_b_d(B + pc * N + jc, N, kc, nc, Bp);
-            int64_t mt = (M + MC - 1) / MC, ns = 1, chunk = nc;
-            if (parallel) { int th = a_threads(); if (mt < th * 2) { int64_t want = (th * 2 + mt - 1) / mt, maxs = (nc + NR - 1) / NR; ns = want < maxs ? want : maxs; if (ns < 1) ns = 1; chunk = ((nc + ns - 1) / ns + NR - 1) / NR * NR; ns = (nc + chunk - 1) / chunk; } }
-            GD g = {A, B, C, M, N, K, K, N, N, Bp, kc, pc, jc, nc, add || pc > 0, ns, chunk};
-            int64_t tasks = mt * ns;
-            if (parallel) a_parallel(gd_task, &g, tasks); else for (int64_t t = 0; t < tasks; t++) gd_task(&g, t);
-        }
-    }
-    FREE64(Bp);
-}
+typedef struct { int ta, tb; int64_t M, N, K, lda, ldb, ldc; const void *A, *B; void *C; int add; } GemmP;
 
-/* ================================================================== float32: 6 x 16 */
-#define NRF (2 * VF)
-static inline void kernel_f(int64_t kc, const float *a, const float *b, float *c, int64_t ldc, int mr, int nr, int add) {
-    v8f c0[MR], c1[MR];
-    for (int i = 0; i < MR; i++) { c0[i] = (v8f){0}; c1[i] = (v8f){0}; }
-    for (int64_t p = 0; p < kc; p++) {
-        v8f b0, b1; memcpy(&b0, b + p * NRF, VB); memcpy(&b1, b + p * NRF + VF, VB);
-        const float *ap = a + p * MR;
-        for (int i = 0; i < MR; i++) { v8f x = (v8f){0} + ap[i]; c0[i] += x * b0; c1[i] += x * b1; }
-    }
-    if (mr == MR && nr == NRF) {
-        for (int i = 0; i < MR; i++) {
-            float *ci = c + i * ldc; v8f o0 = c0[i], o1 = c1[i];
-            if (add) { v8f p0, p1; memcpy(&p0, ci, VB); memcpy(&p1, ci + VF, VB); o0 += p0; o1 += p1; }
-            memcpy(ci, &o0, VB); memcpy(ci + VF, &o1, VB);
-        }
-    } else {
-        for (int i = 0; i < mr; i++) for (int j = 0; j < nr; j++) { float v = j < VF ? c0[i][j] : c1[i][j - VF]; c[i * ldc + j] = add ? c[i * ldc + j] + v : v; }
-    }
+#define GEMM_T(T, S, VT)                                                                                          \
+enum { VL_##S = VB / (int)sizeof(T), NR_##S = 2 * VL_##S };                                                       \
+static inline T at_a_##S(const GemmP *g, int64_t i, int64_t k) { const T *A = (const T *)g->A; return g->ta ? A[k * g->lda + i] : A[i * g->lda + k]; } \
+static inline T at_b_##S(const GemmP *g, int64_t k, int64_t j) { const T *B = (const T *)g->B; return g->tb ? B[j * g->ldb + k] : B[k * g->ldb + j]; } \
+static inline void kern_##S(int64_t kc, const T *a, const T *b, T *c, int64_t ldc, int mr, int nr, int add) {    \
+    VT c0[MR], c1[MR];                                                                                            \
+    for (int i = 0; i < MR; i++) { c0[i] = (VT){0}; c1[i] = (VT){0}; }                                            \
+    for (int64_t p = 0; p < kc; p++) {                                                                            \
+        VT b0, b1; memcpy(&b0, b + p * NR_##S, VB); memcpy(&b1, b + p * NR_##S + VL_##S, VB);                     \
+        const T *ap = a + p * MR;                                                                                 \
+        for (int i = 0; i < MR; i++) { VT x = (VT){0} + ap[i]; c0[i] += x * b0; c1[i] += x * b1; }               \
+    }                                                                                                             \
+    if (mr == MR && nr == NR_##S) {                                                                               \
+        for (int i = 0; i < MR; i++) {                                                                            \
+            T *ci = c + i * ldc; VT o0 = c0[i], o1 = c1[i];                                                       \
+            if (add) { VT p0, p1; memcpy(&p0, ci, VB); memcpy(&p1, ci + VL_##S, VB); o0 += p0; o1 += p1; }       \
+            memcpy(ci, &o0, VB); memcpy(ci + VL_##S, &o1, VB);                                                    \
+        }                                                                                                         \
+    } else                                                                                                        \
+        for (int i = 0; i < mr; i++) for (int j = 0; j < nr; j++) {                                               \
+            T v = j < VL_##S ? c0[i][j] : c1[i][j - VL_##S]; c[i * ldc + j] = add ? c[i * ldc + j] + v : v; }    \
+}                                                                                                                 \
+/* B[pc.., jc..] -> NR-wide panels; panel q of the block goes to out + q * kc * NR */                             \
+static void pack_b_##S(const GemmP *g, int64_t pc, int64_t kc, int64_t jc, int64_t nc, int64_t q, T *out) {       \
+    int64_t j = q * NR_##S, w = nc - j < NR_##S ? nc - j : NR_##S;                                                \
+    out += q * kc * NR_##S;                                                                                       \
+    if (!g->tb && w == NR_##S) {                                                                                  \
+        const T *B = (const T *)g->B + pc * g->ldb + jc + j;                                                      \
+        for (int64_t p = 0; p < kc; p++, out += NR_##S) memcpy(out, B + p * g->ldb, sizeof(T) * NR_##S);          \
+    } else for (int64_t p = 0; p < kc; p++, out += NR_##S)                                                        \
+        for (int64_t c = 0; c < NR_##S; c++) out[c] = c < w ? at_b_##S(g, pc + p, jc + j + c) : (T)0;              \
+}                                                                                                                 \
+static void pack_a_##S(const GemmP *g, int64_t ic, int64_t mc, int64_t pc, int64_t kc, T *out) {                  \
+    for (int64_t i = 0; i < mc; i += MR) {                                                                        \
+        int64_t h = mc - i < MR ? mc - i : MR;                                                                    \
+        if (!g->ta && h == MR) {                                                                                  \
+            const T *A = (const T *)g->A + (ic + i) * g->lda + pc;                                                \
+            for (int64_t p = 0; p < kc; p++, out += MR) for (int r = 0; r < MR; r++) out[r] = A[r * g->lda + p]; \
+        } else for (int64_t p = 0; p < kc; p++, out += MR)                                                        \
+            for (int64_t r = 0; r < MR; r++) out[r] = r < h ? at_a_##S(g, ic + i + r, pc + p) : (T)0;             \
+    }                                                                                                             \
+}                                                                                                                 \
+typedef struct { const GemmP *g; T *Bp; int64_t pc, kc, jc, nc, ns, chunk, mt; int add; } Blk_##S;              \
+static void packb_task_##S(void *p, int64_t q) { Blk_##S *b = (Blk_##S *)p; pack_b_##S(b->g, b->pc, b->kc, b->jc, b->nc, q, b->Bp); } \
+static void tile_task_##S(void *p, int64_t t) {                                                                   \
+    Blk_##S *b = (Blk_##S *)p; const GemmP *g = b->g;                                                             \
+    int64_t ib = t / b->ns, js = t % b->ns, ic = ib * MC, mc = g->M - ic < MC ? g->M - ic : MC;                   \
+    int64_t j0 = js * b->chunk, j1 = j0 + b->chunk < b->nc ? j0 + b->chunk : b->nc;                               \
+    static _Thread_local T Ap[MC * KC] __attribute__((aligned(64)));                                              \
+    pack_a_##S(g, ic, mc, b->pc, b->kc, Ap);                                                                      \
+    T *C = (T *)g->C;                                                                                             \
+    for (int64_t jr = j0; jr < j1; jr += NR_##S)                                                                  \
+        for (int64_t ir = 0; ir < mc; ir += MR)                                                                   \
+            kern_##S(b->kc, Ap + ir * b->kc, b->Bp + jr * b->kc, C + (ic + ir) * g->ldc + b->jc + jr, g->ldc,      \
+                     (int)(mc - ir < MR ? mc - ir : MR), (int)(b->nc - jr < NR_##S ? b->nc - jr : NR_##S), b->add); \
+}                                                                                                                 \
+static void packed_##S(const GemmP *g, int parallel) {                                                            \
+    int th = parallel ? a_threads() : 1;                                                                          \
+    T *Bp = (T *)ALLOC64(sizeof(T) * (size_t)KC * (size_t)((NC + NR_##S - 1) / NR_##S * NR_##S) + 64);            \
+    for (int64_t jc = 0; jc < g->N; jc += NC) {                                                                   \
+        int64_t nc = g->N - jc < NC ? g->N - jc : NC, panels = (nc + NR_##S - 1) / NR_##S;                        \
+        for (int64_t pc = 0; pc < g->K; pc += KC) {                                                               \
+            int64_t kc = g->K - pc < KC ? g->K - pc : KC;                                                         \
+            Blk_##S b = {g, Bp, pc, kc, jc, nc, 1, nc, (g->M + MC - 1) / MC, g->add || pc > 0};                   \
+            if (th > 1 && panels > 1 && kc * nc >= 65536) a_parallel(packb_task_##S, &b, panels);  /* big: all cores */ \
+            else for (int64_t q = 0; q < panels; q++) packb_task_##S(&b, q);                                     \
+            if (th > 1 && b.mt < th * 2) {                     /* few row blocks: split the columns too */        \
+                int64_t want = (th * 2 + b.mt - 1) / b.mt; b.ns = want < panels ? want : panels;                  \
+                b.chunk = (panels + b.ns - 1) / b.ns * NR_##S; b.ns = (nc + b.chunk - 1) / b.chunk;              \
+            }                                                                                                     \
+            if (th > 1) a_parallel(tile_task_##S, &b, b.mt * b.ns);                                               \
+            else for (int64_t t = 0; t < b.mt * b.ns; t++) tile_task_##S(&b, t);                                  \
+        }                                                                                                         \
+    }                                                                                                             \
+    FREE64(Bp);                                                                                                   \
+}                                                                                                                 \
+/* rows lo..hi of C without packing: for M = 1 and N = 1 and a thin K, which only stream memory */                \
+typedef struct { const GemmP *g; int64_t step; const T *bt; } Rows_##S;                                                        \
+static void rows_task_##S(void *p, int64_t t) {                                                                   \
+    Rows_##S *r = (Rows_##S *)p; const GemmP *g = r->g; T *C = (T *)g->C;                                         \
+    if (g->M == 1) {                                  /* a row times B: columns t*step.. of the result */        \
+        int64_t j0 = t * r->step, j1 = j0 + r->step < g->N ? j0 + r->step : g->N, w = j1 - j0;                    \
+        T acc[512]; for (int64_t j = 0; j < w; j++) acc[j] = 0;                                                   \
+        for (int64_t k = 0; k < g->K; k++) {                                                                      \
+            T x = at_a_##S(g, 0, k);                                                                              \
+            if (!g->tb) { const T *b = (const T *)g->B + k * g->ldb + j0; for (int64_t j = 0; j < w; j++) acc[j] += x * b[j]; } \
+            else for (int64_t j = 0; j < w; j++) acc[j] += x * at_b_##S(g, k, j0 + j);                          \
+        }                                                                                                         \
+        for (int64_t j = 0; j < w; j++) C[(j0 + j)] = g->add ? C[j0 + j] + acc[j] : acc[j];                       \
+        return;                                                                                                   \
+    }                                                                                                             \
+    int64_t i0 = t * r->step, i1 = i0 + r->step < g->M ? i0 + r->step : g->M;                                     \
+    for (int64_t i = i0; i < i1; i++) {                                                                           \
+        T *c = C + i * g->ldc;                                                                                    \
+        if (r->bt) {                                  /* a few columns: dot products with B's columns, side by side */ \
+            const T *a = (const T *)g->A + i * g->lda;                                                            \
+            for (int64_t j = 0; j < g->N; j++) {                                                                  \
+                const T *b = r->bt + j * g->K; VT v0 = (VT){0}, v1 = (VT){0}; int64_t k = 0;                      \
+                for (; k + 2 * VL_##S <= g->K; k += 2 * VL_##S) {                                                 \
+                    VT x0, x1, y0, y1; memcpy(&x0, a + k, VB); memcpy(&x1, a + k + VL_##S, VB);                   \
+                    memcpy(&y0, b + k, VB); memcpy(&y1, b + k + VL_##S, VB); v0 += x0 * y0; v1 += x1 * y1;        \
+                }                                                                                                 \
+                v0 += v1; T v = 0; for (int q = 0; q < VL_##S; q++) v += v0[q];                                   \
+                for (; k < g->K; k++) v += a[k] * b[k];                                                           \
+                c[j] = g->add ? c[j] + v : v;                                                                     \
+            }                                                                                                     \
+            continue;                                                                                             \
+        }                                                                                                         \
+        if (g->N == 1) {                              /* a row of A dot the column of B */                       \
+            T v = 0; int64_t k = 0;                                                                               \
+            if (!g->ta && (g->tb || g->ldb == 1)) {                                                               \
+                const T *a = (const T *)g->A + i * g->lda, *b = (const T *)g->B; VT v0 = (VT){0}, v1 = (VT){0};  \
+                for (; k + 2 * VL_##S <= g->K; k += 2 * VL_##S) {                                                 \
+                    VT x0, x1, y0, y1; memcpy(&x0, a + k, VB); memcpy(&x1, a + k + VL_##S, VB);                   \
+                    memcpy(&y0, b + k, VB); memcpy(&y1, b + k + VL_##S, VB); v0 += x0 * y0; v1 += x1 * y1;        \
+                }                                                                                                 \
+                v0 += v1; for (int q = 0; q < VL_##S; q++) v += v0[q];                                            \
+            }                                                                                                     \
+            for (; k < g->K; k++) v += at_a_##S(g, i, k) * at_b_##S(g, k, 0);                                     \
+            c[0] = g->add ? c[0] + v : v;                                                                         \
+            continue;                                                                                             \
+        }                                                                                                         \
+        for (int64_t j0 = 0; j0 < g->N; j0 += 256) {  /* thin K: C[i, j..] = sum_k A[i, k] * B[k, j..], once */ \
+            int64_t w = g->N - j0 < 256 ? g->N - j0 : 256; T acc[256];                                            \
+            for (int64_t j = 0; j < w; j++) acc[j] = g->add ? c[j0 + j] : (T)0;                                   \
+            for (int64_t k = 0; k < g->K; k++) {                                                                  \
+                T x = at_a_##S(g, i, k);                                                                          \
+                if (!g->tb) { const T *b = (const T *)g->B + k * g->ldb + j0; for (int64_t j = 0; j < w; j++) acc[j] += x * b[j]; } \
+                else for (int64_t j = 0; j < w; j++) acc[j] += x * at_b_##S(g, k, j0 + j);                       \
+            }                                                                                                     \
+            memcpy(c + j0, acc, sizeof(T) * (size_t)w);                                                           \
+        }                                                                                                         \
+    }                                                                                                             \
+}                                                                                                                 \
+static void run_##S(const GemmP *g, int parallel) {                                                               \
+    if (g->M <= 0 || g->N <= 0) return;                                                                           \
+    if (g->K <= 0) { if (!g->add) for (int64_t i = 0; i < g->M; i++) memset((T *)g->C + i * g->ldc, 0, sizeof(T) * (size_t)g->N); return; } \
+    double work = (double)g->M * g->N * g->K; int th = parallel && work > 2e5 ? a_threads() : 1;                  \
+    if (g->N <= 8 && g->N > 1 && g->K >= 32 && g->M >= 8 && !g->ta) {   /* a few columns: B's columns side by side */ \
+        T *bt = (T *)malloc(sizeof(T) * (size_t)(g->N * g->K));                                                   \
+        for (int64_t k = 0; k < g->K; k++) for (int64_t j = 0; j < g->N; j++) bt[j * g->K + k] = at_b_##S(g, k, j); \
+        int64_t tasks = th > 1 ? th * 4 : 1; if (tasks > g->M) tasks = g->M;                                      \
+        Rows_##S r = {g, (g->M + tasks - 1) / tasks, bt}; tasks = (g->M + r.step - 1) / r.step;                    \
+        if (th > 1 && tasks > 1) a_parallel(rows_task_##S, &r, tasks); else for (int64_t t = 0; t < tasks; t++) rows_task_##S(&r, t); \
+        free(bt); return;                                                                                         \
+    }                                                                                                             \
+    if (g->M == 1 || g->N == 1 || g->K <= 8 || (g->K <= 32 && g->N >= 2048) || work <= 32.0 * 32 * 32 || (g->M < 4 && !g->ta)) {               \
+        Rows_##S r = {g, 1, NULL};                                                                                      \
+        int64_t tasks;                                                                                            \
+        if (g->M == 1) { r.step = 512; tasks = (g->N + 511) / 512; }                                              \
+        else { tasks = th > 1 ? th * 4 : 1; if (tasks > g->M) tasks = g->M; r.step = (g->M + tasks - 1) / tasks; tasks = (g->M + r.step - 1) / r.step; } \
+        if (th > 1 && tasks > 1) a_parallel(rows_task_##S, &r, tasks); else for (int64_t t = 0; t < tasks; t++) rows_task_##S(&r, t); \
+        return;                                                                                                   \
+    }                                                                                                             \
+    packed_##S(g, th > 1);                                                                                        \
+}                                                                                                                 \
+/* C (ldc) = / += op(A) @ op(B): op = transpose when ta / tb; A is M x K as used (K x M stored when ta) */        \
+void a_gemm_ex_##S(int ta, int tb, int64_t M, int64_t N, int64_t K, const T *A, int64_t lda, const T *B, int64_t ldb, \
+                   T *C, int64_t ldc, int add, int parallel) {                                                    \
+    GemmP g = {ta, tb, M, N, K, lda, ldb, ldc, A, B, C, add};                                                     \
+    run_##S(&g, parallel);                                                                                        \
+}                                                                                                                 \
+/* C = A (M x K) @ B (K x N), or C += with add; all row-major and contiguous */                                    \
+void a_gemm_##S(const T *A, const T *B, T *C, int64_t M, int64_t N, int64_t K, int parallel, int add) {           \
+    a_gemm_ex_##S(0, 0, M, N, K, A, K, B, N, C, N, add, parallel);                                                \
+}                                                                                                                 \
+/* n products of any sizes at once: the small ones run one per core, the large ones use every core in turn */    \
+typedef struct { const GemmP *ps; } Batch_##S;                                                                    \
+static void batch_task_##S(void *p, int64_t t) { run_##S(&((Batch_##S *)p)->ps[t], 0); }                          \
+void a_gemm_batch_##S(int64_t n, const int *ta, const int *tb, const int64_t *M, const int64_t *N, const int64_t *K, \
+                      const T *const *A, const int64_t *lda, const T *const *B, const int64_t *ldb, T *const *C,  \
+                      const int64_t *ldc, int add) {                                                              \
+    GemmP *ps = (GemmP *)malloc(sizeof(GemmP) * (size_t)(n > 0 ? n : 1)); int64_t small = 0;                      \
+    for (int64_t i = 0; i < n; i++) {                                                                             \
+        GemmP g = {ta ? ta[i] : 0, tb ? tb[i] : 0, M[i], N[i], K[i], lda ? lda[i] : (ta && ta[i] ? M[i] : K[i]),  \
+                   ldb ? ldb[i] : (tb && tb[i] ? K[i] : N[i]), ldc ? ldc[i] : N[i], A[i], B[i], C[i], add};       \
+        if ((double)M[i] * N[i] * K[i] >= 4e6) run_##S(&g, 1);         /* big enough to fill the cores alone */   \
+        else ps[small++] = g;                                                                                     \
+    }                                                                                                             \
+    Batch_##S b = {ps}; a_parallel(batch_task_##S, &b, small);                                                    \
+    free(ps);                                                                                                     \
 }
-static void pack_b_f(const float *B, int64_t ldb, int64_t kc, int64_t nc, float *out) {
-    for (int64_t j = 0; j < nc; j += NRF) {
-        int64_t w = nc - j < NRF ? nc - j : NRF;
-        for (int64_t p = 0; p < kc; p++) {
-            const float *src = B + p * ldb + j;
-            for (int64_t q = 0; q < NRF; q++) out[q] = q < w ? src[q] : 0.0f;
-            out += NRF;
-        }
-    }
-}
-static void pack_a_f(const float *A, int64_t lda, int64_t mc, int64_t kc, float *out) {
-    for (int64_t i = 0; i < mc; i += MR) {
-        int64_t h = mc - i < MR ? mc - i : MR;
-        for (int64_t p = 0; p < kc; p++) {
-            for (int64_t q = 0; q < MR; q++) out[q] = q < h ? A[(i + q) * lda + p] : 0.0f;
-            out += MR;
-        }
-    }
-}
-typedef struct { const float *A, *B; float *C; int64_t M, N, K, lda, ldb, ldc; const float *Bp; int64_t kc, pc, jc, nc; int add; int64_t nsplit, nchunk; } GF;
-static void gf_task(void *p, int64_t t) {
-    GF *g = (GF *)p;
-    int64_t ib = t / g->nsplit, js = t % g->nsplit;              /* a block of rows x a range of columns */
-    int64_t ic = ib * MC, mc = g->M - ic < MC ? g->M - ic : MC;
-    int64_t j0 = js * g->nchunk, j1 = j0 + g->nchunk < g->nc ? j0 + g->nchunk : g->nc;
-    static _Thread_local float Ap[MC * KC] __attribute__((aligned(64)));
-    pack_a_f(g->A + ic * g->lda + g->pc, g->lda, mc, g->kc, Ap);
-    for (int64_t jr = j0; jr < j1; jr += NRF)
-        for (int64_t ir = 0; ir < mc; ir += MR)
-            kernel_f(g->kc, Ap + ir * g->kc, g->Bp + jr * g->kc, g->C + (ic + ir) * g->ldc + g->jc + jr, g->ldc,
-                     (int)(mc - ir < MR ? mc - ir : MR), (int)(g->nc - jr < NRF ? g->nc - jr : NRF), g->add);
-}
-static void small_f(const float *A, const float *B, float *C, int64_t M, int64_t N, int64_t K, int add) {
-    for (int64_t i = 0; i < M; i++) {
-        float *c = C + i * N; const float *a = A + i * K;
-        if (!add) memset(c, 0, sizeof(float) * (size_t)N);
-        for (int64_t k = 0; k < K; k++) { float x = a[k]; const float *b = B + k * N; for (int64_t j = 0; j < N; j++) c[j] += x * b[j]; }
-    }
-}
-void a_gemm_f(const float *A, const float *B, float *C, int64_t M, int64_t N, int64_t K, int parallel, int add) {
-    if (K == 0) { if (!add) memset(C, 0, sizeof(float) * (size_t)(M * N)); return; }
-    if (M * N * K <= 32 * 32 * 32 || M < 4) { small_f(A, B, C, M, N, K, add); return; }
-    float *Bp = (float *)ALLOC64(sizeof(float) * (size_t)KC * (size_t)((NC + NRF - 1) / NRF * NRF) + 64);
-    for (int64_t jc = 0; jc < N; jc += NC) {
-        int64_t nc = N - jc < NC ? N - jc : NC;
-        for (int64_t pc = 0; pc < K; pc += KC) {
-            int64_t kc = K - pc < KC ? K - pc : KC;
-            pack_b_f(B + pc * N + jc, N, kc, nc, Bp);
-            int64_t mt = (M + MC - 1) / MC, ns = 1, chunk = nc;
-            if (parallel) { int th = a_threads(); if (mt < th * 2) { int64_t want = (th * 2 + mt - 1) / mt, maxs = (nc + NRF - 1) / NRF; ns = want < maxs ? want : maxs; if (ns < 1) ns = 1; chunk = ((nc + ns - 1) / ns + NRF - 1) / NRF * NRF; ns = (nc + chunk - 1) / chunk; } }
-            GF g = {A, B, C, M, N, K, K, N, N, Bp, kc, pc, jc, nc, add || pc > 0, ns, chunk};
-            int64_t tasks = mt * ns;
-            if (parallel) a_parallel(gf_task, &g, tasks); else for (int64_t t = 0; t < tasks; t++) gf_task(&g, t);
-        }
-    }
-    FREE64(Bp);
-}
+GEMM_T(double, d, vd_t)
+GEMM_T(float, f, vf_t)

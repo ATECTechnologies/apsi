@@ -65,3 +65,9 @@ let rg2 = lg.train(steps=30, batch=4, verbose=false)
 print("llm on the card: first loss", round(rg1.loss, 3), "cpu", round(rc1.loss, 3), "after 30 steps", round(rg2.loss, 3),
       "PASS" if abs(rg1.loss - rc1.loss) < (1e-3 if getenv("APSI_GPU_MATH", "") == "" else 0.05) and rg2.loss < rg1.loss and lg.device == "gpu" else "FAIL")
 print("llm generates after card training:", len(lg.generate("the ", max_new=8, temperature=0.0)) > 0)
+# matrix products of every shape on the card (large tiles, thin, small): the processor's answer
+for sh in [[640, 650, 70], [700, 129, 33], [130, 1000, 17], [2048, 2048, 512], [3, 300, 5], [4097, 129, 1025]]:
+    let ma = randn(sh[0], sh[2], seed=1)
+    let mb = randn(sh[2], sh[1], seed=2)
+    let mg = to_host(to_gpu(tensor(ma, "float32")) @ to_gpu(tensor(mb, "float32")))
+    print("matmul on the card", sh, "PASS" if max(abs(ma @ mb - mg)) < 1e-2 * sqrt(sh[2]) else "FAIL")
