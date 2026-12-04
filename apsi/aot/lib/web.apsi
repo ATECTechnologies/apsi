@@ -1,7 +1,8 @@
 # use web: HTTP servers in native programs. The sockets, the HTTP/1.1 parsing, the limits and the timeouts are the
 # native runtime's (one event loop: thousands of idle keep-alive connections are cheap); routing, hooks, JSON,
-# CORS, rate limits, static files and JWT are here. The same app runs under apsi run. No TLS in native programs:
-# put it behind a reverse proxy (Caddy, nginx) or a tunnel for HTTPS.
+# CORS, rate limits, static files and JWT are here. The same app runs under apsi run. HTTPS: app.run(tls_cert=,
+# tls_key=) with OpenSSL (the system's libssl; on Windows its DLLs, as Git for Windows installs them), or behind a
+# reverse proxy (Caddy, nginx) or a tunnel.
 use crypto
 
 let SECURITY_HEADERS = {"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",

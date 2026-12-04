@@ -21,8 +21,19 @@ static void net_init(void) {
 }
 static AV net_err(const char *kind, const char *msg) { AV p[3] = {a_str("error"), a_str(kind), a_str(msg)}; return a_tuple(3, p); }
 
-/* ---- TLS through OpenSSL (POSIX) */
-#ifndef _WIN32
+/* ---- TLS through OpenSSL (POSIX: the system's libssl; Windows: an OpenSSL DLL when the machine has one, for the
+   server: APSI_LIBSSL / APSI_LIBCRYPTO, or the copy Git for Windows installs) */
+#ifdef _WIN32
+static void *w_dlopen(const char *name) {
+    return (void *)LoadLibraryExA(name, NULL, strchr(name, '\\') || strchr(name, '/') ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
+}
+#define dlopen(n, f) w_dlopen(n)
+#define dlsym(h, n) ((void *)GetProcAddress((HMODULE)(h), (n)))
+#ifndef RTLD_NOW
+#define RTLD_NOW 0
+#define RTLD_GLOBAL 0
+#endif
+#endif
 static struct {
     int state; void *ssl, *crypto; void *ctx;
     int (*init_ssl)(uint64_t, const void *); const void *(*client_method)(void);
@@ -37,10 +48,21 @@ static struct {
 static int ossl_load(void) {
     if (ossl.state) return ossl.state > 0;
     ossl.state = -1;
+#ifdef _WIN32
+    const char *cr_names[] = {getenv("APSI_LIBCRYPTO"), "libcrypto-3-x64.dll", "libcrypto-1_1-x64.dll",
+                              "C:\\Program Files\\Git\\mingw64\\bin\\libcrypto-3-x64.dll",
+                              "C:\\Program Files\\OpenSSL-Win64\\bin\\libcrypto-3-x64.dll", NULL, NULL};
+    const char *ssl_names[] = {getenv("APSI_LIBSSL"), "libssl-3-x64.dll", "libssl-1_1-x64.dll",
+                               "C:\\Program Files\\Git\\mingw64\\bin\\libssl-3-x64.dll",
+                               "C:\\Program Files\\OpenSSL-Win64\\bin\\libssl-3-x64.dll", NULL, NULL};
+    for (int i = 0; i < 6 && !ossl.crypto; i++) if (cr_names[i] && *cr_names[i]) ossl.crypto = dlopen(cr_names[i], RTLD_NOW | RTLD_GLOBAL);
+    for (int i = 0; i < 6 && !ossl.ssl; i++) if (ssl_names[i] && *ssl_names[i]) ossl.ssl = dlopen(ssl_names[i], RTLD_NOW | RTLD_GLOBAL);
+#else
     const char *ssl_names[] = {getenv("APSI_LIBSSL"), "libssl.so.3", "libssl.so.1.1", "libssl.so", "libssl.3.dylib", "/usr/lib/libssl.dylib", NULL};
     const char *cr_names[] = {getenv("APSI_LIBCRYPTO"), "libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so", "libcrypto.3.dylib", "/usr/lib/libcrypto.dylib", NULL};
     for (int i = 0; i < 6 && !ossl.ssl; i++) if (ssl_names[i] && *ssl_names[i]) ossl.ssl = dlopen(ssl_names[i], RTLD_NOW | RTLD_GLOBAL);
     for (int i = 0; i < 6 && !ossl.crypto; i++) if (cr_names[i] && *cr_names[i]) ossl.crypto = dlopen(cr_names[i], RTLD_NOW | RTLD_GLOBAL);
+#endif
     if (!ossl.ssl) return 0;
     #define OS(f, n) *(void **)&ossl.f = dlsym(ossl.ssl, n)
     #define OC(f, n) *(void **)&ossl.f = ossl.crypto ? dlsym(ossl.crypto, n) : NULL
@@ -62,14 +84,16 @@ static int ossl_load(void) {
     if (ossl.ctx_verify) ossl.ctx_verify(ossl.ctx, 1, NULL);              /* SSL_VERIFY_PEER */
     ossl.state = 1; return 1;
 }
-#endif
 
-/* ---- TLS for the HTTP / WebSocket server (POSIX: OpenSSL; Windows: serve behind a proxy) */
-#ifndef _WIN32
+/* ---- TLS for the HTTP / WebSocket server (OpenSSL: the system's, or on Windows an OpenSSL DLL as above) */
 static struct { void *ctx; const void *(*server_method)(void); int (*use_chain)(void *, const char *); int (*use_key)(void *, const char *, int);
                 int (*check_key)(const void *); int (*accept)(void *); int (*pending)(const void *); } osrv;
 static int srv_tls_setup(const char *cert, const char *key, char *err, size_t errn) {
+#ifdef _WIN32
+    if (!ossl_load()) { snprintf(err, errn, "TLS serving needs OpenSSL's DLLs (libssl-3-x64.dll and libcrypto-3-x64.dll: Git for Windows has them; APSI_LIBSSL / APSI_LIBCRYPTO can name them), or serve HTTP behind Caddy / IIS / a tunnel"); return 0; }
+#else
     if (!ossl_load()) { snprintf(err, errn, "TLS needs OpenSSL's libssl on this machine (or set APSI_LIBSSL)"); return 0; }
+#endif
     *(void **)&osrv.server_method = dlsym(ossl.ssl, "TLS_server_method"); *(void **)&osrv.use_chain = dlsym(ossl.ssl, "SSL_CTX_use_certificate_chain_file");
     *(void **)&osrv.use_key = dlsym(ossl.ssl, "SSL_CTX_use_PrivateKey_file"); *(void **)&osrv.check_key = dlsym(ossl.ssl, "SSL_CTX_check_private_key");
     *(void **)&osrv.accept = dlsym(ossl.ssl, "SSL_accept"); *(void **)&osrv.pending = dlsym(ossl.ssl, "SSL_pending");
@@ -96,14 +120,6 @@ static long srv_tls_io(void *ssl, char *buf, size_t n, int write) {
 }
 static int srv_tls_pending(void *ssl) { return osrv.pending ? osrv.pending(ssl) : 0; }
 static void srv_tls_free(void *ssl) { if (ossl.shutdown) ossl.shutdown(ssl); ossl.free_(ssl); }
-#else
-static int srv_tls_setup(const char *cert, const char *key, char *err, size_t errn) { (void)cert; (void)key; snprintf(err, errn, "TLS serving is not in native Windows programs yet: serve HTTP behind Caddy / IIS / a tunnel"); return 0; }
-static void *srv_tls_new(sock_t fd) { (void)fd; return NULL; }
-static int srv_tls_hs(void *ssl) { (void)ssl; return -1; }
-static long srv_tls_io(void *ssl, char *buf, size_t n, int write) { (void)ssl; (void)buf; (void)n; (void)write; return -2; }
-static int srv_tls_pending(void *ssl) { (void)ssl; return 0; }
-static void srv_tls_free(void *ssl) { (void)ssl; }
-#endif
 
 /* ---- connections: a table of open sockets (and their TLS sessions), handed to Apsi as small integers */
 typedef struct { sock_t fd; void *tls; int used; double timeout; } NetConn;
