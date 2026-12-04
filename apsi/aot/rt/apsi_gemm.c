@@ -336,3 +336,32 @@ void a_gemm_batch_##S(int64_t n, const int *ta, const int *tb, const int64_t *M,
 }
 GEMM_T(double, d, vd_t)
 GEMM_T(float, f, vf_t)
+
+/* ================================================================== for @native functions (aot/llvm_native.py)
+   The typed machine code of an @native function reports errors in apsi_err and hands loop nests it recognised as
+   a matrix product to apsi_gemm (as apsi/native/engine.py does under the Python host). A tensor is described by
+   {data, base, shape[2], strides[2]} (strides in elements). 0: done here; 1: the loops must run (nothing written). */
+int64_t apsi_err[8];
+static int lay(const int64_t *d, int *trans, int64_t *ld) {
+    if (d[5] == 1) { *trans = 0; *ld = d[4]; return 1; }
+    if (d[4] == 1) { *trans = 1; *ld = d[5]; return 1; }
+    return 0;
+}
+int64_t apsi_gemm(int64_t code, void *da, void *db, void *dc, int64_t M, int64_t N, int64_t K) {
+    const int64_t *a = (const int64_t *)da, *b = (const int64_t *)db, *c = (const int64_t *)dc;
+    int f64 = code / 100 == 8, mode = (int)(code % 100), ta, tb, tc; int64_t lda, ldb, ldc, es = f64 ? 8 : 4;
+    if (M <= 0) return 0;
+    if (K > 0 && (M > a[2] || K > a[3])) return 1;
+    if (N <= 0) return 0;
+    if (M > c[2] || N > c[3] || (K > 0 && (K > b[2] || N > b[3]))) return 1;
+    if (!lay(a, &ta, &lda) || !lay(b, &tb, &ldb) || !lay(c, &tc, &ldc) || tc) return 1;
+    char *cp = (char *)(intptr_t)c[0], *ce = cp + ((c[2] - 1) * c[4] + (c[3] - 1) * c[5] + 1) * es;
+    for (int w = 0; w < 2; w++) {                              /* C must not overlap A or B */
+        const int64_t *d = w ? b : a; char *p = (char *)(intptr_t)d[0], *e = p + ((d[2] - 1) * d[4] + (d[3] - 1) * d[5] + 1) * es;
+        if (p < ce && cp < e) return 1;
+    }
+    if (K <= 0) { if (mode == 1) for (int64_t i = 0; i < M; i++) memset(cp + i * ldc * es, 0, (size_t)(N * es)); return 0; }
+    if (f64) a_gemm_ex_d(ta, tb, M, N, K, (const double *)(intptr_t)a[0], lda, (const double *)(intptr_t)b[0], ldb, (double *)cp, ldc, mode != 1, 1);
+    else a_gemm_ex_f(ta, tb, M, N, K, (const float *)(intptr_t)a[0], lda, (const float *)(intptr_t)b[0], ldb, (float *)cp, ldc, mode != 1, 1);
+    return 0;
+}

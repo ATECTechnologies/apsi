@@ -38,7 +38,7 @@ typedef enum {
     O_BIG                                                    /* an Int beyond 64 bits (apsi_dec.c) */
 } AKind;
 
-typedef struct AObj { struct AObj *gcnext; uint8_t kind, mark, pool; } AObj;   /* pool: its size class (0: malloc'd) */
+typedef struct AObj { struct AObj *gcnext; uint8_t kind, mark, pool, slab; } AObj;   /* pool: its size class (0: malloc'd); slab: carved from a block, never free()d */
 
 typedef struct AStr { AObj h; int64_t len; int64_t nchars; uint64_t hash; int ascii; char s[]; } AStr;
 typedef struct AList { AObj h; int64_t len, cap; AV *v; } AList;           /* list and tuple */
@@ -81,6 +81,7 @@ void a_net_check(const char *host, int64_t port, const char *what);
 void a_net_ip_check(const char *host, const char *ip, int linklocal, int priv, const char *what);
 void a_env_check(const char *name);
 void a_py_need(const char *what, int all);
+int a_idiom_gemm(int mode, AV a, AV b, AV c, AV M, AV N, AV K);
 extern char *a_stack_lo; A_CC void a_stack_overflow(void); A_CC void a_stack_rearm(char *p);
 #define A_STACK_CHECK(p) do { if ((char *)(p) < a_stack_lo) a_stack_overflow(); else if (!a_stack_lo) a_stack_rearm((char *)(p)); } while (0)
 extern int a_perm; A_CC void a_need(int bit, const char *what); A_CC AV a_permissions(void);

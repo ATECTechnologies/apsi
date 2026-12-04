@@ -94,8 +94,8 @@ def run_example(path, out_dir, py=sys.executable, timeout=300):
     if mode == "skip":
         return "SKIP", why, 0.0
     env = dict(os.environ, PYTHONPATH=ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONUTF8="1",
-               PYTHONIOENCODING="utf-8")
-    env.pop("APSI_RUN", None)
+               PYTHONIOENCODING="utf-8", APSI_DEVICE="cpu")     # the same device for both engines: the card's own
+    env.pop("APSI_RUN", None)                                  # logs are checked by run_all's gpu stage
     t0 = time.time()
     try:
         r = subprocess.run([py, "-m", "apsi", "run", "--python", path] + flags, capture_output=True, text=True, encoding="utf-8",

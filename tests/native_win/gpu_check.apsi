@@ -71,3 +71,10 @@ for sh in [[640, 650, 70], [700, 129, 33], [130, 1000, 17], [2048, 2048, 512], [
     let mb = randn(sh[2], sh[1], seed=2)
     let mg = to_host(to_gpu(tensor(ma, "float32")) @ to_gpu(tensor(mb, "float32")))
     print("matmul on the card", sh, "PASS" if max(abs(ma @ mb - mg)) < 1e-2 * sqrt(sh[2]) else "FAIL")
+# layers.fit on the card: a residual MLP with layer norm and gelu learns the spirals as on the processor
+use layers
+let sX, sy = spiral_data(n_per_class=100, classes=3, noise=0.2, seed=0)
+let snet = resnet_mlp(2, 3, width=32, blocks=2)
+let sr = fit(snet, snet.init(seed=1), sX, sy, loss="cross_entropy", opt=adam(lr=0.01), epochs=40, batch_size=64, device="gpu", verbose=false)
+print("layers.fit on the card:", sr.device, round(sr.history[0], 3), "->", round(sr.history[-1], 3),
+      "PASS" if sr.device == "gpu" and sr.history[-1] < 0.5 * sr.history[0] and accuracy(predict(snet, sr.params, sX), sy) > 0.8 else "FAIL")

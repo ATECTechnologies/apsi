@@ -1045,6 +1045,12 @@ fn cpu_peak():
             if line.startswith("cpu MHz"):
                 best = max(best, float(line.split(":")[1]))
         ghz = best / 1000 if best > 0 else none
+    if ghz == none and "ghz" in i:
+        ghz = float(i["ghz"])
     let threads = int(i["threads"])
-    let cores = max(1, threads // 2) if exists("/proc/cpuinfo") and " ht " in read_text("/proc/cpuinfo") else threads
+    var cores = threads
+    if "cores" in i:
+        cores = int(i["cores"])
+    elif exists("/proc/cpuinfo") and " ht " in read_text("/proc/cpuinfo"):
+        cores = max(1, threads // 2)
     return record(threads=threads, cores=cores, simd=name, ghz=ghz, peak_gflops=cores * lanes * 4 * ghz if ghz != none else none)

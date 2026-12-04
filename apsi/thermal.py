@@ -890,12 +890,15 @@ def add_parser(sub):
     p.add_argument("value", nargs="?", default=None,
                    help="bench gemm: every build of the matrix product, its error and TFLOPS; calibrate: measures each card's power and fan settings for training (setup does it too); "
                         "for power: 80%% (of the default), 130W or default; for hold: the ceiling (79); for bench: "
-                        "127m (default), 11m, modern, check (every kernel against the reference), cards or max (the largest "
+                        "127m (default), 11m or modern: complete 2-epoch trainings on a fixed synthetic English corpus, 3 runs, tokens/s of "
+                        "the whole training and of each epoch; check (every kernel against the reference), cards or max (the largest "
                         "model that trains here); test: everything on the card in one report")
     p.add_argument("--no-calibrate", action="store_true",
                    help="setup: do not measure the card now (training uses safe defaults; apsi gpu calibrate later)")
     p.add_argument("--precision", default="auto", help="bench: auto (bf16), fp32, fp8, fp4, ...")
-    p.add_argument("--steps", type=int, default=0, help="bench: training steps a timed run takes (default: 160 for 11m, 40 otherwise)")
+    p.add_argument("--steps", type=int, default=0, help="(not used: every bench run trains 2 whole epochs)")
+    p.add_argument("--epochs", type=int, default=2, help="bench: whole epochs of each run (default 2)")
+    p.add_argument("--runs", type=int, default=3, help="bench: runs, the median is reported (default 3)")
     p.add_argument("--gpu", type=int, default=None)
     p.add_argument("--out", default="apsi-gpu-test", help="test: the folder of the report")
     p.add_argument("--quick", action="store_true", help="test: the checks only, no speed runs")
@@ -919,7 +922,7 @@ def _cmd(args):
         return gpu_suite.run(args.out, args.quick)
     if args.what == "bench":
         from . import gpu_bench
-        return gpu_bench.main(args.value or "127m", args.precision, args.steps)
+        return gpu_bench.main(args.value or "127m", args.precision, args.steps, args.epochs, args.runs)
     if args.what == "power":
         if not args.value:
             print("apsi gpu power 80%   (or 130W, or default)")

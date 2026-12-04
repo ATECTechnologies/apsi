@@ -636,8 +636,12 @@ fn fit(model, params, X, y=none, loss="mse", opt=none, epochs=10, batch_size=non
     # device= / precision=: the same values as every module ("gpu", "cpu", "auto"; "fp32", "bf16" …)
     let want_dev = more.get("device", "auto")
     let dev = "cpu" if backend == "numpy" and want_dev == "auto" else _which_device(want_dev)
-    if dev == "gpu":
-        raise RuntimeError("native layers.fit trains on the processor in this build; device=\"gpu\" trains on the card under apsi run")
+    let card = dev == "gpu"
+    if card and not gpu_available():
+        raise RuntimeError(f"fit(device=\"gpu\"): no card can be used ({gpu_info().reason})")
+    # on the card: the weights, the optimizer moments and each batch in float32; class labels stay as they are
+    fn on_card(t) = to_gpu(tensor(t, "float32")) if card and str(type(t)).startswith("Tensor") else t
+    fn tgt_card(t) = on_card(t) if card and str(type(t)).startswith("Tensor") and str(t.dtype).startswith("float") else t
     let prec = precision_of(none if more.get("precision", "auto") == "auto" else more.get("precision"), dev, false)
     let lf0 = loss if callable(loss) else _loss_fn(loss)
     let o = opt if opt != none else adam(1e-3)
@@ -649,7 +653,9 @@ fn fit(model, params, X, y=none, loss="mse", opt=none, epochs=10, batch_size=non
     let n = shape(X)[0]
     var history = []
     var val_hist = []
-    var p = params
+    var p = tree_map(on_card, params) if card else params
+    let Xc = on_card(X) if card and not batch_size else X
+    let Tc = tgt_card(target) if card and not batch_size else target
     var step = 0
     seed_push(int(seed))
     for ep in range(epochs):
@@ -657,7 +663,7 @@ fn fit(model, params, X, y=none, loss="mse", opt=none, epochs=10, batch_size=non
         if not batch_size:
             if schedule != none:
                 set_lr(o, schedule(step))
-            let r = vg(p, X, target)
+            let r = vg(p, Xc, Tc)
             var g = r[1]
             if clip:
                 g = clip_grad_norm(g, clip)
@@ -671,7 +677,7 @@ fn fit(model, params, X, y=none, loss="mse", opt=none, epochs=10, batch_size=non
                 let b = idx[i:min(i + batch_size, n)]
                 if schedule != none:
                     set_lr(o, schedule(step))
-                let r = vg(p, X[b], target[b])
+                let r = vg(p, on_card(X[b]), tgt_card(target[b]))
                 var g = r[1]
                 if clip:
                     g = clip_grad_norm(g, clip)
@@ -682,11 +688,13 @@ fn fit(model, params, X, y=none, loss="mse", opt=none, epochs=10, batch_size=non
             total = total / n
         history.append(total)
         if val != none:
-            val_hist.append(float(lf0(model(p, val[0], false), val[1])))
+            val_hist.append(float(lf0(model(p, on_card(val[0]), false), tgt_card(val[1]))))
         if verbose and (ep % max(1, epochs // 10) == 0 or ep == epochs - 1):
             print(f"epoch {ep + 1}/{epochs}  loss {total:.6g}" + (f"  val {val_hist[len(val_hist) - 1]:.6g}" if val != none else ""))
     seed_pop()
-    return record(params=p, history=history, val_history=val_hist, device="cpu", precision=prec)
+    if card:                                       # the trained weights come back as ordinary tensors
+        p = tree_map(fn(t) => to_host(t) if str(type(t)).startswith("Tensor") else t, p)
+    return record(params=p, history=history, val_history=val_hist, device=dev, precision=prec)
 
 # ---- physics-informed networks (the processor path of apsi run's pinn module: autodiff of any order)
 # u [N, m], du [N, d, m] (du[:, i, k] = du_k / dx_i), d2u [N, d, m] (d2u[:, i, k] = d2u_k / dx_i^2)

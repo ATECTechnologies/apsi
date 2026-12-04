@@ -1,6 +1,7 @@
 """apsi gpu bench: how fast Apsi's own GPU trainer trains on this machine, and whether every kernel is right here.
 
-    apsi gpu bench              the 127 M-parameter GPT (10 blocks, d=1024, 16 heads, context 128, batch 32), bf16
+    apsi gpu bench              the 127 M-parameter GPT (10 blocks, d=1024, 16 heads, context 128, batch 32), bf16:
+                                3 complete 2-epoch trainings on a fixed synthetic English corpus (apsi/gpu_epochs.py)
     apsi gpu bench 11m          the 10.9 M GPT of docs/GPU.md
     apsi gpu bench modern       a 127 M LLaMA / Qwen3-style model (grouped heads, rotary positions, q/k norms, SwiGLU)
     apsi gpu bench check        every new kernel and layer on this card against the exact reference (the Emulator)
@@ -601,7 +602,7 @@ def largest(out=sys.stdout, context=512, batch=4, steps=2, vocab=32000):
     return (0 if best else 1), best
 
 
-def main(what="127m", precision="auto", steps=None):
+def main(what="127m", precision="auto", steps=None, epochs=2, runs=3):
     w = str(what or "127m").lower()
     if w == "check":
         return check()
@@ -614,4 +615,5 @@ def main(what="127m", precision="auto", steps=None):
     if w not in CONFIGS:
         print(f"apsi gpu bench {what}: {', '.join(CONFIGS)}, check, gemm, cards or max")
         return 2
-    return bench(w, int(steps or 0), precision)
+    from . import gpu_epochs                                  # whole 2-epoch trainings (never a fixed step count)
+    return gpu_epochs.run(w, epochs=int(epochs or 2), repeats=int(runs or 3), precision=precision)[0]

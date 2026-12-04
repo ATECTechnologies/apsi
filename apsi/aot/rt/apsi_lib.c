@@ -1227,6 +1227,25 @@ BI(lg_native_info) {
     a_dict_set(D, a_str("arch"), a_str("other"));
 #endif
     a_dict_set(D, a_str("threads"), a_int(a_threads()));
+#ifdef _WIN32
+    {   /* Windows has no /proc: the rated clock from the registry, the physical cores from the processor table */
+        DWORD mhz = 0, sz = sizeof mhz;
+        if (RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz",
+                         RRF_RT_REG_DWORD, NULL, &mhz, &sz) == ERROR_SUCCESS && mhz > 0)
+            a_dict_set(D, a_str("ghz"), a_float(mhz / 1000.0));
+        DWORD len = 0;
+        GetLogicalProcessorInformation(NULL, &len);
+        if (len) {
+            SYSTEM_LOGICAL_PROCESSOR_INFORMATION *pi = malloc(len);
+            if (pi && GetLogicalProcessorInformation(pi, &len)) {
+                int cores = 0;
+                for (DWORD k = 0; k < len / sizeof *pi; k++) if (pi[k].Relationship == RelationProcessorCore) cores++;
+                if (cores > 0) a_dict_set(D, a_str("cores"), a_int(cores));
+            }
+            free(pi);
+        }
+    }
+#endif
     AV nm[1] = {A_NONE}; (void)nm;
     a_dict_set(D, a_str("os"), lg_platform(0, NULL, NULL, A_NONE));
     a_dict_set(D, a_str("engine"), a_str("native"));

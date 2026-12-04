@@ -133,6 +133,9 @@ def _guard(args, src, path):
 def _quiet_numpy_warnings():
     """NumPy's RuntimeWarnings name internal files; show each kind once, in Apsi's words."""
     import warnings
+    import numpy as _np
+    from . import interpreter  # noqa: F401 - its module setup (np.seterr ignore) first, then this thread warns
+    _np.seterr(over="warn", divide="warn", invalid="warn", under="ignore")
     seen = set()
 
     def show(message, category, filename, lineno, file=None, line=None):
@@ -1040,6 +1043,11 @@ def _parser(light=False):
         p.add_argument("--engine", choices=["compile", "interp"], default="compile",
                        help="compile (default, fast) or interp (reference tree-walker)")
 
+    if light == "build":                          # apsi build: only its own parser (no other command's code)
+        from . import build as _build
+        _build.register(sub, perm_flags)
+        return ap, sub
+
     p = sub.add_parser("run", help="run a .apsi program (default: the project's main file)")
     p.add_argument("file", nargs="?", help="program to run; '-' reads it from stdin")
     p.add_argument("args", nargs="*", help="arguments for the program (read them with args())")
@@ -1275,8 +1283,10 @@ def main(argv=None):
         return _aot_build(argv[1:])
     light = bool(argv) and (argv[0] == "run" or (argv[0].endswith(".apsi") and os.path.isfile(argv[0]))) \
         and not any(a in ("-h", "--help") for a in argv[1:2])
+    if not light and argv[:1] == ["build"] and not any(a in ("-h", "--help") for a in argv[1:2]):
+        light = "build"
     ap, sub = _parser(light=light)
-    if light and argv[0] != "run":
+    if light is True and argv[0] != "run":
         argv = ["run"] + argv
     argv = _shortcut(argv, set(sub.choices), ap)
     if argv is None:

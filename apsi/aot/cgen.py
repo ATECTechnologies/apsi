@@ -790,6 +790,9 @@ class CGen:
         self.compiling = set()       # module files being compiled now
         self.c_sources = []          # C / C++ files cload() builds into the program
         self.thunks = []             # C code: one caller per C function signature
+        self.llvm_natives = {}       # id(FnDef) -> @native machine code (aot/llvm_native.py)
+        self.native_support = False
+        self.gemm_done = set()       # loop nests already given their matrix-product fast path
         self.n_mods = 0
 
     # ---- output helpers
@@ -959,6 +962,9 @@ class CGen:
             return
         if s.alias:
             self.store(s.alias, self.module_obj(s.path, vals))
+            return
+        if getattr(s, "py", None) and "." not in s.path:   # Python's `import random`: the module by its name only
+            self.store(s.path, self.module_obj(s.path, vals))
             return
         for n, v in vals:
             self.store(n, v)
@@ -1485,6 +1491,22 @@ if {done}:
     def s_For(self, s):
         if getattr(s, "is_async", False):
             return self._async_for(s)
+        if id(s) not in self.gemm_done:
+            from ..idioms import match_gemm, ENABLED
+            g = match_gemm(s) if ENABLED else None
+            if g is not None:                    # a matrix product written as loops: apsi_gemm.c, the loops otherwise
+                args = [self.hold(self.expr(A.Name(n))) for n in (g.a, g.b, g.c)] + \
+                       [self.hold(self.expr(e)) for e in (g.M, g.N, g.K)]
+                self.emit(f"if (!a_idiom_gemm({g.mode}, {', '.join(args)})) {{")
+                self.fn.ind += 1
+                self.gemm_done.add(id(s))
+                try:
+                    self.s_For(s)
+                finally:
+                    self.gemm_done.discard(id(s))
+                self.fn.ind -= 1
+                self.emit("}")
+                return
         self.for_tpos = getattr(s, "tpos", None)
         if s.parallel:
             pass                                  # a parallel for runs in order natively
@@ -1598,12 +1620,56 @@ if {done}:
     def s_FnDef(self, s):
         params = s.params
         t = self.make_function(s, params, None if s.is_expr else s.body, s.body if s.is_expr else None, s.name)
+        nat = self.llvm_natives.get(id(s))
+        if nat is not None:                  # @native: typed machine code (aot/llvm_native.py), this body otherwise
+            self.store(s.name, self.hold(f"a_builtin({cstr(s.name)}, {self.native_wrapper(s, nat)}, {t})"))
+            return
         for d in reversed(s.decorators or []):
             dv = self.expr(d)
             t2 = self.tmp()
             self.emit(f"{t2} = a_call({dv}, 1, &{t}, NULL);")
             t = t2
         self.store(s.name, t)
+
+    def native_wrapper(self, s, nat):
+        """The C function that calls an @native function's machine code with unboxed numbers when the arguments
+        have the annotated types, and the ordinary compiled body (its `self`) otherwise."""
+        from .llvm_native import error_codes
+        k = len(self.thunks)
+        cty = {"i": "int64_t", "b": "int64_t", "f": "double"}
+        ret = {"i": "int64_t", "b": "int64_t", "f": "double", "n": "void"}[nat["ret"]]
+        args = ", ".join(cty[x] for x in nat["kinds"]) or "void"
+        lines = []
+        if not self.native_support:
+            self.native_support = True
+            lines.append("extern int64_t apsi_err[8];")
+            lines.append("static _Noreturn void a_native_fail(const char *fn) {")
+            lines.append("    int64_t code = apsi_err[0], x = apsi_err[3], y = apsi_err[4]; apsi_err[0] = 0;")
+            lines.append("    switch (code) {")
+            for code, fmt in error_codes().items():
+                lines.append(f"    case {code}: a_error(\"RuntimeError\", {cstr(fmt)}, (long long)x, (long long)y);")
+            lines.append("    }")
+            lines.append("    a_error(\"RuntimeError\", \"native runtime error %lld in %s()\", (long long)code, fn);")
+            lines.append("}")
+        lines.append(f"extern {ret} {nat['sym']}({args});")
+        tests = " && ".join(f"a[{i}].t == {'T_INT' if x == 'i' else 'T_FLOAT' if x == 'f' else 'T_BOOL'}"
+                            for i, x in enumerate(nat["kinds"]))
+        call = f"{nat['sym']}(" + ", ".join(f"a[{i}].{'f' if x == 'f' else 'i'}" for i, x in enumerate(nat["kinds"])) + ")"
+        box = {"i": "a_int(r)", "b": "a_bool((int)r)", "f": "a_float(r)", "n": "A_NONE"}[nat["ret"]]
+        lines.append(f"static A_CC AV natw_{k}(int n, AV *a, ADict *kw, AV self) {{")
+        lines.append(f"    if (n == {len(nat['kinds'])} && !kw{' && ' + tests if tests else ''}) {{")
+        lines.append("        apsi_err[0] = 0;")
+        lines.append(f"        {'' if ret == 'void' else ret + ' r = '}{call};")
+        if nat.get("auto"):
+            lines.append("        if (apsi_err[0]) { apsi_err[0] = 0; return a_call(self, n, a, kw); }")
+        else:
+            lines.append(f"        if (apsi_err[0]) a_native_fail({cstr(s.name)});")
+        lines.append(f"        return {box};")
+        lines.append("    }")
+        lines.append("    return a_call(self, n, a, kw);")
+        lines.append("}")
+        self.thunks.append("\n".join(lines))
+        return f"natw_{k}"
 
     def s_StructDef(self, s):
         fields = [f.name for f in s.fields]
@@ -2501,6 +2567,22 @@ def compile_c(src, filename="<program>", sources_out=None):
     prog = _own_parse(src)
     g = CGen(filename, src)
     g.py_needed = []
+    if sources_out is not None and os.environ.get("APSI_NATIVE_LLVM", "1") != "0":
+        from .llvm_native import compile_function, native_options
+        from ..compile_cache import cache_dir
+        for st in prog.body:                 # top-level functions with Int / Float / Bool parameters
+            if not isinstance(st, A.FnDef):
+                continue
+            explicit = len(st.decorators or []) == 1 and native_options(st) is not None
+            auto = not st.decorators and st.params and all(getattr(p, "type", None) is not None for p in st.params)
+            if explicit or auto:
+                # without @native the machine code is only a faster way to the same result: any error in it
+                # (an Int past 64 bits, an index) runs the ordinary body instead, which behaves as apsi run
+                nat = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=not explicit)
+                if nat is not None:
+                    nat["auto"] = not explicit
+                    g.llvm_natives[id(st)] = nat
+                    sources_out.append(nat["obj"])
     c = g.program(prog)
     if g.py_needed:                       # read by build(): `apsi run` gives this program to the Python host
         c = f"/* apsi: needs-python {g.py_needed[0]} */\n" + c

@@ -145,13 +145,13 @@ del /q "%Z%"
 exit /b 0
 
 :bench_one
-rem %1 version, %2 source folder, %3 turn: apsi gpu bench (127M and 10.9M) with that source and the same Python
+rem %1 version, %2 source folder, %3 turn: whole 2-epoch trainings (127M and 10.9M, apsi\gpu_epochs.py of 3.07.2) with that version's trainer and the same Python
 echo -- %~1 (turn %~3)>> "%LOG%"
 set "PYTHONPATH=%~2"
-"%PY%" -m apsi gpu bench > "%BENCH%\%~1-%~3-127m.log" 2>&1
+"%PY%" -c "import runpy,sys; sys.argv=['gpu_epochs','127m']; runpy.run_path(r'%SRC%\apsi\gpu_epochs.py', run_name='__main__')" > "%BENCH%\%~1-%~3-127m.log" 2>&1
 type "%BENCH%\%~1-%~3-127m.log" >> "%LOG%"
 timeout /t 20 /nobreak >nul
-"%PY%" -m apsi gpu bench 11m > "%BENCH%\%~1-%~3-11m.log" 2>&1
+"%PY%" -c "import runpy,sys; sys.argv=['gpu_epochs','11m']; runpy.run_path(r'%SRC%\apsi\gpu_epochs.py', run_name='__main__')" > "%BENCH%\%~1-%~3-11m.log" 2>&1
 type "%BENCH%\%~1-%~3-11m.log" >> "%LOG%"
 set "PYTHONPATH="
 exit /b 0

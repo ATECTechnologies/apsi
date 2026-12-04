@@ -649,6 +649,26 @@ static void mm_one(void *p, int64_t q) {
     if (j->dt == DT_F64) a_gemm_d((double *)a->p + ia * M * K, (double *)b->p + ib * K * N, (double *)j->o->p + q * M * N, M, N, K, j->par, 0);
     else a_gemm_f((float *)a->p + ia * M * K, (float *)b->p + ib * K * N, (float *)j->o->p + q * M * N, M, N, K, j->par, 0);
 }
+/* a matrix product written as three loops (apsi/idioms.py found it): c[:M, :N] (+)= a[:M, :K] @ b[:K, :N] with the
+   packed product when the arrays are 2-d host float64 / float32 of one type, the bounds are inside them and c does
+   not share memory with a or b; 0 = the loops run (nothing was written) */
+int a_idiom_gemm(int mode, AV av, AV bv, AV cv, AV Mv, AV Nv, AV Kv) {
+    if (!is_t(av) || !is_t(bv) || !is_t(cv) || Mv.t != T_INT || Nv.t != T_INT || Kv.t != T_INT) return 0;
+    ATensor *a = TT(av), *b = TT(bv), *c = TT(cv);
+    if (a->dev || b->dev || c->dev || a->nd != 2 || b->nd != 2 || c->nd != 2 || a->dt != b->dt || b->dt != c->dt
+        || (a->dt != DT_F64 && a->dt != DT_F32)) return 0;
+    int64_t M = Mv.i, N = Nv.i, K = Kv.i, es = a->dt == DT_F64 ? 8 : 4;
+    if (M <= 0) return 1;
+    if (K > 0 && (M > a->sh[0] || K > a->sh[1])) return 0;
+    if (N <= 0) return 1;
+    if (M > c->sh[0] || N > c->sh[1] || (K > 0 && (K > b->sh[0] || N > b->sh[1]))) return 0;
+    char *cp = (char *)c->p, *ce = cp + c->n * es;
+    if (((char *)a->p < ce && cp < (char *)a->p + a->n * es) || ((char *)b->p < ce && cp < (char *)b->p + b->n * es)) return 0;
+    if (K <= 0) { if (mode == 1) for (int64_t i = 0; i < M; i++) memset(cp + i * c->sh[1] * es, 0, (size_t)(N * es)); return 1; }
+    if (a->dt == DT_F64) a_gemm_ex_d(0, 0, M, N, K, (const double *)a->p, a->sh[1], (const double *)b->p, b->sh[1], (double *)c->p, c->sh[1], mode != 1, 1);
+    else a_gemm_ex_f(0, 0, M, N, K, (const float *)a->p, a->sh[1], (const float *)b->p, b->sh[1], (float *)c->p, c->sh[1], mode != 1, 1);
+    return 1;
+}
 static AV matmul(AV av, AV bv) {
     if (on_dev(av) || on_dev(bv)) return d_matmul(av, bv);
     ATensor *a = TT(av), *b = TT(bv);

@@ -1,0 +1,10 @@
+import random
+var xs = [random.random() for i in range(1000)]
+let a = sorted(xs)
+var ok = all([a[i] <= a[i + 1] for i in range(999)])
+let b = sorted(xs, reverse=true)
+ok = ok and all([b[i] >= b[i + 1] for i in range(999)])
+let ws = ["b", "ä", "a", "ab", "", "z", "B"] * 20
+print(ok, sorted(set(ws)), sorted([3, -1, 2, 2, 9, 0] * 10, reverse=true)[:8], sorted([1.0, -0.0, 0.0, -1.5]))
+let pairs = sorted([[1, "x"], [0, "y"], [1, "a"]], key=fn(p) => p[0])
+print(pairs, sorted(list(range(100)))[95:], sorted([5, 3, 9], key=fn(x) => -x))

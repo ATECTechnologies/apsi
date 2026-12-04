@@ -27,7 +27,25 @@ use precision as _lp
 let _set_seed = seed
 
 # where a model trains and in what number format: the same device= / precision= values as every module
-fn _dev(want) = device(want)
+var _card_tensors = none
+fn _card_ok():
+    # whether tensors moved with to_gpu take part in tensor math and autodiff here (the own runtime: yes; the
+    # --python host keeps raw card buffers, so a model trained there stays on the processor)
+    if _card_tensors is none:
+        try:
+            let g = to_gpu(tensor([1.0, 2.0], "float32"))
+            _card_tensors = float(sum(to_cpu(g * 2.0))) == 6.0
+        except:
+            _card_tensors = false
+    return _card_tensors
+
+fn _dev(want):
+    let d = device(want)
+    if d == "gpu" and not _card_ok():
+        if want is not none and str(want).lower() in ("gpu", "cuda"):
+            raise RuntimeError("use llm trains on the card under apsi run (the own runtime); apsi run --python trains it on the processor: use device=\"cpu\" or device=\"auto\"")
+        return "cpu"
+    return d
 fn _prec_of(want, dev, training) = precision_of(want, dev, training)
 let _ROUND = {"bf16": "bf16", "fp16": "f16", "fp8": "fp8_e4m3"}     # stored in this format after every step
 

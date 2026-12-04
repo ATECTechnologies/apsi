@@ -70,6 +70,39 @@ def resolve_precision(want=None, device="cpu", training=False):
     return w
 
 
+def _windows_cpu():
+    """Windows has no /proc: the vector unit from IsProcessorFeaturePresent, the rated clock from the registry and
+    the physical cores from GetLogicalProcessorInformation. Returns (flags, GHz or None, cores or None)."""
+    import ctypes
+    flags, ghz, cores = "", None, None
+    try:
+        k32 = ctypes.windll.kernel32
+        if k32.IsProcessorFeaturePresent(40):                # PF_AVX2_INSTRUCTIONS_AVAILABLE
+            flags += " avx2"
+        if k32.IsProcessorFeaturePresent(41):                # PF_AVX512F_INSTRUCTIONS_AVAILABLE
+            flags += " avx512f"
+        n = ctypes.c_ulong(0)
+        k32.GetLogicalProcessorInformation(None, ctypes.byref(n))
+        size = 32 if ctypes.sizeof(ctypes.c_void_p) == 8 else 24
+        if n.value:
+            buf = ctypes.create_string_buffer(n.value)
+            if k32.GetLogicalProcessorInformation(buf, ctypes.byref(n)):
+                off = ctypes.sizeof(ctypes.c_void_p)     # Relationship follows the ULONG_PTR processor mask
+                c = sum(1 for i in range(n.value // size)
+                        if int.from_bytes(buf.raw[i * size + off:i * size + off + 4], "little") == 0)
+                cores = c or None
+    except (AttributeError, OSError):
+        pass
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+            mhz = winreg.QueryValueEx(key, "~MHz")[0]
+            ghz = mhz / 1000 if mhz else None
+    except OSError:
+        pass
+    return flags, ghz, cores
+
+
 def cpu_report():
     """A short description of the processor work runs on, and its theoretical fp32 peak in GFLOP/s (None when
     the clock speed cannot be read): threads x vector lanes x 2 (FMA) x 2 (FMA units) x GHz."""
@@ -88,8 +121,12 @@ def cpu_report():
             ghz = max(float(x) for x in mh) / 1000 if mh else None
     except OSError:
         pass
+    cores = None
+    if os.name == "nt":
+        flags, ghz, cores = _windows_cpu()
     lanes, simd = (16, "AVX-512") if " avx512f" in flags else ((8, "AVX2/FMA") if " avx2" in flags else (4, "SSE/NEON"))
-    cores = max(1, threads // 2) if " ht" in flags else threads
+    if cores is None:
+        cores = max(1, threads // 2) if " ht" in flags else threads
     peak = cores * lanes * 2 * 2 * ghz if ghz else None
     return {"threads": threads, "cores": cores, "simd": simd, "ghz": ghz, "peak_gflops": peak}
 

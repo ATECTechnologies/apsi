@@ -155,7 +155,8 @@ def run(out_dir="apsi-gpu-test", quick=False):
         part("4. an Apsi program on the card (train, resume, predict, save, bf16 moments, graphs)", _program)
         if not quick:
             for which in ("11m", "127m", "modern"):
-                part(f"5. speed: {which}", lambda o, w=which: gpu_bench.bench(w, 30, "auto", out=o))
+                part(f"5. speed: {which}, one whole 2-epoch training",
+                     lambda o, w=which: __import__("apsi.gpu_epochs", fromlist=["x"]).run(w, repeats=1, out=o)[0])
             part("6. the largest GPT that trains here", lambda o: gpu_bench.largest(out=o))
         try:
             import ctypes  # noqa: F401

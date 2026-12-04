@@ -17,6 +17,7 @@ Stages (in this order; each one runs even when an earlier one failed):
 
 Writes DIR/SUMMARY.txt (one line per item: PASS / FAIL / SKIP, seconds, counts) and DIR/ALL_LOGS.txt (every log,
 to send back). Exit code 1 when anything failed."""
+import importlib
 import os
 import platform
 import re
@@ -296,9 +297,12 @@ def stage_gpu(r):
         p = os.path.join(ROOT, "examples", ex)
         if not os.path.exists(p):
             continue
-        lg = r.log_path("gpu_example_" + ex)
-        rc, sec = r.sh([PY, "-m", "apsi", "run", p], lg, timeout=1800, cwd=os.path.join(ROOT, "examples"))
-        r.item("gpu", "apsi run " + ex, "PASS" if rc == 0 else "FAIL", sec, _last(lg))
+        for eng, extra, env in (("own runtime", [], dict(r.env, APSI_BUILD_WAIT="3600")), ("--python", ["--python"], None)):
+            lg = r.log_path("gpu_example_" + ex + ("_python" if extra else ""))
+            rc, sec = r.sh([PY, "-m", "apsi", "run"] + extra + [p], lg, timeout=1800, env=env, cwd=os.path.join(ROOT, "examples"))
+            text = _read(lg)
+            bad = rc != 0 or (card and "trained on cpu" in text)
+            r.item("gpu", f"apsi run {ex} ({eng})", "FAIL" if bad else "PASS", sec, _last(lg))
     bench = os.path.join(HERE, "native_win", "bench.apsi")
     bexe = os.path.join(r.out, "bench" + EXE)
     lg = r.log_path("bench")
@@ -356,6 +360,16 @@ def _pytest_tail(text):
     return ""
 
 
+def _need_test_tools():
+    """The test files run under pytest; a release venv (setup.ps1 -SkipTests) does not have it, so install it once."""
+    missing = [m for m in ("pytest", "pytest_timeout") if not _has(m)]
+    if missing:
+        names = {"pytest": "pytest", "pytest_timeout": "pytest-timeout"}
+        print("installing " + ", ".join(names[m] for m in missing) + " for the test files", flush=True)
+        subprocess.run([PY, "-m", "pip", "install", "-q"] + [names[m] for m in missing])
+        importlib.invalidate_caches()
+
+
 def main(argv):
     out = os.path.join(os.getcwd(), "apsi-test-results")
     only, skip = None, set()
@@ -375,6 +389,7 @@ def main(argv):
             return 2
     out = os.path.abspath(out)
     os.makedirs(out, exist_ok=True)
+    _need_test_tools()
     r = Run(out)
     with open(r.summary, "w", encoding="utf-8") as f:
         f.write(f"Apsi test run, {time.strftime('%Y-%m-%d %H:%M:%S')}  ({platform.platform()})\n")

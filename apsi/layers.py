@@ -2206,6 +2206,12 @@ def _backend(backend, model=None, loss=None, plain=True):
 
 def _gpu_ready():
     try:
+        from . import device as _devmod
+        if _devmod.resolve(None) != "gpu":            # APSI_DEVICE=cpu (or apsi.toml [run] device) keeps it off
+            return False
+    except Exception:
+        return False
+    try:
         from .native import cuda
         drv = cuda.driver()
         return drv is not None and bool(drv.devices)

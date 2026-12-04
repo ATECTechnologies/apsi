@@ -371,7 +371,7 @@ def _():
     r = apsi("build", "--native", p, "-o", p + ".bin", timeout=900)
     dt = time.time() - t
     need(r.returncode == 0, r.stderr[-300:])
-    need(dt < 1.0, f"hello world rebuilt in {dt:.2f} s")
+    need(dt < 1.0, f"hello world rebuilt in {dt:.2f} s: " + " | ".join(" ".join(ln.split()) for ln in (r.stdout + r.stderr).splitlines()[-5:]))
     need("from the cache" in r.stdout + r.stderr, "the build prints no report (rebuilt / from the cache / times)")
 
 

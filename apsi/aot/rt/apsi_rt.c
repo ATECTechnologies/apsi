@@ -49,12 +49,25 @@ static void *xrealloc(void *p, size_t n) {
 #define POOL_CLASSES 16
 #define POOL_KEEP 65536                         /* at most this many spare objects per class are kept */
 static AObj *pool_free[POOL_CLASSES + 1]; static int pool_n[POOL_CLASSES + 1];
+/* an empty class gets a block of 64 KB cut into objects of its size: one malloc for hundreds of objects. They go back
+   to the class's list when collected (never to free()), so a long-running program reuses them */
+static void pool_refill(unsigned cls) {
+    size_t sz = cls * 16, n = 65536 / sz;
+    char *blk = (char *)xmalloc(sz * n);
+    for (size_t i = 0; i < n; i++) {
+        AObj *o = (AObj *)(blk + i * sz); o->slab = 1; o->gcnext = pool_free[cls]; pool_free[cls] = o;
+    }
+    pool_n[cls] += (int)n;
+}
 void *a_alloc(size_t size, AKind kind) {
     AObj *o;
     unsigned cls = size <= 16 * POOL_CLASSES ? (unsigned)((size + 15) / 16) : 0;
-    if (cls && pool_free[cls]) { o = pool_free[cls]; pool_free[cls] = o->gcnext; pool_n[cls]--; }
-    else o = (AObj *)xmalloc(cls ? cls * 16 : size);
+    if (cls && !pool_free[cls]) pool_refill(cls);
+    int slab = 0;
+    if (cls) { o = pool_free[cls]; pool_free[cls] = o->gcnext; pool_n[cls]--; slab = o->slab; }
+    else o = (AObj *)xmalloc(size);
     memset(o, 0, cls ? cls * 16 : size);
+    o->slab = (uint8_t)slab;
     o->pool = (uint8_t)cls;
     o->kind = (uint8_t)kind;
     o->gcnext = a_objects;
@@ -143,7 +156,7 @@ static void free_obj(AObj *o) {
     default: break;
     }
     unsigned cls = o->pool;
-    if (cls && pool_n[cls] < POOL_KEEP) { o->gcnext = pool_free[cls]; pool_free[cls] = o; pool_n[cls]++; return; }
+    if (cls && (o->slab || pool_n[cls] < POOL_KEEP)) { o->gcnext = pool_free[cls]; pool_free[cls] = o; pool_n[cls]++; return; }
     free(o);
 }
 
@@ -1115,10 +1128,23 @@ AV a_format(AV v, const char *spec) {
     }
     return sb_done(&b);
 }
-AV a_concat_strs(int n, AV *parts) {
-    SB b = {0};
-    for (int i = 0; i < n; i++) { AV s = a_to_str(parts[i]); sb_put(&b, STR(s)->s, STR(s)->len); }
-    return sb_done(&b);
+AV a_concat_strs(int n, AV *parts) {           /* an f-string: one allocation, the lengths known up front */
+    if (n > 16) { SB b = {0}; for (int i = 0; i < n; i++) { AV s = a_to_str(parts[i]); sb_put(&b, STR(s)->s, STR(s)->len); } return sb_done(&b); }
+    char num[16][24]; int nl[16]; int64_t total = 0, chars = 0; int ascii = 1;
+    for (int i = 0; i < n; i++) {
+        nl[i] = -1;
+        if (parts[i].t == T_INT) { nl[i] = fmt_i64(num[i], parts[i].i); total += nl[i]; chars += nl[i]; continue; }
+        if (!a_is(parts[i], O_STR)) parts[i] = a_to_str(parts[i]);    /* the slots keep it alive */
+        AStr *t = STR(parts[i]); total += t->len; chars += t->nchars; ascii &= t->ascii;
+    }
+    AStr *o = (AStr *)a_alloc(sizeof(AStr) + (size_t)total + 1, O_STR);
+    char *w = o->s;
+    for (int i = 0; i < n; i++) {
+        if (nl[i] >= 0) { memcpy(w, num[i], (size_t)nl[i]); w += nl[i]; }
+        else { AStr *t = STR(parts[i]); memcpy(w, t->s, (size_t)t->len); w += t->len; }
+    }
+    *w = 0; o->len = total; o->nchars = chars; o->ascii = ascii; o->hash = 0;
+    return a_obj(o);
 }
 
 
@@ -2855,6 +2881,53 @@ static void merge_sort(AV *k, AV *v, AV *tk, AV *tv, int64_t n) {
     while (j < n) { tk[o] = k[j]; tv[o++] = v[j++]; }
     memcpy(k, tk, sizeof(AV) * (size_t)n); memcpy(v, tv, sizeof(AV) * (size_t)n);
 }
+/* typed sorts: every key a Float (no NaN), every key an Int, or every key a Str: the same stable order with the
+   comparison written out (no dispatch per comparison); runs of 32 by insertion, then merged bottom-up */
+static inline int str_less(AV a, AV b) {
+    AStr *x = STR(a), *y = STR(b); int64_t n = x->len < y->len ? x->len : y->len;
+    int c = memcmp(x->s, y->s, (size_t)n);       /* UTF-8 bytes sort as their code points */
+    return c < 0 || (c == 0 && x->len < y->len);
+}
+#define TYPED_SORT(NAME, LESS)                                                                                    \
+static void NAME(AV *k, AV *v, AV *tk, AV *tv, int64_t n, int rev) {                                              \
+    for (int64_t lo = 0; lo < n; lo += 32) {                                                                      \
+        int64_t hi = lo + 32 < n ? lo + 32 : n;                                                                   \
+        for (int64_t i = lo + 1; i < hi; i++) {                                                                   \
+            AV kk = k[i], vv = v[i]; int64_t j = i;                                                               \
+            while (j > lo && (rev ? LESS(k[j - 1], kk) : LESS(kk, k[j - 1]))) { k[j] = k[j - 1]; v[j] = v[j - 1]; j--; } \
+            k[j] = kk; v[j] = vv;                                                                                 \
+        }                                                                                                         \
+    }                                                                                                             \
+    for (int64_t w = 32; w < n; w *= 2) {                                                                         \
+        for (int64_t lo = 0; lo < n; lo += 2 * w) {                                                               \
+            int64_t m = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n, i = lo, j = m, o = lo;      \
+            if (m >= hi || !(rev ? LESS(k[m - 1], k[m]) : LESS(k[m], k[m - 1]))) {   /* already in order */      \
+                memcpy(tk + lo, k + lo, sizeof(AV) * (size_t)(hi - lo)); memcpy(tv + lo, v + lo, sizeof(AV) * (size_t)(hi - lo)); continue; } \
+            while (i < m && j < hi) {                                                                             \
+                if (rev ? LESS(k[i], k[j]) : LESS(k[j], k[i])) { tk[o] = k[j]; tv[o++] = v[j++]; }                \
+                else { tk[o] = k[i]; tv[o++] = v[i++]; }                                                          \
+            }                                                                                                     \
+            while (i < m) { tk[o] = k[i]; tv[o++] = v[i++]; }                                                     \
+            while (j < hi) { tk[o] = k[j]; tv[o++] = v[j++]; }                                                    \
+        }                                                                                                         \
+        AV *t = k; k = tk; tk = t; t = v; v = tv; tv = t;                                                         \
+    }                                                                                                             \
+}
+#define F_LESS(a, b) ((a).f < (b).f)
+#define I_LESS(a, b) ((a).i < (b).i)
+TYPED_SORT(sort_floats, F_LESS)
+TYPED_SORT(sort_ints, I_LESS)
+TYPED_SORT(sort_strs, str_less)
+static int typed_kind(AV *k, int64_t n) {         /* 1 floats, 2 ints, 3 strings, 0 anything else */
+    if (n < 2) return 0;
+    int kind = k[0].t == T_FLOAT ? 1 : k[0].t == T_INT ? 2 : a_is(k[0], O_STR) ? 3 : 0;
+    for (int64_t i = 0; i < n && kind; i++) {
+        if (kind == 1 && (k[i].t != T_FLOAT || k[i].f != k[i].f)) kind = 0;
+        else if (kind == 2 && k[i].t != T_INT) kind = 0;
+        else if (kind == 3 && !a_is(k[i], O_STR)) kind = 0;
+    }
+    return kind;
+}
 static void sort_list(AList *l, AV key, int rev) {
     int64_t n = l->len;
     int sp = a_ntmp; A_PUSH(a_obj(l));
@@ -2863,7 +2936,13 @@ static void sort_list(AList *l, AV key, int rev) {
     for (int64_t i = 0; i < n; i++) keys->v[i] = key.t == T_NONE ? l->v[i] : a_call(key, 1, &l->v[i], NULL);
     AV *tk = (AV *)xmalloc(sizeof(AV) * (size_t)(n ? n : 1)), *tv = (AV *)xmalloc(sizeof(AV) * (size_t)(n ? n : 1));
     AV sk = sort_keyfn; int sr = sort_rev; sort_keyfn = key; sort_rev = rev;
-    merge_sort(keys->v, l->v, tk, tv, n);
+    int kind = typed_kind(keys->v, n);
+    if (kind) {
+        /* the merges swap the buffers: the result ends in one of the two; it is copied back when needed */
+        AV *k = keys->v, *v = l->v; int64_t passes = 0; for (int64_t w = 32; w < n; w *= 2) passes++;
+        if (kind == 1) sort_floats(k, v, tk, tv, n, rev); else if (kind == 2) sort_ints(k, v, tk, tv, n, rev); else sort_strs(k, v, tk, tv, n, rev);
+        if (passes & 1) { memcpy(k, tk, sizeof(AV) * (size_t)n); memcpy(v, tv, sizeof(AV) * (size_t)n); }
+    } else merge_sort(keys->v, l->v, tk, tv, n);
     sort_keyfn = sk; sort_rev = sr;
     free(tk); free(tv);
     a_ntmp = sp;
@@ -3537,7 +3616,7 @@ static A_CC AV b_randn0(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self
 static A_CC AV b_randint0(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
     if (n > 2) return rand_shaped(2, n - 2, a + 2, a[0], a[1]);
-    int64_t lo = a[0].i, hi = a[1].i; if (hi <= lo) a_error("ValueError", "randint(): high must be above low");
+    int64_t lo = a[0].i, hi = a[1].i; if (hi <= lo) a_error("ValueError", "low >= high");          /* NumPy's words, as apsi run */
     return a_int(a_rand_int(lo, hi));
 }
 static A_CC AV b_permutation0(int n, AV *a, ADict *kw, AV self) {
