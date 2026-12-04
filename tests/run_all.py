@@ -32,7 +32,7 @@ PY = sys.executable
 WIN = os.name == "nt"
 EXE = ".exe" if WIN else ""
 
-STAGES = ["env", "toolchain", "handoff", "host", "native", "examples", "stress", "speed", "security", "gpu"]
+STAGES = ["env", "toolchain", "handoff", "host", "native", "examples", "stress", "speed", "servers", "security", "gpu"]
 SECURITY = ["test_security.py", "test_modelpack.py", "test_ai_server.py", "test_web.py", "test_websocket.py",
             "test_native_fuzz.py", "test_venv.py"]
 OWN_STAGE = {"test_native_aot.py", "test_stress.py"} | set(SECURITY)
@@ -245,6 +245,42 @@ def stage_speed(r):
         import math
         g = math.exp(sum(math.log(th / tn) for _, tn, th in rows) / len(rows))
         r.line(f"      native is {g:.1f}x apsi run's speed over these {len(rows)} programs (geometric mean)")
+
+
+def stage_servers(r):
+    """The native web server under load: 10,000 concurrent keep-alive connections, 1,000 WebSockets, then a soak run
+    of APSI_SOAK_MINUTES minutes (default 10; 1440 is the 24-hour target) with its memory watched."""
+    src = os.path.join(HERE, "servers", "load_server.apsi")
+    exe = os.path.join(r.out, "load_server" + EXE)
+    log = r.log_path("servers")
+    rc, sec = r.sh([PY, "-m", "apsi", "build", "--native", "--allow-net", src, "-o", r.out, "--name", "load_server"],
+                   log, timeout=900)
+    if rc != 0:
+        r.item("servers", "build the load server", "FAIL", sec, _last(log))
+        return
+    port = 18000 + os.getpid() % 2000
+    with open(log, "a", encoding="utf-8") as fh:
+        srv = subprocess.Popen([exe, str(port)], stdout=fh, stderr=subprocess.STDOUT, cwd=ROOT, env=r.env)
+    try:
+        time.sleep(1.5)
+        tools = os.path.join(ROOT, "tools")
+        for name, cmd in (("10,000 keep-alive connections", [PY, os.path.join(tools, "c10k.py"),
+                           f"http://127.0.0.1:{port}/hello", "--connections", "10000", "--requests", "10"]),
+                          ("1,000 WebSockets", [PY, os.path.join(tools, "c10k.py"), f"ws://127.0.0.1:{port}/ws",
+                           "--connections", "1000", "--requests", "50"])):
+            rc, sec = r.sh(cmd, log, timeout=900, append=True)
+            r.item("servers", name, "PASS" if rc == 0 else "FAIL", sec, _last(log))
+        minutes = float(os.environ.get("APSI_SOAK_MINUTES", "10"))
+        rc, sec = r.sh([PY, os.path.join(tools, "soak.py"), f"http://127.0.0.1:{port}/hello", "--pid", str(srv.pid),
+                        "--minutes", str(minutes), "--every", "60", "--ws", f"ws://127.0.0.1:{port}/ws"], log,
+                       timeout=int(minutes * 60) + 600, append=True)
+        r.item("servers", f"soak {minutes:g} min (memory, errors)", "PASS" if rc == 0 else "FAIL", sec, _last(log))
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            srv.kill()
 
 
 def stage_security(r):

@@ -1,0 +1,9 @@
+# The server tests/run_all.py loads (stage servers): a JSON route and a WebSocket echo, on the port of argument 1.
+use web
+let app = server(name="c10k", log=false)
+@app.get("/hello")
+fn hello(req) = {"ok": true}
+@app.websocket("/ws")
+fn echo(ws, msg):
+    ws.send(msg)
+app.run(host="127.0.0.1", port=int(args()[0]) if len(args()) > 0 else 8099)

@@ -26,6 +26,7 @@ static int sock_err(void) { return WSAGetLastError(); }
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <fcntl.h>
 #include <unistd.h>
 typedef int sock_t;
@@ -812,7 +813,7 @@ BI(lb_npz_load) {
 /* ------------------------------------------------------------------ the HTTP server */
 typedef struct { sock_t fd; char *in; size_t inl, incap; char *out; size_t outl, outpos; double deadline; int state, close_after; char peer[64];
                  int ws, ws_open, ws_pinged, fragop; int64_t wsid; char *frag; size_t fragl; double ws_seen;
-                 void *tls; int hs; void *h2; } Conn;
+                 void *tls; int hs; void *h2; int pfi; } Conn;     /* pfi: its entry in this round's poll list, -1 none */
 /* TLS for the server (OpenSSL, in apsi_net.c): io returns bytes, 0 when closed, -1 to wait, -2 on an error;
    hs returns 1 when the handshake is done, 0 / 2 to wait for reading / writing, -1 on an error */
 static int srv_tls_setup(const char *cert, const char *key, char *err, size_t errn);
@@ -837,7 +838,7 @@ static long conn_send(Conn *c, const char *b, size_t n) {
 static int conn_fill(Conn *c) {
     int any = 0;
     for (;;) {
-        if (c->incap - c->inl < 16384) { size_t n2 = c->incap ? c->incap * 2 : 32768; char *q = (char *)realloc(c->in, n2 + 1); if (!q) return -1; c->in = q; c->incap = n2; }
+        if (c->incap - c->inl < 4096) { size_t n2 = c->incap ? c->incap * 2 : 8192; char *q = (char *)realloc(c->in, n2 + 1); if (!q) return -1; c->in = q; c->incap = n2; }
         long got = conn_recv(c, c->in + c->inl, c->incap - c->inl);
         if (got == -1) return any;
         if (got <= 0) return -1;
@@ -1114,6 +1115,14 @@ BI(lb_http_serve) {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
 #else
     signal(SIGPIPE, SIG_IGN);
+    {   /* every connection is a file: the usual soft limit (1024) would refuse clients long before max_connections */
+        struct rlimit rl;
+        if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < (rlim_t)maxc + 64) {
+            rlim_t want = (rlim_t)maxc + 64;
+            if (rl.rlim_max != RLIM_INFINITY && want > rl.rlim_max) want = rl.rlim_max;
+            rl.rlim_cur = want; setrlimit(RLIMIT_NOFILE, &rl);
+        }
+    }
 #endif
     struct addrinfo hints, *ai = NULL; memset(&hints, 0, sizeof hints); hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_PASSIVE;
     char ps[16]; snprintf(ps, sizeof ps, "%lld", (long long)port);
@@ -1135,7 +1144,7 @@ BI(lb_http_serve) {
         int np = 0;
         if (!http_stop && srv_nc < maxc) { pf[np].fd = L; pf[np].events = POLLIN; pf[np].revents = 0; np++; }
         int base = np;
-        for (int i = 0; i < srv_nc; i++) { pf[np].fd = srv_cs[i].fd; pf[np].events = srv_cs[i].hs ? (short)(srv_cs[i].hs == 3 ? POLLOUT : POLLIN) : srv_cs[i].state == C_WRITE ? POLLOUT : (srv_cs[i].state == C_WS || srv_cs[i].state == C_H2) ? (short)(POLLIN | (srv_cs[i].outl > srv_cs[i].outpos ? POLLOUT : 0)) : POLLIN; pf[np].revents = 0; np++; }
+        for (int i = 0; i < srv_nc; i++) { srv_cs[i].pfi = np; pf[np].fd = srv_cs[i].fd; pf[np].events = srv_cs[i].hs ? (short)(srv_cs[i].hs == 3 ? POLLOUT : POLLIN) : srv_cs[i].state == C_WRITE ? POLLOUT : (srv_cs[i].state == C_WS || srv_cs[i].state == C_H2) ? (short)(POLLIN | (srv_cs[i].outl > srv_cs[i].outpos ? POLLOUT : 0)) : POLLIN; pf[np].revents = 0; np++; }
         int r = sock_poll(pf, (unsigned)np, 250);
         double t = now_s();
         if (http_stop) for (int i = 0; i < srv_nc; i++) if (srv_cs[i].state != C_WRITE) srv_cs[i].deadline = 0;     /* shutting down: finish answers only */
@@ -1144,14 +1153,13 @@ BI(lb_http_serve) {
             if (fd == SOCK_BAD) break;
             set_nonblock(fd); setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
             if (srv_nc == cap) { cap *= 2; srv_cs = (Conn *)realloc(srv_cs, sizeof(Conn) * (size_t)cap); pf = (struct pollfd *)realloc(pf, sizeof(struct pollfd) * ((size_t)cap + 1)); }
-            Conn *c = &srv_cs[srv_nc++]; memset(c, 0, sizeof *c); c->fd = fd; c->deadline = t + S.t_head; c->state = C_IDLE;
+            Conn *c = &srv_cs[srv_nc++]; memset(c, 0, sizeof *c); c->fd = fd; c->deadline = t + S.t_head; c->state = C_IDLE; c->pfi = -1;
             if (tls_on) { c->tls = srv_tls_new(fd); if (!c->tls) { sock_close(fd); srv_nc--; continue; } c->hs = 1; }
             if (sa.ss_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)&sa)->sin_addr, c->peer, sizeof c->peer);
             else inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&sa)->sin6_addr, c->peer, sizeof c->peer);
         }
         for (int i = 0; i < srv_nc; i++) {
-            Conn *c = &srv_cs[i]; short ev = 0;
-            for (int j = base; j < np; j++) if (pf[j].fd == c->fd) { ev = pf[j].revents; break; }
+            Conn *c = &srv_cs[i]; short ev = c->pfi >= base && c->pfi < np && pf[c->pfi].fd == c->fd ? pf[c->pfi].revents : 0;
             int drop = 0;
             if (ev & (POLLERR | POLLNVAL)) drop = 1;
             else if (c->hs) {                          /* the TLS handshake, step by step */
@@ -1223,6 +1231,7 @@ BI(lb_http_serve) {
                     }
                     if (c->close_after || http_stop) { drop = 1; goto next; }
                     c->state = C_IDLE; c->deadline = t + S.t_idle;
+                    if (!c->inl && c->in) { free(c->in); c->in = NULL; c->incap = 0; }   /* idle: memory stays flat */
                     if (c->inl) { c->state = C_HEAD; size_t used = http_request(&S, c); if (used) { memmove(c->in, c->in + used, c->inl - used); c->inl -= used; } }   /* a pipelined request */
                 }
             }

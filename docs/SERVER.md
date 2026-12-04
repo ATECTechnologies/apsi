@@ -55,6 +55,22 @@ handlers in parallel) and `processes="auto"` matter more. Measure your own route
 python tools/loadtest.py http://127.0.0.1:8080/health --requests 20000 --concurrency 500
 ```
 
+### Many connections and long uptime (the native server)
+
+Measured on the 2-vCPU Linux VM with `tests/servers/load_server.apsi` (a JSON route and a WebSocket echo) built with
+`apsi build --native`, the load generators on the same machine (`tools/c10k.py`, `tools/soak.py`):
+
+| test | result |
+|---|---|
+| 10,000 concurrent keep-alive connections, 20 requests each | all 10,000 open, 200,000 of 200,000 answered, 0 errors, 34,325 req/s (p50 263 ms, p99 355 ms: the 10,000 clients wait their turn on 2 cores) |
+| 1,000 concurrent WebSockets, 50 messages each | all open, 50,000 of 50,000 echoed, 0 errors, 52,322 messages/s (p50 17 ms, p99 29 ms) |
+| soak: 64 keep-alive + 16 churning connections + 16 WebSockets, 8 minutes | 18,022,674 answered, 0 errors, server memory 98.5 MB from the first minute to the last (+0.0 %) |
+
+The 24-hour soak was not run here: `python tests/run_all.py --only servers` with `APSI_SOAK_MINUTES=1440` runs it
+(10 minutes by default). Each connection keeps its input buffer only while a request is arriving (an idle keep-alive
+connection holds none), and the server raises its open-file limit to `max_connections` (10,000) on start where the
+system allows it.
+
 ## Security (on by default)
 
 | Threat | Protection |
