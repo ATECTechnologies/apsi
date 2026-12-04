@@ -66,3 +66,51 @@ fill(Sample.view(mem), 7)                                     # C writes into Ap
 `ptr_void` and `ptr_u8` take a `bytearray`, a contiguous tensor or a layout view (its address from the view's
 offset); `u8 u16 u32 u64 i8 i16 i32 i64 f32 f64` are the integer and float arguments. Numbers can be written in base
 16, 2 and 8: `0xFF`, `0b1010_0101`, `0o755`.
+
+## Worked example: packets from a sensor
+
+Devices often send packed, big-endian records ("network order"). One `c_struct` with `pack=1, endian="big"`
+reads them; the same description gives the C header for the firmware, so both sides agree on every byte.
+
+```apsi
+# read the packets a sensor sends over the network: big-endian, packed, with bit flags
+use layout
+
+let Packet = layout.c_struct("Packet", [
+    ("magic", layout.u16),
+    ("seq", layout.u16),
+    ("status", layout.bits(layout.u8, [("ok", 1), ("battery_low", 1), ("channel", 3)])),
+    ("temp_c", layout.f32),
+    ("crc", layout.u16)], pack=1, endian="big")
+
+print(Packet.size, "bytes per packet")
+
+# what the device would send (in a real program: bytes from a socket or a file)
+var wire = bytearray()
+for i in 0..3:
+    wire += Packet.pack(record(magic=0xA55A, seq=i, status=record(ok=1, battery_low=(1 if i == 2 else 0), channel=i),
+                               temp_c=21.5 + i, crc=0))
+
+for off in range(0, len(wire), Packet.size):
+    let p = Packet.unpack(wire, offset=off)
+    if p.magic != 0xA55A:
+        print("not a packet at", off)
+        continue
+    let warn = "  battery low" if p.status.battery_low == 1 else ""
+    print(f"#{p.seq} channel {p.status.channel}: {p.temp_c} °C{warn}")
+```
+
+```text
+11 bytes per packet
+#0 channel 0: 21.5 °C
+#1 channel 1: 22.5 °C
+#2 channel 2: 23.5 °C  battery low
+```
+
+* `pack=1` leaves no padding: 2 + 2 + 1 + 4 + 2 = 11 bytes. With the default `pack=0` the `f32` would start at
+  offset 8 and the record would be 16 bytes, exactly as a C compiler would lay it out.
+* `unpack(wire, offset=off)` reads in place from a longer buffer; nothing is copied per field.
+* Checking `magic` first lets a reader skip garbage and find the next packet in a stream.
+* For millions of records from a file, `np.frombuffer(data, Packet.numpy_dtype())` reads them as one array in
+  one step instead of a loop.
+* `Packet.c_header()` gives the firmware the same struct with `_Static_assert` on every offset.

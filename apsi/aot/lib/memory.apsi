@@ -308,19 +308,38 @@ fn array(shape, dtype="float32", fill=none, ram=none):
     let nbytes = nel * _itemsize(dt)
     if ram is none and nbytes >= (1 << 20):
         _react()
+    _state["next_id"] = _state["next_id"] + 1
+    let idn = _state["next_id"]
+    if ram is not true and _state["used"] + nbytes > _budget() and dt != "bool":
+        # over the budget: the array lives in a file on the SSD (memory-mapped), as under apsi run
+        let path = _join(spill_dir(), f"array-{int(__time() * 1000000)}-{idn}.npy")
+        let a = __npy_map(path, sh, dt, "w+")
+        if fill is not none:
+            a[...] = fill
+        _tracked[idn] = [a, sh, dt, nbytes, __time(), path]
+        return a
     _state["used"] = _state["used"] + nbytes
     let a = zeros(*sh, dtype=dt) if fill is none else tensor(full(sh, fill), dt)
-    _state["next_id"] = _state["next_id"] + 1
-    _tracked[_state["next_id"]] = [a, sh, dt, nbytes, __time()]
+    _tracked[idn] = [a, sh, dt, nbytes, __time(), none]
     return a
 
-fn on_disk(a) = false
+fn on_disk(a):
+    for k in keys(_tracked):
+        if _tracked[k][0] is a:
+            return _tracked[k][5] is not none
+    return false
 
 fn free(a):
     for k in list(keys(_tracked)):
         if _tracked[k][0] is a:
-            _state["used"] = max(0, _state["used"] - _tracked[k][3])
-            _tracked.pop(k)
+            let t = _tracked.pop(k)
+            if t[5] is none:
+                _state["used"] = max(0, _state["used"] - t[3])
+            else:
+                try:
+                    __fs("remove", t[5])                 # the spill file goes now
+                except Exception:
+                    pass
             return none
     return none
 

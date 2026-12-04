@@ -38,7 +38,7 @@ expire, and can be revoked in *Settings → Developer*.
 Create a token with the `release` permission, store it with `apsi lib login`, then:
 
 ```bash
-apsi release upload ApsiSetup-2.6.6-x64.exe ApsiSetup-2.6.6-linux.sh apsi-2.6.6-source.zip --version 2.6.6
+apsi release upload ApsiSetup-3.07.2-x64.exe ApsiSetup-3.07.2-linux.sh apsi-3.07.2-source.zip --version 3.07.2
 apsi release upload apsi-2.6.2-linux.zip --version 2.6.2 --date 2026-11-21T09:00:00Z   # an older version
 apsi release list               # ids, sizes, downloads
 apsi release hide 7             # / unhide 7
@@ -52,7 +52,7 @@ stable version is what `/download` shows; every version stays on `/download/all`
 On the server itself the same works without a token:
 
 ```bash
-node scripts/admin.js release add FILE... --version 2.6.6
+node scripts/admin.js release add FILE... --version 3.07.2
 node scripts/admin.js release list
 node scripts/admin.js release delete 7 8 9
 node scripts/admin.js release delete-version 2.6.0        # every file of a version
@@ -61,10 +61,10 @@ node scripts/admin.js release delete-version 2.6.0        # every file of a vers
 ## Benchmarks (administrators)
 
 ```bash
-python3 benchmarks/heavy/run.py --publish 2.6.6                       # numbers appear on /benchmarks live
+python3 benchmarks/heavy/run.py --publish 3.07.2                       # numbers appear on /benchmarks live
 python3 benchmarks/heavy/run.py --apsi-root ../apsi-2.6.2 --only Apsi --label "Apsi 2.6.2" \
         --merge benchmarks/heavy/results.json --publish 2.6.2         # measure an older version
-apsi release bench results.json --version 2.6.6                       # publish an existing results file
+apsi release bench results.json --version 3.07.2                       # publish an existing results file
 apsi release bench --delete 2.6.0                                     # remove a version's results
 ```
 

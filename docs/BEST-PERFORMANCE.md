@@ -94,3 +94,54 @@ function.
 - [ ] units on public functions
 - [ ] tests (`test "…":` blocks) pass with `apsi test`
 - [ ] `apsi bench` numbers noted in the README, so users know what to expect
+
+## Worked example: measure three ways of writing the same thing
+
+Rule 7 in practice. A sum of squares over a million numbers, written as a loop over a list, as tensor arithmetic,
+and as one library call, each timed as the best of five runs:
+
+```apsi
+# the same sum of squares three ways: measure before you optimise
+let n = 1_000_000
+let xs = [i * 0.001 for i in range(n)]
+let xt = tensor(xs)
+
+fn with_loop(v):
+    var s = 0.0
+    for x in v:
+        s += x * x
+    return s
+
+fn with_tensor(v) = sum(v * v)
+
+fn with_dot(v) = dot(v, v)
+
+for case in [["loop over a list", with_loop, xs], ["tensor: sum(v * v)", with_tensor, xt], ["tensor: dot(v, v)", with_dot, xt]]:
+    var best = 1e9[s]
+    var r = 0.0
+    for rep in range(5):                                 # best of 5: the first call also warms caches
+        let t0 = clock()
+        r = case[1](case[2])
+        best = min(best, clock() - t0)
+    print(f"{case[0]:<20} {r:.6e}  {best / 1[ms]:8.2f} ms")
+```
+
+```text
+loop over a list     3.333328e+11     17.53 ms
+tensor: sum(v * v)   3.333328e+11      0.86 ms
+tensor: dot(v, v)    3.333328e+11      0.81 ms
+```
+
+Measured with `apsi run` (no `@native`, no llvmlite installed) on a 2-core cloud VM; your numbers will differ,
+the ratios less so.
+
+* All three give the same answer; the tensor forms are about 20 times faster because their inner loop runs in compiled
+  code over contiguous memory.
+* `sum(v * v)` makes a temporary million-element tensor; `dot(v, v)` does not. Here the difference is small, with
+  tensors of hundreds of millions of elements it decides whether the program fits in memory.
+* `clock()` returns seconds as a quantity; `best / 1[ms]` turns it into a plain number of milliseconds for
+  formatting.
+* Take the best (or the median) of several runs: the first run pays for caches, and a single run on a busy
+  machine can be several times slower.
+* When the loop cannot be written as tensor operations (a branch per element, a running state), mark the function
+  `@native` instead.

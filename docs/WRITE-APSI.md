@@ -93,3 +93,63 @@ Apsi gives you safe defaults — units, checks, a sandbox — and then gets out 
 - **Your own operators, iterators, printing** on your types (struct methods `add`, `iter`, `to_str` …).
 - **Your own libraries** for everyone: `apsi pack && apsi publish` ([libraries](/docs/libraries)).
 - **Servers, tools, data pipelines, simulations, models** — the same language for all of them.
+
+## Worked example: the same program, written both ways
+
+A Python program and the same program written by hand in Apsi. Both print the same three lines.
+
+```python
+from dataclasses import dataclass
+import json
+
+@dataclass
+class Item:
+    name: str
+    price: float
+    qty: int
+
+    def value(self):
+        return self.price * self.qty
+
+def load(text):
+    return [Item(**d) for d in json.loads(text)]
+
+items = load('[{"name": "pen", "price": 1.5, "qty": 10}, {"name": "ink", "price": 4.0, "qty": 3}]')
+items.sort(key=lambda i: i.value(), reverse=True)
+for i in items:
+    print(f"{i.name:<5} {i.value():>6.2f}")
+print("total", sum(i.value() for i in items))
+```
+
+```apsi
+struct Item:
+    name: Str
+    price: Float
+    qty: Int
+    fn value(self) = self.price * self.qty
+
+fn load(text) = [Item(d["name"], d["price"], d["qty"]) for d in json_parse(text)]
+
+var items = load("[{\"name\": \"pen\", \"price\": 1.5, \"qty\": 10}, {\"name\": \"ink\", \"price\": 4.0, \"qty\": 3}]")
+items = sorted(items, key=fn(i) => i.value(), reverse=true)
+for i in items:
+    print(f"{i.name:<5} {i.value():>6.2f}")
+print("total", sum([i.value() for i in items]))
+```
+
+```text
+pen    15.00
+ink    12.00
+total 27.0
+```
+
+What changed, and what you gain:
+
+* `@dataclass class Item` became `struct Item` with the same typed fields. The types are enforced: a JSON file
+  with `"qty": "3"` stops at once with `field 'qty' of Item must be an Int, got Str`, where the Python version
+  creates the item and fails later, inside `value()` (`can't multiply sequence by non-int of type 'float'`).
+* `json.loads` is the built-in `json_parse`; no import is needed.
+* `items` is `var` because it is reassigned; everything else is `let` and cannot be changed by accident.
+* `lambda i: …` became `fn(i) => …`; `items.sort(...)` in place is also available, `sorted(...)` returns a new list.
+* Prefer to keep the Python? `apsi convert` turns the Python file into a working Apsi file
+  ([From Python and PyTorch](PYTHON.md#worked-example-one-python-file-converted-and-run)).

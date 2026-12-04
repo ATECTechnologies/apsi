@@ -135,3 +135,41 @@ let dev = memory.best_device(8)  # "cuda:1" if a GPU has 8 GB free, otherwise "c
 ```
 
 GPU memory is read through PyTorch or CuPy when either is installed. Everything else works without them.
+
+## Worked example: statistics with a fixed amount of RAM
+
+The budget is set very low here so the array is placed on the SSD even on a small machine; with real data, set the
+budget to what the program may use and let `use memory` decide.
+
+```apsi
+# statistics of data larger than the RAM you allow: column means, one block at a time
+use memory
+
+memory.budget(0.01)                                              # 10 MB for big arrays: this one goes to the SSD
+let x = memory.array([2_000_000, 4], "float32")                  # 32 MB
+for block in memory.chunks(x, rows=250_000):                     # fill it block by block (a real program reads data)
+    block[:, :] = randn(block.shape[0], 4).astype("float32") + tensor([0.0, 1.0, 2.0, 3.0])
+print("on the SSD:", memory.on_disk(x))
+
+var sums = zeros(4)
+var n = 0
+for block in memory.chunks(x, rows=250_000):                     # views: no copy, the next block is read ahead
+    sums = sums + block.sum(axis=0)
+    n += block.shape[0]
+print("rows:", n)
+print("means:", round(sums / n, 2))
+memory.free(x)                                                   # the spill file is deleted now
+```
+
+```text
+on the SSD: true
+rows: 2000000
+means: [-0., 1., 2., 3.]
+```
+
+* `memory.array` gives a normal NumPy array either way; the code that fills and reads it does not change when it is
+  moved to the SSD.
+* `chunks` gives views of one block at a time and lets go of finished blocks, so memory stays flat however large
+  the array is.
+* Writing into `block[:, :]` writes into `x` itself: the blocks are views, not copies.
+* `memory.free(x)` gives the RAM back, or deletes the spill file, at once instead of at the end of the program.

@@ -1,6 +1,6 @@
 # Apsi Security Policy
 
-Version 2.2 · 2 December 2026 · applies to Apsi 2.6.6 and later 2.6.x releases
+Version 2.2 · 2 December 2026 · applies to Apsi 3.07.2 and later 3.x releases, and to 2.6.6
 
 This file has two parts. **Part A** is the vulnerability-disclosure policy: what to report, how to report it, what
 ATEC does with a report, and the rules for good-faith research. **Part B** is the security model: the protections
@@ -18,6 +18,7 @@ the ENISA guidance on coordinated vulnerability disclosure, RFC 9116 (`security.
 
 | Version | Security fixes |
 |---|---|
+| 3.07.2 and later 3.x | Yes. Fixes ship as the next 3.x release. |
 | 2.6.6 and later 2.6.x | Yes. Fixes ship as the next 2.6.x patch release. |
 | 2.6.0 – 2.6.5 | No. Update to the latest 2.6.x; the update keeps programs and settings. |
 | 2.5.x and earlier | No. |

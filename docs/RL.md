@@ -36,7 +36,9 @@ With these settings PPO reaches the maximum return of 500 on CartPole-v1 in abou
 
 All environments are **vectorised**: `n` copies run side by side. `reset(seed)` returns observations of shape `[n, …]`; `step(actions)` returns `record(obs, reward, done, truncated, final_obs)`. Finished copies reset themselves, and `final_obs` holds the last observation before the reset. Completed episode returns are collected in `env.episode_returns`.
 
-Your own environment only needs the same members: `n`, `reset(seed)`, `step(actions)` and `episode_returns`.
+Your own environment only needs the same members: `n`, `reset(seed)`, `step(actions)` and `episode_returns`. Write
+it as a `class` (as in the worked example at the end of this page); the algorithms read and append to
+`episode_returns` from outside, which a `struct` does not allow.
 
 ## Algorithms
 
@@ -121,3 +123,83 @@ params = opt.step(params, grads)
 - Train in float32 with `fit(…, precision="fp32")` or by creating parameters with `dtype=f32`; gradients and optimizer state stay float32, which halves memory.
 - Wrap expensive blocks with `torch.checkpoint_layer(layer, params, x)` to recompute activations in the backward pass instead of storing them: roughly a third of the peak memory for about twice the compute.
 - Run many environment copies (`n=8` or more) so each model call processes a batch.
+
+## Worked example: your own environment, and an honest comparison
+
+A room must be kept at 21 °C with a heater that has three settings. The environment is written in Apsi, PPO
+learns a policy for it, and the result is compared with doing nothing and with the obvious hand-written rule.
+
+```apsi
+# your own environment: keep a room at 21 °C with a heater that has three settings (off, low, high)
+use torch
+use rl
+
+class Room:
+    fn __init__(self, n):
+        self.n = n
+        self.temp = zeros(n)
+        self.t = zeros(n)
+        self.ret = zeros(n)
+        self.episode_returns = []
+
+    fn reset(self, seed=none):
+        self.temp = 14.0 + 4.0 * rand(self.n)                  # a cold morning: 14–18 °C
+        self.t = zeros(self.n)
+        self.ret = zeros(self.n)
+        return self.obs()
+
+    fn obs(self) = stack([(self.temp - 21.0) / 5.0, self.t / 100.0], axis=1)
+
+    fn step(self, actions):
+        let heat = tensor([0.0, 0.3, 0.8])[actions]            # °C per step from the heater
+        self.temp = self.temp + heat - 0.05 * (self.temp - 10.0)   # the room loses heat to 10 °C outside
+        self.t = self.t + 1.0
+        let reward = -abs(self.temp - 21.0) / 5.0 - 0.01 * heat   # comfort, and a little for the energy
+        self.ret = self.ret + reward
+        let done = self.t >= 100.0
+        let last = self.obs()
+        for i in range(self.n):
+            if done[i]:
+                self.episode_returns.append(float(self.ret[i]))
+                self.temp[i] = 14.0 + 4.0 * rand()
+                self.t[i] = 0.0
+                self.ret[i] = 0.0
+        return record(obs=self.obs(), reward=reward, done=done, truncated=done, final_obs=last)
+
+let env = Room(8)
+let l1 = torch.Linear(2, 32)
+let pi = torch.Linear(32, 3)
+let vf = torch.Linear(32, 1)
+fn policy(p, obs):
+    let h = tanh(l1(p.l1, obs))
+    return [pi(p.pi, h), vf(p.vf, h)]
+let params = record(l1=l1.init(1), pi=pi.init(2), vf=vf.init(3))
+
+let before = rl.evaluate(Room(1), fn(obs) => zeros(1, dtype="int64"), episodes=3)
+let simple = rl.evaluate(Room(1), fn(obs) => where(obs[:, 0] < 0.0, 2, 0).astype("int64"), episodes=3)   # on below 21 °C, off above
+let result = rl.ppo(env, policy, params, total_steps=200000, epochs=8, lr=3e-3, gamma=0.95, seed=0)
+let after = rl.evaluate(Room(1), fn(obs) => argmax(policy(result.params, obs)[0], axis=1), episodes=3)
+print(f"heater always off: {before.mean:.1f}")
+print(f"simple thermostat: {simple.mean:.1f}")
+print(f"learned policy:    {after.mean:.1f}   (0 would be exactly 21 °C at every step)")
+```
+
+```text
+heater always off: -200.1
+simple thermostat: -8.4
+learned policy:    -9.8   (0 would be exactly 21 °C at every step)
+```
+
+This took 8.5 s with `apsi run` on a 2-core cloud VM, and gives the same numbers on every run.
+
+* The learned policy, which was never told how a heater works, gets close to the hand-written thermostat. On a
+  problem this simple the rule is hard to beat; reinforcement learning pays off when the right rule is not obvious
+  (delays, several rooms sharing one boiler, prices that change by the hour). Always compare with a simple
+  baseline like this before trusting a learned policy.
+* Scale the reward so typical steps are around 1 (`/ 5.0` here). The runs we tried with the unscaled
+  temperature error and the default `gamma` learned far less.
+* The environment is vectorised: 8 rooms run side by side, and each one restarts by itself after 100 steps,
+  recording its return in `episode_returns`.
+* `gamma=0.95` makes the policy care about roughly the next 20 steps, which matches how quickly this room
+  responds.
+

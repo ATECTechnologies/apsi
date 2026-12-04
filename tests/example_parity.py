@@ -65,8 +65,8 @@ def _clean(text, ignore=()):
 def same_line(a, b, rel=1e-7):
     if a == b:
         return True
-    if TIMED.search(a) and TIMED.search(b) and NUM.sub("#", a) == NUM.sub("#", b):
-        return True
+    if TIMED.search(a) and TIMED.search(b) and " ".join(NUM.sub("#", a).split()) == " ".join(NUM.sub("#", b).split()):
+        return True                                       # a time (its width may differ too)
     if NUM.sub("#", a) != NUM.sub("#", b):
         return False
     for x, y in zip(NUM.findall(a), NUM.findall(b)):

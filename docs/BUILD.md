@@ -1,4 +1,4 @@
-# Building Apsi 2.6.6 from source
+# Building Apsi 3.07.2 from source
 
 ## Requirements
 
@@ -13,7 +13,7 @@
 ```powershell
 # Windows (PowerShell, in the source folder)
 powershell -ExecutionPolicy Bypass -File setup.ps1                  # .venv + Apsi + tests + malware scan of examples
-powershell -ExecutionPolicy Bypass -File setup.ps1 -Installer       # + installer\release\ApsiSetup-2.6.6-x64.exe
+powershell -ExecutionPolicy Bypass -File setup.ps1 -Installer       # + installer\release\ApsiSetup-3.07.2-x64.exe
 powershell -ExecutionPolicy Bypass -File setup.ps1 -Libs ai,gpu     # + libraries
 ```
 
@@ -28,9 +28,9 @@ powershell -ExecutionPolicy Bypass -File setup.ps1 -Libs ai,gpu     # + librarie
 Linux release files that need **no internet and no Node.js** (any Linux, also WSL):
 
 ```bash
-python3 packaging/make_linux_installer.py dist/linux   # dist/linux/ApsiSetup-2.6.6-linux.sh (self-extracting installer)
-python3 packaging/make_wheel.py dist/linux              # dist/linux/apsi-2.6.6-py3-none-any.whl (standard library only)
-SKIP_WINDOWS=1 SKIP_ELECTRON=1 sh packaging/build_all.sh   # dist/apsi_2.6.6_all.deb + wheel
+python3 packaging/make_linux_installer.py dist/linux   # dist/linux/ApsiSetup-3.07.2-linux.sh (self-extracting installer)
+python3 packaging/make_wheel.py dist/linux              # dist/linux/apsi-3.07.2-py3-none-any.whl (standard library only)
+SKIP_WINDOWS=1 SKIP_ELECTRON=1 sh packaging/build_all.sh   # dist/apsi_3.07.2_all.deb + wheel
 ```
 
 The AppImage wizard and the portable `tar.gz` with its own Python download Electron and Python, so they need
@@ -42,7 +42,7 @@ internet: `bash packaging/build_linux_release.sh` builds all Linux files into `d
 downloads the newest source of the release branch, installs Node.js with winget when it is missing, runs
 `setup.ps1 -Installer`, and then checks what it built: `apsi version`, `apsi run` and a native program built with
 the bundled C toolchain must print the same, and `tools/check_release.py` must pass. The installer, the VS Code
-extension and `SHA256SUMS.txt` end up in `apsi-2.6.6-release\` next to the batch file; `BUILD_LOG.txt` there has
+extension and `SHA256SUMS.txt` end up in `apsi-3.07.2-release\` next to the batch file; `BUILD_LOG.txt` there has
 every step.
 
 ### What every release file must contain
@@ -86,7 +86,7 @@ apsi test tests/apsi examples --allow-all && python -m unittest discover -s test
 cd installer
 python ../packaging/build_payload.py --platform windows --out payload   # or --platform linux
 npm ci && npm test && npm run build:ui
-npx electron-builder --win portable --x64       # Windows → release/ApsiSetup-2.6.6-x64.exe
+npx electron-builder --win portable --x64       # Windows → release/ApsiSetup-3.07.2-x64.exe
 npx electron-builder --linux AppImage           # Linux   → release/*.AppImage
 npm run dev                                     # UI preview in a browser (mock system)
 ```
@@ -105,9 +105,9 @@ npm run dist:win
 ## Unattended install (IT deployment)
 
 ```
-ApsiSetup-2.6.6-x64.exe --silent [--dir PATH] [--profile sandbox|strict|standard|developer]
+ApsiSetup-3.07.2-x64.exe --silent [--dir PATH] [--profile sandbox|strict|standard|developer]
                          [--no-examples] [--no-docs] [--no-editors] [--no-path] [--no-fileAssociation]
                          [--no-startMenu] [--desktop-shortcut] [--with-gpu] [--with-onnx] [--with-torch]
                          [--with-transformers]
-ApsiSetup-2.6.6-x64.exe --silent --uninstall
+ApsiSetup-3.07.2-x64.exe --silent --uninstall
 ```

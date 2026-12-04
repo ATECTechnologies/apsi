@@ -352,3 +352,52 @@ fit_batches(model, params, batches, loss, steps=50000, checkpoint="run.npz", sav
 
 With it, the random generators and the parameter groups' step counts, a resumed run continues exactly as one
 uninterrupted run, even when the batches depend on that state.
+
+## Worked example: stop, resume, and check that nothing changed
+
+The claim "resuming gives the same result as one uninterrupted run" can be checked on any machine in a second.
+
+```apsi
+# stop a training run half-way, continue it, and check it equals one run without a stop
+use layers
+use nn
+
+let X, y = make_moons(256, noise=0.1, seed=3)
+let batches = [record(x=X[i:i + 32], y=y[i:i + 32]) for i in range(0, 256, 32)]
+let net = mlp([2, 32, 2])
+
+fn run(steps, ckpt) = fit_batches(net, net.init(seed=0), batches, loss="cross_entropy", opt=adam(lr=1e-2),
+                                  steps=steps, checkpoint=ckpt, verbose=(ckpt != none))
+
+let first = run(20, "run.npz")          # stops after 20 steps (as if the machine went off)
+let rest = run(50, "run.npz")           # the same call with the final step count: continues at step 21
+let whole = run(50, none)               # one run without a stop
+
+let a = net(rest.params, X)
+let b = net(whole.params, X)
+print("largest difference:", max(abs(a - b)))
+```
+
+```bash
+apsi run resume.apsi --allow-read --allow-write
+```
+
+```text
+epoch    0  loss 0.65321  (8 batches, step 8)
+epoch    1  loss 0.39923  (8 batches, step 16)
+epoch    2  loss 0.20594  (4 batches, step 20)
+resumed from run.npz: step 20, epoch 2, batch 4
+epoch    2  loss 0.46280  (4 batches, step 24)
+epoch    3  loss 0.32598  (8 batches, step 32)
+epoch    4  loss 0.32408  (8 batches, step 40)
+epoch    5  loss 0.31617  (8 batches, step 48)
+epoch    6  loss 0.52717  (2 batches, step 50)
+largest difference: 0.0
+```
+
+* The second call is the same line with the final step count. It finds `run.npz`, says where it continues
+  (step 20, in the middle of epoch 2) and goes on from the next batch, not from the start of the epoch.
+* The outputs of the resumed model and of the uninterrupted one are identical (difference 0.0), not merely close:
+  weights, Adam's moments and the position in the data were all restored.
+* In a real run set `save_every=` (for example 500 steps), so a power cut costs at most that many steps.
+* Delete the checkpoint, or pass `resume=false`, to start a new run with the same file name.

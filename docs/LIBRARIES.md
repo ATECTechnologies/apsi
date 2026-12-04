@@ -169,3 +169,61 @@ The registry speaks a small JSON API, so other tools can use it too:
 ## Python packages
 
 `apsi pkg` (described in [Interop](INTEROP.md)) manages *Python* packages used through `use python`. It is separate from Apsi libraries.
+
+## Worked example: from a function to an installed library
+
+Turning code you already use into a library other programs install takes four commands.
+
+```bash
+apsi new trip-costs --template lib
+cd trip-costs
+```
+
+Replace the generated example code with your own. `src/main.apsi` (the entry file):
+
+```apsi
+"""trip-costs — the fuel cost of a trip. `use trip_costs`, then `trip_costs.cost(9.5[L] / 100[km], 120[km], 1.85)`."""
+
+__all__ = ["cost", "litres"]
+
+fn litres(consumption: Area, distance: Length) -> Float = (consumption * distance) / 1[L]
+
+fn cost(consumption: Area, distance: Length, price_per_litre: Float) -> Float:
+    """What the fuel for `distance` costs at `price_per_litre`."""
+    if distance < 0[m]:
+        raise ValueError("distance cannot be negative")
+    return litres(consumption, distance) * price_per_litre
+```
+
+`tests/main_test.apsi`:
+
+```apsi
+import "../src/main.apsi"
+
+test "80 km at 9.5 L/100 km":
+    assert abs(litres(9.5[L] / 100[km], 80[km]) - 7.6) < 1e-12
+    assert abs(cost(9.5[L] / 100[km], 80[km], 2.0) - 15.2) < 1e-12
+```
+
+Set `description`, `summary` and `license` in `apsi.toml`, then test, build and install:
+
+```bash
+apsi test                                         # 1 passed, 0 failed
+apsi pack                                         # built dist/trip-costs-0.1.0.apsil  (1.3 KB, 3 files, sha256 …)
+apsi install dist/trip-costs-0.1.0.apsil          # installed trip-costs 0.1.0  →  use trip_costs
+```
+
+Any program on this machine can now use it:
+
+```apsi
+use trip_costs
+print(round(trip_costs.cost(9.5[L] / 100[km], 120[km], 1.85), 2))     # 21.09
+print(trip_costs.litres(6[L] / 100[km], 250[km]))                    # 15.0
+```
+
+* The name in `apsi.toml` is `trip-costs`; programs write `use trip_costs` (a `-` becomes `_`).
+* `__all__` lists exactly what users get; anything else in the file stays private to the library.
+* The unit types in the signatures (`Area`, `Length`) are checked for every caller, so `cost(9.5, 120, 1.85)`
+  without units is refused instead of silently giving a wrong number.
+* `apsi pack` checks every file first and builds the same bytes from the same sources (packing again gave the
+  same SHA-256), so the hash identifies the release. `apsi publish` sends that file to apsi.dev when it is ready for others (see above).

@@ -105,3 +105,55 @@ log(f"connecting with {env.secret("DB_PASSWORD")}")   # connecting with ******
 * On servers, prefer real environment variables or your platform's secret store, and run with
   `--allow-env=NAME1,NAME2` so the program can read only what it needs.
 * `Secret` values compare in constant time, so checking an API key with `==` does not leak it through timing.
+
+## Worked example: settings for a real service
+
+A service gets its settings from three places: a checked-in `config/default.toml`, an optional
+`config/local.toml` that only some machines have, and secrets in a `.env` file that is never committed.
+
+```toml
+# config/default.toml
+[server]
+port = 9000
+```
+
+```bash
+# .env  (add it to .gitignore)
+SECRET_KEY=s3cr3t-value-123
+DATABASE_URL=postgres://app@localhost/app
+```
+
+```apsi
+# a service that reads its settings from config files, the environment and a .env file, and checks them at start
+use env
+use config
+
+# the .env file is loaded by: apsi run app.apsi --env-file .env
+env.require("SECRET_KEY", "DATABASE_URL")               # one error that lists everything missing
+
+let cfg = config.load("config/default.toml", "config/local.toml?",
+                      defaults=record(server=record(host="127.0.0.1", port=8080), workers=4))
+let key = env.secret("SECRET_KEY")
+print("listening on", cfg.server.host, cfg.server.port, "with", cfg.workers, "workers")
+print("key:", key, "(", len(key.reveal()), "characters )")
+print("port came from:", config.sources(cfg)["server.port"])
+```
+
+```bash
+apsi run app.apsi --env-file .env --allow-read=config,.env
+```
+
+```text
+listening on 127.0.0.1 9000 with 4 workers
+key: ****** ( 16 characters )
+port came from: default.toml
+```
+
+* `defaults=` gives every setting a value and a type; the file only overrides `server.port`.
+* `env.require(...)` stops at start with one message naming every missing variable, instead of failing later in
+  the middle of a request.
+* The secret prints as `******`, also by accident in a log line; `key.reveal()` is called only where the text is
+  needed.
+* `config.sources(cfg)` answers "why is the port 9000?" when a value is not the one you expected.
+* `--env-file` loads the file before the program starts. Loading it inside the program with `env.load(".env")` also
+  works; Apsi Guard then prints a warning, because the program itself opens a credentials file.

@@ -1,6 +1,6 @@
 # The Apsi Language Reference
 
-Apsi 2.6.6 · source files use the extension `.apsi` and the UTF-8 encoding.
+Apsi 3.07.2 · source files use the extension `.apsi` and the UTF-8 encoding.
 
 This document is the complete reference for Apsi: how programs are written, what every construct means, every
 built-in function and module, the interactive REPL and the `apsi` command line. Read it from the top to learn the
@@ -1786,3 +1786,99 @@ Programs written the Apsi way are not affected.
 | `match p:` / `case Point(x, y):` | structural pattern matching, also with class patterns (see 7.8) |
 
 To translate a whole Python file or project with Python's exact semantics, use `apsi convert` ([`PYTHON.md`](PYTHON.md)).
+
+
+---
+
+## 29. A complete program, explained
+
+The chapters above one at a time; here they work together in one small, real program: the travel time and fuel
+cost of delivery trips read from text. It runs with `apsi run`, is tested with `apsi test`, and gives the same
+output as a native executable (`apsi build --native trips.apsi`).
+
+```apsi
+# trips.apsi — fuel cost of delivery trips: structs, units, match, generators, errors and tests in one program
+
+struct Leg:
+    name: Str
+    distance: Length
+    speed: Velocity
+
+    fn time(self) -> Time = self.distance / self.speed
+
+struct Vehicle:
+    name: Str
+    consumption: Area                              # litres per km: volume / length is an area
+    fuel_price: Float                              # per litre
+
+fn parse_leg(line: Str) -> Leg:
+    let parts = line.split(",")
+    match parts:
+        case [name, km, kmh]:
+            return Leg(name.strip(), float(km) * 1[km], float(kmh) * 1[km/h])
+        case _:
+            raise ValueError(f"expected 'name, km, km/h', got: {line}")
+
+fn legs_of(text: Str):                            # a generator: one Leg at a time
+    for line in text.splitlines():
+        if line.strip() == "" or line.startswith("#"):
+            continue
+        yield parse_leg(line)
+
+fn cost(v: Vehicle, leg: Leg) -> Float:
+    let litres = (v.consumption * leg.distance) / 1[L]
+    return litres * v.fuel_price
+
+let van = Vehicle("van", 9.5[L] / 100[km], 1.85)
+let plan = """
+# name, km, km/h
+depot to market, 12.5, 40
+market to harbour, 31, 75
+harbour to depot, 40.2, 80
+"""
+
+var total_time = 0[h]
+var total_cost = 0.0
+for leg in legs_of(plan):
+    total_time = total_time + leg.time()
+    total_cost = total_cost + cost(van, leg)
+    print(f"{leg.name:<18} {leg.time() / 1[min]:6.1f} min  {cost(van, leg):6.2f}")
+print(f"{'total':<18} {total_time / 1[min]:6.1f} min  {total_cost:6.2f}")
+
+try:
+    let bad = parse_leg("depot to nowhere, 5")
+except ValueError as e:
+    print("skipped:", e)
+
+test "a leg's time and cost":
+    let leg = parse_leg("a, 80, 80")
+    assert leg.time() == 1[h]
+    assert abs(cost(van, leg) - 7.6 * 1.85) < 1e-9
+```
+
+```text
+depot to market      18.8 min    2.20
+market to harbour    24.8 min    5.45
+harbour to depot     30.1 min    7.07
+total                73.7 min   14.71
+skipped: expected 'name, km, km/h', got: depot to nowhere, 5
+```
+
+What each part shows:
+
+* **Structs with typed fields and methods** (chapter 9). `distance: Length` and `speed: Velocity` are checked when
+  a `Leg` is made; `fn time(self) -> Time` promises a time, and a formula that gives anything else (say
+  `distance * speed`) stops with `return value of time() must be Time [s]`.
+* **Units as types** (chapter 10). Litres per kilometre is a volume divided by a length, which is an area, so the
+  field is declared `Area`. `9.5[L] / 100[km]` is accepted; `9.5[L] / 100[h]` is refused when the `Vehicle` is
+  made: `field 'consumption' of Vehicle must be Area [m^2], got [m^3/s]`.
+* **Turning a quantity into a number** for formatting: `leg.time() / 1[min]` is a plain number of minutes, and
+  `(v.consumption * leg.distance) / 1[L]` a plain number of litres.
+* **`match` on the shape of a value** (chapter 7.8). `case [name, km, kmh]` accepts exactly three parts and names
+  them; `case _` handles everything else.
+* **A generator** (`yield`, chapter 7.3) hands out one `Leg` at a time, so a file of a million trips is never held in
+  memory at once.
+* **Errors** (chapter 7.2): `raise ValueError(...)` with a message that shows the bad input; `except ValueError as e`
+  handles exactly that kind of error and lets any other one stop the program with its line and column.
+* **A test next to the code** (chapter 17). `apsi run` skips it; `apsi test trips.apsi` runs it. Quantities
+  compare exactly: `leg.time() == 1[h]`.

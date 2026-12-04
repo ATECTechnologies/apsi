@@ -56,3 +56,36 @@ precision="fp8")`, `gpu_table()`.
 Training itself runs on PyTorch (`fit(…, backend="torch")` on one GPU, or `torch_module(model, params)` with
 PyTorch FSDP / DDP across many GPUs, see [`BACKENDS.md`](BACKENDS.md)); your own numeric kernels run with `@native`
 and `@gpu` ([`NATIVE.md`](NATIVE.md)).
+
+## Worked example: comparing sizes before choosing one
+
+The size of a model is a budget decision. The same 500 billion training tokens and a 60-day target, for three
+sizes — from a program, so the table can go straight into a report:
+
+```apsi
+# what does each size cost to train and to run? 7B, 9B and 24B side by side
+use scale
+
+print(f"{'size':>5} {'H100s':>6} {'days':>6} {'GPU-hours':>10} {'GB/GPU':>7} | {'run in fp8':>10}")
+for size in ["7B", "9B", "24B"]:
+    let p = plan(size, tokens="500B", gpu="H100", days=60)
+    let r = inference(size, precision="fp8")
+    print(f"{size:>5} {p.gpus:>6} {p.days:>6.1f} {p.gpu_hours:>10,} {p.memory_per_gpu_gb:>7.1f} | {r.total_gb:>7.1f} GB")
+```
+
+```text
+ size  H100s   days  GPU-hours  GB/GPU | run in fp8
+   7B     12   59.0     17,007    59.2 |     9.0 GB
+   9B     16   56.7     21,786    71.0 |    11.0 GB
+  24B     40   58.0     55,645    65.5 |    25.5 GB
+```
+
+* Training cost grows with the size: the 24B model needs about 3.3 times the GPU-hours of the 7B one for the same
+  data.
+* Running it is a different question: in FP8 a 7B or 9B model fits one 12 GB card with its key/value cache
+  (9.0 and 11.0 GB); 24B needs about 25.5 GB, so a 24 or 32 GB card, or `gpu_weights=` to keep part of the weights
+  in RAM ([Hugging Face models](HUB.md)).
+* `plan` returns a record with every number (`layout`, `steps`, `model_states_gb`, `notes`); print `p.summary`
+  for the one-line version, or `print(p)` for all of it.
+* These are estimates from the formulas above, at 40 % MFU. Measure the first hundred steps of a real run and pass
+  the measured `mfu=` to plan the rest.

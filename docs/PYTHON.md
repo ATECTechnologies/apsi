@@ -353,3 +353,77 @@ than in PyTorch. To reproduce a PyTorch run exactly, load its initial `state_dic
 
 After converting with `--idiomatic`, run `apsi check file.apsi` (done automatically) — and consider adding units to
 the physics parts: `let g = 9.81` → `let g = 9.81[m/s^2]` turns every later formula into a checked one.
+
+## Worked example: one Python file, converted and run
+
+A small but typical Python program: a dataclass, JSON, a sort with a key, f-string formatting.
+
+```python
+# inventory.py
+from dataclasses import dataclass
+import json
+
+@dataclass
+class Item:
+    name: str
+    price: float
+    qty: int
+
+    def value(self):
+        return self.price * self.qty
+
+def load(text):
+    return [Item(**d) for d in json.loads(text)]
+
+items = load('[{"name": "pen", "price": 1.5, "qty": 10}, {"name": "ink", "price": 4.0, "qty": 3}]')
+items.sort(key=lambda i: i.value(), reverse=True)
+for i in items:
+    print(f"{i.name:<5} {i.value():>6.2f}")
+print("total", sum(i.value() for i in items))
+```
+
+```bash
+apsi convert inventory.py -o inventory.apsi
+apsi run inventory.apsi
+```
+
+```text
+✓ inventory.py → inventory.apsi  (0 notes)
+pen    15.00
+ink    12.00
+total 27.0
+```
+
+The output is the same as `python inventory.py` prints. What the converter wrote:
+
+```apsi
+# Converted from inventory.py by `apsi convert` 3.07.2 (Python's exact semantics).
+use pycompat
+let dataclass = pyfrom("dataclasses", "dataclass")
+let json = pyimport("json")
+
+@dataclass
+class Item:
+    name: str
+    price: float
+    qty: int
+
+    fn value(self):
+        return self.price * self.qty
+
+fn load(text):
+    return [Item(**d) for d in json.loads(text)]
+
+let items = load("[{\"name\": \"pen\", \"price\": 1.5, \"qty\": 10}, {\"name\": \"ink\", \"price\": 4.0, \"qty\": 3}]")
+items.sort(key=fn(i) => i.value(), reverse=true)
+for i in items:
+    print(f"{i.name:<5} {i.value():>6.2f}")
+print("total", sum(i.value() for i in items))
+```
+
+* `use pycompat` keeps Python's exact semantics, as the first line of the file says; `dataclasses` and `json`
+  are used through Python here (`pyfrom`, `pyimport`).
+* `def` became `fn`, `lambda` became `fn(i) => …`, `True` became `true`; the rest is unchanged, so the converted
+  file stays easy to read and to keep editing in Apsi.
+* `(0 notes)` means nothing needed a human decision. When something does (a library that does not convert), the
+  converter says which line and why instead of producing a program that fails later.

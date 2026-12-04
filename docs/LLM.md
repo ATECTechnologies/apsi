@@ -95,3 +95,46 @@ b.train(steps=200)
 ```
 
 `llm.load(path, forward=my_forward)` loads one back.
+
+## Worked example: a support bot from your own answers
+
+A small model learns a handful of question / answer pairs, then learns one more answer later without being trained
+again from the start. This exact program took 1 min 32 s with `apsi run` on a cloud Linux VM (Python 3.13,
+no GPU); a real FAQ with hundreds of pairs wants more `layers`, a larger `d` and the `"bpe"` tokenizer.
+
+```apsi
+# a tiny support bot trained from question/answer pairs, then tuned with LoRA when a new answer is added
+use llm
+
+let faq = [
+    ["How do I reset my password?", "Open Settings, then Security, then Reset password."],
+    ["Where is my invoice?", "Invoices are under Billing, one per month."],
+    ["How do I cancel?", "Open Billing and choose Cancel plan."],
+    ["Do you have an API?", "Yes. Create a key under Settings, then Developer."]]
+
+let m = llm.create(data=faq, tokenizer="chars", layers=2, d=96, heads=4, kv_heads=2, context=96, seed=1)
+let r = m.train(steps=300, batch=16, lr=3e-3, log_every=0, verbose=false)
+print(f"loss {r.loss:.3f} after {r.steps} steps")
+print(m.chat("Where is my invoice?"))
+
+# a new answer later: tune only small adapters, keep what it knew
+m.finetune([["Is there a phone line?", "Yes, call support on weekdays."]], steps=400, rank=8, lr=3e-3, replay=0.3, merge=true, verbose=false)
+print(m.chat("Is there a phone line?"))
+print(m.chat("How do I cancel?"))
+m.save("support_bot")                                   # llm.load("support_bot") later; needs --allow-write
+```
+
+```text
+loss 0.026 after 300 steps
+Invoices are under Billing, one per month.
+Yes, call support on weekdays.
+Open Billing and choose Cancel plan.
+```
+
+* Question / answer data trains only on the answers, so the model learns to reply, not to repeat the question.
+* `finetune` learns small rank-8 adapters while the weights stay frozen; `replay=0.3` mixes in the old pairs so
+  the new answer does not overwrite them (the last line still answers the old question correctly).
+  `merge=true` folds the adapters back in, so the tuned model is as fast as before.
+* A model this small memorises; it does not understand new questions. It is the right size for a fixed menu of
+  answers, for tests and for learning how training behaves. For open questions use a pretrained model from
+  [`use hub`](HUB.md) and tune that.

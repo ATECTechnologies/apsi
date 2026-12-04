@@ -87,3 +87,55 @@ that does not exist yet) stops at the breakpoint, so you see the problem instead
 
 The debugger traces only frames of Apsi code (not the standard library or NumPy), and only while it is attached.
 `apsi run` has no tracing at all, so there is no reason to remove breakpoints or debug code before deploying.
+
+## Worked example: finding a wrong answer in the terminal
+
+Three trips of 100, 200 and 300 km took 10, 40 and 20 hours: 600 km in 70 h is 8.57 km/h on average. This program
+prints `10.0`:
+
+```apsi
+fn average_speed(distances, times):
+    var total = 0.0
+    for i in range(len(distances)):
+        total = total + distances[i] / times[i]
+    return total / len(distances)
+
+let d = [100.0, 200.0, 300.0]
+let t = [10.0, 40.0, 20.0]
+print(average_speed(d, t))
+```
+
+Stop inside the loop on its last pass, and look:
+
+```bash
+apsi debug avg.apsi -b "4 if i == 2"
+```
+
+```text
+  breakpoint at avg.apsi:4 if i == 2
+→ avg.apsi:4 in average_speed   total = total + distances[i] / times[i]
+(apsi-dbg) p i
+  2
+(apsi-dbg) p total
+  15.0
+(apsi-dbg) l
+  distances = [100.0, 200.0, 300.0]
+  times = [10.0, 40.0, 20.0]
+  total = 15.0
+  i = 2
+(apsi-dbg) c
+10.0
+```
+
+`total` after two trips is 15.0 = 10 + 5: the loop adds up *speeds*, and the function returns the mean of the
+three speeds (10, 5 and 15 km/h), which is 10. The average speed is the total distance over the total time:
+
+```apsi
+fn average_speed(distances, times) = sum(distances) / sum(times)        # 8.571428571428571
+```
+
+* With a breakpoint (`-b`) the program runs until it is reached; without one, `apsi debug` stops at the first line.
+* `if i == 2` saves stepping through the first passes of a long loop; in VS Code the same condition goes in
+  *Add Conditional Breakpoint*.
+* `l` lists the local variables of the paused function; `p` evaluates any Apsi expression in it, such as
+  `p distances[i] / times[i]`.

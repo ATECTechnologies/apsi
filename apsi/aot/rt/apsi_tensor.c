@@ -1004,8 +1004,35 @@ static AV t_getitem(AV v, AV index) {
     if (is_t(r)) { A_PUSH(r); r = to_dev(r); }
     a_ntmp = sp; return r;
 }
+/* x[lo:hi] (and x[lo:hi, :, ...]) on the first axis with step 1: a view on the same buffer, as NumPy gives, so
+   writing into it writes into x (memory.chunks, row blocks); anything else is a copy */
+static int full_slice(AV s) { return a_is(s, O_SLICE) && ((ASlice *)s.o)->lo.t == T_NONE && ((ASlice *)s.o)->hi.t == T_NONE && ((ASlice *)s.o)->step.t == T_NONE; }
+static AV row_view(ATensor *a, AV index) {
+    AV s0 = index;
+    if (a_is(index, O_TUPLE)) {
+        AList *l = (AList *)index.o; if (l->len < 1 || l->len > a->nd) return A_NONE;
+        for (int64_t k = 1; k < l->len; k++) if (!full_slice(l->v[k])) return A_NONE;
+        s0 = l->v[0];
+    }
+    if (!a_is(s0, O_SLICE) || a->nd < 1) return A_NONE;
+    ASlice *sl = (ASlice *)s0.o;
+    if (!(sl->step.t == T_NONE || (sl->step.t == T_INT && sl->step.i == 1))) return A_NONE;
+    if ((sl->lo.t != T_NONE && sl->lo.t != T_INT) || (sl->hi.t != T_NONE && sl->hi.t != T_INT)) return A_NONE;
+    int64_t n0 = a->sh[0], lo = sl->lo.t == T_INT ? sl->lo.i : 0, hi = sl->hi.t == T_INT ? sl->hi.i : n0;
+    if (lo < 0) lo += n0; if (hi < 0) hi += n0;
+    if (lo < 0) lo = 0; if (hi > n0) hi = n0; if (lo > n0) lo = n0; if (hi < lo) hi = lo;
+    int64_t row = n0 ? a->n / n0 : 0;
+    ATensor *o = (ATensor *)a_alloc(sizeof(ATensor), O_TENSOR);
+    o->dt = a->dt; o->nd = a->nd; o->dev = a->dev;
+    for (int k = 0; k < a->nd; k++) o->sh[k] = a->sh[k];
+    o->sh[0] = hi - lo; o->n = (hi - lo) * row;
+    o->p = (char *)a->p + (size_t)(lo * row) * (size_t)dt_size[a->dt];
+    o->base = a->base ? a->base : (AObj *)a;
+    return a_obj(o);
+}
 static AV t_getitem_host(AV v, AV index) {
     ATensor *a = TT(v);
+    { AV rv = row_view(a, index); if (rv.t != T_NONE) return rv; }
     if ((index.t == T_INT || index.t == T_BOOL) && a->nd == 1) return t_scalar(a, idx_norm(index.i, a->sh[0]));
     if (is_t(index) && TT(index)->dt == DT_BOOL && TT(index)->nd == a->nd && a->nd > 1) {
         ATensor *m = TT(index); int64_t cnt = 0;

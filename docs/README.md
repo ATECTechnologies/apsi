@@ -1,4 +1,4 @@
-# Apsi 2.6.6 documentation
+# Apsi 3.07.2 documentation
 
 Every page, grouped by what you want to do. New to Apsi? Read **Getting started**, then **Write Apsi your way**.
 

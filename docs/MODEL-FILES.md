@@ -227,3 +227,49 @@ from scratch, or a change to the shape of the weights (pruning whole rows, disti
 | Run the model in llama.cpp, Ollama or LM Studio | GGUF |
 | Hand weights to PyTorch, JAX or the Hugging Face Hub | safetensors, or `.apsim` (it is safetensors) |
 | Checkpoints of 70B–2T parameters | `.apsim` with sharding (and `apsi plan` for the hardware) |
+
+## Worked example: ship a trained model and know it arrived intact
+
+Train, save with the information a user of the model needs, read that information without loading the weights,
+load it, and see a damaged copy refused.
+
+```apsi
+# ship a trained model: save it with what it needs to be used, read that back, load it, refuse a changed copy
+use nn
+use models
+
+let X, y = make_moons(400, noise=0.15, seed=1)
+fn forward(p, x) = relu(x @ p[0].W + p[0].b) @ p[1].W + p[1].b
+fn loss(p, x, labels) = cross_entropy(forward(p, x), labels)
+let p = train(loss, mlp_init([2, 32, 2], seed=0), (X, y), adam(lr=0.02), epochs=40, batch_size=32, verbose=false).params
+
+save_model("moons.apsim", p, metadata=record(arch="mlp 2-32-2", classes=["inner", "outer"]))
+let info = model_info("moons.apsim")
+print(info.metadata.classes, info.tensors, "tensors,", info.bytes, "bytes")
+
+let back = load_model("moons.apsim")
+print("same predictions:", max(abs(forward(back, X) - forward(p, X))) == 0.0)
+
+try:
+    load_model("moons_bad.apsim")                         # a copy with one byte changed
+except Exception as e:
+    print("refused:", e)
+```
+
+```bash
+apsi run ship.apsi --allow-read --allow-write
+```
+
+```text
+["inner", "outer"] 4 tensors, 1296 bytes
+same predictions: true
+refused: moons_bad.apsim is damaged or was modified: its data does not match the SHA-256 stored in the file
+```
+
+* `metadata=` travels inside the file: class names, the architecture, the data version, anything a user of the
+  model must know. `model_info` reads it from the header only, so it is instant even for a 30 GB model.
+* The predictions after loading are identical, not close: the tensors are stored with their exact dtype and bits.
+* The SHA-256 covers the tensor table and the data. A truncated download, a disk error or an edit is refused
+  instead of giving wrong answers later. To prove who made a file as well, save with `sign=true` and load with
+  the same key.
+* The file is also a valid `.safetensors` file, so PyTorch, JAX or Hugging Face tools open the tensors directly.

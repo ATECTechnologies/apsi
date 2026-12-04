@@ -566,3 +566,56 @@ The native compiler needs `llvmlite` (installed with Apsi; it contains LLVM, not
 - Several Python threads calling native functions at the same moment share one error slot; run parallel work with
   `parallel for` instead of Python threads.
 - The playground (WebAssembly) has no native compiler; `@native` functions run on the bytecode engine there.
+
+## Worked example: a command-line tool, run and built
+
+The same file runs with `apsi run` while you write it and becomes a single executable when it is done. It reads its
+arguments with `args()` and returns an exit code, like any command-line tool.
+
+```apsi
+# wordfreq: the most common words of text files — one program for apsi run and for a native executable
+fn words_of(text):
+    var out = []
+    for w in text.lower().split():
+        let clean = w.strip(".,;:!?\"'()[]")
+        if len(clean) > 2:
+            out.append(clean)
+    return out
+
+fn main():
+    let files = args()
+    if len(files) == 0:
+        print("usage: wordfreq FILE...")
+        return 1
+    var counts = {}
+    for f in files:
+        for w in words_of(read_text(f)):
+            counts[w] = counts.get(w, 0) + 1
+    let top = sorted(counts.items(), key=fn(kv) => -kv[1])
+    for kv in top[0:5]:
+        print(f"{kv[1]:>6}  {kv[0]}")
+    return 0
+
+exit(main())
+```
+
+```bash
+apsi run wordfreq.apsi --allow-read -- story.txt     # while developing
+apsi build --native wordfreq.apsi                    # -> wordfreq.exe / wordfreq
+./wordfreq story.txt
+```
+
+```text
+     5  the
+     3  fox
+     3  dog
+     1  quick
+     1  brown
+```
+
+* Arguments after `--` go to the program under `apsi run`; the executable takes them directly.
+* `exit(main())` returns the exit code to the shell: `./wordfreq` with no file prints the usage line and exits
+  with 1, so scripts and CI can test the result.
+* `sorted(..., key=fn(kv) => -kv[1])` sorts by count, largest first; the sort is stable, so words with the same
+  count keep the order in which they were first seen.
+* Built on Linux, this executable is one 1.5 MB file that needs only the system C and math libraries.

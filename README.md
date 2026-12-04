@@ -12,7 +12,7 @@
   <a href="https://github.com/ATECTechnologies/apsi/actions/workflows/darwin-arm64.yml"><img src="https://github.com/ATECTechnologies/apsi/actions/workflows/darwin-arm64.yml/badge.svg" alt="darwin-arm64"></a>
 </p>
 <p align="center">
-  <a href="https://apsi.dev/download"><img src="https://img.shields.io/badge/download-2.6.6-2ea44f" alt="Download Apsi 2.6.6"></a>
+  <a href="https://apsi.dev/download"><img src="https://img.shields.io/badge/download-3.07.2-2ea44f" alt="Download Apsi 3.07.2"></a>
   <img src="https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14-3776ab" alt="Python 3.12 | 3.13 | 3.14">
   <img src="https://img.shields.io/badge/native-executables%20%7C%20AVX2%20%7C%20AVX--512%20%7C%20NEON-555" alt="native code">
   <img src="https://img.shields.io/badge/GPU-CUDA%20%7C%20Tensor%20Cores-76b900" alt="GPU">
@@ -50,7 +50,7 @@ apsi run physics.apsi                  # run it straight away
 apsi build --native physics.apsi       # or make physics.exe: machine code, no Python inside
 ```
 
-## Apsi 2.6.6: a new architecture
+## A new architecture (since 2.6.6)
 
 Until 2.6.2, every Apsi program ran on top of a Python host. 2.6.6 adds a second way to run Apsi, built from the
 ground up for it:
@@ -103,9 +103,9 @@ Download: [apsi.dev/download](https://apsi.dev/download) — every version, with
 
 | System | File | Install |
 |---|---|---|
-| Windows 10/11 (x64) | `ApsiSetup-2.6.6-x64.exe` | double-click (brings its own Python and C toolchain; no administrator rights) |
-| Any Linux, also WSL | `ApsiSetup-2.6.6-linux.sh` | `sh ApsiSetup-2.6.6-linux.sh` (no root) |
-| Ubuntu / Debian | `apsi_2.6.6_all.deb` | `sudo apt install ./apsi_2.6.6_all.deb` |
+| Windows 10/11 (x64) | `ApsiSetup-3.07.2-x64.exe` | double-click (brings its own Python and C toolchain; no administrator rights) |
+| Any Linux, also WSL | `ApsiSetup-3.07.2-linux.sh` | `sh ApsiSetup-3.07.2-linux.sh` (no root) |
+| Ubuntu / Debian | `apsi_3.07.2_all.deb` | `sudo apt install ./apsi_3.07.2_all.deb` |
 
 From this repository: `pip install numpy`, then `./apsi.sh run examples/01_hello.apsi` (Linux, macOS) or
 `apsi.bat run examples\01_hello.apsi` (Windows). Native builds on Linux and macOS use the system's `clang` or

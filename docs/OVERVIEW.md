@@ -1,4 +1,4 @@
-# Apsi 2.6.6 — project overview
+# Apsi 3.07.2 — project overview
 
 **Apsi** is a programming language for **AI**, **physics** and **servers**. Physical units, tensor-shape
 checking, automatic differentiation, number formats from FP64 down to FP4, data pipelines and a hardened
@@ -29,10 +29,10 @@ Download from [apsi.dev/download](https://apsi.dev/download) (built yourself: th
 
 | System | File |
 |---|---|
-| Windows 10/11 (x64) | `ApsiSetup-2.6.6-x64.exe` — setup wizard with its own Python; no administrator rights needed |
-| Any Linux (also WSL) | `sh ApsiSetup-2.6.6-linux.sh` — one-file installer, no root; commands, `.apsi` file type with icon, editor support |
-| Ubuntu / Debian | `sudo apt install ./apsi_2.6.6_all.deb` |
-| Any system with Python 3.12+ | `pip install apsi-2.6.6-py3-none-any.whl` |
+| Windows 10/11 (x64) | `ApsiSetup-3.07.2-x64.exe` — setup wizard with its own Python; no administrator rights needed |
+| Any Linux (also WSL) | `sh ApsiSetup-3.07.2-linux.sh` — one-file installer, no root; commands, `.apsi` file type with icon, editor support |
+| Ubuntu / Debian | `sudo apt install ./apsi_3.07.2_all.deb` |
+| Any system with Python 3.12+ | `pip install apsi-3.07.2-py3-none-any.whl` |
 | Code editors | the setup wizard adds Apsi to VS Code, Cursor, Windsurf, VSCodium, Sublime Text, Vim/Neovim and Notepad++ it finds (`apsi editors install` does the same later) |
 
 The installer adds `apsi` to your PATH, registers `.apsi` files (icon, *Run with Apsi*, *Edit*, and
@@ -206,7 +206,8 @@ Apsi is designed and developed by ATEC, with the assistance of Claude, the AI mo
 ## Documentation
 
 - [`WHATS-NEW.md`](WHATS-NEW.md) — **what is new in 3.07.2** ([2.6.6](WHATS-NEW-2.6.6.md): native programs, C and C++; [2.6.2](WHATS-NEW-2.6.2.md), [2.4.4](WHATS-NEW-2.4.4.md))
-- [`GETTING-STARTED.md`](GETTING-STARTED.md) — install, first program, first model, first library
+- [`GETTING-STARTED.md`](GETTING-STARTED.md) — install, first program, units checked before running, tests, first model, first library
+- [Worked examples](COOKBOOK.md#worked-examples) — 28 complete, real tasks (a revenue report, a notes API, a support bot, a 500 Hz controller, a library, …), each run as shown and explained line by line
 - [`NATIVE.md`](NATIVE.md) — **native code**: native programs (`apsi build --native`), `@native`, `parallel for`, `@gpu`, benchmarks against C, C++, Rust, Go, Java, JavaScript, C#, Julia and Mojo
 - [`LIBRARIES.md`](LIBRARIES.md) — `.apsil` libraries: install, create, pack, publish, the registry API
 - [`RL.md`](RL.md) — reinforcement learning and learning from preferences
@@ -231,7 +232,7 @@ Apsi is designed and developed by ATEC, with the assistance of Claude, the AI mo
 - [`EDITORS.md`](EDITORS.md) — VS Code, Cursor, Windsurf, VSCodium, Sublime Text, Neovim/Vim, Notepad++, JetBrains, Helix, Zed, Emacs
 - [`INSTALL.md`](INSTALL.md) · [`INSTALL-LINUX.md`](INSTALL-LINUX.md) · [`BUILD.md`](BUILD.md)
 - [`PLAYGROUND.md`](PLAYGROUND.md) — the web playground
-- [`ROADMAP.md`](ROADMAP.md) · [`CHANGELOG.md`](https://github.com/ATECTechnologies/apsi/blob/main/CHANGELOG.md)
+- `ROADMAP.md` · [`CHANGELOG.md`](../CHANGELOG.md)
 
 ## Source layout
 
@@ -302,7 +303,7 @@ npm install pyodide@0.27.7 && node tools/test_playground.mjs playground/apsi_bun
 
 ## License and credit
 
-Apsi is developed by **ATEC** and distributed under the [Apsi License 2.2](https://github.com/ATECTechnologies/apsi/blob/main/LICENSE): free to use for any purpose,
+Apsi is developed by **ATEC** and distributed under the [Apsi License 2.2](../LICENSE): free to use for any purpose,
 including commercial work; the programs, libraries and models you build with Apsi are yours to license and sell;
 Apsi itself may not be sold or offered as a paid service without a licence from ATEC; copies and changed versions of
 Apsi credit ATEC and stay under the same licence. Plain-language guide with examples:

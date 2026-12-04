@@ -40,6 +40,25 @@ Your own small language model from scratch — a tokenizer, a modern decoder, tr
 [cookbook program 06](COOKBOOK.md); more of [`use hub`](HUB.md).
 
 
+## Which tool for which job
+
+| You want to … | Use | Page |
+|---|---|---|
+| call a ready-made model (classification, embeddings, text generation) | `use hub` | [Hugging Face models](HUB.md) |
+| build a network of your own, from a few layers to a transformer | `use layers` | [Layers](LAYERS.md) |
+| train it on your NVIDIA card with Apsi alone | `fit(..., backend="gpu")` | [Training on your GPU](GPU.md) |
+| train for hours and survive any stop | `fit_batches(..., checkpoint=)` | [Training that finishes](TRAINING.md) |
+| a language model of your own in a few lines | `use llm` | [Your own language model](LLM.md) |
+| keep PyTorch code, or run on PyTorch | `apsi convert`, `backend="torch"` | [From Python and PyTorch](PYTHON.md), [Backends](BACKENDS.md) |
+| learn a physical law from its equation | `use pinn` | [Physics-informed networks](PINN.md) |
+| learn by trial and reward | `use rl` | [Reinforcement learning](RL.md) |
+| save, share or protect a trained model | `save_model`, `pack_model` | [Model files](MODEL-FILES.md) |
+| run a language model that is larger than the card | `gpu_weights=` | [Hugging Face models](HUB.md), [RAM, SSD and GPU](MEMORY.md) |
+| plan the cards, memory and days a large training run needs | `apsi plan`, `use scale` | [Large models & clusters](SCALE.md) |
+| send less to a hosted model | `use tokens` | [Fewer AI tokens](TOKENS.md) |
+| serve a model to other programs | `hub.serve`, `use web` | [HTTP servers](SERVER.md) |
+
+
 ## 1. Build any architecture with `use layers`
 
 Every layer is a pair of pure functions — `init(seed)` creates its parameters, `layer(params, x)` applies it — and

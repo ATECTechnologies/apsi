@@ -4,6 +4,9 @@ Fifteen complete programs, each one tested on every release (`tests/test_cookboo
 every recipe ends with the usual ways to adapt it. The files are in
 [`examples/cookbook`](https://github.com/ATECTechnologies/apsi/tree/main/examples/cookbook).
 
+Longer, explained programs for one task each (a report, an API with login, a support bot, a controller, a library
+you can install) are the [worked examples](#worked-examples) at the end of the topic pages.
+
 | # | Recipe |
 |---|---|
 | 1 | [Classes, functions, lists, dictionaries and errors](#1-classes-functions-lists-dictionaries-and-errors) |
@@ -422,3 +425,38 @@ Run it: `apsi run 15_pinn.apsi`.
 - [Language reference](LANGUAGE.md): every construct, with the Python habits that work in Apsi (chapter 28).
 - [Everything on one page](REFERENCE.md): every built-in function and module member.
 - [Native programs](NATIVE.md): `apsi build --native` and what it supports.
+
+## Worked examples
+
+Complete programs that were run as shown, with their real output and an explanation of every part.
+
+| Task | Page |
+|---|---|
+| [Delivery trips: structs, units, match, generators, errors and tests together](LANGUAGE.md#29-a-complete-program-explained) | The Apsi Language Reference |
+| [The same program, written both ways](WRITE-APSI.md#worked-example-the-same-program-written-both-ways) | You already know Apsi — three ways to write it |
+| [One Python file, converted and run](PYTHON.md#worked-example-one-python-file-converted-and-run) | From Python to Apsi (`apsi convert`) |
+| [Finding a wrong answer in the terminal](DEBUGGING.md#worked-example-finding-a-wrong-answer-in-the-terminal) | Debugging |
+| [Format on save, check in CI](EDITORS.md#worked-example-format-on-save-check-in-ci) | Editors and developer tools |
+| [From a function to an installed library](LIBRARIES.md#worked-example-from-a-function-to-an-installed-library) | Libraries (.apsil) |
+| [A command-line tool, run and built](NATIVE.md#worked-example-a-command-line-tool-run-and-built) | Native code |
+| [Measure three ways of writing the same thing](BEST-PERFORMANCE.md#worked-example-measure-three-ways-of-writing-the-same-thing) | Maximum performance — what to do, and why it matters |
+| [A C function that writes into Apsi's memory](INTEROP.md#worked-example-a-c-function-that-writes-into-apsi-s-memory) | Using Apsi with other languages |
+| [Packets from a sensor](EMBEDDED.md#worked-example-packets-from-a-sensor) | Embedded and binary layouts |
+| [A classifier from start to finish](LAYERS.md#worked-example-a-classifier-from-start-to-finish) | `use layers` — reference |
+| [Stop, resume, and check that nothing changed](TRAINING.md#worked-example-stop-resume-and-check-that-nothing-changed) | Training that finishes: steps, checkpoints, exact results, no surprises |
+| [Ship a trained model and know it arrived intact](MODEL-FILES.md#worked-example-ship-a-trained-model-and-know-it-arrived-intact) | Model files |
+| [A support bot from your own answers](LLM.md#worked-example-a-support-bot-from-your-own-answers) | Your own language model: `use llm` |
+| [Finding a constant from measurements](PINN.md#worked-example-finding-a-constant-from-measurements) | Physics-informed networks |
+| [Measure the reach your graphs need](GRAPHS.md#worked-example-measure-the-reach-your-graphs-need) | Graphs that reach far |
+| [Choosing a format by measuring it](NUMBERS.md#worked-example-choosing-a-format-by-measuring-it) | Number formats: f64, f32, f16, bf16, FP8 and int8 |
+| [Comparing sizes before choosing one](SCALE.md#worked-example-comparing-sizes-before-choosing-one) | Planning large models: `apsi plan` and `use scale` |
+| [A log and a ticket list for a support assistant](TOKENS.md#worked-example-a-log-and-a-ticket-list-for-a-support-assistant) | Fewer tokens, nothing lost (`use tokens`) |
+| [Statistics with a fixed amount of RAM](MEMORY.md#worked-example-statistics-with-a-fixed-amount-of-ram) | RAM, SSD, CPU and GPU (`use memory`) |
+| [A temperature controller at 500 Hz](REALTIME.md#worked-example-a-temperature-controller-at-500-hz) | Real time: 1000–2000 Hz loops and video (`use rt`) |
+| [A monthly revenue report](DATAFRAME.md#worked-example-a-monthly-revenue-report) | Tables (`use dataframe`) |
+| [All or nothing with a transaction](DATABASES.md#worked-example-all-or-nothing-with-a-transaction) | Databases (`use db`) |
+| [A notes API with login, checks and tests](SERVER.md#worked-example-a-notes-api-with-login-checks-and-tests) | Writing servers with Apsi (`use web`) |
+| [Settings for a real service](ENV.md#worked-example-settings-for-a-real-service) | Configuration, secrets and virtual environments |
+| [A job you can check the next morning](LOG.md#worked-example-a-job-you-can-check-the-next-morning) | Logging (`use log`) |
+| [Your own environment, and an honest comparison](RL.md#worked-example-your-own-environment-and-an-honest-comparison) | Reinforcement learning |
+| [From raw counts to a result with error bars](SCIENCE.md#worked-example-from-raw-counts-to-a-result-with-error-bars) | Science, engineering and medicine |

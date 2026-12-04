@@ -81,3 +81,59 @@ Measured against pandas 2 on 2 million rows (AMD EPYC 7763 GitHub Actions runner
 | memory for the table | 262 MB | 65 MB | **4× less** |
 
 Reproduce with `benchmarks/dataframe/run.py` and `benchmarks/dataframe/csv.py`.
+
+## Worked example: a monthly revenue report
+
+Real files have gaps. This report drops the broken row, adds a computed column, groups, ranks and says how many
+rows it used. The data is in the program so it runs as it is; with a file, replace `df.from_csv_text(...)` by
+`df.read_csv("orders.csv")` and run with `--allow-read`.
+
+```apsi
+# monthly revenue report from an orders file: clean, enrich, group, rank, save
+use dataframe as df
+
+let orders = df.from_csv_text("""order_id,date,customer,region,product,qty,unit_price
+1,2026-10-03,ann,EU,sensor,4,25.0
+2,2026-10-05,bob,US,cable,10,3.5
+3,2026-10-17,ann,EU,board,1,120.0
+4,2026-11-02,cid,APAC,sensor,8,25.0
+5,2026-11-09,bob,US,board,2,120.0
+6,2026-11-21,dan,EU,cable,,3.5
+7,2026-11-28,ann,EU,sensor,2,25.0
+""")
+
+let clean = (orders.filter(~df.col("qty").is_null())                         # drop the broken row
+    .with_columns(revenue=df.col("qty") * df.col("unit_price")))
+
+let by_region = (clean.group_by("region")
+    .agg(revenue=df.col("revenue").sum(), orders=df.count(), customers=df.col("customer").n_unique())
+    .sort("revenue", descending=true))
+print(by_region)
+
+let best = clean.group_by("customer").agg(total=df.col("revenue").sum()).sort("total", descending=true).head(1)
+print("best customer:", best.row(0))
+print(f"{orders.height - clean.height} row(s) skipped, {clean.height} used")
+```
+
+```text
+shape: (3, 4)
+┌────────┬─────────┬────────┬───────────┐
+│ region │ revenue │ orders │ customers │
+│ str    │   float │    int │       int │
+├────────┼─────────┼────────┼───────────┤
+│ US     │     275 │      2 │         1 │
+│ EU     │     270 │      3 │         1 │
+│ APAC   │     200 │      1 │         1 │
+└────────┴─────────┴────────┴───────────┘
+best customer: {"customer": "bob", "total": 275.0}
+1 row(s) skipped, 6 used
+```
+
+Notes:
+
+* An empty field becomes `null`; `~df.col("qty").is_null()` keeps the rows where it is present
+  (`fill_null(0)` would keep them with a value instead).
+* A chain of operations over several lines goes inside parentheses.
+* `with_columns(revenue=...)` names the new column with a keyword; `alias("revenue")` does the same inside a list.
+* `n_unique()` counts distinct values per group (here: customers per region).
+* `best.row(0)` gives one row as a dictionary; `to_dicts()` gives all of them, `to_pandas()` a pandas table.

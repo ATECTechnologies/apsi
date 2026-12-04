@@ -378,3 +378,52 @@ let r = fit(net, net.init(seed=0), node_features, graph_labels, loss="cross_entr
 | `fit(): unknown loss` | use one of the listed names or pass a function |
 | `fit(backend="torch") uses Python and needs --allow-python` | the torch backend runs PyTorch: `apsi run --allow-python app.apsi` |
 | `backend="torch" needs PyTorch` | `apsi pkg install torch-cuda` (NVIDIA) or `apsi pkg install torch` (CPU) — see [`BACKENDS.md`](BACKENDS.md#1-setup) |
+
+## Worked example: a classifier from start to finish
+
+The whole cycle in one program: data, a held-out test set, a model, training, evaluation on data the model never
+saw, saving, loading and using the model.
+
+```apsi
+# a classifier from start to finish: data, split, model, training, evaluation, saving and using it again
+use layers
+use nn
+
+let X, y = make_moons(600, noise=0.15, seed=1)                 # two interleaved half-moons, labels 0 / 1
+let Xtr, Xte, ytr, yte = train_test_split(X, y, test=0.25)
+
+let net = mlp([2, 64, 64, 2])
+summary(net, net.init(seed=0))
+let r = fit(net, net.init(seed=0), Xtr, ytr, loss="cross_entropy", opt=adam(lr=1e-2), epochs=40, batch_size=32,
+            verbose=false)
+print(f"test accuracy: {accuracy(net(r.params, Xte), yte):.3f}")
+
+save_params("moons.npz", r.params)                              # needs --allow-write
+let p = load_params("moons.npz", net.init())                    # needs --allow-read
+let probs = softmax(net(p, tensor([[0.0, 0.5], [1.0, -0.5]])))
+print("class probabilities:", round(probs, 3))
+```
+
+```text
+layer                 parameters
+--------------------------------
+sequential(5 layers)       4,482
+  linear(2 → 64)             192
+  activation(relu)             0
+  linear(64 → 64)          4,160
+  activation(relu)             0
+  linear(64 → 2)             130
+--------------------------------
+total                      4,482
+test accuracy: 0.980
+class probabilities: [[0.02, 0.98],
+ [0., 1.]]
+```
+
+* Always report accuracy on `Xte`, never on the training data: a model can learn the training points by heart.
+* `net.init(seed=0)` makes the starting weights, and so the whole run, repeatable.
+* The model outputs raw scores (logits); `softmax` turns them into probabilities that sum to 1 per row.
+* `load_params` needs a template (`net.init()`) of the same model, so it knows the structure; load with the model
+  definition the file was saved from.
+* To train on the GPU or with PyTorch, the same `fit` call takes `backend="gpu"` or `backend="torch"`
+  ([Training on your GPU](GPU.md), [Backends](BACKENDS.md)).

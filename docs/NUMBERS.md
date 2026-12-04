@@ -87,3 +87,38 @@ values had that format, and `load_safetensors(path, dtype=int4)` loads weights i
   RTX 3060 does f64 at 1/64 of its f32 speed).
 * **Model weights and activations:** bf16 for training, f16 or bf16 for inference, FP8 E4M3 when memory is tight.
 * **Accumulators:** always f32 or f64 (`var acc: f32 = 0.0`), whatever the data format.
+
+## Worked example: choosing a format by measuring it
+
+Which format a tensor can live in depends on the tensor. Measure the memory and the error on your own data instead
+of guessing:
+
+```apsi
+# which format can store this layer's weights? memory saved against the error it adds
+use precision
+
+let w = randn(1024, 1024, seed=0) * 0.02                     # weights of a typical dense layer
+print(f"{'format':<10} {'MB':>6} {'rel. error':>11}")
+for fmt in [f32, f16, bf16, fp8_e4m3, int8]:
+    let q = quantize(w, fmt)
+    let err = norm(dequantize(q) - w) / norm(w)
+    print(f"{format_info(fmt).name:<10} {nbytes(q) / 1e6:>6.2f} {err:>11.2e}")
+```
+
+```text
+format         MB  rel. error
+f32          4.19    2.53e-08
+f16          2.10    2.07e-04
+bf16         2.10    1.66e-03
+fp8_e4m3     1.05    2.65e-02
+int8         1.05    1.13e-02
+```
+
+How to read it (values of this size, about 0.02):
+
+* `f16` keeps more digits than `bf16` here because the values are small and well inside f16's range; for
+  gradients or activations that can grow past 65,504, `bf16` is the safe 16-bit choice.
+* `int8` with a per-tensor scale beats `fp8_e4m3` on evenly spread weights; FP8 wins when a few values are much
+  larger than the rest.
+* A relative error around 1e-2 is usually fine for the weights of a trained network you run, and not fine for
+  a simulation's state. Check the model's own output (its accuracy or loss) after converting, not only this number.

@@ -4,10 +4,10 @@ This guide takes you from installation to a first program, a first trained model
 
 ## 1. Install
 
-Apsi 2.6.6 runs on **Windows 10 or newer** and **Linux** (x86-64) and needs **Python 3.12 or newer** as its host runtime. The installers check for Python and offer to install it.
+Apsi 3.07.2 runs on **Windows 10 or newer** and **Linux** (x86-64) and needs **Python 3.12 or newer** as its host runtime. The installers check for Python and offer to install it.
 
-- Windows: download `ApsiSetup-2.6.6-x64.exe` from [apsi.dev/download](https://apsi.dev/download) and run it. Details: [Install on Windows](INSTALL.md).
-- Linux: download `ApsiSetup-2.6.6-linux.sh` from [apsi.dev/download](https://apsi.dev/download) and run `sh ApsiSetup-2.6.6-linux.sh`, or install the `.deb` with `sudo apt install ./apsi_2.6.6_all.deb`. Details: [Install on Linux](INSTALL-LINUX.md).
+- Windows: download `ApsiSetup-3.07.2-x64.exe` from [apsi.dev/download](https://apsi.dev/download) and run it. Details: [Install on Windows](INSTALL.md).
+- Linux: download `ApsiSetup-3.07.2-linux.sh` from [apsi.dev/download](https://apsi.dev/download) and run `sh ApsiSetup-3.07.2-linux.sh`, or install the `.deb` with `sudo apt install ./apsi_3.07.2_all.deb`. Details: [Install on Linux](INSTALL-LINUX.md).
 
 Check the installation:
 
@@ -24,18 +24,74 @@ cd hello
 apsi run
 ```
 
-`apsi new` creates a project with `apsi.toml`, `src/main.apsi`, tests and editor settings. Open `src/main.apsi`:
+`apsi new` creates a project with `apsi.toml`, `src/main.apsi`, `tests/main_test.apsi`, a README and editor
+settings. `src/main.apsi` is:
 
 ```apsi
+# hello — entry point. Run it with:  apsi run   (or: apsi task start)
+
 fn greet(who: Str) -> Str = f"Hello, {who}!"
 
-let g = 9.81[m/s^2]
-let t = 2s
-print(greet("Apsi"))
-print(f"a stone falls {0.5 * g * t ** 2} in {t}")
+fn main():
+    print(greet("hello"))
+    let g = 9.81[m/s^2]
+    let t = 2s
+    print(f"a stone falls {0.5 * g * t ** 2} in {t}")
+
+main()
 ```
 
-Physical units are part of the language. Change `t` to `2kg` and run again: the checker reports the unit error before anything runs.
+```text
+Hello, hello!
+a stone falls 19.62 m in 2.0 s
+```
+
+### Units are checked before anything runs
+
+Physical units are part of the language: `9.81[m/s^2] * (2s) ** 2` is a length, and mixing a length with something
+that is not a length is an error. Put this in a file and run it:
+
+```apsi
+let g = 9.81[m/s^2]
+let t = 2kg                                # a mistake: a mass where a time belongs
+let fall = 0.5 * g * t ** 2
+let height = 50[m] - fall                  # dropped from 50 m
+print(height)
+```
+
+```text
+bad.apsi:4:20: UnitError: cannot subtract Length [m] and [m·kg^2/s^2]
+    let height = 50[m] - fall                  # dropped from 50 m
+                       ^
+
+1 error found by the checker; nothing was run.
+```
+
+Nothing was printed and nothing ran: the checker found the error first, at the line and column where the two
+quantities meet. With `let t = 2s` it prints `30.38 m`.
+
+### Tests
+
+`tests/main_test.apsi` imports the program and checks it:
+
+```apsi
+import "../src/main.apsi"
+
+test "greet says hello":
+    assert greet("Apsi") == "Hello, Apsi!"
+```
+
+```bash
+apsi test
+```
+
+```text
+  ✓ greet says hello  (0.0 ms)
+
+1 passed, 0 failed in 0.04s
+```
+
+A `test` block can also sit in the program file itself; `apsi run` skips it and `apsi test file.apsi` runs it.
 
 ### Ready-to-run programs
 

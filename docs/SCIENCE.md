@@ -276,3 +276,48 @@ let runs = load_runs("experiments")                          # every run with pa
 Every run records its provenance: the Apsi, Python and NumPy versions, OS, CPU, GPUs, seed and time (UTC).
 User names, host names and paths are not recorded. Tables come as Markdown (`table_markdown`), LaTeX with
 booktabs and escaping (`table_latex`) or CSV (`table_csv`). `sigfig` rounds to significant figures.
+
+## Worked example: from raw counts to a result with error bars
+
+A typical lab task: fit a model to measurements with known noise, report the parameters with their uncertainties
+and units, check the fit, and test whether two conditions differ.
+
+```apsi
+# a lab measurement: counts from a radioactive source, fitted with uncertainties, half-life with units
+use sci
+use stats
+
+let t = tensor([0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0])           # minutes
+let counts = tensor([1031.0, 762.0, 645.0, 470.0, 401.0, 290.0, 253.0, 181.0])
+let sigma = sqrt(counts)                                                  # counting noise: √N
+
+fn model(x, p) = p[0] * exp(-x / p[1])
+let fit = sci.curve_fit(model, t, counts, [1000.0, 40.0], sigma=sigma)
+let tau = fit.params[1] * 1[min]
+let half_life = tau * log(2.0)
+print("N0 =", fit.params[0])
+print("half-life =", half_life as [min])
+print(f"chi2 / dof = {fit.chi2 / fit.dof:.2f}")                           # near 1: the model and the errors fit
+
+# is a second, shielded measurement really lower?
+let open_ = tensor([1010.0, 1023.0, 998.0, 1004.0, 1017.0])
+let shielded = tensor([981.0, 990.0, 1002.0, 975.0, 986.0])
+let r = ttest_ind(open_, shielded)
+print(f"t = {r.statistic:.2f}, p = {r.p:.4f}, Cohen's d = {r.cohen_d:.2f}")
+```
+
+```text
+N0 = 1011 ± 24
+half-life = (28.68 ± 0.90) min
+chi2 / dof = 0.93
+t = 3.70, p = 0.0060, Cohen's d = 2.34
+```
+
+* `sigma=` weights each point by its own error (here the counting noise √N), so `fit.params` come back as `±`
+  values with the full covariance, and every later calculation (`tau * log(2.0)`) carries the uncertainty along.
+* Multiplying by `1[min]` gives the number its unit; `as [min]` prints it in the unit you choose (`as [s]` gives
+  seconds).
+* χ²/dof near 1 says the model and the error bars agree. Much larger: the model is wrong or the errors are too
+  small. Much smaller: the errors are overestimated.
+* `ttest_ind` uses Welch's test (no equal-variance assumption) and also reports the effect size; a small p-value
+  with a tiny effect size is rarely worth reporting.

@@ -196,3 +196,78 @@ echoed at 50,591 messages/s, in order; 1,000 concurrent connections all answered
 ## Talking to Next.js / JavaScript / Java
 
 See [`INTEROP.md`](INTEROP.md). Values with units always travel as `{"value": 9.0, "unit": "J"}`.
+
+## Worked example: a notes API with login, checks and tests
+
+A complete small service: passwords stored as hashes, a token on login, every notes route protected in one place,
+input checked, and tests that call the routes without opening a port.
+
+```apsi
+# a small notes API: login, per-user data, validation, tests without the network
+use web
+use env
+use crypto
+
+let SECRET = env.get("JWT_SECRET", "dev-only-change-me")
+let app = server(name="notes")
+app.rate_limit(20, per=1[s], burst=40)
+app.health()
+let api = app.group("/api")
+let users = {"ann": password_hash("pw-ann")}            # in a real service: hashes from a database
+var notes = {}                                         # user -> list of notes
+
+@api.post("/login")
+fn login(req):
+    let b = req.json()
+    if b["user"] not in users or not password_verify(b["password"], users[b["user"]]):
+        abort(401, "wrong user or password")
+    return {"token": jwt_sign({"sub": b["user"]}, SECRET, expires_in=1[h])}
+
+let auth = require_jwt(SECRET)
+app.before(fn(req) => auth(req) if req.path.startswith("/api/notes") else none)   # every notes route needs a token
+
+@api.post("/notes")
+fn add_note(req):
+    let text = req.json().get("text", "")
+    if len(text) == 0 or len(text) > 500:
+        abort(400, "text must be 1 to 500 characters")
+    let mine = notes.get(req.user["sub"], [])
+    mine.append(text)
+    notes[req.user["sub"]] = mine
+    return response({"id": len(mine)}, status=201)
+
+@api.get("/notes")
+fn list_notes(req):
+    return {"notes": notes.get(req.user["sub"], [])}
+
+test "notes are private and checked":
+    let t = app.handle("POST", "/api/login", {"user": "ann", "password": "pw-ann"}).body["token"]
+    let h = {"Authorization": "Bearer " + t}
+    assert app.handle("POST", "/api/notes", {"text": "buy milk"}, h).status == 201
+    assert app.handle("GET", "/api/notes", none, h).body["notes"] == ["buy milk"]
+    assert app.handle("GET", "/api/notes").status == 401
+    assert app.handle("POST", "/api/notes", {"text": ""}, h).status == 400
+    assert app.handle("POST", "/api/login", {"user": "ann", "password": "x"}).status == 401
+
+if not testing():
+    app.run(host="127.0.0.1", port=8080)
+```
+
+```bash
+apsi test notes.apsi                         # 1 passed — no network needed
+apsi run notes.apsi --allow-net              # then, from another terminal:
+curl -X POST localhost:8080/api/login -d '{"user":"ann","password":"pw-ann"}'          # {"token": "..."}
+curl -X POST localhost:8080/api/notes -H "Authorization: Bearer TOKEN" -d '{"text":"buy milk"}'   # {"id":1}
+curl localhost:8080/api/notes -H "Authorization: Bearer TOKEN"                        # {"notes":["buy milk"]}
+curl localhost:8080/api/notes                                                          # 401
+```
+
+* `password_hash` (from `use crypto`) stores a salted scrypt hash; `password_verify` compares in constant time.
+* `app.before(...)` runs before every route; returning `none` lets the request through, `require_jwt` answers
+  401 itself and sets `req.user` from the token.
+* `abort(400, ...)` ends a request with a clear message. An unexpected error becomes a 500 whose body names only
+  the request id; the details go to the server's log.
+* `app.handle(...)` runs the full request path (middleware, rate limit, JSON) in-process, so `apsi test` checks
+  the same behaviour a client gets.
+* `if not testing():` keeps `apsi test` from starting the server. For a public server add
+  `app.production(domain="example.com", cloudflare=true)` (security headers, HTTPS, proxies, limits).

@@ -6,8 +6,13 @@ This page covers the problems people most often hit right after installing Apsi,
 - [VS Code shows no syntax colours, or Ctrl+F5 does nothing](#vs-code-shows-no-syntax-colours-or-ctrlf5-does-nothing)
 - [`uses Python and needs --allow-python`](#uses-python-and-needs---allow-python)
 - [A function prints "runs on the bytecode engine"](#a-function-prints-runs-on-the-bytecode-engine)
-- [`Apsi 2.6.6 needs Python 3.12 or newer`](#apsi-266-needs-python-312-or-newer)
+- [`Apsi 3.07.2 needs Python 3.12 or newer`](#apsi-3072-needs-python-312-or-newer)
 - [A converted PyTorch program reports notes](#a-converted-pytorch-program-reports-notes)
+- [`apsi test` never finishes](#apsi-test-never-finishes)
+- [`SyntaxError: unexpected indentation` in a chain of calls](#syntaxerror-unexpected-indentation-in-a-chain-of-calls)
+- [`'try' needs at least one 'except' or a 'finally' block`](#try-needs-at-least-one-except-or-a-finally-block)
+- [A `UnitError` with a strange unit such as `[m·kg^2/s^2]`](#a-uniterror-with-a-strange-unit)
+- [Apsi Guard warns about `.env`](#apsi-guard-warns-about-env)
 - [GPU: no card found, slow answers, out of memory, a hot card, training and serving](GPU.md#7-troubleshooting)
 
 ---
@@ -181,28 +186,28 @@ the bytecode engine instead of as machine code. Rewrite that line using the cons
 [`NATIVE.md`](NATIVE.md) to get machine-code speed, use `@native("strict")` to turn the note into an error, or
 `@native("quiet")` (or `APSI_NATIVE_QUIET=1`) to hide it. `apsi native explain app.apsi` lists every such function.
 
-## `Apsi 2.6.6 needs Python 3.12 or newer`
+## `Apsi 3.07.2 needs Python 3.12 or newer`
 
 Apsi runs on Python 3.12 and every newer release. This message means the `apsi` command, `pip` or your editor
 started an older Python.
 
-- **Windows:** the installer (`ApsiSetup-2.6.6-x64.exe`) brings its own Python 3.12, so nothing else is needed.
+- **Windows:** the installer (`ApsiSetup-3.07.2-x64.exe`) brings its own Python 3.12, so nothing else is needed.
   To use `pip install` instead, install a current Python first:
 
   ```powershell
   winget install Python.Python.3.13
-  py -3.13 -m pip install apsi-2.6.6-py3-none-any.whl
+  py -3.13 -m pip install apsi-3.07.2-py3-none-any.whl
   ```
 
 - **Linux:** Ubuntu 24.04+, Debian 13+, Fedora 39+, Arch and openSUSE Tumbleweed ship Python 3.12 or newer. On
-  older systems, use the portable build (`apsi-2.6.6-linux-x86_64.tar.gz`, which brings its own Python), or install
+  older systems, use the portable build (`apsi-3.07.2-linux-x86_64.tar.gz`, which brings its own Python), or install
   a newer Python next to the system one:
 
   ```bash
   curl -LsSf https://astral.sh/uv/install.sh | sh
   uv python install 3.12
   uv venv --python 3.12 ~/.apsi-venv
-  ~/.apsi-venv/bin/pip install apsi-2.6.6-py3-none-any.whl
+  ~/.apsi-venv/bin/pip install apsi-3.07.2-py3-none-any.whl
   ```
 
 - **Check which Python is used:**
@@ -218,3 +223,76 @@ started an older Python.
 translate exactly (for example learning-rate schedulers or `nn.MultiheadAttention`). The rest of the program is
 complete and runs without Python. Review the listed lines; [`PYTHON.md`](PYTHON.md#--idiomatic-pytorch-programs--native-apsi-no-python-no-pytorch)
 explains each one.
+
+---
+
+## `apsi test` never finishes
+
+**Why it happens.** `apsi test file.apsi` loads the whole file before it runs the `test` blocks. A line at the top
+level that never returns, such as `app.run(port=8000)` of a web server or an endless control loop, keeps it waiting.
+
+**The fix.** Run such lines only outside tests:
+
+```apsi
+if not testing():
+    app.run(port=8000)
+```
+
+`testing()` is `true` under `apsi test` and `false` under `apsi run` and in native programs. Test the routes with
+`app.handle("GET", "/path")`, which needs no port ([HTTP servers](SERVER.md)).
+
+## `SyntaxError: unexpected indentation` in a chain of calls
+
+```text
+report.apsi:15:5: SyntaxError: unexpected indentation
+        .with_columns(revenue=df.col("qty") * df.col("unit_price"))
+        ^
+```
+
+A new line that starts with `.` is not a continuation of the line before it. Put the whole chain inside
+parentheses; inside `( … )`, `[ … ]` and `{ … }` lines continue freely:
+
+```apsi
+let clean = (orders.filter(~df.col("qty").is_null())
+    .with_columns(revenue=df.col("qty") * df.col("unit_price")))
+```
+
+## `'try' needs at least one 'except' or a 'finally' block`
+
+Errors are caught with `except`, as in Python (there is no `catch`):
+
+```apsi
+try:
+    load_model("model.apsim")
+except Exception as e:
+    print("could not load:", e)
+```
+
+## A `UnitError` with a strange unit
+
+```text
+bad.apsi:4:20: UnitError: cannot subtract Length [m] and [m·kg^2/s^2]
+```
+
+The unit in brackets is what your formula really computes. `[m·kg^2/s^2]` instead of `[m]` says a mass was used
+where a time belongs (here `t = 2kg` in `0.5 * g * t ** 2`). Follow the column number to the operator, then check
+the units of the values that feed it. The checker finds this before the program runs, so nothing was printed or
+written.
+
+## Apsi Guard warns about `.env`
+
+```text
+⛨ Apsi Guard warning: app.apsi
+  HIGH     line 5     credential-access: refers to a credential or browser-data location ('.env')
+```
+
+Apsi Guard warns when a program itself opens a file where secrets usually are. For your own `.env`, let Apsi load
+it before the program starts and allow reading only that file:
+
+```bash
+apsi run app.apsi --env-file .env --allow-read=.env
+```
+
+The program then reads the values with `env.get(...)` / `env.secret(...)` and no longer opens the file itself
+([Configuration and secrets](ENV.md)).
+

@@ -57,3 +57,56 @@ apsi log logs/app.log -f                    # keep showing new records (also acr
 ```
 
 It reads text and JSON-lines files alike.
+
+## Worked example: a job you can check the next morning
+
+A nightly import that skips bad rows, says why, and leaves a JSON log that can be searched later. Run it with
+`apsi run import.apsi --allow-write=logs --allow-read=logs`.
+
+```apsi
+# a nightly import job: what happened goes to the terminal and to logs/import.log; problems are found again later
+use log as lg
+
+lg.to_file("logs/import.log", format="json", rotate="daily")
+let job = lg.named("import", source="orders.csv")
+
+let rows = [{"id": 1, "qty": 4}, {"id": 2, "qty": none}, {"id": 3, "qty": 7}]
+var imported = 0
+with lg.timer("import"):
+    for r in rows:
+        if r["qty"] == none:
+            job.warn("row skipped", id=r["id"], reason="qty missing")
+            continue
+        imported += 1
+job.info("done", imported=imported, skipped=len(rows) - imported)
+
+for rec in lg.read("logs/import.log", level="warn"):            # only warnings and worse
+    print("found:", rec["message"], rec["fields"])
+```
+
+```text
+2026-12-02 13:50:00.316  WARN   import  row skipped  source=orders.csv  id=2  reason="qty missing"
+2026-12-02 13:50:00.316  INFO   app  import took 0.000238 s
+2026-12-02 13:50:00.316  INFO   import  done  source=orders.csv  imported=2  skipped=1
+found: row skipped {"source": "orders.csv", "id": 2, "reason": "qty missing"}
+```
+
+What each part does:
+
+* `use log as lg` keeps the math function `log()` usable in the same file.
+* `lg.named("import", source="orders.csv")` gives every record of this job the name `import` and the field
+  `source`, so `apsi log logs/import.log --name import` shows only this job.
+* `lg.timer("import")` writes how long the block took, or that it failed and after how long, without a
+  `try` / `finally` of your own.
+* `format="json"` writes one JSON object per line (shown below). Log collectors (Loki, Elastic, CloudWatch) read
+  it as it is; `rotate="daily"` starts a new file each day.
+* `lg.read(path, level="warn")` gives the records back as values, so a program (or a test) can check what an
+  earlier run did.
+
+```text
+{"time": "2026-12-02T13:50:00.316", "level": "warn", "name": "import", "message": "row skipped", "source": "orders.csv", "id": 2, "reason": "qty missing"}
+```
+
+Good habits: put values in fields (`id=r["id"]`), not inside the message text, so they can be filtered; use
+`warn` for something a person should look at and `error` for something that failed; set the terminal to
+`lg.level("warn")` in production and keep `debug` in the file.

@@ -96,7 +96,7 @@ Apsi has a standard LSP language server built in, so it works with almost every 
 
 Everything in this section applies to all editors of the VS Code family — they share one extension.
 The setup wizard installs it automatically into every one it finds. To install it by hand:
-Extensions → `…` → **Install from VSIX…** → `dist/apsi-language-2.6.6.vsix`.
+Extensions → `…` → **Install from VSIX…** → `dist/apsi-language-3.07.2.vsix`.
 
 The extension finds Apsi by itself, in this order: `apsi.command` from Settings, the wizard's install
 (`%LOCALAPPDATA%\Programs\Apsi` / `~/.local/share/apsi`), the script install (`%LOCALAPPDATA%\Apsi` / `~/.apsi`),
@@ -183,3 +183,39 @@ apsi fmt --check src         # check only (for CI): exit code 1 when a file woul
 
 The TextMate grammar `editors/vscode/syntaxes/apsi.tmLanguage.json` also works in Sublime Text, JetBrains
 (TextMate Bundles plugin), GitHub Linguist and Shiki (for highlighting on a website).
+
+## Worked example: format on save, check in CI
+
+A file typed in a hurry:
+
+```apsi
+fn area(w,h)=w*h
+let rooms=[ [4.0,3.5],[2.5 ,3.0] ]
+var total=0.0
+for r in rooms :
+  total+=area(r[0],r[1])
+print( total )
+```
+
+```bash
+apsi fmt --check messy.apsi      # would reformat messy.apsi   (exit code 1)
+apsi fmt messy.apsi              # formatted messy.apsi
+```
+
+```apsi
+fn area(w, h) = w*h
+let rooms = [[4.0, 3.5], [2.5, 3.0]]
+var total = 0.0
+for r in rooms :
+    total += area(r[0], r[1])
+print(total)
+```
+
+* Indentation becomes 4 spaces and spacing after commas and around `=` and `+=` is made regular. The formatter
+  changes layout only: the syntax tree before and after is compared, and the program prints `21.5` either way.
+* Some spacing is left as written (`w*h`, `rooms :`); `apsi fmt` is deliberately conservative rather than
+  rewriting expressions.
+* In VS Code, the Apsi extension formats on save when `"editor.formatOnSave": true` is set for `[apsi]`; a project
+  made with `apsi new` has this in `.vscode/settings.json` already.
+* A project made with `apsi new` already has the CI step as a task: `apsi task ci` runs `apsi check src`,
+  `apsi fmt --check src tests` and `apsi test tests`, and fails if any of them does.

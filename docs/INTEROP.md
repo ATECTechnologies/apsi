@@ -146,3 +146,50 @@ For a full server with routes, middleware and authentication use `use web` — s
 - `load_csv`, `save_csv`, `load_json`, `save_json`, `read_text`, `write_text` need the `fs` permission;
   relative paths are resolved against the `.apsi` file that is running
 - `http_get(url)` and `http_post_json(url, data)` need the `net` permission
+
+## Worked example: a C function that writes into Apsi's memory
+
+A routine you already have in C (here a moving average) is used as it is: the file sits next to the program,
+`cload` compiles it once with Apsi's toolchain and caches the library, and the function reads and writes the
+tensors' memory directly.
+
+```c
+// smooth.c — a moving average written in C, working on Apsi's memory directly
+#include <stdint.h>
+void moving_average(const double *x, double *out, int64_t n, int64_t w) {
+    double s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        s += x[i];
+        if (i >= w) s -= x[i - w];
+        out[i] = s / (double)(i < w ? i + 1 : w);
+    }
+}
+```
+
+```apsi
+# noisy sensor readings smoothed by a C function next to the program
+let lib = cload("smooth.c")                              # compiled once, cached; needs --allow-ffi
+let moving_average = lib.fn("moving_average", [ptr_f64, ptr_f64, i64, i64], void)
+
+let x = tensor([20.0, 22.0, 19.0, 35.0, 21.0, 20.0, 22.0, 21.0])   # one spike at index 3
+let out = zeros(len(x))
+moving_average(x, out, len(x), 3)                        # C writes into `out`, no copy
+print(round(out, 2))
+assert abs(out[2] - 61.0 / 3) < 1e-12                    # the same as the formula
+```
+
+```bash
+apsi run smooth.apsi --allow-ffi
+```
+
+```text
+[20., 21., 20.33, 25.33, 25., 25.33, 21., 21.]
+```
+
+* `ptr_f64` passes the address of a contiguous float64 tensor; `out` is filled in place, so a large signal is
+  never copied.
+* The signature list must match the C declaration exactly (`int64_t` → `i64`, `void` → `void`); a wrong signature
+  is not detected by C, so test one known value as the `assert` does.
+* The compiled library is cached by the hash of the source and the compiler: changing `smooth.c` rebuilds it on
+  the next run, nothing else does.
+* `apsi build --native smooth.apsi` compiles the same `.c` file into the program itself.

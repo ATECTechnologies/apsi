@@ -1,4 +1,4 @@
-# Apsi 2.6.6 — everything on one page
+# Apsi 3.07.2 — everything on one page
 
 This page is the whole language in one place: every piece of syntax with a short example, then **every built-in
 function, every standard module and every member, and every command** of Apsi, generated from the runtime itself

@@ -160,8 +160,7 @@ fn quantize(x, fmt, scale="auto", axis=none):
     return q
 
 fn dequantize(q):
-    if not isinstance(q, QTensor):
-        q.nbytes = q._size()
+    if not isinstance(q, QTensor):                    # f32 / f64 are kept as plain tensors: already the values
         return q
     let info = _FORMATS[q.fmt]
     let sc = tensor(q.scale, f32)

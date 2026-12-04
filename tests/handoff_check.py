@@ -232,6 +232,9 @@ def _():
 def _():
     lang = open(os.path.join(ROOT, "docs", "LANGUAGE.md"), encoding="utf-8").read()
     need(re.search(r"^## 29\.", lang, re.M), "LANGUAGE.md has no chapter 29 (the site docs were not copied back)")
+    r = subprocess.run([PY, os.path.join(HERE, "worked_examples.py")], capture_output=True, text=True, env=ENV,
+                       timeout=7200)                     # each worked example prints what its page shows, both engines
+    need(r.returncode == 0, "\n".join(l for l in r.stdout.splitlines() if not l.startswith("PASS"))[-3000:])
 
 
 # ============================================================================ A: found on 3 December 2026

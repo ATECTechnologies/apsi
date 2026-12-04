@@ -132,3 +132,44 @@ in-process servers that speak the real wire protocols (handshakes, both MySQL au
 authentication switch, SCRAM-SHA-256 checked on the server side, cursors with several batches, errors), and SCRAM
 against the RFC 7677 test vector. `APSI_TEST_MYSQL=mysql://…` and `APSI_TEST_MONGO=mongodb://…` run the same tests
 against your own servers.
+
+## Worked example: all or nothing with a transaction
+
+A sale writes two tables. If the second statement fails, the first must not stay. `with shop.transaction():`
+commits at the end of the block and rolls back when anything in it raises. The same block works with
+`db.postgres(...)` (placeholders `$1`, `$2`) and `db.mysql(...)` (`?`, `%s` or `$1`).
+
+```apsi
+# a stock ledger in SQLite: a sale either happens completely or not at all
+use db
+
+let shop = db.sqlite(":memory:")                       # a file name ("shop.db") keeps it; needs --allow-read/--allow-write
+shop.execute("create table stock (item text primary key, qty int not null check (qty >= 0))")
+shop.execute("create table sales (item text, qty int)")
+shop.insert_many("stock", [["pen", 10], ["ink", 2]])
+
+fn sell(item, qty):
+    try:
+        with shop.transaction():                         # commit at the end, roll back on any error
+            shop.query("insert into sales values (?, ?)", item, qty)
+            shop.query("update stock set qty = qty - ? where item = ?", qty, item)
+        return "sold"
+    except Exception as e:
+        return f"refused ({e})"
+
+print(sell("pen", 3))
+print(sell("ink", 5))                                    # would make stock negative: nothing is written
+print(shop.query("select item, qty from stock order by item").dicts())
+print("sales rows:", shop.query("select count(*) from sales").scalar())
+```
+
+```text
+sold
+refused (CHECK constraint failed: qty >= 0)
+[{"item": "ink", "qty": 2}, {"item": "pen", "qty": 7}]
+sales rows: 1
+```
+
+The refused sale left no row in `sales`: the `insert` was rolled back together with the failed `update`.
+Values always go as parameters (`?`), never pasted into the SQL text, so a name such as `pen'; drop table stock`
+is stored as text and cannot change the statement.

@@ -112,3 +112,42 @@ Mixed second derivatives (∂²u/∂x∂y) are not in `d2u`; write that loss wit
 The tests train the same network on the GPU (Taylor mode) and on the processor (autodiff) and compare every step to
 float32 precision; the heat equation of the example reaches an error of about 0.001 against the exact solution.
 `apsi gpu bench check` runs the physics-informed network on your card against the reference.
+
+## Worked example: finding a constant from measurements
+
+The everyday use of a physics-informed network is not solving an equation you could solve otherwise, but finding
+what you cannot measure directly. Here the positions of a damped spring are known at 25 times; the damping
+constant is not. The network learns the motion and the constant together.
+
+```apsi
+# an inverse problem: measured positions of a damped spring, and the damping constant nobody told the network
+use pinn
+
+# "measurements": u(t) = e^(-0.25 t) cos(1.98 t), the solution of u'' + 0.5 u' + 4u = 0 (true c = 0.5)
+let t_data = reshape(linspace(0.0, 3.0, 25), 25, 1)
+let w = sqrt(4.0 - 0.25 ** 2)
+let u_data = exp(-0.25 * t_data[:, 0]) * cos(w * t_data[:, 0])
+
+let net = pinn.mlp([1, 32, 32, 1], act="tanh", unknowns={"c": 0.1}, seed=0)    # start from a wrong guess
+let t = concat([t_data, reshape(linspace(0.0, 3.0, 60), 60, 1)], axis=0)    # the first 25 points are measured
+fn loss(x, u, du, d2u, k):
+    return [mean((d2u[:, 0, 0] + k["c"] * du[:, 0, 0] + 4.0 * u[:, 0]) ** 2),   # the law, with c unknown
+            mean((u[0:25, 0] - u_data) ** 2)]                                   # agree with the measurements
+let r = net.fit(t, loss, epochs=3000, lr=1e-2, adapt=true)
+print(f"learned damping c = {r.k['c']:.3f} (true 0.5)")
+```
+
+```text
+learned damping c = 0.503 (true 0.5)
+```
+
+This took 5.7 s with `apsi run` on a 2-core cloud VM.
+
+* `unknowns={"c": 0.1}` makes `c` a trainable number next to the weights; the loss receives it as `k["c"]`.
+  Start it at any reasonable guess.
+* The measured times are put first in the points, so `u[0:25]` is the network's value exactly where a measurement
+  exists. The equation is checked at all 85 points, including between measurements.
+* Two terms, the law and the data, pull in different directions early in training; `adapt=true` balances their
+  weights so neither one is ignored.
+* With real, noisy data the constant comes out less exactly; run with a few different `seed=` values and report
+  the spread as the uncertainty.

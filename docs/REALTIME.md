@@ -242,3 +242,44 @@ fn brightness_mask(frame, out, level: Float):
 let out = to_gpu(zeros(1080, 1920, dtype=f32))
 rt.video(rt.camera(0, "fhd"), fn(frame, info) => brightness_mask(frame, out, 128.0), fps=60)
 ```
+
+## Worked example: a temperature controller at 500 Hz
+
+A complete control loop with a simulated heater, so it runs anywhere. In a real system `temp` comes from a sensor
+and `power` goes to an output; the loop and the controller stay the same.
+
+```apsi
+# a temperature controller at 500 Hz: a simulated heater, a PI controller, and the loop's timing report
+use rt
+
+var temp = 20.0                         # °C, the simulated plant
+var integral = 0.0
+let target = 60.0
+let dt = 1.0 / 500
+
+fn control(tick, t):
+    let err = target - temp
+    integral = integral + err * dt
+    let power = min(max(2.0 * err + 0.5 * integral, 0.0), 100.0)     # PI, limited to 0..100 %
+    temp = temp + dt * (0.5 * power - 0.2 * (temp - 20.0))           # heating minus loss to the room
+
+let s = rt.loop(500, control, seconds=3)
+print(s)
+print(f"temperature after 3 s: {temp:.1f} °C (target {target})")
+```
+
+```text
+1499 ticks at 499.7 Hz (target 500 Hz), lateness p50 0.3 µs / p99 65.8 µs / max 2236.7 µs, missed 1, work 0.2 % of the time
+temperature after 3 s: 59.1 °C (target 60.0)
+```
+
+This was measured on a shared 2-core cloud VM. How to read the report:
+
+* **missed 1**: once the VM took the processor away for about 2 ms (the `max` lateness). The tick was skipped,
+  not run late, so the controller's time step `dt` stays true for every tick that does run.
+* **lateness p99 65.8 µs**: 99 % of ticks started within 66 µs of their deadline. On a desktop or a dedicated
+  machine expect the numbers in the table at the top of this page.
+* **work 0.2 %**: the controller itself is tiny; most of the time the loop waits. If `work` approaches 100 %, the
+  rate is too high for what each tick does: lower the rate, or move the math into an `@native` function.
+* After 3 s the temperature is close to 60 °C; raise the proportional gain (2.0) to get there faster,
+  and lower it if it starts to oscillate.

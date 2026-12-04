@@ -228,3 +228,44 @@ whole.
   `=N` lines.
 * `focus` chooses by words and structure, not by meaning: a question that uses none of the words of the part it
   needs (a synonym, another language) may not find it. Name the function or the topic, or give `keep=`.
+
+## Worked example: a log and a ticket list for a support assistant
+
+A typical request to a model: "here is the log of the last hour and the open tickets, what is going on?". Logs
+repeat the same lines; ticket lists repeat the same keys. Both shrink without losing a character.
+
+```apsi
+# send a support log and a ticket list to a language model with fewer tokens, and get them back exactly
+use tokens
+
+var log_lines = []
+for i in 0..300:
+    log_lines.append(f"2026-12-02 10:{i % 60:02d}:00 WARN payment-api retry 1/3: upstream timeout after 5 s")
+    if i % 50 == 0:
+        log_lines.append(f"2026-12-02 10:{i % 60:02d}:01 ERROR payment-api order {1000 + i} failed")
+let log_text = "\n".join(log_lines)
+
+let tickets = [{"id": 1000 + i, "status": "open", "priority": "high" if i % 7 == 0 else "normal",
+                "customer": f"c{i % 40}"} for i in 0..120]
+
+let small_log = tokens.dedupe(log_text)
+let small_tickets = tokens.pack(tickets)
+print("log:    ", tokens.savings(log_text, small_log))
+print("tickets:", tokens.savings(json_str(tickets, indent=2), small_tickets))
+assert tokens.expand(small_log) == log_text                   # nothing lost
+assert tokens.unpack(small_tickets) == tickets
+```
+
+```text
+log:     7,919 → 2,583 tokens (estimated): 67.4 % saved (3.07× fewer)
+tickets: 4,802 → 1,939 tokens (estimated): 59.6 % saved (2.48× fewer)
+```
+
+* The counts are estimates because `tiktoken` was not installed for this run; with it they are exact for OpenAI
+  tokenizers.
+* The two `assert` lines are the point: what the model receives can be turned back into exactly what you had, so
+  an answer that quotes an order number quotes the real one.
+* Tell the model what it is reading in one sentence before each block ("lines marked §N repeat the header line N";
+  "a table: the first line is the column names"), as in the example at the top of this page.
+* The numbers above are for this synthetic log; a real log with more varied lines saves less. Measure with
+  `tokens.savings` on your own data before deciding.

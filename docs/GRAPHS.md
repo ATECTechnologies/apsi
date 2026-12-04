@@ -76,3 +76,41 @@ Measured by the test suite (`tests/test_graphs.py`):
   put a global block after every second local block, as `global_every=2` does.
 * `k_hop`: the number of edges grows with the k-hop neighbourhood; use it for sparse graphs and small `k`.
 * All of these train with `fit(…)` and Apsi's own autodiff; `fit(…, workers=N)` spreads mini-batches over cores.
+
+## Worked example: measure the reach your graphs need
+
+Before choosing layers, measure how far information has to travel. A pipeline network of 12 stations:
+
+```apsi
+# before choosing a graph model: how far must information travel in your graphs?
+use layers
+
+# a pipeline network: 12 stations in a line with two branches (edges both ways)
+let pairs = [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 8], [3, 9], [9, 10], [6, 11]]
+var links = []
+for p in pairs:
+    links.append(p)
+    links.append([p[1], p[0]])
+let g = graph(edges=links, n=12)
+
+print("hops from station 0:", hop_distances(g, 0))
+print("longest shortest path:", eccentricity(g))
+let g3 = k_hop(g, 3)
+print("edges:", len(links), "-> with 3-hop shortcuts:", g3.edges)
+```
+
+```text
+hops from station 0: [0, 1, 2, 3, 4, 5, 6, 7, 8, 4, 5, 7]
+longest shortest path: 8
+edges: 22 -> with 3-hop shortcuts: 82
+```
+
+* Station 8 is 8 hops from station 0. If a prediction at station 8 depends on a sensor at station 0 (a pressure
+  drop that travels down the line), a plain message-passing model needs 8 layers that keep the signal, and in
+  practice it fades after about three (see the top of this page).
+* `k_hop(g, 3)` adds a shortcut to everything within 3 hops, so 3 layers reach 9 hops; the edge count grows from
+  22 to 82, which is cheap at this size and must be checked on large, dense graphs.
+* When the longest path is long, or unknown in advance (molecules, road networks), put a `global_attention` layer
+  every few layers (`graph_transformer_net(..., global_every=)`): any node reaches any other in one layer.
+* `graph.edges` is the number of edges; `hop_distances` and `eccentricity` are breadth-first counts, so they are
+  exact and fast enough to run on every graph of a data set before training.
