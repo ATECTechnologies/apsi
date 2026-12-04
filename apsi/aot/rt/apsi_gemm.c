@@ -374,3 +374,17 @@ int64_t apsi_gemm(int64_t code, void *da, void *db, void *dc, int64_t M, int64_t
     else a_gemm_ex_f(ta, tb, M, N, K, (const float *)(intptr_t)a[0], lda, (const float *)(intptr_t)b[0], ldb, (float *)cp, ldc, mode != 1, 1);
     return 0;
 }
+/* parallel for inside @native code (aot/llvm_native.py): chunks [0, n) of [lo, hi) on every core, the same chunk
+   boundaries as under the Python host (apsi/native/engine.py apsi_runner), so reductions add up in the same order */
+typedef struct { void (*fn)(void *, int64_t, int64_t, int64_t); void *ctx; int64_t lo, base, rem; } NatPar;
+static void natpar_task(void *p, int64_t id) {
+    NatPar *q = (NatPar *)p;
+    if (__atomic_load_n(&apsi_err[0], __ATOMIC_RELAXED)) return;
+    int64_t extra = id < q->rem ? id : q->rem, a = q->lo + id * q->base + extra, b = a + q->base + (id < q->rem);
+    q->fn(q->ctx, a, b, id);
+}
+void apsi_parallel(void *chunk, void *ctx, int64_t lo, int64_t hi, int64_t n) {
+    if (n <= 0) return;
+    NatPar q = {(void (*)(void *, int64_t, int64_t, int64_t))chunk, ctx, lo, (hi - lo) / n, (hi - lo) % n};
+    a_parallel(natpar_task, &q, n);
+}

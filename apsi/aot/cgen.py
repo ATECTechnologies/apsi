@@ -1638,9 +1638,9 @@ if {done}:
         t = self.make_function(s, params, None if s.is_expr else s.body, s.body if s.is_expr else None, s.name)
         gk = self.gpu_kernels.get(id(s))
         if gk is not None:                   # @gpu: the program's own PTX on the card (aot/gpu_kernels.py), this body otherwise
-            rng = self.hold(self.expr(A.Name(gk["helper"].name, line=s.line, col=s.col)))
+            rngs = [self.hold(self.expr(A.Name(p["helper"].name, line=s.line, col=s.col))) for p in gk]
             pair = self.tmp()
-            self.emit(f"{{ AV pr[2] = {{{t}, {rng}}}; {pair} = a_tuple(2, pr); }}")
+            self.emit(f"{{ AV pr[{len(gk) + 1}] = {{{', '.join([t] + rngs)}}}; {pair} = a_tuple({len(gk) + 1}, pr); }}")
             self.store(s.name, self.hold(f"a_builtin({cstr(s.name)}, {self.gpu_wrapper(s, gk)}, {pair})"))
             return
         nat = self.llvm_natives.get(id(s))
@@ -1654,23 +1654,27 @@ if {done}:
             t = t2
         self.store(s.name, t)
 
-    def gpu_wrapper(self, s, gk):
-        """The C function that runs a @gpu function's kernel on the card (a_gpu_kernel_run) when the arguments match
-        one of its variants and there is a card, and the ordinary compiled body (self[0]) otherwise."""
+    def gpu_wrapper(self, s, parts):
+        """The C function that runs a @gpu function's kernels on the card (a_gpu_kernels_run: every part, in order,
+        or none) when the arguments match a variant and there is a card, and the ordinary compiled body (self[0])
+        otherwise."""
         k = len(self.thunks)
         lines = []
-        for v, (ptx, code) in enumerate(gk["variants"]):
-            chunks = [ptx[i:i + 4000] for i in range(0, len(ptx), 4000)]
-            lines.append(f"static const char gk_ptx_{k}_{v}[] =")
-            lines.extend(f"    {cstr(c)}" for c in chunks)
-            lines[-1] += ";"
-        vars_ = ", ".join(f"{{gk_ptx_{k}_{v}, {cstr(code)}}}" for v, (_, code) in enumerate(gk["variants"]))
-        lines.append(f"static const AGkVar gk_vars_{k}[] = {{{vars_}}};")
-        written = "".join("1" if w else "0" for w in gk["written"])
-        lines.append(f"static const AGk gk_{k} = {{{cstr(s.name)}, {len(s.params)}, {len(gk['variants'])}, gk_vars_{k}, "
-                     f"{cstr(written)}, {gk['ret_red']}, {len(gk['red_types'])}, {cstr(gk['red_types'])}}};")
+        for pi, gk in enumerate(parts):
+            for v, (ptx, code) in enumerate(gk["variants"]):
+                chunks = [ptx[i:i + 4000] for i in range(0, len(ptx), 4000)]
+                lines.append(f"static const char gk_ptx_{k}_{pi}_{v}[] =")
+                lines.extend(f"    {cstr(c)}" for c in chunks)
+                lines[-1] += ";"
+            vars_ = ", ".join(f"{{gk_ptx_{k}_{pi}_{v}, {cstr(code)}}}" for v, (_, code) in enumerate(gk["variants"]))
+            lines.append(f"static const AGkVar gk_vars_{k}_{pi}[] = {{{vars_}}};")
+            written = "".join("1" if w else "0" for w in gk["written"])
+            lines.append(f"static const AGk gk_{k}_{pi} = {{{cstr(s.name)}, {len(s.params)}, {len(gk['variants'])}, "
+                         f"gk_vars_{k}_{pi}, {cstr(written)}, {gk['ret_red']}, {len(gk['red_types'])}, "
+                         f"{cstr(gk['red_types'])}}};")
+        lines.append(f"static const AGk *gk_{k}[] = {{{', '.join(f'&gk_{k}_{pi}' for pi in range(len(parts)))}}};")
         lines.append(f"static A_CC AV gpuw_{k}(int n, AV *a, ADict *kw, AV self) {{")
-        lines.append(f"    if (n == {len(s.params)} && !kw) {{ AV r; if (a_gpu_kernel_run(&gk_{k}, a, a_getitem(self, a_int(1)), &r)) return r; }}")
+        lines.append(f"    if (n == {len(s.params)} && !kw) {{ AV r; if (a_gpu_kernels_run(gk_{k}, {len(parts)}, a, self, &r)) return r; }}")
         lines.append("    return a_call(a_getitem(self, a_int(0)), n, a, kw);")
         lines.append("}")
         self.thunks.append("\n".join(lines))
@@ -2620,10 +2624,10 @@ def compile_c(src, filename="<program>", sources_out=None):
         body = []
         for st in prog.body:                 # @gpu functions: their PTX, and a helper for the loop's bounds
             if isinstance(st, A.FnDef) and GK.gpu_options(st) is not None and os.environ.get("APSI_GPU_KERNELS", "1") != "0":
-                gk = GK.build(st, table)
-                if gk is not None:
-                    body.append(gk["helper"])
-                    g.gpu_kernels[id(st)] = gk
+                parts = GK.build_parts(st, table)
+                if parts:
+                    body.extend(p["helper"] for p in parts)
+                    g.gpu_kernels[id(st)] = parts
             body.append(st)
         prog.body[:] = body
         for st in prog.body:                 # top-level functions with Int / Float / Bool parameters

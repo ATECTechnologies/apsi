@@ -88,6 +88,7 @@ int a_idiom_gemv(int mode, int trans, AV a, AV x, AV y, AV M, AV N);
 typedef struct { const char *ptx; const char *kinds; } AGkVar;
 typedef struct { const char *name; int nparams, nvar; const AGkVar *vars; const char *written; int ret_red, nred; const char *red_types; } AGk;
 int a_gpu_kernel_run(const AGk *g, AV *a, AV ranger, AV *out);
+int a_gpu_kernels_run(const AGk *const *gs, int n, AV *a, AV rangers, AV *out);   /* rangers: (body, ranger 0, ranger 1, ...) */
 extern char *a_stack_lo; A_CC void a_stack_overflow(void); A_CC void a_stack_rearm(char *p);
 #define A_STACK_CHECK(p) do { if ((char *)(p) < a_stack_lo) a_stack_overflow(); else if (!a_stack_lo) a_stack_rearm((char *)(p)); } while (0)
 extern int a_perm; A_CC void a_need(int bit, const char *what); A_CC AV a_permissions(void);

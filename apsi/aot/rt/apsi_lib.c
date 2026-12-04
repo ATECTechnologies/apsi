@@ -1283,6 +1283,20 @@ int a_gpu_kernel_run(const AGk *g, AV *a, AV ranger, AV *out) {
     return 1;
 }
 
+/* the parts of a @gpu function with several parallel fors: all on the card, in order, or none (checked first) */
+int a_gpu_kernels_run(const AGk *const *gs, int n, AV *a, AV rangers, AV *out) {
+    if (!a_gpu_available()) return 0;
+    for (int p = 0; p < n; p++) {
+        const AGkVar *v = NULL; void *fn, *mod;
+        for (int i = 0; i < gs[p]->nvar && !v; i++) if (gk_match(gs[p]->vars[i].kinds, gs[p]->nparams, a)) v = &gs[p]->vars[i];
+        if (!v || !a_gpu_user_kernel(v->ptx, &fn, &mod)) return 0;
+    }
+    for (int p = 0; p < n; p++)
+        if (!a_gpu_kernel_run(gs[p], a, a_getitem(rangers, a_int(p + 1)), out))
+            a_error("RuntimeError", "@gpu %s(): part %d of %d could not run on the card after the earlier parts did", gs[p]->name, p + 1, n);
+    return 1;
+}
+
 /* ------------------------------------------------------------------ small global built-ins */
 static int64_t ival(AV v, const char *what) { if (v.t == T_INT || v.t == T_BOOL) return v.i; a_error("TypeError", "%s takes whole numbers", what); }
 BI(lg_band) { (void)self; (void)kw; (void)n; return a_int(ival(a[0], "band") & ival(a[1], "band")); }
