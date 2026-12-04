@@ -1,5 +1,6 @@
 # apsic: Apsi's front-end in Apsi, as one program: parse, check, write C (apsi build --selfhost runs it).
-#   apsic FILE AOT_DIR OUT.c [--no-check]
+#   apsic FILE AOT_DIR OUT.c [--no-check] [--no-typed]
+# (typed C for functions with Int / Float / Bool parameters unless --no-typed: typedc.apsi)
 # exit 0: OUT.c written; stdout {"sources": [C / C++ files cload() builds in]}
 # exit 2: the program has errors; stdout one JSON line each: [kind, message, line, column]
 # exit 3: the native compiler cannot take the program; stdout ["NativeError", message]
@@ -32,7 +33,7 @@ if not ("--no-check" in argv):
             print(json_str(e, ensure_ascii=true))
         exit(2)
 try:
-    write_text(out, compile_c(src, path, aot))
+    write_text(out, compile_c(src, path, aot, not ("--no-typed" in argv)))
 except ValueError as e:
     print(json_str(["NativeError", str(e)], ensure_ascii=true))
     exit(3)

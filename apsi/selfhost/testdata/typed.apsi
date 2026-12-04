@@ -1,0 +1,83 @@
+fn fib(n: Int) -> Int:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn collatz(n: Int) -> Int:
+    var steps = 0
+    var x = n
+    while x != 1:
+        if x % 2 == 0:
+            x = x // 2
+        else:
+            x = 3 * x + 1
+        steps += 1
+    return steps
+
+fn integrate(a: Float, b: Float, n: Int) -> Float:
+    let h = (b - a) / n
+    var s = 0.0
+    for i in 0..n:
+        let x = a + (i + 0.5) * h
+        s += sqrt(1.0 + x * x) * exp(-x) / (1.0 + abs(sin(x)))
+    return s * h
+
+fn mods(a: Int, b: Int) = a % b + a // b * 1000
+
+fn fmods(a: Float, b: Float) = [a % b, a // b]
+
+fn big(n: Int) -> Int:
+    var r = 1
+    for i in 1..=n:
+        r *= i
+    return r
+
+fn ratio(a: Int, b: Int) = a / b
+
+fn flag(x: Float) -> Bool = x > 0.5 and x < 2.0
+
+fn steps(lo: Int, hi: Int, st: Int) -> Int:
+    var t = 0
+    for i in range(lo, hi, st):
+        if i % 7 == 0:
+            continue
+        t += i
+    return t
+
+print(fib(27), collatz(27), integrate(0.0, 3.0, 2000000))
+print(mods(-7, 3), mods(7, -3), mods(-7, -3), fmods(-7.5, 2.0), fmods(7.5, -2.0))
+print(big(20), big(25), big(3))
+print(ratio(7, 2), ratio(1, 0) if false else 0, flag(1.0), flag(3.0))
+print(steps(0, 100, 3), steps(100, 0, -7), steps(5, 5, 1))
+print(sqrt(-1.0) if false else 1, fib(1.5) if false else 2)
+
+fn root(x: Float) -> Float = sqrt(x)
+fn deep(n: Int) -> Int:
+    if n == 0:
+        return 0
+    return 1 + deep(n - 1)
+fn half(n: Int) = n // 2
+fn sgn(x: Float) -> Int:
+    if x > 0.0:
+        return 1
+    elif x < 0.0:
+        return -1
+    return 0
+fn pw(a: Int, b: Int) = a ** b
+fn fpw(a: Float, b: Float) = a ** b
+fn tof(x: Float) -> Int = int(x)
+fn mm(a: Int, b: Int, c: Int) = max(a, b, c) - min(a, b, c)
+
+for args in [[1, 0], [7, 2]]:
+    try:
+        print(ratio(args[0], args[1]))
+    except ZeroDivisionError as e:
+        print("ZeroDivisionError")
+try:
+    print(root(-1.0))
+except ValueError as e:
+    print("ValueError")
+print(root(2.0), deep(3000), half(-7), sgn(-0.5), sgn(0.0), sgn(2.0))
+print(pw(3, 4), pw(2, 70), pw(2, -1), fpw(2.0, 0.5), fpw(-8.0, 2.0))
+print(tof(-2.7), tof(1e30), mm(4, -9, 2), fib(2.5) if false else fib(10))
+print(steps(0, 10, 0) if false else steps(-5, 20, 4), integrate(1, 2, 10))

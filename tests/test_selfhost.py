@@ -354,3 +354,24 @@ def test_build_with_the_self_hosted_front_end_runs(tmp_path, monkeypatch):
         build(str(bad), str(tmp_path / "bad"), perms=15)
     text = str(ei.value)
     assert "cannot add Length [m] and Time [s]" in text and "'y' is not defined" in text
+
+
+def test_typed_c_runs_like_the_host(tmp_path, monkeypatch):
+    """apsic's typed C (typedc.apsi) for functions with Int / Float / Bool parameters: the same output as apsi run
+    --python, including the calls it hands back to the ordinary body (Int past 64 bits, division by zero, sqrt of a
+    negative number, a deep recursion), and most functions of the file are typed C."""
+    from apsi.aot.build import build
+    from apsi.aot import selfhost
+    monkeypatch.chdir(ROOT)
+    src = os.path.join("apsi", "selfhost", "testdata", "typed.apsi")
+    out = str(tmp_path / "typed.c")
+    p = subprocess.run([selfhost.compiler(), src, os.path.join("apsi", "aot"), out], capture_output=True, text=True)
+    assert p.returncode == 0, p.stdout + p.stderr
+    with open(out, encoding="utf-8") as fh:
+        assert fh.read().count("static A_CC AV tcw_") >= 15
+    monkeypatch.setenv("APSI_FRONTEND", "selfhost")
+    exe = build(src, str(tmp_path / "typed"), perms=15)
+    got = subprocess.run([exe], capture_output=True, text=True, timeout=120)
+    want = subprocess.run([sys.executable, "-m", "apsi", "run", "--python", src], capture_output=True, text=True,
+                          timeout=300)
+    assert got.stdout == want.stdout and got.returncode == want.returncode

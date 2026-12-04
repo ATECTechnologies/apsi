@@ -12,6 +12,7 @@ use units
 use idioms
 use cgen_env
 use closest
+use typedc
 
 let CG_BUILTINS = set(RT_BUILTINS)
 let PURE_SET = set(PURE_MODULES)
@@ -1291,6 +1292,15 @@ fn dim_c(dim):
 fn program(prog0):
     let prog = exact_rewrite(ffi_rewrite(prog0))
     G_mod_scope = analyze(prog)
+    if G_typed_on:
+        tc_begin(prog, G_mod_scope["bound_set"])
+        for st in F(prog, 0):
+            if tc_is_candidate(st):
+                let r = tc_function(F(st, 0))
+                if r != none:
+                    G_typed[id(st)] = r
+        if len(tc_all_code()) > 0:
+            G_thunks.append(tc_prelude() + "\n" + "\n".join(tc_all_code()))
     let main = function_body("apsi_main", G_mod_scope, "<module>", none, F(prog, 0), none)
     let ng = max(1, len(G_globals))
     var out = ["#include \"apsi_rt.h\"", "#include <stdio.h>", ""]
@@ -1987,6 +1997,10 @@ fn ret(v0):
 
 fn s_fndef(s):
     var t = make_function(s, F(s, 2), fn_body_of(s), fn_expr_of(s), F(s, 0))
+    let tc = G_typed.get(id(s))
+    if tc != none:                       # typed C (typedc.apsi) when the arguments fit, this body otherwise
+        store(F(s, 0), hold(f"a_builtin({cstr(F(s, 0))}, {typed_wrapper(tc)}, {t})"))
+        return
     let decos = F(s, 6) ?? []
     var i = len(decos) - 1
     while i >= 0:
@@ -2921,7 +2935,43 @@ fn method_owner(node):
 
 # ---------------------------------------------------------------- the whole build
 # C source for a program; aot: the folder of the reference's aot package (its prelude.apsi and lib/)
-fn compile_c(src, filename, aot):
+var G_typed_on = false
+var G_typed = {}
+
+# the C function that calls a typed C function (typedc.apsi) with unboxed numbers when the arguments have the
+# annotated types, and the ordinary compiled body (its `self`) otherwise or when the typed code stopped
+fn typed_wrapper(tc):
+    let k = len(G_thunks)
+    let sym = tc[0]
+    let kinds = tc[1]
+    let ret = tc[2]
+    var tests = []
+    var args = []
+    var i = 0
+    for x in kinds:
+        tests.append(f"a[{i}].t == " + ("T_INT" if x == "i" else ("T_FLOAT" if x == "f" else "T_BOOL")))
+        args.append(f"a[{i}].f" if x == "f" else (f"(int)a[{i}].i" if x == "b" else f"a[{i}].i"))
+        i += 1
+    let cret = {"i": "int64_t", "b": "int", "f": "double", "n": "void"}[ret]
+    let box = {"i": "a_int(r)", "b": "a_bool(r ? 1 : 0)", "f": "a_float(r)", "n": "A_NONE"}[ret]
+    let call = f"{sym}({', '.join(args)})"
+    let cond = (" && " + " && ".join(tests)) if len(tests) > 0 else ""
+    var lines = [f"static A_CC AV tcw_{k}(int n, AV *a, ADict *kw, AV self) {{",
+                 f"    if (n == {len(kinds)} && !kw{cond}) {{",
+                 "        apsi_err[0] = 0;",
+                 f"        {'' if ret == 'n' else cret + ' r = '}{call};",
+                 "        if (apsi_err[0]) { apsi_err[0] = 0; return a_call(self, n, a, kw); }",
+                 f"        return {box};",
+                 "    }",
+                 "    return a_call(self, n, a, kw);",
+                 "}"]
+    G_thunks.append("\n".join(lines))
+    return f"tcw_{k}"
+
+# typed: typed C for the functions the Python build gives to LLVM (typedc.apsi); off, the C is the reference's
+fn compile_c(src, filename, aot, typed=false):
+    G_typed_on = typed
+    G_typed = {}
     AOT = aot
     EV = 0
     G_filename = filename
