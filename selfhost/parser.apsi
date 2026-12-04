@@ -1,0 +1,2154 @@
+# Apsi's parser written in Apsi: the self-hosted front-end, step 2 (apsi/parser.py is the reference; for every
+# program the two must build the same tree: tests/test_selfhost.py compares them).
+#
+#   use parser
+#   let prog = parse(read_text("app.apsi"))
+#
+# A node is a list: [kind, the fields in apsi/ast.py's order..., line, col]. A tuple of the reference is a list that
+# starts with "$t"; a sequence pattern (the reference's PList) starts with "$p", line, col. A unit is kept as its
+# text (the reference also keeps its scale and dimension: not yet here). Errors raise ParseError(message, line, col).
+use lexer
+
+let NODE_KINDS = {"Num", "Str", "FStr", "Bool", "NoneLit", "Name", "Unary", "Binary", "Logic", "IfExpr", "Call",
+                  "Index", "Slice", "Attr", "ListLit", "TupleLit", "DictLit", "ListComp", "DictComp", "Lambda",
+                  "Range", "As", "Bytes", "SetLit", "SetComp", "GenExp", "Chain", "NamedExpr", "Await",
+                  "YieldExpr", "TName", "TUnit", "Param", "Spread", "Let", "Assign", "AugAssign", "ExprStmt",
+                  "FnDef", "StructDef", "If", "While", "For", "Return", "Break", "Continue", "Pass", "Use",
+                  "Import", "Test", "Assert", "Evolve", "Deriv", "Try", "Raise", "Yield", "ClassDef", "FieldDef",
+                  "With", "Del", "Global", "Match", "AsyncIter", "Declare", "Program"}
+let COMPARE_OPS = {"==", "!=", "<", "<=", ">", ">=", "~="}
+let AUG_OPS = {"+=", "-=", "*=", "/=", "//=", "%=", "**=", "@=", "|=", "&=", "<<=", ">>=", "^="}
+let NOT_STMT_AFTER = {"=", ".", "[", ",", ")", "(", ":", "+=", "-=", "*=", "/=", "//=", "%=", "**=", "@=", "|=", "&=",
+                      "<<=", ">>=", "==", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "//", "%", "|>", ":="}
+let EVOLVE_METHODS = ["euler", "midpoint", "rk4", "rk45", "symplectic", "verlet"]
+let BLOCK_WORDS = {"try", "finally", "except", "else", "with", "match", "case", "class", "async", "elif", "while",
+                   "for", "if", "def", "lambda", "default"}
+let PY_CONSTS = {"None": "none", "True": "true", "False": "false"}
+let PY_TYPES = {"int": "Int", "float": "Float", "str": "Str", "bool": "Bool", "list": "List", "dict": "Dict",
+                "tuple": "Tuple"}
+let TENSOR_DTYPES = {"float64": "f64", "float32": "f32", "float16": "f16", "bfloat16": "bf16", "int64": "i64",
+                     "int32": "i32", "int16": "i16", "uint8": "u8", "uint16": "u16", "uint32": "u32", "uint64": "u64",
+                     "complex64": "c64", "complex128": "c128", "bool": "bool", "Bool": "bool", "fp64": "f64",
+                     "fp32": "f32", "fp16": "f16"}
+let SCALAR_DTYPES = {"float64": "f64", "float32": "f32", "float16": "f16", "bfloat16": "bf16", "fp64": "f64",
+                     "fp32": "f32", "fp16": "f16", "int64": "Int", "int32": "Int", "int16": "Int", "int8": "Int",
+                     "uint8": "Int", "uint16": "Int", "uint32": "Int", "uint64": "Int", "i64": "Int", "i32": "Int",
+                     "i16": "Int", "u8": "Int", "u16": "Int", "u32": "Int", "u64": "Int", "complex64": "complex",
+                     "complex128": "complex"}
+let TENSOR_TYPE_NAMES = {"Tensor", "Vec", "Mat", "Matrix", "Vec2", "Vec3", "Vec4"}
+
+fn ParseError(message, line, col) = ValueError(f"{message} (line {line}, column {col})")
+
+# ---------------------------------------------------------------- nodes, tuples, patterns
+fn is_list(x) = type(x) == type([])
+fn is_node(x) = is_list(x) and len(x) > 0 and type(x[0]) == type("") and x[0] in NODE_KINDS
+fn K(x, kind) = is_node(x) and x[0] == kind
+fn KS(x, kinds) = is_node(x) and x[0] in kinds
+fn T(items) = ["$t"] + items
+fn is_tup(x) = is_list(x) and len(x) > 0 and x[0] == "$t"
+fn PL(items, line, col) = ["$p", line, col] + items
+fn is_pl(x) = is_list(x) and len(x) > 2 and x[0] == "$p"
+fn pl_items(x) = x[3:]
+fn LN(n) = n[-2]
+fn CL(n) = n[-1]
+# a field of a node by its position (0: the first field after the kind)
+fn F(n, k) = n[k + 1]
+fn setF(n, k, v):
+    n[k + 1] = v
+
+fn mk(kind, fields, line, col) = [kind] + fields + [line, col]
+
+var Q_IDS = 0
+var D_IDS = 0
+fn next_q():
+    Q_IDS += 1
+    return Q_IDS
+fn next_d():
+    D_IDS += 1
+    return D_IDS
+
+# ---------------------------------------------------------------- patterns (for / with / let / destructuring)
+fn destr_complex(p, wild):
+    if type(p) == type(""):
+        return wild and p == "_"
+    if is_tup(p):
+        if p[1] == "rec":
+            return true
+        if p[1] == "*":
+            return wild and p[2] == "_"
+        return false
+    let items = pl_items(p) if is_pl(p) else p
+    for x in items:
+        if destr_complex(x, wild):
+            return true
+    return false
+
+fn destr_spec(p, names, line, col, wild):
+    fn lit(v):
+        if type(v) == type(""):
+            return mk("Str", [v], line, col)
+        if type(v) == type(0):
+            return mk("Num", [v, str(v), none], line, col)
+        return mk("ListLit", [[lit(x) for x in v]], line, col)
+    fn walk(q):
+        if type(q) == type(""):
+            if q == "_" and wild:
+                return ["_"]
+            names.append(q)
+            return ["n"]
+        if is_tup(q) and q[1] == "*":
+            if q[2] != "_" or not wild:
+                names.append(q[2])
+            return ["*", 0 if q[2] == "_" and wild else 1]
+        if is_tup(q) and q[1] == "rec":
+            return ["rec", q[3], q[4], [[f[1], walk(f[2])] for f in q[2]]]
+        if is_tup(q) and q[1] == "expr":
+            names.append(q[2])
+            return ["n"]
+        if is_pl(q):
+            return ["seq", q[1], q[2], [walk(x) for x in pl_items(q)]]
+        return ["seq", line, col, [walk(x) for x in q]]
+    return lit(walk(p))
+
+# ---------------------------------------------------------------- Python's local-variable rule
+fn target_names(t, out):
+    if K(t, "Name"):
+        out.append(F(t, 0))
+    elif KS(t, {"TupleLit", "ListLit"}):
+        for x in F(t, 0):
+            target_names(F(x, 0) if K(x, "Spread") else x, out)
+
+fn pattern_names(p, out):
+    if type(p) == type(""):
+        out.append(p)
+    elif is_tup(p):
+        out.append(p[2])
+    elif is_pl(p):
+        for x in pl_items(p):
+            pattern_names(x, out)
+    elif is_list(p):
+        for x in p:
+            pattern_names(x, out)
+
+fn scan_scope(stmts, explicit, assigned, glob, nested, depth):
+    for s in stmts:
+        let k = s[0]
+        if k == "Assign":
+            target_names(F(s, 0), assigned)
+            if F(s, 2) != none:
+                for t in F(s, 2):
+                    target_names(t, assigned)
+        elif k == "Let":
+            pattern_names(F(s, 0), explicit)
+        elif k == "FnDef" or k == "StructDef" or k == "ClassDef":
+            explicit.append(F(s, 0))
+            nested.append(s)
+        elif k == "Global":
+            for n in F(s, 0):
+                glob.append(n)
+        elif k == "Use" or k == "Import":
+            let got = explicit if depth == 0 else assigned
+            if F(s, 1) != none:
+                got.append(F(s, 1))
+            elif k == "Use" and F(s, 3):
+                got.append(F(s, 0).split(".")[0])
+            if F(s, 2) != none:
+                for na in F(s, 2):
+                    got.append(na[2] if na[2] != none else na[1])
+        elif k == "Test":
+            nested.append(s)
+        elif k == "If":
+            for br in F(s, 0):
+                scan_scope(br[2], explicit, assigned, glob, nested, depth + 1)
+            scan_scope(F(s, 1) ?? [], explicit, assigned, glob, nested, depth + 1)
+        elif k == "While":
+            scan_scope(F(s, 1), explicit, assigned, glob, nested, depth + 1)
+            scan_scope(F(s, 2) ?? [], explicit, assigned, glob, nested, depth + 1)
+        elif k == "For":
+            scan_scope(F(s, 2), explicit, assigned, glob, nested, depth + 1)
+            scan_scope(F(s, 4) ?? [], explicit, assigned, glob, nested, depth + 1)
+        elif k == "Try":
+            scan_scope(F(s, 0), explicit, assigned, glob, nested, depth + 1)
+            for h in F(s, 1):
+                scan_scope(h[3], explicit, assigned, glob, nested, depth + 1)
+            scan_scope(F(s, 2) ?? [], explicit, assigned, glob, nested, depth + 1)
+            scan_scope(F(s, 3) ?? [], explicit, assigned, glob, nested, depth + 1)
+        elif k == "With":
+            scan_scope(F(s, 1), explicit, assigned, glob, nested, depth + 1)
+        elif k == "Match":
+            for c in F(s, 1):
+                scan_scope(c[3], explicit, assigned, glob, nested, depth + 1)
+
+fn python_locals(body, outer, params, is_class):
+    var explicit = list(params)
+    var assigned = []
+    var glob = []
+    var nested = []
+    scan_scope(body, explicit, assigned, glob, nested, 0)
+    var known = set(explicit)
+    for g in glob:
+        known.add(g)
+    for o in outer:
+        known.add(o)
+    var new = []
+    for n in assigned:
+        if not (n in known):
+            known.add(n)
+            new.append(n)
+    if len(new) > 0:
+        let at = 1 if len(body) > 0 and K(body[0], "ExprStmt") and K(F(body[0], 0), "Str") else 0
+        let line = LN(body[at]) if at < len(body) else 0
+        body.insert(at, mk("Declare", [new], line, 1))
+    var inner = []
+    if is_class:
+        inner = list(outer)
+    else:
+        var u = set(outer)
+        for e in explicit:
+            u.add(e)
+        for g in glob:
+            u.add(g)
+        inner = list(u)
+    for s in nested:
+        if s[0] == "FnDef":
+            if not F(s, 5) and is_list(F(s, 4)):
+                python_locals(F(s, 4), inner, set([F(p, 0) for p in F(s, 2) if F(p, 0) != none]), false)
+        elif s[0] == "ClassDef":
+            python_locals(F(s, 3), inner, set(), true)
+        elif s[0] == "StructDef":
+            for m in F(s, 2):
+                if K(m, "FnDef") and not F(m, 5) and is_list(F(m, 4)):
+                    python_locals(F(m, 4), inner, set([F(p, 0) for p in F(m, 2) if F(p, 0) != none]), false)
+        elif s[0] == "Test":
+            python_locals(F(s, 1), inner, set(), false)
+
+# ---------------------------------------------------------------- the parser's state (one parse at a time;
+# an f-string's expressions are parsed with the state saved and put back)
+var P_t = []
+var P_i = 0
+var P_last = 0
+var P_pyc = false
+var P_queued = []
+var P_pp = []
+var P_aliases = {}
+
+fn python_def(toks):
+    var j = 0
+    while j < len(toks):
+        let t = toks[j]
+        if t[0] == "NAME" and t[1] in PY_CONSTS and not (j > 0 and toks[j - 1][0] == "OP" and (toks[j - 1][1] == "." or toks[j - 1][1] == "?.")):
+            t[0] = "KW"
+            t[1] = PY_CONSTS[t[1]]
+        j += 1
+    j = 0
+    while j < len(toks) - 2:
+        let t = toks[j]
+        if t[0] == "NAME" and t[1] == "def" and toks[j + 1][0] == "NAME" and toks[j + 2][0] == "OP" and (toks[j + 2][1] == "(" or toks[j + 2][1] == "["):
+            let p = toks[j - 1] if j > 0 else none
+            if p == none or p[0] in ("NEWLINE", "INDENT", "DEDENT") or (p[0] == "NAME" and p[1] == "async"):
+                t[0] = "KW"
+                t[1] = "fn"
+        j += 1
+
+fn start(tokens):
+    P_last = len(tokens) - 1
+    var padded = list(tokens)
+    if len(tokens) > 0:
+        for k in range(8):
+            padded.append(tokens[-1])
+    P_t = padded
+    P_i = 0
+    P_pyc = false
+    P_queued = []
+    P_pp = []
+    P_aliases = {}
+    python_def(P_t)
+
+fn peek(k=0):
+    let j = P_i + k
+    return P_t[j] if j <= P_last + 8 else P_t[-1]
+fn nxt():
+    let tok = P_t[P_i]
+    if P_i < P_last:
+        P_i += 1
+    return tok
+fn at(ty, k=0) = peek(k)[0] == ty
+fn at_v(ty, v, k=0) = peek(k)[0] == ty and peek(k)[1] == v
+fn at_op(v, k=0) = peek(k)[0] == "OP" and peek(k)[1] == v
+fn at_kw(v, k=0) = peek(k)[0] == "KW" and peek(k)[1] == v
+fn at_word(v, k=0) = peek(k)[0] == "NAME" and peek(k)[1] == v
+fn touching(k):
+    let a = P_t[P_i]
+    let b = peek(k)
+    return a[2] == b[2] and b[3] == a[3] + len(str(a[1]))
+fn accept_op(v):
+    if at_op(v):
+        return nxt()
+    return none
+fn accept_kw(v):
+    if at_kw(v):
+        return nxt()
+    return none
+fn error(msg, tok=none):
+    let t = tok ?? peek()
+    raise ParseError(msg, t[2], t[3])
+fn desc(tok):
+    if tok[0] == "EOF":
+        return "end of file"
+    if tok[0] == "NEWLINE":
+        return "end of line"
+    if tok[0] == "INDENT":
+        return "indentation"
+    if tok[0] == "DEDENT":
+        return "end of block"
+    return f"'{tok[1]}'"
+fn expect_op(v, ctx=""):
+    if not at_op(v):
+        let tok = peek()
+        let prev = P_t[P_i - 1] if P_i > 0 else none
+        if v == ":" and tok[0] == "OP" and tok[1] == "=":
+            error(f"expected ':'{ctx}, found '=' (to compare two values write ==)")
+        if v in (")", "]", "}") and prev != none and tok[2] > prev[2]:
+            let opener = {")": "(", "]": "[", "}": "{"}[v]
+            let pv = str(prev[1] ?? "")
+            error(f"'{opener}' is not closed: expected '{v}'{ctx} at the end of line {prev[2]}", [tok[0], tok[1], prev[2], prev[3] + max(1, len(pv)), none, none])
+        error(f"expected '{v}'{ctx}, found {desc(tok)}")
+    return nxt()
+fn expect_kw(v, ctx=""):
+    if not at_kw(v):
+        error(f"expected '{v}'{ctx}, found {desc(peek())}")
+    return nxt()
+fn expect_word(v, ctx=""):
+    if not at_word(v):
+        error(f"expected '{v}'{ctx}, found {desc(peek())}")
+    return nxt()
+fn expect_name(ctx=""):
+    if peek()[0] != "NAME":
+        error(f"expected a name{ctx}, found {desc(peek())}")
+    return nxt()
+fn expect_eol():
+    let tok = peek()
+    if tok[0] == "NEWLINE":
+        nxt()
+    elif tok[0] != "DEDENT" and tok[0] != "EOF":
+        error(f"expected end of line, found {desc(tok)}")
+fn eol_like(k=0) = peek(k)[0] in ("NEWLINE", "DEDENT", "EOF")
+fn drain():
+    if len(P_queued) == 0:
+        return []
+    let out = P_queued
+    P_queued = []
+    return out
+
+# ---------------------------------------------------------------- program and blocks
+fn parse_program():
+    var body = []
+    while peek()[0] != "EOF":
+        if peek()[0] == "NEWLINE":
+            nxt()
+            continue
+        if peek()[0] == "INDENT":
+            error("unexpected indentation")
+        body.append(statement())
+        for s in drain():
+            body.append(s)
+    python_locals(body, [], set(), false)
+    return mk("Program", [body], 1, 1)
+
+fn block():
+    expect_op(":", " to start a block")
+    if peek()[0] == "NEWLINE":
+        nxt()
+        if peek()[0] != "INDENT":
+            error("expected an indented block")
+        nxt()
+        var body = []
+        while peek()[0] != "DEDENT" and peek()[0] != "EOF":
+            if peek()[0] == "NEWLINE":
+                nxt()
+                continue
+            body.append(statement())
+            for s in drain():
+                body.append(s)
+        if peek()[0] == "DEDENT":
+            nxt()
+        return body
+    var one = [statement()]
+    for s in drain():
+        one.append(s)
+    return one
+
+fn soft(word):
+    let tok = peek()
+    if tok[0] != "NAME" or tok[1] != word:
+        return false
+    let n1 = peek(1)
+    if word == "with" and n1[0] == "OP" and n1[1] == "(":
+        var k = 1
+        var last = none
+        while true:
+            let t = peek(k)
+            if t[0] == "NEWLINE" or t[0] == "EOF":
+                break
+            last = t
+            k += 1
+        return last != none and last[0] == "OP" and last[1] == ":"
+    if n1[0] == "OP" and n1[1] in NOT_STMT_AFTER:
+        return false
+    return not (n1[0] in ("NEWLINE", "EOF", "DEDENT")) or word == "pass"
+
+# ---------------------------------------------------------------- statements
+fn statement():
+    let tok = peek()
+    let L = tok[2]
+    let C = tok[3]
+    if tok[0] == "NAME" and peek(1)[0] == "NAME" and tok[1] in ("function", "func", "fun"):
+        error(f"Apsi defines functions with 'fn': fn {peek(1)[1]}(...):")
+    if tok[0] == "NAME" and tok[1] == "print" and peek(1)[0] in ("STRING", "FSTRING", "NUMBER"):
+        error("print is a function: write print(...) with parentheses", peek(1))
+    if tok[0] == "NAME" and peek(1)[0] == "OP" and (peek(1)[1] == "+" or peek(1)[1] == "-") and peek(2)[0] == "OP" and peek(2)[1] == peek(1)[1] and peek(3)[0] in ("NEWLINE", "EOF"):
+        let op = peek(1)[1]
+        error(f"Apsi has no {op}{op}: write {tok[1]} {op}= 1", peek(1))
+    if tok[0] == "NAME" and at_op(":", 1) and not (tok[1] in BLOCK_WORDS) and not (peek(2)[0] in ("NEWLINE", "EOF", "INDENT")):
+        return annotated_assign()
+    if tok[0] == "OP" and tok[1] == "@":
+        return decorated()
+    if tok[0] == "NAME" and tok[1] == "async" and (at_kw("fn", 1) or at_word("with", 1) or at_kw("for", 1)):
+        nxt()
+        let st = statement()
+        set_async(st)
+        return st
+    if tok[0] == "NAME" and tok[1] == "type" and at("NAME", 1) and at_op("=", 2):
+        return type_alias()
+    if soft("class") and at("NAME", 1):
+        return class_def([])
+    if soft("with"):
+        return with_stmt()
+    if soft("enum") and at("NAME", 1) and peek(2)[0] == "OP" and peek(2)[1] == ":":
+        return enum_def()
+    if tok[0] == "NAME" and tok[1] == "match" and not (peek(1)[0] == "OP" and peek(1)[1] in NOT_STMT_AFTER and peek(1)[1] != "(" and peek(1)[1] != "["):
+        let m = try_match()
+        if m != none:
+            return m
+    if tok[0] == "NAME" and tok[1] == "from" and ((peek(1)[0] in ("NAME", "STRING") and (at_kw("import", 2) or (peek(1)[0] == "NAME" and at_op(".", 2)))) or (peek(1)[0] == "OP" and (peek(1)[1] == "." or peek(1)[1] == ".."))):
+        return from_import()
+    if soft("del"):
+        nxt()
+        var targets = [postfix_target()]
+        while accept_op(",") != none:
+            targets.append(postfix_target())
+        expect_eol()
+        return mk("Del", [targets], L, C)
+    if (soft("global") or soft("nonlocal")) and at("NAME", 1):
+        let word = nxt()[1]
+        var names = [expect_name()[1]]
+        while accept_op(",") != none:
+            names.append(expect_name()[1])
+        expect_eol()
+        return mk("Global", [names, word == "nonlocal"], L, C)
+    if tok[0] == "NAME" and tok[1] == "parallel" and at_kw("for", 1):
+        nxt()
+        let loop = for_stmt()
+        setF(loop, 3, true)
+        return loop
+    if tok[0] == "KW":
+        let v = tok[1]
+        if v == "let" or v == "var":
+            return let_stmt()
+        if v == "fn" and at("NAME", 1):
+            return fn_def([])
+        if v == "struct":
+            return struct_def()
+        if v == "if":
+            return if_stmt()
+        if v == "while":
+            nxt()
+            let cond = expr()
+            let body = block()
+            return mk("While", [cond, body, loop_else()], L, C)
+        if v == "for":
+            return for_stmt()
+        if v == "return":
+            nxt()
+            var val = none
+            if not eol_like():
+                val = tuple_expr()
+            expect_eol()
+            return mk("Return", [val], L, C)
+        if v == "break" or v == "continue" or v == "pass":
+            nxt()
+            expect_eol()
+            return mk({"break": "Break", "continue": "Continue", "pass": "Pass"}[v], [], L, C)
+        if v == "use":
+            return use_stmt()
+        if v == "import":
+            nxt()
+            if peek()[0] == "NAME":
+                return python_import(tok)
+            if peek()[0] != "STRING":
+                error("expected a module name or a file path string after import, e.g. import json or import \"lib.apsi\"")
+            let path = nxt()[1]
+            var alias = none
+            if accept_kw("as") != none:
+                alias = expect_name(" after 'as'")[1]
+            expect_eol()
+            return mk("Import", [path, alias, none], L, C)
+        if v == "assert":
+            nxt()
+            let cond = expr()
+            let msg = expr() if accept_op(",") != none else none
+            expect_eol()
+            return mk("Assert", [cond, msg], L, C)
+        if v == "evolve":
+            return evolve_stmt()
+    if tok[0] == "NAME" and tok[1] == "try" and at_op(":", 1):
+        return try_stmt()
+    if tok[0] == "NAME" and tok[1] == "raise" and not (at_op("=", 1) or at_op(".", 1) or at_op("[", 1) or at_op(",", 1)):
+        nxt()
+        var val = none
+        var cause = none
+        if not eol_like():
+            val = expr()
+            if peek()[0] == "NAME" and peek()[1] == "from":
+                nxt()
+                cause = expr()
+        expect_eol()
+        return mk("Raise", [val, cause], L, C)
+    if tok[0] == "NAME" and tok[1] == "yield" and not (at_op("=", 1) or at_op(".", 1) or (at_op("[", 1) and touching(1))):
+        nxt()
+        var frm = false
+        if peek()[0] == "NAME" and peek()[1] == "from":
+            nxt()
+            frm = true
+        let val = none if eol_like() else tuple_expr()
+        expect_eol()
+        return mk("Yield", [val, frm], L, C)
+    if tok[0] == "NAME" and tok[1] == "test" and at("STRING", 1):
+        nxt()
+        let name = nxt()[1]
+        return mk("Test", [name, block()], L, C)
+    if tok[0] == "NAME" and at_op("'", 1):
+        nxt()
+        nxt()
+        expect_op("=", " in derivative statement (x' = ...)")
+        let e = expr()
+        expect_eol()
+        return mk("Deriv", [tok[1], e], L, C)
+    return simple_stmt()
+
+# the is_async field of FnDef (7), For (5) and With (2)
+fn set_async(st):
+    if st[0] == "FnDef":
+        setF(st, 7, true)
+    elif st[0] == "For":
+        setF(st, 5, true)
+    elif st[0] == "With":
+        setF(st, 2, true)
+
+fn skip_nl():
+    while peek()[0] == "NEWLINE":
+        nxt()
+
+fn try_stmt():
+    let tok = nxt()
+    let body = block()
+    var handlers = []
+    skip_nl()
+    var star = false
+    var kpos = []
+    while peek()[0] == "NAME" and peek()[1] == "except":
+        nxt()
+        if accept_op("*") != none:
+            star = true
+        var kinds = []
+        var name = none
+        var where = []
+        if not at_op(":"):
+            if not at_kw("as"):
+                let paren = accept_op("(")
+                while true:
+                    let ktok = expect_name(" (an error kind such as ValueError)")
+                    where.append(T([ktok[2], ktok[3]]))
+                    var part = ktok[1]
+                    while accept_op(".") != none:
+                        part += "." + expect_name()[1]
+                    kinds.append(part)
+                    if accept_op(",") == none:
+                        break
+                    if paren != none and at_op(")"):
+                        break
+                if paren != none:
+                    expect_op(")")
+            if accept_kw("as") != none:
+                name = expect_name(" after 'as'")[1]
+        handlers.append(T([kinds, name, block()]))
+        kpos.append(where)
+        skip_nl()
+    var else_body = none
+    var final_body = none
+    if len(handlers) > 0 and at_kw("else"):
+        nxt()
+        else_body = block()
+        skip_nl()
+    if peek()[0] == "NAME" and peek()[1] == "finally" and at_op(":", 1):
+        nxt()
+        final_body = block()
+    if len(handlers) == 0 and final_body == none:
+        error("'try' needs at least one 'except' or a 'finally' block", tok)
+    return mk("Try", [body, handlers, else_body, final_body, true if star else none, kpos], tok[2], tok[3])
+
+fn rhs():
+    if at_word("yield") and not at_op("=", 1):
+        let tok = nxt()
+        var frm = false
+        if at_word("from"):
+            nxt()
+            frm = true
+        let val = none if eol_like() else tuple_expr()
+        return mk("YieldExpr", [val, frm], tok[2], tok[3])
+    return tuple_expr()
+
+fn expr_pattern(e):
+    if K(e, "Name"):
+        return F(e, 0)
+    if KS(e, {"TupleLit", "ListLit"}):
+        return PL([expr_pattern(x) for x in F(e, 0)], LN(e), CL(e))
+    if K(e, "Spread") and not F(e, 1) and K(F(e, 0), "Name"):
+        return T(["*", F(F(e, 0), 0)])
+    if K(e, "SetLit"):
+        var all_names = true
+        for x in F(e, 0):
+            if not K(x, "Name"):
+                all_names = false
+        if all_names:
+            return T(["rec", [T([F(x, 0), F(x, 0)]) for x in F(e, 0)], LN(e), CL(e)])
+    if K(e, "DictLit") and len(F(e, 0)) > 0:
+        var all_names = true
+        for kv in F(e, 0):
+            if not K(kv[1], "Name"):
+                all_names = false
+        if all_names:
+            return T(["rec", [T([F(kv[1], 0), expr_pattern(kv[2])]) for kv in F(e, 0)], LN(e), CL(e)])
+    if KS(e, {"Attr", "Index"}):
+        return T(["expr", e])
+    raise ParseError("cannot assign to this expression", LN(e), CL(e))
+
+fn assign_destructures(lhs):
+    if KS(lhs, {"SetLit", "DictLit"}):
+        return true
+    if not KS(lhs, {"TupleLit", "ListLit"}):
+        return false
+    for x in F(lhs, 0):
+        if KS(x, {"TupleLit", "ListLit", "SetLit", "DictLit"}) or (K(x, "Name") and F(x, 0) == "_") or (K(x, "Spread") and K(F(x, 0), "Name") and F(F(x, 0), 0) == "_"):
+            return true
+    return false
+
+fn simple_stmt():
+    let tok = peek()
+    let L = tok[2]
+    let C = tok[3]
+    let lhs = tuple_expr()
+    if at_op("=") and not P_pyc and assign_destructures(lhs):
+        nxt()
+        let pat = expr_pattern(lhs)
+        let val = rhs()
+        expect_eol()
+        var names = []
+        let spec = destr_spec(pat, names, LN(lhs), CL(lhs), true)
+        let tmp = f"__d{next_d()}"
+        let call = mk("Call", [mk("Name", ["__destructure"], L, C), [mk("Name", [tmp], L, C), spec], []], L, C)
+        let targets = [mk("Name", [n], L, C) if type(n) == type("") else n for n in names]
+        var out = [mk("Let", [[tmp], none, val, false], L, C)]
+        if len(targets) == 0:
+            out.append(mk("ExprStmt", [call], L, C))
+        elif len(targets) == 1:
+            out.append(mk("Assign", [targets[0], mk("Index", [call, mk("Num", [0, "0", none], L, C)], L, C), none], L, C))
+        else:
+            out.append(mk("Assign", [mk("TupleLit", [targets], L, C), call, none], L, C))
+        for s in out[1:]:
+            P_queued.append(s)
+        return out[0]
+    if at_op("="):
+        nxt()
+        var targets = [target(lhs)]
+        var val = rhs()
+        while accept_op("=") != none:
+            targets.append(target(val))
+            val = rhs()
+        expect_eol()
+        return mk("Assign", [targets[0], val, targets[1:] if len(targets) > 1 else none], L, C)
+    if peek()[0] == "OP" and peek()[1] in AUG_OPS:
+        let full = nxt()[1]
+        let op = full[:len(full) - 1]
+        if op == "^" and not P_pyc:
+            error("'^=' is only available after `use pycompat` (in Apsi '^' is a power)", tok)
+        if not KS(lhs, {"Name", "Attr", "Index"}):
+            error("invalid target for augmented assignment", tok)
+        let val = rhs()
+        expect_eol()
+        return mk("AugAssign", [lhs, op, val], L, C)
+    expect_eol()
+    return mk("ExprStmt", [lhs], L, C)
+
+fn target(t0):
+    var t = t0
+    if K(t, "ListLit"):
+        t = mk("TupleLit", [F(t, 0)], LN(t), CL(t))
+    check_target(t, false)
+    return t
+
+fn check_target(t, star_ok):
+    if KS(t, {"TupleLit", "ListLit"}):
+        var stars = 0
+        for x in F(t, 0):
+            if K(x, "Spread"):
+                stars += 1
+        if stars > 1:
+            raise ParseError("only one starred name is allowed in an assignment", LN(t), CL(t))
+        for x in F(t, 0):
+            check_target(x, true)
+    elif K(t, "Spread") and star_ok and not F(t, 1):
+        check_target(F(t, 0), false)
+    elif not KS(t, {"Name", "Attr", "Index"}):
+        raise ParseError("cannot assign to this expression", LN(t), CL(t))
+
+fn postfix_target():
+    let t = postfix()
+    if not KS(t, {"Name", "Attr", "Index"}):
+        if K(t, "TupleLit"):
+            return t
+        raise ParseError("cannot delete this expression", LN(t), CL(t))
+    return t
+
+# ---------------------------------------------------------------- match / case
+fn try_match():
+    let save = P_i
+    let tok = nxt()
+    var ok = true
+    try:
+        let subject0 = tuple_expr()
+        if not at_op(":"):
+            ok = false
+        else:
+            nxt()
+            if peek()[0] != "NEWLINE":
+                ok = false
+            else:
+                nxt()
+                skip_nl()
+                if peek()[0] != "INDENT" or not (peek(1)[0] == "NAME" and peek(1)[1] == "case"):
+                    ok = false
+    except ValueError as e:
+        ok = false
+    if not ok:
+        P_i = save
+        return none
+    P_i = save
+    nxt()
+    let subject = tuple_expr()
+    nxt()
+    nxt()
+    skip_nl()
+    nxt()
+    var cases = []
+    while peek()[0] == "NAME" and peek()[1] == "case":
+        nxt()
+        let pat = pattern_top()
+        var guard = none
+        if accept_kw("if") != none:
+            guard = expr()
+        cases.append(T([pat, guard, block()]))
+        skip_nl()
+    if peek()[0] == "DEDENT":
+        nxt()
+    return mk("Match", [subject, cases], tok[2], tok[3])
+
+fn pattern_top():
+    let p = pattern_as()
+    if at_op(","):
+        var items = [p]
+        while accept_op(",") != none:
+            if at_op(":") or at_kw("if"):
+                break
+            items.append(pattern_as())
+        return T(["seq", items])
+    return p
+
+fn pattern_as():
+    let p = pattern_or()
+    if accept_kw("as") != none:
+        return T(["as", p, expect_name(" after 'as'")[1]])
+    return p
+
+fn pattern_or():
+    var alts = [pattern_one()]
+    while accept_op("|") != none:
+        alts.append(pattern_one())
+    return alts[0] if len(alts) == 1 else T(["or", alts])
+
+fn pattern_one():
+    let tok = peek()
+    if tok[0] == "OP" and tok[1] == "*":
+        nxt()
+        let n = expect_name(" after '*'")[1]
+        return T(["star", none if n == "_" else n])
+    if tok[0] == "OP" and (tok[1] == "(" or tok[1] == "["):
+        let close = ")" if nxt()[1] == "(" else "]"
+        var items = []
+        var trailing = false
+        while not at_op(close):
+            items.append(pattern_as())
+            trailing = accept_op(",") != none
+            if not trailing:
+                break
+        expect_op(close)
+        if close == ")" and len(items) == 1 and not trailing:
+            return items[0]
+        return T(["seq", items])
+    if tok[0] == "OP" and tok[1] == "{" and peek(1)[0] == "NAME" and (at_op(",", 2) or at_op("}", 2) or (at_op(":", 2) and not at_op(".", 1))):
+        nxt()
+        var kws = []
+        while not at_op("}"):
+            let f = expect_name(" (a field name) in a field pattern {x, y}")
+            if accept_op(":") != none:
+                kws.append(T([f[1], pattern_as()]))
+            else:
+                kws.append(T([f[1], T(["wild"]) if f[1] == "_" else T(["capture", f[1]])]))
+            if accept_op(",") == none:
+                break
+        expect_op("}", " to close the field pattern")
+        return T(["class", "object", [], kws])
+    if tok[0] == "OP" and tok[1] == "{":
+        nxt()
+        var pairs = []
+        var rest = none
+        while not at_op("}"):
+            if accept_op("**") != none:
+                rest = expect_name()[1]
+            else:
+                let key = pattern_literal_or_value()
+                expect_op(":")
+                pairs.append(T([key, pattern_as()]))
+            if accept_op(",") == none:
+                break
+        expect_op("}")
+        return T(["map", pairs, rest])
+    if tok[0] == "NAME":
+        let name = nxt()[1]
+        var dotted = name
+        while at_op(".") and peek(1)[0] in ("NAME", "KW"):
+            nxt()
+            dotted += "." + nxt()[1]
+        if at_op("("):
+            nxt()
+            var pos = []
+            var kws = []
+            while not at_op(")"):
+                if peek()[0] == "NAME" and at_op("=", 1):
+                    let k = nxt()[1]
+                    nxt()
+                    kws.append(T([k, pattern_as()]))
+                else:
+                    pos.append(pattern_as())
+                if accept_op(",") == none:
+                    break
+            expect_op(")")
+            return T(["class", dotted, pos, kws])
+        if "." in dotted:
+            return T(["value", dotted])
+        return T(["wild"]) if name == "_" else T(["capture", name])
+    return T(["lit", pattern_literal_or_value()])
+
+fn pattern_literal_or_value():
+    let tok = peek()
+    if tok[0] == "NAME":
+        var dotted = nxt()[1]
+        while accept_op(".") != none:
+            dotted += "." + nxt()[1]
+        return mk("Name", [dotted], tok[2], tok[3]) if not ("." in dotted) else T(["value", dotted])
+    return unary()
+
+fn loop_else():
+    let save = P_i
+    skip_nl()
+    if at_kw("else"):
+        nxt()
+        return block()
+    P_i = save
+    return none
+
+fn with_stmt():
+    let tok = nxt()
+    var items = []
+    var pre_with = []
+    while true:
+        let e = expr()
+        var tg = none
+        if accept_kw("as") != none:
+            let ttok = peek()
+            tg = target_pattern()
+            if destr_complex(tg, false):
+                let tmp = f"__d{next_d()}"
+                for s in destructure_into(tg, mk("Name", [tmp], ttok[2], ttok[3]), false, ttok, none):
+                    pre_with.append(s)
+                tg = tmp
+        items.append(T([e, tg]))
+        if accept_op(",") == none:
+            break
+    return mk("With", [items, pre_with + block(), none], tok[2], tok[3])
+
+fn target_pattern():
+    if at_op("*"):
+        nxt()
+        return T(["*", expect_name(" after '*'")[1]])
+    if at_op("(") or at_op("["):
+        let open_ = nxt()
+        let close = ")" if open_[1] == "(" else "]"
+        var items = [target_pattern()]
+        while accept_op(",") != none:
+            if at_op(close):
+                break
+            items.append(target_pattern())
+        expect_op(close)
+        return PL(items, open_[2], open_[3])
+    if at_op("{"):
+        return record_pattern()
+    if peek()[0] == "NAME" and (at_op(".", 1) or at_op("[", 1)):
+        let t = postfix()
+        if not KS(t, {"Attr", "Index"}):
+            error("expected a name, an attribute or an index as a target")
+        return T(["expr", t])
+    return expect_name(" as a target")[1]
+
+fn record_pattern():
+    let open_ = nxt()
+    var fields = []
+    while not at_op("}"):
+        let f = expect_name(" (a field name) in a record pattern {x, y}")
+        let sub = target_pattern() if accept_op(":") != none else f[1]
+        for g in fields:
+            if g[1] == f[1]:
+                error(f"field '{f[1]}' appears twice in this pattern", f)
+        fields.append(T([f[1], sub]))
+        if accept_op(",") == none:
+            break
+    expect_op("}", " to close the record pattern")
+    if len(fields) == 0:
+        error("a record pattern names at least one field: {x, y}", open_)
+    return T(["rec", fields, open_[2], open_[3]])
+
+fn destructure_into(pattern, value, mutable, tok, type_):
+    var names = []
+    let spec = destr_spec(pattern, names, tok[2], tok[3], not P_pyc)
+    let tmp = f"__d{next_d()}"
+    let L = tok[2]
+    let C = tok[3]
+    var out = [mk("Let", [[tmp], none, value, false], L, C)]
+    let call = mk("Call", [mk("Name", ["__destructure"], L, C), [mk("Name", [tmp], L, C), spec], []], L, C)
+    if len(names) == 0:
+        out.append(mk("ExprStmt", [call], L, C))
+    elif len(names) == 1:
+        out.append(mk("Let", [names, type_, mk("Index", [call, mk("Num", [0, "0", none], L, C)], L, C), mutable], L, C))
+    else:
+        out.append(mk("Let", [names, none, call, mutable], L, C))
+    return out
+
+fn class_def(decos):
+    let tok = nxt()
+    let name = expect_name(" after 'class'")[1]
+    var bases = []
+    var kwargs = []
+    if accept_op("(") != none:
+        while not at_op(")"):
+            if at_op("*") or at_op("**"):
+                let st = nxt()
+                let sp = mk("Spread", [expr(), st[1] == "**"], st[2], st[3])
+                if F(sp, 1):
+                    kwargs.append(T([none, sp]))
+                else:
+                    bases.append(sp)
+            elif peek()[0] in ("NAME", "KW") and at_op("=", 1):
+                let k = nxt()[1]
+                nxt()
+                kwargs.append(T([k, expr()]))
+            else:
+                bases.append(expr())
+            if accept_op(",") == none:
+                break
+        expect_op(")", " to close the base classes")
+    expect_op(":", " after the class header")
+    var body = []
+    if peek()[0] == "NEWLINE":
+        nxt()
+        if peek()[0] != "INDENT":
+            error("expected an indented class body")
+        nxt()
+        while peek()[0] != "DEDENT" and peek()[0] != "EOF":
+            if peek()[0] == "NEWLINE":
+                nxt()
+                continue
+            body.append(class_item())
+            for s in drain():
+                body.append(s)
+        if peek()[0] == "DEDENT":
+            nxt()
+    else:
+        body.append(class_item())
+    return mk("ClassDef", [name, bases, kwargs, body, decos], tok[2], tok[3])
+
+fn class_item():
+    let tok = peek()
+    if tok[0] == "NAME" and at_op(":", 1) and not (tok[1] in ("try", "finally", "except", "with")):
+        nxt()
+        nxt()
+        let s0 = P_i
+        let ann = expr()
+        let text = tokens_text(P_t[s0:P_i])
+        let val = rhs() if accept_op("=") != none else none
+        expect_eol()
+        return mk("FieldDef", [tok[1], T([ann, text]), val], tok[2], tok[3])
+    return statement()
+
+fn let_stmt():
+    var tok = nxt()
+    let mutable = tok[1] == "var"
+    fn one():
+        if accept_op("*") != none:
+            return T(["*", expect_name(" after '*'")[1]])
+        if at_op("(") or at_op("[") or at_op("{"):
+            return target_pattern()
+        return expect_name(f" after '{tok[1]}'")[1]
+    let first = peek()
+    var names = [one()]
+    while accept_op(",") != none:
+        names.append(one())
+    if len(names) > 1 or type(names[0]) != type(""):
+        tok = [tok[0], tok[1], first[2], first[3], none, none]
+    if len(names) == 1 and is_pl(names[0]):
+        names = pl_items(names[0])
+    var type_ = none
+    if accept_op(":") != none:
+        if len(names) > 1 or type(names[0]) != type(""):
+            error("a type annotation needs a single variable")
+        type_ = type_expr(false)
+    if (P_pyc and mutable and type_ == none and at("NEWLINE")) or (P_pyc and mutable and at("EOF")):
+        expect_eol()
+        return mk("Let", [names, none, none, true], tok[2], tok[3])
+    expect_op("=", f" in '{tok[1]}' declaration")
+    let val = rhs()
+    expect_eol()
+    var any_pl = false
+    for t in names:
+        if is_pl(t):
+            any_pl = true
+    if destr_complex(names if len(names) > 1 else names[0], not P_pyc) or any_pl:
+        let nodes = destructure_into(names[0] if len(names) == 1 else PL(names, tok[2], tok[3]), val, mutable, tok, type_)
+        for s in nodes[1:]:
+            P_queued.append(s)
+        return nodes[0]
+    return mk("Let", [names, type_, val, mutable], tok[2], tok[3])
+
+fn decorated():
+    var decos = []
+    while at_op("@"):
+        nxt()
+        decos.append(expr())
+        expect_eol()
+        skip_nl()
+    if soft("class") and at("NAME", 1):
+        return class_def(decos)
+    var is_async = false
+    if at_word("async") and at_kw("fn", 1):
+        nxt()
+        is_async = true
+    if not at_kw("fn"):
+        error("decorators must be followed by a function or class definition")
+    let f = fn_def(decos)
+    setF(f, 7, is_async)
+    return f
+
+fn params():
+    expect_op("(")
+    var ps = []
+    while not at_op(")"):
+        var star = none
+        if at_op("/") and (at_op(",", 1) or at_op(")", 1)):
+            let tok = nxt()
+            ps.append(mk("Param", [none, none, none, "/"], tok[2], tok[3]))
+            if accept_op(",") == none:
+                break
+            continue
+        if at_op("*") and (at_op(",", 1) or at_op(")", 1)):
+            let tok = nxt()
+            ps.append(mk("Param", [none, none, none, "*"], tok[2], tok[3]))
+            if accept_op(",") == none:
+                break
+            continue
+        if at_op("*") or at_op("**"):
+            star = nxt()[1]
+            for p in ps:
+                if F(p, 0) != none and (F(p, 3) == star or F(p, 3) == "**"):
+                    error(f"only one '{star}' parameter is allowed, after the others")
+        if star == none and (at_op("(") or at_op("[") or at_op("{")):
+            let ptok = peek()
+            let pat = target_pattern()
+            let pname = f"__p{next_d()}"
+            P_pp.append([pname, pat, ptok])
+            let t = type_expr(false) if accept_op(":") != none else none
+            let d = expr() if accept_op("=") != none else none
+            ps.append(mk("Param", [pname, t, d, none], ptok[2], ptok[3]))
+            if accept_op(",") == none:
+                break
+            continue
+        let tok = expect_name(" for parameter")
+        let t = type_expr(false) if accept_op(":") != none else none
+        var d = none
+        if star == none and accept_op("=") != none:
+            d = expr()
+        if d == none and star == none:
+            var after_star = false
+            for p in ps:
+                if F(p, 3) != none and (F(p, 3) == "*" or F(p, 3) == "*args"):
+                    after_star = true
+            if not after_star:
+                var before = [p for p in ps if F(p, 2) != none and F(p, 3) == none]
+                if len(before) > 0:
+                    error(f"parameter '{tok[1]}' needs a default value: '{F(before[-1], 0)}' before it has one (put the parameters without defaults first)", tok)
+        ps.append(mk("Param", [tok[1], t, d, star], tok[2], tok[3]))
+        if accept_op(",") == none:
+            break
+    expect_op(")", " to close parameter list")
+    return ps
+
+fn fn_def(decos):
+    let tok = nxt()
+    let name = expect_name(" after 'fn'")[1]
+    var shape_params = []
+    if accept_op("[") != none:
+        while not at_op("]"):
+            shape_params.append(expect_name(" for shape parameter")[1])
+            if accept_op(",") == none:
+                break
+        expect_op("]")
+    let saved = P_pp
+    P_pp = []
+    let ps = params()
+    let mine = P_pp
+    P_pp = saved
+    if len(mine) > 0:
+        let f = fn_def_rest(tok, name, shape_params, ps, decos)
+        var pre = []
+        for m in mine:
+            for s in destructure_param(m[0], m[1], m[2]):
+                pre.append(s)
+        if F(f, 5):
+            let b = F(f, 4)
+            setF(f, 4, pre + [mk("Return", [b], LN(b), CL(b))])
+            setF(f, 5, false)
+        else:
+            setF(f, 4, pre + F(f, 4))
+        return f
+    return fn_def_rest(tok, name, shape_params, ps, decos)
+
+fn destructure_param(pname, pat, ptok):
+    if is_pl(pat) and not destr_complex(pat, true):
+        return [mk("Let", [pl_items(pat), none, mk("Name", [pname], ptok[2], ptok[3]), false], ptok[2], ptok[3])]
+    return destructure_into(pat, mk("Name", [pname], ptok[2], ptok[3]), false, ptok, none)
+
+fn fn_def_rest(tok, name, shape_params, ps, decos):
+    let ret = type_expr(false) if accept_op("->") != none else none
+    if accept_op("=") != none:
+        var body = none
+        if peek()[0] == "NEWLINE" and peek(1)[0] == "INDENT":
+            nxt()
+            nxt()
+            body = expr()
+            expect_eol()
+            skip_nl()
+            if peek()[0] != "DEDENT":
+                error("a '=' function body must be a single expression; use ':' for a block")
+            nxt()
+        else:
+            body = expr()
+            expect_eol()
+        return mk("FnDef", [name, shape_params, ps, ret, body, true, decos, none], tok[2], tok[3])
+    let body = block()
+    return mk("FnDef", [name, shape_params, ps, ret, body, false, decos, none], tok[2], tok[3])
+
+fn enum_def():
+    let kw = nxt()
+    let name = expect_name(" after 'enum'")
+    expect_op(":", " after the enum's name")
+    var members = []
+    fn member():
+        let t = expect_name(" (an enum member)")
+        let val = expr() if accept_op("=") != none else mk("NoneLit", [], t[2], t[3])
+        members.append(mk("TupleLit", [[mk("Str", [t[1]], t[2], t[3]), val]], t[2], t[3]))
+    if at("NEWLINE"):
+        expect_eol()
+        if not at("INDENT"):
+            error("an enum needs its members (on the same line or indented below it)")
+        nxt()
+        while not at("DEDENT") and not at("EOF"):
+            if at("NEWLINE"):
+                nxt()
+                continue
+            member()
+            while accept_op(",") != none:
+                if at("NEWLINE"):
+                    break
+                member()
+            expect_eol()
+        if at("DEDENT"):
+            nxt()
+    else:
+        member()
+        while accept_op(",") != none:
+            member()
+        expect_eol()
+    if len(members) == 0:
+        error("an enum needs at least one member")
+    let L = kw[2]
+    let C = kw[3]
+    let call = mk("Call", [mk("Name", ["enum_type"], L, C), [mk("Str", [name[1]], L, C), mk("ListLit", [members], L, C)], []], L, C)
+    return mk("Let", [[name[1]], none, call, false], L, C)
+
+fn struct_def():
+    let tok = nxt()
+    let name = expect_name(" after 'struct'")[1]
+    expect_op(":")
+    expect_eol()
+    if peek()[0] != "INDENT":
+        error("expected an indented struct body")
+    nxt()
+    var fields = []
+    var methods = []
+    while peek()[0] != "DEDENT" and peek()[0] != "EOF":
+        if peek()[0] == "NEWLINE":
+            nxt()
+            continue
+        if at_kw("fn") or at_op("@"):
+            methods.append(decorated() if at_op("@") else fn_def([]))
+            continue
+        if accept_kw("pass") != none:
+            expect_eol()
+            continue
+        let ftok = expect_name(" for struct field")
+        expect_op(":", " after field name")
+        let ft = type_expr(false)
+        let d = expr() if accept_op("=") != none else none
+        expect_eol()
+        fields.append(mk("Param", [ftok[1], ft, d, none], ftok[2], ftok[3]))
+    if peek()[0] == "DEDENT":
+        nxt()
+    return mk("StructDef", [name, fields, methods], tok[2], tok[3])
+
+fn if_stmt():
+    let tok = nxt()
+    let c0 = expr()
+    var branches = [T([c0, block()])]
+    var else_body = none
+    while true:
+        if at_kw("elif"):
+            nxt()
+            let c = expr()
+            branches.append(T([c, block()]))
+        elif at_kw("else"):
+            nxt()
+            if at_kw("if"):
+                error("write 'elif' for another condition (not 'else if')")
+            else_body = block()
+            break
+        else:
+            break
+    return mk("If", [branches, else_body], tok[2], tok[3])
+
+fn targets():
+    var pats = []
+    if at_op("(") or at_op("["):
+        let p = target_pattern()
+        if not at_op(","):
+            return p if is_pl(p) else [p]
+        pats = [p]
+    else:
+        pats = [target_pattern()]
+    while accept_op(",") != none:
+        if at_kw("in"):
+            break
+        pats.append(target_pattern())
+    return pats
+
+fn for_stmt():
+    let tok = nxt()
+    let ttok = peek()
+    let names = targets()
+    let ns = pl_items(names) if is_pl(names) else names
+    expect_kw("in", " in for loop")
+    let it = tuple_expr()
+    let body = block()
+    let pat = ns[0] if len(ns) == 1 else PL(ns, tok[2], tok[3])
+    var nested = false
+    if is_pl(pat):
+        for x in pl_items(pat):
+            if is_pl(x):
+                nested = true
+    if destr_complex(pat, false) or (nested and not P_pyc):
+        let tmp = f"__d{next_d()}"
+        let pre = destructure_into(pat, mk("Name", [tmp], tok[2], tok[3]), false, ttok, none)
+        return mk("For", [[tmp], it, pre + body, none, loop_else(), none, none], tok[2], tok[3])
+    return mk("For", [names, it, body, none, loop_else(), none, T([ttok[2], ttok[3]])], tok[2], tok[3])
+
+fn use_stmt():
+    let tok = nxt()
+    var parts = [expect_name(" after 'use'")[1]]
+    while accept_op(".") != none:
+        parts.append(expect_name()[1])
+    var alias = none
+    if accept_kw("as") != none:
+        alias = expect_name(" after 'as'")[1]
+    expect_eol()
+    if len(parts) == 1 and parts[0] == "pycompat" and alias == none:
+        P_pyc = true
+    return mk("Use", [".".join(parts), alias, none, none], tok[2], tok[3])
+
+fn annotated_assign():
+    let tok = nxt()
+    nxt()
+    let t = type_expr(false)
+    if accept_op("=") != none:
+        let val = rhs()
+        expect_eol()
+        return mk("Let", [[tok[1]], t, val, true], tok[2], tok[3])
+    expect_eol()
+    return mk("Declare", [[tok[1]]], tok[2], tok[3])
+
+fn python_import(tok):
+    var nodes = []
+    while true:
+        var parts = [expect_name(" after 'import'")[1]]
+        while accept_op(".") != none:
+            parts.append(expect_name()[1])
+        let alias = expect_name(" after 'as'")[1] if accept_kw("as") != none else none
+        nodes.append(mk("Use", [".".join(parts), alias, none, true], tok[2], tok[3]))
+        if accept_op(",") == none:
+            break
+    expect_eol()
+    for s in nodes[1:]:
+        P_queued.append(s)
+    return nodes[0]
+
+fn from_import():
+    let tok = nxt()
+    var dots = ""
+    while at_op(".") or at_op(".."):
+        dots += nxt()[1]
+    if dots != "" and at_kw("import"):
+        nxt()
+        var nodes = []
+        while true:
+            let n = expect_name(" to import")[1]
+            let a = expect_name(" after 'as'")[1] if accept_kw("as") != none else none
+            nodes.append(mk("Use", [dots + n, a ?? n, none, true], tok[2], tok[3]))
+            if accept_op(",") == none:
+                break
+        expect_eol()
+        for s in nodes[1:]:
+            P_queued.append(s)
+        return nodes[0]
+    let src = nxt()
+    let is_file = src[0] == "STRING" and dots == ""
+    if src[0] != "NAME" and not is_file:
+        error("expected a module name after 'from'", src)
+    var path = dots + src[1]
+    while not is_file and accept_op(".") != none:
+        path += "." + expect_name()[1]
+    expect_kw("import", " after the module name (from MODULE import name)")
+    if at_op("*"):
+        if is_file:
+            error(f"write 'import \"{path}\"' to bring in every public name")
+        error(f"write 'use {path}' to bring in every public name")
+    let paren = accept_op("(")
+    var names = []
+    while true:
+        if paren != none:
+            while peek()[0] in ("NEWLINE", "INDENT", "DEDENT"):
+                nxt()
+            if at_op(")"):
+                break
+        let n = expect_name(" to import")[1]
+        let a = expect_name(" after 'as'")[1] if accept_kw("as") != none else none
+        names.append(T([n, a]))
+        if accept_op(",") == none:
+            break
+    if paren != none:
+        while peek()[0] in ("NEWLINE", "INDENT", "DEDENT"):
+            nxt()
+        expect_op(")", " to close the imported names")
+    expect_eol()
+    if is_file:
+        return mk("Import", [path, none, names], tok[2], tok[3])
+    return mk("Use", [path, none, names, none], tok[2], tok[3])
+
+fn evolve_stmt():
+    let tok = nxt()
+    var states = [expect_name(" (state variable) after 'evolve'")[1]]
+    while accept_op(",") != none:
+        states.append(expect_name()[1])
+    expect_word("over", " in evolve (evolve x, v over t in 0[s]..1[s] step 1[ms])")
+    let tvar = expect_name(" for the time variable")[1]
+    expect_kw("in", " after the time variable")
+    let rng = expr()
+    expect_word("step", " in evolve")
+    let step = expr()
+    var method = "rk4"
+    var every = none
+    var into = none
+    if at_word("using"):
+        nxt()
+        let mtok = expect_name(" (integration method)")
+        if not (mtok[1] in EVOLVE_METHODS):
+            error(f"unknown method '{mtok[1]}'; choose one of {', '.join(sorted(EVOLVE_METHODS))}", mtok)
+        method = mtok[1]
+    var tol = none
+    if at_word("tol"):
+        if method != "rk45":
+            error("'tol' is only used with the adaptive method rk45")
+        nxt()
+        tol = expr()
+    if at_word("record"):
+        nxt()
+        if at_word("every"):
+            nxt()
+            every = expr()
+        expect_word("into", " in record clause")
+        into = expect_name()[1]
+    let body = block()
+    return mk("Evolve", [states, tvar, rng, step, method, every, into, body, tol], tok[2], tok[3])
+
+# ---------------------------------------------------------------- types
+fn type_alias():
+    let tok = nxt()
+    let name = expect_name(" after 'type'")
+    expect_op("=")
+    let t = type_expr(false)
+    if name[1] in PY_TYPES or name[1] in TENSOR_TYPE_NAMES:
+        error(f"'{name[1]}' is a built-in type and cannot be given another meaning", name)
+    P_aliases[name[1]] = t
+    expect_eol()
+    return mk("Pass", [], tok[2], tok[3])
+
+fn shape_suffix(u):
+    if len(u) < 2:
+        return false
+    var k = 0
+    while k < len(u):
+        if u[k] != "x":
+            return false
+        k += 1
+        let s = k
+        while k < len(u) and u[k] >= "0" and u[k] <= "9":
+            k += 1
+        if k == s:
+            return false
+    return true
+
+fn type_expr(in_tensor):
+    let tok = peek()
+    if at_op("["):
+        nxt()
+        var parts = []
+        while not at_op("]"):
+            let t = nxt()
+            if t[0] == "NEWLINE" or t[0] == "EOF":
+                error("unclosed unit type")
+            parts.append(str(t[1]) + (t[4] ?? ""))
+        nxt()
+        let text = " ".join(parts)
+        return mk("TUnit", [text, none, none], tok[2], tok[3])
+    if at_kw("none"):
+        nxt()
+        return mk("TName", ["None", []], tok[2], tok[3])
+    let name = expect_name(" for type")[1]
+    var args = []
+    if accept_op("[") != none:
+        while not at_op("]"):
+            if peek()[0] == "NUMBER":
+                let nt = nxt()
+                if not nt[1].isdigit():
+                    error("a size in a type is a whole number (Tensor[3, float64], Tensor[2x3])", nt)
+                args.append(int(nt[1]))
+                if nt[4] != none:
+                    if not shape_suffix(nt[4]):
+                        error(f"'{nt[1]}{nt[4]}' is not a size: write sizes as 3, 2x3 or [2, 3]", nt)
+                    for d in nt[4][1:].split("x"):
+                        args.append(int(d))
+            else:
+                args.append(type_expr(name in TENSOR_TYPE_NAMES))
+            if accept_op(",") == none:
+                break
+        expect_op("]")
+    if name in P_aliases and len(args) == 0:
+        return P_aliases[name]
+    if in_tensor and len(args) == 0 and name in TENSOR_DTYPES:
+        return mk("TName", [TENSOR_DTYPES[name], []], tok[2], tok[3])
+    if name in TENSOR_TYPE_NAMES:
+        return mk("TName", [name, args], tok[2], tok[3])
+    var nm = name
+    if name in SCALAR_DTYPES:
+        nm = SCALAR_DTYPES[name]
+    elif name in PY_TYPES:
+        nm = PY_TYPES[name]
+    return mk("TName", [nm, args], tok[2], tok[3])
+
+# ---------------------------------------------------------------- expressions
+fn tuple_expr():
+    let tok = peek()
+    let e = list_item()
+    if at_op(",") or K(e, "Spread"):
+        var items = [e]
+        while accept_op(",") != none:
+            if eol_like() and peek()[0] != "DEDENT" or peek()[0] == "DEDENT" or at_op("=") or at_op(":") or (peek()[0] == "OP" and peek()[1] in AUG_OPS):
+                break
+            items.append(list_item())
+        return mk("TupleLit", [items], tok[2], tok[3])
+    return e
+
+fn expr():
+    if at_kw("fn") and at_op("(", 1):
+        let tok = nxt()
+        let saved = P_pp
+        P_pp = []
+        let ps = params()
+        let mine = P_pp
+        P_pp = saved
+        expect_op("=>", " in lambda (fn(x) => expr)")
+        var body = expr()
+        if len(mine) > 0:
+            var inner = []
+            var args = []
+            let L = tok[2]
+            let C = tok[3]
+            for m in mine:
+                var names = []
+                let spec = destr_spec(m[1], names, m[2][2], m[2][3], true)
+                for n in names:
+                    inner.append(mk("Param", [n, none, none, none], L, C))
+                args.append(mk("Spread", [mk("Call", [mk("Name", ["__destructure"], L, C), [mk("Name", [m[0]], L, C), spec], []], L, C), false], L, C))
+            body = mk("Call", [mk("Lambda", [inner, body], L, C), args, []], L, C)
+        return mk("Lambda", [ps, body], tok[2], tok[3])
+    if peek()[0] == "NAME" and peek()[1] == "lambda" and (at_op(":", 1) or at("NAME", 1) or at_op("*", 1) or at_op("**", 1)):
+        return python_lambda()
+    if peek()[0] == "NAME" and at_op(":=", 1):
+        let tok = nxt()
+        nxt()
+        return mk("NamedExpr", [tok[1], expr()], tok[2], tok[3])
+    return pipe()
+
+fn python_lambda():
+    let tok = nxt()
+    var ps = []
+    while not at_op(":"):
+        var star = none
+        if at_op("*") or at_op("**"):
+            star = nxt()[1]
+        let ptok = expect_name(" for a lambda parameter")
+        var d = none
+        if star == none and accept_op("=") != none:
+            d = ternary()
+        ps.append(mk("Param", [ptok[1], none, d, star], ptok[2], ptok[3]))
+        if accept_op(",") == none:
+            break
+    expect_op(":", " after the parameters of lambda (lambda x: x * 2)")
+    return mk("Lambda", [ps, expr()], tok[2], tok[3])
+
+fn pipe():
+    var e = ternary()
+    while at_op("|>"):
+        let tok = nxt()
+        let r = ternary()
+        if K(r, "Call"):
+            e = mk("Call", [F(r, 0), [e] + F(r, 1), F(r, 2)], tok[2], tok[3])
+        else:
+            e = mk("Call", [r, [e], []], tok[2], tok[3])
+    return e
+
+fn ternary():
+    let e = coalesce()
+    if at_kw("if"):
+        let tok = nxt()
+        let cond = coalesce()
+        expect_kw("else", " in conditional expression (a if cond else b)")
+        let b = ternary()
+        return mk("IfExpr", [cond, e, b], tok[2], tok[3])
+    return e
+
+fn once(e):
+    if K(e, "Name"):
+        return [e, e]
+    let tmp = f"__q{next_q()}"
+    return [mk("Name", [tmp], LN(e), CL(e)), mk("NamedExpr", [tmp, e], LN(e), CL(e))]
+
+fn coalesce():
+    var e = or_expr()
+    while at_op("??"):
+        let tok = nxt()
+        let b = or_expr()
+        if K(e, "NoneLit"):
+            e = b
+            continue
+        if KS(e, {"Num", "Str", "FStr", "Bool"}):
+            continue
+        let rt = once(e)
+        let L = tok[2]
+        let C = tok[3]
+        e = mk("IfExpr", [mk("Binary", ["is", rt[1], mk("NoneLit", [], L, C)], L, C), b, rt[0]], L, C)
+    return e
+
+fn or_expr():
+    var e = and_expr()
+    while at_kw("or"):
+        let tok = nxt()
+        e = mk("Logic", ["or", e, and_expr()], tok[2], tok[3])
+    return e
+
+fn and_expr():
+    var e = not_expr()
+    while at_kw("and"):
+        let tok = nxt()
+        e = mk("Logic", ["and", e, not_expr()], tok[2], tok[3])
+    return e
+
+fn not_expr():
+    if at_kw("not"):
+        let tok = nxt()
+        return mk("Unary", ["not", not_expr()], tok[2], tok[3])
+    return comparison()
+
+fn comparison():
+    let first = bit_or()
+    var ops = []
+    var operands = [first]
+    let tok0 = peek()
+    while true:
+        let tok = peek()
+        var op = none
+        if tok[0] == "OP" and tok[1] in COMPARE_OPS:
+            op = nxt()[1]
+        elif at_kw("in"):
+            nxt()
+            op = "in"
+        elif at_kw("not") and at_kw("in", 1):
+            nxt()
+            nxt()
+            op = "not in"
+        elif at_word("is"):
+            nxt()
+            op = "is not" if accept_kw("not") != none else "is"
+        else:
+            break
+        ops.append(op)
+        operands.append(bit_or())
+    if len(ops) == 0:
+        return first
+    if len(ops) == 1:
+        return mk("Binary", [ops[0], operands[0], operands[1]], tok0[2], tok0[3])
+    return mk("Chain", [ops, operands], tok0[2], tok0[3])
+
+fn bit_or():
+    var e = bit_xor()
+    while at_op("|"):
+        let tok = nxt()
+        e = mk("Binary", ["|", e, bit_xor()], tok[2], tok[3])
+    return e
+
+fn bit_xor():
+    var e = bit_and()
+    while P_pyc and at_op("^"):
+        let tok = nxt()
+        e = mk("Binary", ["^", e, bit_and()], tok[2], tok[3])
+    return e
+
+fn bit_and():
+    var e = shift()
+    while at_op("&"):
+        let tok = nxt()
+        e = mk("Binary", ["&", e, shift()], tok[2], tok[3])
+    return e
+
+fn shift():
+    var e = range_expr()
+    while at_op("<<") or at_op(">>"):
+        let tok = nxt()
+        e = mk("Binary", [tok[1], e, range_expr()], tok[2], tok[3])
+    return e
+
+fn range_expr():
+    var e = additive()
+    if at_op("..") or at_op("..="):
+        let tok = nxt()
+        e = mk("Range", [e, additive(), tok[1] == "..="], tok[2], tok[3])
+    while at_kw("as") and peek(1)[0] == "UNIT":
+        let tok = nxt()
+        let ut = nxt()
+        e = mk("As", [e, ut[1]], tok[2], tok[3])
+    return e
+
+fn additive():
+    var e = term()
+    while peek()[0] == "OP" and (peek()[1] == "+" or peek()[1] == "-"):
+        let tok = nxt()
+        e = mk("Binary", [tok[1], e, term()], tok[2], tok[3])
+    return e
+
+fn term():
+    var e = unary()
+    while peek()[0] == "OP" and peek()[1] in ("*", "/", "//", "%", "@"):
+        let tok = nxt()
+        e = mk("Binary", [tok[1], e, unary()], tok[2], tok[3])
+    return e
+
+fn unary():
+    if peek()[0] == "OP" and peek()[1] in ("-", "+", "~"):
+        let tok = nxt()
+        return mk("Unary", [tok[1], unary()], tok[2], tok[3])
+    if (at_word("await") and peek(1)[0] in ("NAME", "NUMBER", "STRING", "FSTRING", "KW")) or (at_word("await") and at_op("(", 1)):
+        let tok = nxt()
+        return mk("Await", [unary()], tok[2], tok[3])
+    return plusminus()
+
+fn plusminus():
+    let e = power()
+    if at_op("±"):
+        let tok = nxt()
+        return mk("Binary", ["±", e, power()], tok[2], tok[3])
+    return e
+
+fn power():
+    let e = postfix()
+    if peek()[0] == "OP" and (peek()[1] == "**" or (peek()[1] == "^" and not P_pyc)):
+        let tok = nxt()
+        return mk("Binary", ["**", e, unary()], tok[2], tok[3])
+    return e
+
+fn postfix() = postfix_rest(primary())
+
+fn postfix_rest(e0):
+    var e = e0
+    while true:
+        let tok = peek()
+        let L = tok[2]
+        let C = tok[3]
+        if at_op("?.") or at_op("?["):
+            if KS(e, {"Num", "Str", "FStr", "Bool"}):
+                nxt()
+                if tok[1] == "?.":
+                    let nt = nxt()
+                    e = mk("Attr", [e, nt[1], nt[3]], L, C)
+                else:
+                    e = index_after_bracket(e, tok)
+                continue
+            let rt = once(e)
+            nxt()
+            var inner = none
+            if tok[1] == "?.":
+                let nt = peek()
+                if not (nt[0] in ("NAME", "KW")):
+                    error("expected attribute name after '?.'")
+                nxt()
+                inner = mk("Attr", [rt[0], nt[1], none], L, C)
+            else:
+                inner = index_after_bracket(rt[0], tok)
+            let rest = postfix_rest(inner)
+            return mk("IfExpr", [mk("Binary", ["is", rt[1], mk("NoneLit", [], L, C)], L, C), mk("NoneLit", [], L, C), rest], L, C)
+        if at_op("("):
+            nxt()
+            var args = []
+            var kwargs = []
+            while not at_op(")"):
+                if at_op("*") or at_op("**"):
+                    let st = nxt()
+                    let sp = mk("Spread", [expr(), st[1] == "**"], st[2], st[3])
+                    if F(sp, 1):
+                        kwargs.append(T([none, sp]))
+                    else:
+                        args.append(sp)
+                elif peek()[0] in ("NAME", "KW") and at_op("=", 1):
+                    let k = nxt()[1]
+                    nxt()
+                    kwargs.append(T([k, expr()]))
+                else:
+                    for kv in kwargs:
+                        if kv[1] != none:
+                            error("positional argument after keyword argument")
+                    var a = expr()
+                    if comp_for() and len(args) == 0:
+                        let cl = comp_clauses("generator expression")
+                        let c0 = cl[0]
+                        a = mk("GenExp", [a, c0[1], c0[2], c0[3], cl[1:] if len(cl) > 1 else none], LN(a), CL(a))
+                    args.append(a)
+                if accept_op(",") == none:
+                    break
+            expect_op(")", " to close call")
+            e = mk("Call", [e, args, kwargs], L, C)
+        elif at_op("["):
+            nxt()
+            e = index_after_bracket(e, tok)
+        elif at_op("."):
+            nxt()
+            let nt = peek()
+            if not (nt[0] in ("NAME", "KW")):
+                error("expected attribute name after '.'")
+            nxt()
+            e = mk("Attr", [e, nt[1], nt[3]], L, C)
+        else:
+            return e
+
+fn index_after_bracket(e, tok):
+    var idx = [subscript()]
+    var comma = false
+    while accept_op(",") != none:
+        comma = true
+        if at_op("]"):
+            break
+        idx.append(subscript())
+    expect_op("]", " to close index")
+    var index = idx[0]
+    if not (len(idx) == 1 and not (comma and P_pyc) and not K(idx[0], "Spread")):
+        index = mk("TupleLit", [idx], tok[2], tok[3])
+    return mk("Index", [e, index], tok[2], tok[3])
+
+fn list_item():
+    if at_op("*"):
+        let tok = nxt()
+        return mk("Spread", [expr(), false], tok[2], tok[3])
+    return expr()
+
+fn comp_for() = at_kw("for") or (at_word("async") and at_kw("for", 1))
+
+fn comp_clauses(what):
+    var out = []
+    while at_kw("for") or (at_word("async") and at_kw("for", 1)):
+        let is_async = at_word("async")
+        if is_async:
+            nxt()
+        nxt()
+        let names = targets()
+        expect_kw("in", f" in {what}")
+        var it = or_expr()
+        if is_async:
+            it = mk("AsyncIter", [it], LN(it), CL(it))
+        var cond = none
+        while at_kw("if"):
+            let tok = nxt()
+            let c = or_expr()
+            cond = c if cond == none else mk("Logic", ["and", cond, c], tok[2], tok[3])
+        let ns = pl_items(names) if is_pl(names) else names
+        let pat = ns[0] if len(ns) == 1 else PL(ns, LN(it), CL(it))
+        if destr_complex(pat, false):
+            let L = LN(it)
+            let C = CL(it)
+            let tmp = f"__d{next_d()}"
+            var flat = []
+            let spec = destr_spec(pat, flat, L, C, true)
+            let call = mk("Call", [mk("Name", ["__destructure"], L, C), [mk("Name", [tmp], L, C), spec], []], L, C)
+            out.append(T([[tmp], it, none]))
+            if len(flat) == 1:
+                out.append(T([flat, mk("ListLit", [[mk("Index", [call, mk("Num", [0, "0", none], L, C)], L, C)]], L, C), cond]))
+            else:
+                out.append(T([flat if len(flat) > 0 else [f"__d{next_d()}"], mk("ListLit", [[call]], L, C), cond]))
+            continue
+        out.append(T([names, it, cond]))
+    return out
+
+fn subscript():
+    let tok = peek()
+    if P_pyc and at_op("*"):
+        nxt()
+        return mk("Spread", [or_expr(), false], tok[2], tok[3])
+    var lo = none
+    var hi = none
+    var step = none
+    if not at_op(":"):
+        lo = expr()
+        if not at_op(":"):
+            return lo
+    nxt()
+    if not (at_op(":") or at_op("]") or at_op(",")):
+        hi = expr()
+    if accept_op(":") != none:
+        if not (at_op("]") or at_op(",")):
+            step = expr()
+    return mk("Slice", [lo, hi, step], tok[2], tok[3])
+
+fn comp_node(kind, first, cl, L, C):
+    let c0 = cl[0]
+    return mk(kind, [first, c0[1], c0[2], c0[3], cl[1:] if len(cl) > 1 else none], L, C)
+
+fn primary():
+    let tok = peek()
+    let L = tok[2]
+    let C = tok[3]
+    if tok[0] == "NUMBER":
+        nxt()
+        let text = tok[1]
+        let is_float = "." in text or "e" in text or "E" in text
+        let value = float(text) if is_float else int(text)
+        return mk("Num", [value, text, tok[4]], L, C)
+    if tok[0] == "STRING":
+        nxt()
+        return mk("Str", [tok[1]], L, C)
+    if tok[0] == "BYTES":
+        nxt()
+        return mk("Bytes", [tok[1]], L, C)
+    if tok[0] == "FSTRING":
+        nxt()
+        return mk("FStr", [parse_fstring(tok[1], tok[2], tok[3], tok[5])], L, C)
+    if tok[0] == "NAME":
+        nxt()
+        return mk("Name", [tok[1]], L, C)
+    if tok[0] == "KW":
+        if tok[1] == "true" or tok[1] == "false":
+            nxt()
+            return mk("Bool", [tok[1] == "true"], L, C)
+        if tok[1] == "none":
+            nxt()
+            return mk("NoneLit", [], L, C)
+        if tok[1] == "fn" and at_op("(", 1):
+            return expr()
+    if tok[0] == "OP":
+        if tok[1] == ".." and at_op(".", 1) and peek(1)[2] == tok[2] and peek(1)[3] == tok[3] + 2:
+            nxt()
+            nxt()
+            return mk("Name", ["Ellipsis"], L, C)
+        if tok[1] == "(":
+            nxt()
+            if accept_op(")") != none:
+                return mk("TupleLit", [[]], L, C)
+            if at_word("yield"):
+                let e = rhs()
+                expect_op(")", " to close parenthesis")
+                return e
+            let e = list_item()
+            if comp_for():
+                let cl = comp_clauses("generator expression")
+                expect_op(")", " to close the generator expression")
+                return comp_node("GenExp", e, cl, L, C)
+            if at_op(",") or K(e, "Spread"):
+                var items = [e]
+                while accept_op(",") != none:
+                    if at_op(")"):
+                        break
+                    items.append(list_item())
+                expect_op(")")
+                return mk("TupleLit", [items], L, C)
+            expect_op(")", " to close parenthesis")
+            return e
+        if tok[1] == "[":
+            nxt()
+            if accept_op("]") != none:
+                return mk("ListLit", [[]], L, C)
+            let first = list_item()
+            if comp_for():
+                let cl = comp_clauses("list comprehension")
+                expect_op("]")
+                return comp_node("ListComp", first, cl, L, C)
+            var items = [first]
+            while accept_op(",") != none:
+                if at_op("]"):
+                    break
+                items.append(list_item())
+            expect_op("]", " to close list")
+            return mk("ListLit", [items], L, C)
+        if tok[1] == "{":
+            nxt()
+            var pairs = []
+            var items = none
+            while not at_op("}"):
+                if at_op("**"):
+                    let st = nxt()
+                    pairs.append(T([none, mk("Spread", [bit_or(), true], st[2], st[3])]))
+                elif at_op("*"):
+                    items = (items ?? []) + [list_item()]
+                else:
+                    let k = expr()
+                    if items != none or not at_op(":"):
+                        if len(pairs) > 0:
+                            error("expected ':' in dict literal")
+                        if items == none and comp_for():
+                            let cl = comp_clauses("set comprehension")
+                            expect_op("}", " to close set comprehension")
+                            return comp_node("SetComp", k, cl, L, C)
+                        items = (items ?? []) + [k]
+                    else:
+                        expect_op(":", " in dict literal")
+                        let val = expr()
+                        if len(pairs) == 0 and comp_for():
+                            let cl = comp_clauses("dict comprehension")
+                            expect_op("}", " to close dict comprehension")
+                            let c0 = cl[0]
+                            return mk("DictComp", [k, val, c0[1], c0[2], c0[3], cl[1:] if len(cl) > 1 else none], L, C)
+                        pairs.append(T([k, val]))
+                if accept_op(",") == none:
+                    break
+            expect_op("}", " to close dict")
+            if items != none:
+                return mk("SetLit", [items], L, C)
+            return mk("DictLit", [pairs], L, C)
+    let prev = P_t[P_i - 1] if P_i > 0 else none
+    if tok[0] == "OP" and prev != none and prev[0] == "OP" and prev[1] == tok[1] and (tok[1] == "&" or tok[1] == "|"):
+        error(f"unexpected {desc(tok)} (Apsi writes '{'and' if tok[1] == '&' else 'or'}' for {tok[1]}{tok[1]})")
+    if tok[0] == "OP" and tok[1] == "!":
+        error("unexpected '!' (Apsi writes 'not' for !)")
+    error(f"unexpected {desc(tok)}")
+
+# ---------------------------------------------------------------- f-strings
+fn fstr_place(toks, text, base, pos):
+    var starts = [0]
+    var k = 0
+    for c in text:
+        if c == "\n":
+            starts.append(k + 1)
+        k += 1
+    for t in toks:
+        let ln = min(max(t[2], 1), len(starts))
+        let j = base + starts[ln - 1] + max(t[3], 1) - 1
+        if j >= 0 and j < len(pos):
+            t[2] = pos[j][0]
+            t[3] = pos[j][1]
+        elif len(pos) > 0:
+            t[2] = pos[-1][0]
+            t[3] = pos[-1][1] + 1
+    return toks
+
+fn parse_fstring(raw, line, col, pos0):
+    var pos = pos0
+    if pos != none and len(pos) != len(raw):
+        pos = none
+    let cs = list(raw)
+    let n = len(cs)
+    var parts = []
+    var buf = []
+    var i = 0
+    while i < n:
+        let ch = cs[i]
+        if ch == "{":
+            if i + 1 < n and cs[i + 1] == "{":
+                buf.append("{")
+                i += 2
+                continue
+            var depth = 0
+            var j = i + 1
+            var colon = none
+            while j < n:
+                let c = cs[j]
+                if c == "(" or c == "[" or c == "{":
+                    depth += 1
+                elif c == ")" or c == "]":
+                    depth -= 1
+                elif c == "}":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif c == ":" and depth == 0 and colon == none:
+                    colon = j
+                j += 1
+            if j >= n:
+                raise ParseError("unclosed '{' in f-string", line, col)
+            var expr_text = "".join(cs[i + 1:(colon if colon != none else j)])
+            var spec = "".join(cs[colon + 1:j]) if colon != none else none
+            var conv = none
+            let et = expr_text
+            if len(et) >= 2 and et[len(et) - 2] == "!" and et[len(et) - 1] in "rsa" and not et.endswith("!=!r"):
+                conv = et[len(et) - 1]
+                expr_text = et[:len(et) - 2]
+            let rs = expr_text.rstrip()
+            let debug = rs.endswith("=") and not (rs.endswith("==") or rs.endswith("!=") or rs.endswith("<=") or rs.endswith(">="))
+            if debug:
+                buf.append(expr_text)
+                expr_text = rs[:len(rs) - 1]
+                if conv == none and spec == none:
+                    conv = "r"
+            let at_pos = pos[i + 1] if pos != none and i + 1 < len(pos) else [line, col]
+            if spec != none and "{" in spec:
+                let sp = pos[colon + 1:j] if pos != none else none
+                spec = mk("FStr", [parse_fstring(spec, line, col, sp)], at_pos[0], at_pos[1])
+            var toks = tokenize(expr_text)
+            if pos != none:
+                toks = fstr_place([list(t) for t in toks], expr_text, i + 1, pos)
+            # the sub-parser: this parser's state saved and put back
+            let s_t = P_t
+            let s_i = P_i
+            let s_last = P_last
+            let s_pyc = P_pyc
+            let s_q = P_queued
+            let s_pp = P_pp
+            let s_al = P_aliases
+            start(toks)
+            let e = expr()
+            P_t = s_t
+            P_i = s_i
+            P_last = s_last
+            P_pyc = s_pyc
+            P_queued = s_q
+            P_pp = s_pp
+            P_aliases = s_al
+            if len(buf) > 0:
+                parts.append("".join(buf))
+                buf = []
+            parts.append(T([e, spec]) if conv == none else T([e, spec, conv]))
+            i = j + 1
+        elif ch == "}" and i + 1 < n and cs[i + 1] == "}":
+            buf.append("}")
+            i += 2
+        else:
+            buf.append(ch)
+            i += 1
+    if len(buf) > 0:
+        parts.append("".join(buf))
+    return parts
+
+# Python's repr of a str (for the text of an annotation, as the reference keeps it)
+fn py_repr(s):
+    let q = "\"" if ("'" in s and not ("\"" in s)) else "'"
+    var out = [q]
+    for ch in s:
+        if ch == q or ch == "\\":
+            out.append("\\" + ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ord(ch) < 32 or ord(ch) == 127:
+            out.append(f"\\x{ord(ch):02x}")
+        else:
+            out.append(ch)
+    out.append(q)
+    return "".join(out)
+
+fn tokens_text(toks):
+    var out = []
+    for t in toks:
+        if t[0] in ("NEWLINE", "INDENT", "DEDENT", "EOF"):
+            continue
+        var v = str(t[1])
+        if t[0] == "STRING":
+            v = py_repr(t[1])
+        elif t[0] == "KW":
+            if v == "none":
+                v = "None"
+            elif v == "true":
+                v = "True"
+            elif v == "false":
+                v = "False"
+        if len(out) > 0 and not (v in ".,[]()") and not (out[-1] in ".[("):
+            out.append(" ")
+        out.append(v)
+    return "".join(out).replace(",", ", ")
+
+fn parse(source):
+    Q_IDS = 0
+    D_IDS = 0
+    start(tokenize(source))
+    return parse_program()

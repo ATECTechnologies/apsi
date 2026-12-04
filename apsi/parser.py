@@ -1846,7 +1846,7 @@ class Parser:
             if tok.value == "none":
                 self.next()
                 return A.NoneLit(**p)
-            if tok.value == "fn":
+            if tok.value == "fn" and self.at_op("(", 1):
                 return self.expr()
         if tok.type == OP:
             if tok.value == ".." and self.at_op(".", 1) and self.peek(1).line == tok.line \

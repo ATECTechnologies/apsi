@@ -1,0 +1,7 @@
+# Prints the tree of a file as JSON, as tests/test_selfhost.py compares it with apsi/parser.py's.
+use parser
+let path = args()[0]
+try:
+    print(json_str(parse(read_text(path)), ensure_ascii=true))
+except ValueError as e:
+    print(json_str(["$error", str(e)], ensure_ascii=true))
