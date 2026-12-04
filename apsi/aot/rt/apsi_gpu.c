@@ -43,6 +43,7 @@ static struct {
     CUresult (*LaunchKernel)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **, void **);
     CUresult (*GetErrorString)(CUresult, const char **);
     CUresult (*DeviceGetAttribute)(int *, int, CUdevice);
+    CUresult (*ModuleGetGlobal)(CUdeviceptr *, size_t *, CUmodule, const char *);
 } cu;
 static int g_state = 0;            /* 0 not tried, 1 ready (card), 2 ready (emulated), -1 no card */
 static char g_why[256] = "";
@@ -117,6 +118,7 @@ static int g_open(void) {
     L(GetErrorString, "cuGetErrorString")
     #undef L
     *(void **)&cu.DeviceGetAttribute = sym(lib, "cuDeviceGetAttribute");      /* optional: only gpu_info's details */
+    *(void **)&cu.ModuleGetGlobal = sym(lib, "cuModuleGetGlobal_v2");         /* optional: @gpu kernels of the program */
     int count = 0; CUdevice dev; CUcontext ctx;
     if (cu.Init(0) || cu.DeviceGetCount(&count) || count < 1) { g_state = -1; snprintf(g_why, sizeof g_why, "no CUDA card is available"); return 0; }
     int which = getenv("APSI_GPU") ? atoi(getenv("APSI_GPU")) : 0;
@@ -222,6 +224,29 @@ void a_gpu_launch(const char *name, KArgs *k, unsigned grid, unsigned block) {
     }
     void *params[1] = {k};
     check(cu.LaunchKernel(f, grid, 1, 1, block, 1, 1, 0, NULL, params, NULL), name);
+}
+/* @gpu functions of the program: their own PTX (made at build time), loaded once each; 0 when the driver refuses it
+   or this is the emulated card (the function then runs on the processor) */
+int a_gpu_user_kernel(const char *ptx, void **fn, void **mod) {
+    if (g_state != 1 || !cu.ModuleGetGlobal) return 0;
+    static struct { const char *ptx; CUmodule m; CUfunction f; } loaded[64]; static int nloaded = 0;
+    for (int i = 0; i < nloaded; i++) if (loaded[i].ptx == ptx) { *fn = loaded[i].f; *mod = loaded[i].m; return loaded[i].f != NULL; }
+    CUmodule m = NULL; CUfunction f = NULL;
+    if (cu.ModuleLoadDataEx(&m, ptx, 0, NULL, NULL) || cu.ModuleGetFunction(&f, m, "apsi_kernel")) f = NULL;
+    if (nloaded < 64) { loaded[nloaded].ptx = ptx; loaded[nloaded].m = m; loaded[nloaded++].f = f; }
+    *fn = f; *mod = m;
+    return f != NULL;
+}
+void *a_gpu_user_global(void *mod, const char *name, size_t *bytes) {
+    CUdeviceptr p = 0; size_t b = 0;
+    if (!cu.ModuleGetGlobal || cu.ModuleGetGlobal(&p, &b, (CUmodule)mod, name)) return NULL;
+    if (bytes) *bytes = b;
+    return (void *)(size_t)p;
+}
+void a_gpu_user_launch(void *fn, unsigned grid, unsigned block, void *dargs) {
+    if (!grid) return;
+    unsigned long long a = (unsigned long long)(size_t)dargs; void *params[1] = {&a};
+    check(cu.LaunchKernel((CUfunction)fn, grid, 1, 1, block, 1, 1, 0, NULL, params, NULL), "@gpu kernel");
 }
 /* card i as apsi run describes it: name, compute capability, multiprocessors, memory; 0 when there is no card i */
 int a_gpu_device(int i, char *name, int nname, int *ccmaj, int *ccmin, int *sms, size_t *mem) {

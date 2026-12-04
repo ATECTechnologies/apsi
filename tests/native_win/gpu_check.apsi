@@ -86,3 +86,36 @@ let gmv = to_gpu(tensor(gA, "float32")) @ to_gpu(tensor(gv, "float32"))
 let gvm = to_gpu(tensor(gw, "float32")) @ to_gpu(tensor(gA, "float32"))
 print("matrix @ vector on the card:", gmv.device, "PASS" if gmv.device == "gpu" and float(max(abs(gA @ gv - to_host(gmv)))) < 1e-3 else "FAIL")
 print("vector @ matrix on the card:", gvm.device, "PASS" if gvm.device == "gpu" and float(max(abs(gw @ gA - to_host(gvm)))) < 1e-3 else "FAIL")
+# @gpu functions of the program run on the card (their PTX is built into the program)
+@gpu
+fn g_saxpy(a: Float, x, y):
+    parallel for i in 0..len(x):
+        y[i] = a * x[i] + y[i]
+
+@gpu
+fn g_sumsq(x) -> Float:
+    var s = 0.0
+    parallel for i in 0..len(x):
+        s += x[i] * x[i]
+    return s
+
+@gpu
+fn g_add2(a, b, c):
+    parallel for i in 0..shape(a)[0]:
+        for j in 0..shape(a)[1]:
+            c[i, j] = a[i, j] + 2.0 * b[i, j]
+
+let gx = randn(1000003, seed=8)
+var gy = ones(1000003)
+g_saxpy(3.0, gx, gy)
+print("@gpu saxpy float64:", "PASS" if float(max(abs(gy - (3.0 * gx + 1.0)))) < 1e-12 else "FAIL")
+print("@gpu reduction:", "PASS" if abs(g_sumsq(gx) - float(sum(gx * gx))) < 1e-6 * float(sum(gx * gx)) else "FAIL")
+let ga2 = randn(300, 257, seed=9)
+let gb2 = randn(300, 257, seed=10)
+var gc2 = zeros(300, 257)
+g_add2(ga2, gb2, gc2)
+print("@gpu two loops (collapsed):", "PASS" if float(max(abs(gc2 - (ga2 + 2.0 * gb2)))) < 1e-12 else "FAIL")
+let gdx = to_gpu(tensor(gx, "float32"))
+let gdy = to_gpu(tensor(ones(1000003), "float32"))
+g_saxpy(3.0, gdx, gdy)
+print("@gpu on card tensors:", "PASS" if float(max(abs(to_host(gdy) - (3.0 * gx + 1.0)))) < 1e-4 else "FAIL")

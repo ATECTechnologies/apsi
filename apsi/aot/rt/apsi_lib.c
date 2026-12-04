@@ -1183,6 +1183,106 @@ BI(lb_http_serve) {
     return a_int(S.served);
 }
 
+/* ------------------------------------------------------------------ @gpu functions on the card */
+int a_gpu_user_kernel(const char *ptx, void **fn, void **mod); void *a_gpu_user_global(void *mod, const char *name, size_t *bytes);
+void a_gpu_user_launch(void *fn, unsigned grid, unsigned block, void *dargs); void a_gpu_free(void *p);
+void a_gpu_download(void *dst, const void *src, size_t n); void a_gpu_sync(void);
+static int gk_match(const char *kinds, int np, AV *a) {
+    const char *c = kinds;
+    for (int i = 0; i < np; i++) {
+        char k = *c++;
+        if (k == 'i') { if (a[i].t != T_INT) return 0; }
+        else if (k == 'f') { if (a[i].t != T_FLOAT && a[i].t != T_INT) return 0; }
+        else if (k == 'b') { if (a[i].t != T_BOOL) return 0; }
+        else {
+            int nd = *c++ - '0';
+            if (!is_t(a[i])) return 0;
+            ATensor *t = TT(a[i]);
+            if (t->nd != nd) return 0;
+            int dt = t->dev ? DT_F32 : t->dt;
+            if ((k == 'S' && dt != DT_F32) || (k == 'D' && dt != DT_F64)) return 0;
+        }
+    }
+    return 1;
+}
+static const char *gk_errors[] = {"", "index %lld is out of range for an axis of length %lld",
+    "integer overflow: the result does not fit in 64 bits", "division by zero", "assertion failed",
+    "negative exponent %lld for an Int power", "shapes do not match: an axis of length %lld cannot broadcast to %lld",
+    "out of memory allocating %lld bytes", "negative tensor size %lld", "the function ended without a return",
+    "min/max/argmin/argmax of an empty tensor", "cannot convert NaN or infinity (or a too large number) to Int", "a condition failed"};
+int a_gpu_kernel_run(const AGk *g, AV *a, AV ranger, AV *out) {
+    if (!a_gpu_available()) return 0;
+    const AGkVar *v = NULL;
+    for (int i = 0; i < g->nvar && !v; i++) if (gk_match(g->vars[i].kinds, g->nparams, a)) v = &g->vars[i];
+    if (!v) return 0;
+    void *fn = NULL, *mod = NULL;
+    if (!a_gpu_user_kernel(v->ptx, &fn, &mod)) return 0;
+    int sp = a_ntmp;
+    AV r = a_call(ranger, g->nparams, a, NULL); A_PUSH(r);
+    AV st = a_getitem(r, a_int(0)), en = a_getitem(r, a_int(1)), sv = a_getitem(r, a_int(2));
+    if (st.t != T_INT || en.t != T_INT || sv.t != T_INT) { a_ntmp = sp; return 0; }
+    if (sv.i == 0) a_error("ValueError", "range() step must not be zero");
+    int64_t span = en.i - st.i, step = sv.i;
+    int64_t trips = (span + (step > 0 ? step - 1 : step + 1)) / step; if (trips < 0) trips = 0;
+    AV init = g->ret_red >= 0 ? a_getitem(r, a_int(3)) : A_NONE; A_PUSH(init);
+    int64_t nslots = 0;
+    for (int i = 0; i < g->nparams; i++) nslots += is_t(a[i]) ? 2 + 2 * TT(a[i])->nd : 1;
+    int64_t *slots = (int64_t *)calloc((size_t)(nslots ? nslots : 1), 8);
+    void **tmp = (void **)calloc((size_t)g->nparams + 1, sizeof(void *));
+    int64_t q = 0;
+    for (int i = 0; i < g->nparams; i++) {
+        if (!is_t(a[i])) {
+            if (a[i].t == T_INT) slots[q++] = a[i].i;
+            else if (a[i].t == T_BOOL) slots[q++] = a[i].i ? 1 : 0;
+            else { double d = a[i].f; memcpy(&slots[q++], &d, 8); }
+            continue;
+        }
+        ATensor *t = TT(a[i]);
+        void *p = t->p;
+        size_t bytes = (size_t)t->n * (size_t)(t->dev ? 4 : dt_size[t->dt]);
+        if (!t->dev) { p = a_gpu_alloc(bytes); tmp[i] = p; a_gpu_upload(p, t->p, bytes); }
+        slots[q++] = (int64_t)(size_t)p; slots[q++] = 0;
+        for (int d = 0; d < t->nd; d++) slots[q++] = t->sh[d];
+        int64_t s = 1, strides[MAXD];
+        for (int d = t->nd - 1; d >= 0; d--) { strides[d] = s; s *= t->sh[d]; }
+        for (int d = 0; d < t->nd; d++) slots[q++] = strides[d];
+    }
+    /* a float parameter given a whole number: the kernel reads a double */
+    { const char *c = v->kinds; int64_t qq = 0;
+      for (int i = 0; i < g->nparams; i++) { char k = *c++; if (k == 'S' || k == 'D') { c++; qq += 2 + 2 * TT(a[i])->nd; continue; }
+          if (k == 'f' && a[i].t == T_INT) { double d = (double)a[i].i; memcpy(&slots[qq], &d, 8); } qq++; } }
+    void *dargs = a_gpu_alloc((size_t)(nslots ? nslots : 1) * 8);
+    a_gpu_upload(dargs, slots, (size_t)(nslots ? nslots : 1) * 8);
+    size_t gb = 0; int64_t zero[16] = {0}, kr[2] = {0, trips};
+    void *gr = a_gpu_user_global(mod, "apsi_krange", &gb); if (gr) a_gpu_upload(gr, kr, 16);
+    void *ge = a_gpu_user_global(mod, "apsi_err", &gb); if (ge) a_gpu_upload(ge, zero, gb < 64 ? gb : 64);
+    void *gred = a_gpu_user_global(mod, "apsi_red", &gb); if (gred) a_gpu_upload(gred, zero, gb < 128 ? gb : 128);
+    if (trips > 0) a_gpu_user_launch(fn, (unsigned)((trips + 255) / 256), 256, dargs);
+    a_gpu_sync();
+    int64_t err[8] = {0}, red[16] = {0};
+    if (ge) a_gpu_download(err, ge, 64);
+    if (gred && g->nred) a_gpu_download(red, gred, 128);
+    for (int i = 0; i < g->nparams; i++) if (tmp[i]) {
+        ATensor *t = TT(a[i]);
+        if (g->written[i] == '1' && !err[0]) a_gpu_download(t->p, tmp[i], (size_t)t->n * (size_t)dt_size[t->dt]);
+        a_gpu_free(tmp[i]);
+    }
+    a_gpu_free(dargs); free(slots); free(tmp);
+    if (err[0]) {
+        int64_t c = err[0] > 0 && err[0] <= 12 ? err[0] : 0;
+        if (c) a_error("RuntimeError", gk_errors[c], (long long)err[3], (long long)err[4]);
+        a_error("RuntimeError", "@gpu %s(): error %lld on the card", g->name, (long long)err[0]);
+    }
+    *out = A_NONE;
+    if (g->ret_red >= 0) {
+        int j = g->ret_red;
+        if (g->red_types[j] == 'i') *out = a_int((init.t == T_INT ? init.i : (int64_t)init.f) + red[j]);
+        else { double d; memcpy(&d, &red[j], 8); *out = a_float((init.t == T_INT ? (double)init.i : init.f) + d); }
+    }
+    a_ntmp = sp;
+    return 1;
+}
+
 /* ------------------------------------------------------------------ small global built-ins */
 static int64_t ival(AV v, const char *what) { if (v.t == T_INT || v.t == T_BOOL) return v.i; a_error("TypeError", "%s takes whole numbers", what); }
 BI(lg_band) { (void)self; (void)kw; (void)n; return a_int(ival(a[0], "band") & ival(a[1], "band")); }

@@ -791,6 +791,7 @@ class CGen:
         self.c_sources = []          # C / C++ files cload() builds into the program
         self.thunks = []             # C code: one caller per C function signature
         self.llvm_natives = {}       # id(FnDef) -> @native machine code (aot/llvm_native.py)
+        self.gpu_kernels = {}        # id(FnDef) -> @gpu PTX variants (aot/gpu_kernels.py)
         self.native_support = False
         self.gemm_done = set()       # loop nests already given their matrix-product fast path
         self.n_mods = 0
@@ -1635,6 +1636,13 @@ if {done}:
     def s_FnDef(self, s):
         params = s.params
         t = self.make_function(s, params, None if s.is_expr else s.body, s.body if s.is_expr else None, s.name)
+        gk = self.gpu_kernels.get(id(s))
+        if gk is not None:                   # @gpu: the program's own PTX on the card (aot/gpu_kernels.py), this body otherwise
+            rng = self.hold(self.expr(A.Name(gk["helper"].name, line=s.line, col=s.col)))
+            pair = self.tmp()
+            self.emit(f"{{ AV pr[2] = {{{t}, {rng}}}; {pair} = a_tuple(2, pr); }}")
+            self.store(s.name, self.hold(f"a_builtin({cstr(s.name)}, {self.gpu_wrapper(s, gk)}, {pair})"))
+            return
         nat = self.llvm_natives.get(id(s))
         if nat is not None:                  # @native: typed machine code (aot/llvm_native.py), this body otherwise
             self.store(s.name, self.hold(f"a_builtin({cstr(s.name)}, {self.native_wrapper(s, nat)}, {t})"))
@@ -1645,6 +1653,28 @@ if {done}:
             self.emit(f"{t2} = a_call({dv}, 1, &{t}, NULL);")
             t = t2
         self.store(s.name, t)
+
+    def gpu_wrapper(self, s, gk):
+        """The C function that runs a @gpu function's kernel on the card (a_gpu_kernel_run) when the arguments match
+        one of its variants and there is a card, and the ordinary compiled body (self[0]) otherwise."""
+        k = len(self.thunks)
+        lines = []
+        for v, (ptx, code) in enumerate(gk["variants"]):
+            chunks = [ptx[i:i + 4000] for i in range(0, len(ptx), 4000)]
+            lines.append(f"static const char gk_ptx_{k}_{v}[] =")
+            lines.extend(f"    {cstr(c)}" for c in chunks)
+            lines[-1] += ";"
+        vars_ = ", ".join(f"{{gk_ptx_{k}_{v}, {cstr(code)}}}" for v, (_, code) in enumerate(gk["variants"]))
+        lines.append(f"static const AGkVar gk_vars_{k}[] = {{{vars_}}};")
+        written = "".join("1" if w else "0" for w in gk["written"])
+        lines.append(f"static const AGk gk_{k} = {{{cstr(s.name)}, {len(s.params)}, {len(gk['variants'])}, gk_vars_{k}, "
+                     f"{cstr(written)}, {gk['ret_red']}, {len(gk['red_types'])}, {cstr(gk['red_types'])}}};")
+        lines.append(f"static A_CC AV gpuw_{k}(int n, AV *a, ADict *kw, AV self) {{")
+        lines.append(f"    if (n == {len(s.params)} && !kw) {{ AV r; if (a_gpu_kernel_run(&gk_{k}, a, a_getitem(self, a_int(1)), &r)) return r; }}")
+        lines.append("    return a_call(a_getitem(self, a_int(0)), n, a, kw);")
+        lines.append("}")
+        self.thunks.append("\n".join(lines))
+        return f"gpuw_{k}"
 
     def native_wrapper(self, s, nat):
         """The C function that calls an @native function's machine code with unboxed numbers when the arguments
@@ -2586,6 +2616,16 @@ def compile_c(src, filename="<program>", sources_out=None):
         from .llvm_native import compile_function, native_options, program_table
         from ..compile_cache import cache_dir
         table = program_table(prog.body)
+        from . import gpu_kernels as GK
+        body = []
+        for st in prog.body:                 # @gpu functions: their PTX, and a helper for the loop's bounds
+            if isinstance(st, A.FnDef) and GK.gpu_options(st) is not None and os.environ.get("APSI_GPU_KERNELS", "1") != "0":
+                gk = GK.build(st, table)
+                if gk is not None:
+                    body.append(gk["helper"])
+                    g.gpu_kernels[id(st)] = gk
+            body.append(st)
+        prog.body[:] = body
         for st in prog.body:                 # top-level functions with Int / Float / Bool parameters
             if not isinstance(st, A.FnDef):
                 continue
