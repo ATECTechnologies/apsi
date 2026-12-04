@@ -82,6 +82,11 @@ if ($Installer) {
   npx electron-builder --win portable --x64 --publish never
   if ($LASTEXITCODE) { Pop-Location; exit 1 }
   Pop-Location
+  # npm writes 3.07.2 as 3.7.2 (semver drops the leading zero): the file keeps Apsi's version
+  $short = "installer\release\ApsiSetup-3.7.2-x64.exe"
+  if (Test-Path $short) { Move-Item -Force $short "installer\release\ApsiSetup-3.07.2-x64.exe" }
+  New-Item -ItemType Directory -Force dist | Out-Null
+  Copy-Item -Force "installer\release\ApsiSetup-3.07.2-x64.exe" dist\ -ErrorAction SilentlyContinue
   Get-ChildItem installer\release\*.exe | ForEach-Object { Write-Host "built $($_.FullName)" -ForegroundColor Green }
   Write-Host "Run it:     .\installer\release\ApsiSetup-3.07.2-x64.exe" -ForegroundColor Green
 }
