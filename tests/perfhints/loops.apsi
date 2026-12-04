@@ -1,0 +1,46 @@
+let x = randn(4, 8, seed=1)
+var y = zeros(4, 8)
+for r in 0..4:
+    var m = -1e9
+    for j in 0..8:
+        m = max(m, x[r, j])
+    var s = 0.0
+    for j in 0..8:
+        s += exp(x[r, j] - m)
+    for j in 0..8:
+        y[r, j] = exp(x[r, j] - m) / s
+for r in 0..4:
+    var mu = 0.0
+    for j in 0..8:
+        mu += x[r, j]
+    mu = mu / 8
+    var v = 0.0
+    for j in 0..8:
+        v += (x[r, j] - mu) ** 2
+    for j in 0..8:
+        y[r, j] = (x[r, j] - mu) / sqrt(v / 8 + 1e-5)
+let img = randn(16, 16, seed=2)
+let k = randn(3, 3, seed=3)
+var out = zeros(14, 14)
+for i in 0..14:
+    for j in 0..14:
+        for di in 0..3:
+            for dj in 0..3:
+                out[i, j] += img[i + di, j + dj] * k[di, dj]
+var tot = 0.0
+for i in 0..len(x):
+    tot += x[i, 0]
+let a = randn(8, 8, seed=4)
+var c = zeros(8, 8)
+for i in 0..8:
+    for j in 0..8:
+        for kk in 0..8:
+            c[i, j] += a[i, kk] * a[kk, j]
+# physics: no hint
+var px = zeros(10)
+var vx = ones(10)
+for step in 0..100:
+    for i in 0..10:
+        let d = sqrt(px[i] * px[i] + 1.0)
+        vx[i] -= 0.01 * px[i] / d
+        px[i] += 0.01 * vx[i]

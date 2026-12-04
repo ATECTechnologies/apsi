@@ -580,6 +580,10 @@ def cmd_check(args):
             status = 1
         elif not args.quiet:
             print(f"✓ {f}: no errors")
+        if not args.quiet:
+            from .perfhints import lines_for
+            for ln in lines_for(f, src):
+                print(ln)
     if args.quiet and status == 0:
         print(f"✓ {len(files)} file{'s' if len(files) != 1 else ''}: no errors")
     return status

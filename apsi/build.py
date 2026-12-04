@@ -290,6 +290,9 @@ def cmd_build_native(args):
         rep = build_report()
         if rep:
             print(rep)
+        from .perfhints import lines_for
+        for ln in lines_for(args.file):
+            print(ln)
     return 0
 
 

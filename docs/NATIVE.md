@@ -367,6 +367,28 @@ Results on another runner model (EPYC 9V45, AVX-512) and Mojo results from an ea
 Run it on your own machine with `python3 benchmarks/heavy/run.py` (languages whose compiler is missing are skipped).
 
 
+## Loops or built-in functions
+
+A loop runs every step as written; a built-in function runs the whole tensor in one tuned pass. For the common
+cases there is no choice to make by hand:
+
+| You write | What happens |
+|---|---|
+| a matrix product as three loops (`c[i, j] += a[i, k] * b[k, j]`) | the compiler runs the product kernel instead (both engines) |
+| a matrix times a vector as two loops (`y[i] += a[i, j] * x[j]`, also `a[j, i]`) | the product kernel instead (both engines) |
+| any loop inside a `@native` or `@gpu` function | machine code (processor or card), no hint |
+| a softmax, a layer norm, a convolution, a sum or an element-by-element loop elsewhere | the loop runs; `apsi check` and `apsi build` print a hint naming the function to call |
+
+```text
+$ apsi check model.apsi
+✓ model.apsi: no errors
+model.apsi:12:1: hint: this loop computes a softmax; softmax(x, axis=-1) is one fused pass on the processor and on the card
+```
+
+The functions: `softmax(x, axis=-1)`, `layer_norm(x)` (use nn), `conv2d(x, w)` (use nn), `sum(x)`, `dot(a, b)`,
+`a @ b`, and whole-tensor expressions (`y = 2.0 * x + 1.0`). A hint never changes what a program does; a loop
+you keep on purpose gets the speed of machine code with `@native` on its function.
+
 ## What compiles
 
 | Area | Supported in native code |
