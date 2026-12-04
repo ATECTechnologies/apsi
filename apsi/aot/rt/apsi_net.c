@@ -88,6 +88,20 @@ static int ossl_load(void) {
 /* ---- TLS for the HTTP / WebSocket server (OpenSSL: the system's, or on Windows an OpenSSL DLL as above) */
 static struct { void *ctx; const void *(*server_method)(void); int (*use_chain)(void *, const char *); int (*use_key)(void *, const char *, int);
                 int (*check_key)(const void *); int (*accept)(void *); int (*pending)(const void *); } osrv;
+/* ALPN: HTTP/2 when the client offers it, else HTTP/1.1 (the server reads the client's preface either way) */
+static int srv_alpn(void *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned inlen, void *arg) {
+    (void)ssl; (void)arg;
+    const unsigned char *h11 = NULL;
+    for (unsigned i = 0; i < inlen; ) {
+        unsigned n = in[i];
+        if (i + 1 + n > inlen) break;
+        if (n == 2 && !memcmp(in + i + 1, "h2", 2)) { *out = in + i + 1; *outlen = 2; return 0; }      /* SSL_TLSEXT_ERR_OK */
+        if (n == 8 && !memcmp(in + i + 1, "http/1.1", 8)) h11 = in + i + 1;
+        i += 1 + n;
+    }
+    if (h11) { *out = h11; *outlen = 8; return 0; }
+    return 3;                                                                                      /* SSL_TLSEXT_ERR_NOACK */
+}
 static int srv_tls_setup(const char *cert, const char *key, char *err, size_t errn) {
 #ifdef _WIN32
     if (!ossl_load()) { snprintf(err, errn, "TLS serving needs OpenSSL's DLLs (libssl-3-x64.dll and libcrypto-3-x64.dll: Git for Windows has them; APSI_LIBSSL / APSI_LIBCRYPTO can name them), or serve HTTP behind Caddy / IIS / a tunnel"); return 0; }
@@ -103,6 +117,9 @@ static int srv_tls_setup(const char *cert, const char *key, char *err, size_t er
     if (osrv.use_chain(osrv.ctx, cert) != 1) { snprintf(err, errn, "TLS: cannot read the certificate %s", cert); return 0; }
     if (osrv.use_key(osrv.ctx, key, 1) != 1) { snprintf(err, errn, "TLS: cannot read the private key %s", key); return 0; }      /* SSL_FILETYPE_PEM */
     if (osrv.check_key && osrv.check_key(osrv.ctx) != 1) { snprintf(err, errn, "TLS: the private key does not match the certificate"); return 0; }
+    void (*alpn)(void *, int (*)(void *, const unsigned char **, unsigned char *, const unsigned char *, unsigned, void *), void *) = NULL;
+    *(void **)&alpn = dlsym(ossl.ssl, "SSL_CTX_set_alpn_select_cb");
+    if (alpn && !getenv("APSI_NO_HTTP2")) alpn(osrv.ctx, srv_alpn, NULL);       /* "h2" when the client offers it */
     return 1;
 }
 static void *srv_tls_new(sock_t fd) { void *s = ossl.ssl_new(osrv.ctx); if (s && ossl.set_fd(s, (int)fd) != 1) { ossl.free_(s); return NULL; } return s; }

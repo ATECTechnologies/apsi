@@ -812,7 +812,7 @@ BI(lb_npz_load) {
 /* ------------------------------------------------------------------ the HTTP server */
 typedef struct { sock_t fd; char *in; size_t inl, incap; char *out; size_t outl, outpos; double deadline; int state, close_after; char peer[64];
                  int ws, ws_open, ws_pinged, fragop; int64_t wsid; char *frag; size_t fragl; double ws_seen;
-                 void *tls; int hs; } Conn;
+                 void *tls; int hs; void *h2; } Conn;
 /* TLS for the server (OpenSSL, in apsi_net.c): io returns bytes, 0 when closed, -1 to wait, -2 on an error;
    hs returns 1 when the handshake is done, 0 / 2 to wait for reading / writing, -1 on an error */
 static int srv_tls_setup(const char *cert, const char *key, char *err, size_t errn);
@@ -845,7 +845,7 @@ static int conn_fill(Conn *c) {
         if (!c->tls || !srv_tls_pending(c->tls)) return 1;
     }
 }
-enum { C_HEAD = 0, C_BODY, C_WRITE, C_IDLE, C_WS };
+enum { C_HEAD = 0, C_BODY, C_WRITE, C_IDLE, C_WS, C_H2 };
 static volatile sig_atomic_t http_stop = 0;
 static void http_on_signal(int s) { (void)s; http_stop = 1; }
 static const char *reason(int st) {
@@ -1088,6 +1088,7 @@ static void set_nonblock(sock_t fd) {
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
 #endif
 }
+#include "apsi_h2.c"
 /* __http_serve(host, port, handler, options): runs until Ctrl+C (or SIGTERM); returns the number of requests served */
 BI(lb_http_serve) {
     (void)self; (void)kw; const char *host = lib_str(a[0], "serve")->s; int64_t port = a[1].i; AV opt = n > 3 ? a[3] : A_NONE;
@@ -1134,7 +1135,7 @@ BI(lb_http_serve) {
         int np = 0;
         if (!http_stop && srv_nc < maxc) { pf[np].fd = L; pf[np].events = POLLIN; pf[np].revents = 0; np++; }
         int base = np;
-        for (int i = 0; i < srv_nc; i++) { pf[np].fd = srv_cs[i].fd; pf[np].events = srv_cs[i].hs ? (short)(srv_cs[i].hs == 3 ? POLLOUT : POLLIN) : srv_cs[i].state == C_WRITE ? POLLOUT : srv_cs[i].state == C_WS ? (short)(POLLIN | (srv_cs[i].outl > srv_cs[i].outpos ? POLLOUT : 0)) : POLLIN; pf[np].revents = 0; np++; }
+        for (int i = 0; i < srv_nc; i++) { pf[np].fd = srv_cs[i].fd; pf[np].events = srv_cs[i].hs ? (short)(srv_cs[i].hs == 3 ? POLLOUT : POLLIN) : srv_cs[i].state == C_WRITE ? POLLOUT : (srv_cs[i].state == C_WS || srv_cs[i].state == C_H2) ? (short)(POLLIN | (srv_cs[i].outl > srv_cs[i].outpos ? POLLOUT : 0)) : POLLIN; pf[np].revents = 0; np++; }
         int r = sock_poll(pf, (unsigned)np, 250);
         double t = now_s();
         if (http_stop) for (int i = 0; i < srv_nc; i++) if (srv_cs[i].state != C_WRITE) srv_cs[i].deadline = 0;     /* shutting down: finish answers only */
@@ -1178,10 +1179,32 @@ BI(lb_http_serve) {
                 if (c->close_after && c->outl == c->outpos) drop = 1;
                 goto next;
             }
+            else if (c->state == C_H2) {                /* HTTP/2: frames both ways on one connection */
+                if ((ev & POLLOUT) && c->outl > c->outpos) {
+                    long put = conn_send(c, c->out + c->outpos, c->outl - c->outpos);
+                    if (put < 0) { if (put == -2) drop = 1; goto next; }
+                    c->outpos += (size_t)put;
+                    if (c->outpos == c->outl) { free(c->out); c->out = NULL; c->outl = c->outpos = 0; }
+                }
+                if (ev & (POLLIN | POLLHUP)) {
+                    int f = conn_fill(c);
+                    if (f < 0) { drop = 1; goto next; }
+                    if (f) { c->deadline = t + S.t_idle; h2_frames(&S, c); c = &srv_cs[i]; }
+                }
+                if (http_stop && !c->close_after) h2_goaway(c, (H2 *)c->h2, 0);
+                if (c->close_after && c->outl == c->outpos) drop = 1;
+                if (!drop && t > c->deadline && !((H2 *)c->h2)->nst) drop = 1;
+                goto next;
+            }
             else if (c->state != C_WRITE && (ev & (POLLIN | POLLHUP))) {
                 int f = conn_fill(c);
                 if (f < 0) { drop = 1; goto next; }
                 if (!f) goto next;
+                if (c->state == C_IDLE || c->state == C_HEAD) {     /* HTTP/2 with prior knowledge (or after ALPN h2) */
+                    int h2s = c->inl ? h2_start(c) : 0;
+                    if (h2s < 0) goto next;
+                    if (h2s > 0) { c->state = C_H2; c->deadline = t + S.t_idle; h2_frames(&S, c); c = &srv_cs[i]; goto next; }
+                }
                 if (c->state == C_IDLE) { c->state = C_HEAD; c->deadline = t + S.t_head; }
                 if (c->inl > 16384 + (size_t)S.max_body + 64) { respond_error(c, 413, "request too large"); goto next; }
                 size_t used = http_request(&S, c);
@@ -1209,6 +1232,7 @@ BI(lb_http_serve) {
         next:
             if (drop) {
                 if (c->ws && c->ws_open) { c->ws_open = 0; ws_event(&S, "close", c, a_int(1006)); c = &srv_cs[i]; }
+                if (c->h2) h2_free(c);
                 if (c->tls) srv_tls_free(c->tls); sock_close(c->fd); free(c->in); free(c->out); free(c->frag); srv_cs[i] = srv_cs[--srv_nc]; i--; }
         }
         a_gc_safe();

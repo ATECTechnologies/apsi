@@ -140,6 +140,71 @@ def test_http_server_native(tmp_path):
         proc.wait(timeout=10)
 
 
+@pytest.mark.skipif(CC is None, reason="no C compiler")
+def test_http2_server_native(tmp_path):
+    """HTTP/2 with prior knowledge on the native server: several streams at once, bodies in pieces, a large answer
+    under flow control, and garbage frames that end only their own connection."""
+    h2c = pytest.importorskip("h2.connection")
+    import random
+    import socket
+    import time
+    import h2.config
+    import h2.events
+    from apsi.aot.build import build
+    src = tmp_path / "srv.apsi"
+    src.write_text('use web\nlet app = server(log=false)\n'
+                   'app.post("/sum", fn(req) => {"sum": sum(req.json()["xs"])})\n'
+                   'app.get("/big", fn(req) => "x" * 200000)\n'
+                   'app.run(port=int(getenv("PORT")))\n')
+    exe = build(str(src), str(tmp_path / "srv"), perms=15)
+    with socket.socket() as s0:
+        s0.bind(("127.0.0.1", 0))
+        port = s0.getsockname()[1]
+    proc = subprocess.Popen([exe], env=dict(os.environ, PORT=str(port)), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(100):
+            try:
+                s = socket.create_connection(("127.0.0.1", port), timeout=10)
+                break
+            except OSError:
+                time.sleep(0.05)
+        for junk in range(3):                       # garbage after the preface: that connection only
+            g = socket.create_connection(("127.0.0.1", port), timeout=5)
+            g.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + bytes(random.Random(junk).getrandbits(8) for _ in range(3000)))
+            try:
+                while g.recv(65536):
+                    pass
+            except OSError:
+                pass
+            g.close()
+        c = h2c.H2Connection(h2.config.H2Configuration(client_side=True))
+        c.initiate_connection()
+        for sid in (1, 3, 5):
+            c.send_headers(sid, [(":method", "POST"), (":path", "/sum"), (":scheme", "http"), (":authority", "t")])
+            c.send_data(sid, b'{"xs":[1,')
+        for sid in (1, 3, 5):
+            c.send_data(sid, f"{sid},3]}}".encode(), end_stream=True)
+        c.send_headers(7, [(":method", "GET"), (":path", "/big"), (":scheme", "http"), (":authority", "t")], end_stream=True)
+        s.sendall(c.data_to_send())
+        got, ended = {}, set()
+        while len(ended) < 4:
+            data = s.recv(65536)
+            assert data, "the server closed the connection"
+            for ev in c.receive_data(data):
+                if isinstance(ev, h2.events.DataReceived):
+                    got[ev.stream_id] = got.get(ev.stream_id, b"") + ev.data
+                    c.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+                elif isinstance(ev, h2.events.StreamEnded):
+                    ended.add(ev.stream_id)
+            s.sendall(c.data_to_send())
+        assert got[1] == b'{"sum": 5}' and got[3] == b'{"sum": 7}' and got[5] == b'{"sum": 9}'
+        assert got[7] == b"x" * 200000
+        s.close()
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
 def test_websocket_native(tmp_path):
     """Native WebSocket routes (message mode, rooms, on_close) and the native client, ws:// end to end."""
     import socket

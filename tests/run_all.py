@@ -362,9 +362,9 @@ def _pytest_tail(text):
 
 def _need_test_tools():
     """The test files run under pytest; a release venv (setup.ps1 -SkipTests) does not have it, so install it once."""
-    missing = [m for m in ("pytest", "pytest_timeout") if not _has(m)]
+    missing = [m for m in ("pytest", "pytest_timeout", "h2") if not _has(m)]
     if missing:
-        names = {"pytest": "pytest", "pytest_timeout": "pytest-timeout"}
+        names = {"pytest": "pytest", "pytest_timeout": "pytest-timeout", "h2": "h2"}   # h2: the HTTP/2 test's client
         print("installing " + ", ".join(names[m] for m in missing) + " for the test files", flush=True)
         subprocess.run([PY, "-m", "pip", "install", "-q"] + [names[m] for m in missing])
         importlib.invalidate_caches()

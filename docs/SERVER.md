@@ -61,7 +61,7 @@ python tools/loadtest.py http://127.0.0.1:8080/health --requests 20000 --concurr
 |---|---|
 | Slowloris (slow headers) | `header_timeout` (10 s), `body_timeout` (30 s), `keepalive_timeout` (15 s) |
 | Oversized body/headers | `max_body` (1 MB) → 413; headers over 16 KB or over 100 lines → 431 |
-| Request smuggling | duplicate `Content-Length`, chunked requests and obs-fold headers are rejected |
+| Request smuggling | duplicate `Content-Length` or `Transfer-Encoding`, both together, codings other than chunked, and obs-fold headers are rejected; chunked bodies are decoded and counted against `max_body` |
 | Header injection | headers containing line breaks are dropped |
 | Brute force / DoS | `app.rate_limit(rate, per, burst)` — a token bucket per IP → 429 with `Retry-After`; connection limit (`max_connections`) |
 | Stuck handlers | `handler_timeout` → 504 |
@@ -71,6 +71,8 @@ python tools/loadtest.py http://127.0.0.1:8080/health --requests 20000 --concurr
 | Authentication | `jwt_sign` / `jwt_verify` (HS256, `alg=none` refused, `exp`/`nbf` checked), `require_jwt`, `require_api_key` (constant-time compare) |
 | Passwords | `use crypto` → `password_hash` (scrypt, or PBKDF2 with 600k rounds) |
 | TLS | `app.run(tls_cert="cert.pem", tls_key="key.pem")` — TLS 1.2 or newer |
+| HTTP/2 | native programs: over TLS when the client offers it (ALPN `h2`; curl and browsers do), and in cleartext with prior knowledge (h2c). Up to 100 streams at once, flow control both ways, header blocks to 64 KB, a malformed frame ends only its own connection. The handler is the same (`req.version` is `"HTTP/2"`); WebSocket stays on HTTP/1.1. `APSI_NO_HTTP2=1` offers HTTP/1.1 only. Under `apsi run --python` the server speaks HTTP/1.1 |
+| TLS on Windows | native programs use OpenSSL's DLLs when the machine has them (Git for Windows installs `libssl-3-x64.dll`; `APSI_LIBSSL` / `APSI_LIBCRYPTO` can name others); without them, serve HTTP behind Caddy, IIS or a tunnel |
 | Program permissions | opening a port needs `--allow-net`; serving files needs the `fs` permission |
 | Spoofed visitor address | `app.trust_proxy(...)`: forwarding headers are believed only from the proxies you name |
 | Host-header attacks | `app.allowed_hosts("example.com", "*.example.com")` → 421 for any other name |
