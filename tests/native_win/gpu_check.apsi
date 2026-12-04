@@ -55,3 +55,13 @@ for i in range(10):
 let done = to_host(gc[0, 0:1])
 let dt = float((clock() - t0) / u.s)
 print(f"matmul {n} x10:", round(dt, 3), "s =", round(10 * 2.0 * n * n * n / dt / 1e12, 2), "TFLOP/s")
+# use llm on the card: the first step's loss is the processor's, and training lowers it
+use llm
+let lc = llm.create(["the cat sat on the mat. "] * 16, tokenizer="chars", d=32, layers=1, heads=2, context=16, device="cpu", precision="fp32")
+let lg = llm.create(["the cat sat on the mat. "] * 16, tokenizer="chars", d=32, layers=1, heads=2, context=16, device="gpu", precision="fp32")
+let rc1 = lc.train(steps=1, batch=4, verbose=false)
+let rg1 = lg.train(steps=1, batch=4, verbose=false)
+let rg2 = lg.train(steps=30, batch=4, verbose=false)
+print("llm on the card: first loss", round(rg1.loss, 3), "cpu", round(rc1.loss, 3), "after 30 steps", round(rg2.loss, 3),
+      "PASS" if abs(rg1.loss - rc1.loss) < (1e-3 if getenv("APSI_GPU_MATH", "") == "" else 0.05) and rg2.loss < rg1.loss and lg.device == "gpu" else "FAIL")
+print("llm generates after card training:", len(lg.generate("the ", max_new=8, temperature=0.0)) > 0)

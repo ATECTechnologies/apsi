@@ -867,8 +867,12 @@ class LLM:
             self.opt = adamw(lr, [0.9, 0.95], 1e-8, weight_decay)
         let r = self._loop(train_ds, val_ds, self.params, fn(q) => q, self.opt, steps, batch, lr, warmup, accumulate,
                            clip, eval_every, log_every, seed, label_smoothing, checkpoint, verbose)
-        self.params = r[0]
+        self.params = self._home(r[0])
         return r[1]
+
+    fn _home(self, p):
+        # after training on the card the weights come back to the processor: save, generate and chat as before
+        return tree_map(fn(x) => to_cpu(x), p) if self.device == "gpu" else p
 
     fn finetune(self, data=none, steps=200, rank=8, alpha=none, lr=1e-3, targets=none, batch=8, warmup=none,
                 accumulate=1, clip=1.0, log_every=50, seed=0, label_smoothing=0.0, verbose=true, weight=1.0, merge=true,
@@ -895,7 +899,9 @@ class LLM:
             raise ValueError("no data to fine-tune on")
         let cfg = self.cfg
         let tg = targets if targets is not none else ["wq", "wk", "wv", "wo", "w1", "w3", "w2"]
-        let ad = lora_init(cfg, self.params, rank, tg, seed)
+        var ad = lora_init(cfg, self.params, rank, tg, seed)
+        if self.device == "gpu":
+            ad = tree_map(fn(x) => to_gpu(tensor(x, "float32")), ad)
         let scale = 1.0 if alpha is none else float(alpha) / rank
         let base = self.params
         let ds = dataset(self.tok, recs, cfg.context, ws)
@@ -903,10 +909,11 @@ class LLM:
         let r = self._loop(ds, none, ad, fn(q) => lora_merge(cfg, base, q, scale), opt, steps, batch, lr, warmup,
                            accumulate, clip, none, log_every, seed, label_smoothing, none, verbose)
         if merge:
-            self.params = lora_merge(cfg, base, r[0], scale)
+            self.params = self._home(lora_merge(cfg, base, r[0], scale))
             self.adapters = none
         else:
-            self.adapters = r[0]
+            self.params = self._home(base)
+            self.adapters = self._home(r[0])
             self.adapter_scale = scale
         var res = _rec_to_dict(r[1])
         res["trained"] = count_params(r[0])
@@ -917,8 +924,10 @@ class LLM:
         # the device and number format of this training (given here, or as at llm.create, or the program's setting)
         let dev = _dev(want_device if want_device is not none else self.device)
         let prec = _prec_of(want_precision if want_precision is not none else self.precision, dev, true)
-        if dev == "gpu":
-            raise RuntimeError("use llm does not train on the GPU in this build; train with device=\"cpu\" (layers.fit(device=\"gpu\") and apsi gpu train use the card)")
+        if dev != self.device:                             # optimizer moments live where the weights train
+            self.opt = none
+        if dev == "gpu":                                   # the weights, the gradients and the optimizer on the card
+            self.params = tree_map(fn(x) => to_gpu(tensor(x, "float32")), self.params)
         if prec == "fp64" and self.cfg.dtype != "float64":
             self.params = tree_map(fn(x) => tensor(x, "float64"), self.params)
             self.cfg.dtype = "float64"
@@ -978,7 +987,7 @@ class LLM:
                 if verbose:
                     print(f"  validation loss {vl:.4f}  perplexity {exp(vl):.2f}")
             if checkpoint is not none and (st + 1) % max(1, int(steps) // 4) == 0:
-                self.params = build(p)
+                self.params = self._home(build(p))
                 self.save(checkpoint)
         self.steps_done = self.steps_done + int(steps)
         var res = {"loss": last, "steps": self.steps_done, "seconds": _now() - t0}

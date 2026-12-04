@@ -56,8 +56,9 @@ bf16 on a GPU, fp32 on the processor). With nothing given, `APSI_DEVICE` / `APSI
 (`[run] device = "cpu"`) decide. `m.device` and `m.precision` say what was used, the first line of the training log
 says it too, with the processor's threads, vector unit, GFLOP/s reached and the share of the processor's peak, and
 `m.save` keeps the precision. A low-bit format (`"int8"`, `"int4"`, `"fp6"`, `"fp4"`) is for finished weights:
-training with it is an error that names the formats that train. `use llm` trains on the processor in this build;
-`device="gpu"` says so.
+training with it is an error that names the formats that train. With `device="gpu"` the weights, the gradients and
+the optimizer stay on the card for the whole training (in float32 storage; bf16 / fp16 / fp8 are rounded to after
+every step), and come back to the processor when it ends, so `m.save`, `m.generate` and `m.chat` work as before.
 
 ```apsi
 use llm

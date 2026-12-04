@@ -89,12 +89,19 @@ class Run:
         self.line(f"{status:4}  {stage:9} {name:44} {sec:7.1f} s  {note}".rstrip())
 
     def pytest(self, stage, path, timeout=1200):
+        self.report_pytest(stage, path, *self.run_pytest(stage, path, timeout))
+
+    def run_pytest(self, stage, path, timeout=1200):
         name = os.path.basename(path)
         log = self.log_path(f"{stage}_{name}")
         cmd = [PY, "-m", "pytest", "-v", "-p", "no:cacheprovider", "-o", "console_output_style=classic", path]
         if _has("pytest_timeout"):
             cmd[4:4] = ["--timeout=600"]
         rc, sec = self.sh(cmd, log, timeout=TIMEOUT.get(name, timeout))
+        return rc, sec, log
+
+    def report_pytest(self, stage, path, rc, sec, log):
+        name = os.path.basename(path)
         text = _read(log)
         tail = _pytest_tail(text)
         if rc is None:
@@ -157,11 +164,24 @@ def stage_handoff(r):
         r.item("handoff", "all", "FAIL", sec, "timed out")
 
 
+# files that measure time or load the machine run alone, after the others
+ALONE = {"test_rt.py", "test_idioms.py", "test_web.py", "test_toolchain.py", "test_run_native_default.py"}
+
+
 def stage_host(r):
-    for f in _test_files():
-        if f in OWN_STAGE or f.startswith("test_gpu"):
-            continue
-        r.pytest("host", os.path.join(HERE, f))
+    """One pytest per test file; JOBS files at a time (APSI_TEST_JOBS, default: half the processor's threads), the
+    lines in file order. Files that measure time run alone at the end."""
+    from concurrent.futures import ThreadPoolExecutor
+    files = [f for f in _test_files() if f not in OWN_STAGE and not f.startswith("test_gpu")]
+    together = [f for f in files if f not in ALONE]
+    jobs = max(1, int(os.environ.get("APSI_TEST_JOBS") or max(1, (os.cpu_count() or 2) // 2)))
+    with ThreadPoolExecutor(jobs) as pool:
+        futs = [(f, pool.submit(r.run_pytest, "host", os.path.join(HERE, f))) for f in together]
+        for f, fu in futs:
+            r.report_pytest("host", os.path.join(HERE, f), *fu.result())
+    for f in files:
+        if f in ALONE:
+            r.pytest("host", os.path.join(HERE, f))
 
 
 def stage_native(r):

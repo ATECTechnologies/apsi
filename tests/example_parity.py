@@ -150,8 +150,22 @@ def main(argv):
     if argv:
         files = [f for f in files if any(f.startswith(a) for a in argv)]
     counts = {"PASS": 0, "FAIL": 0, "SKIP": 0}
+    # several examples at a time (APSI_TEST_JOBS, default: half the processor's threads); lines in the usual order.
+    # Examples that train, time or serve something run alone afterwards, so a busy machine cannot change them.
+    from concurrent.futures import ThreadPoolExecutor
+    jobs = max(1, int(os.environ.get("APSI_TEST_JOBS") or max(1, (os.cpu_count() or 2) // 2)))
+    alone = {f for f in files if re.search(r"gpu|speed|server|serving|api|web|train|llm", f, re.I)}
+    res = {}
+    with ThreadPoolExecutor(jobs) as pool:
+        futs = {f: pool.submit(run_example, os.path.join(EX, f), out_dir) for f in files if f not in alone}
+        for f in files:
+            if f not in alone:
+                res[f] = futs[f].result()
+    for f in files:
+        if f in alone:
+            res[f] = run_example(os.path.join(EX, f), out_dir)
     for i, f in enumerate(files, 1):
-        st, why, sec = run_example(os.path.join(EX, f), out_dir)
+        st, why, sec = res[f]
         counts[st] += 1
         print(f"[{i}/{len(files)}] {st}  {f}  ({sec:.1f} s)" + (f"\n        {why}" if why and st != "PASS" else ""),
               flush=True)

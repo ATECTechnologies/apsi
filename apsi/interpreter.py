@@ -421,6 +421,14 @@ def _wrap_python_error(e):
             return err
     if isinstance(e, RecursionError):
         return RuntimeErr("maximum recursion depth exceeded")
+    if type(e).__name__ == "CheckFailed" and getattr(e, "errors", None):    # a module it uses: its own errors
+        parts = []
+        for x in e.errors[:5]:
+            try:
+                parts.append(x.format())
+            except Exception:                                 # noqa: BLE001 - the plain text still helps
+                parts.append(str(x))
+        return RuntimeErr(f"a module this program uses has {len(e.errors)} error(s):\n" + "\n".join(parts))
     return RuntimeErr(f"{type(e).__name__}: {msg}")
 
 
