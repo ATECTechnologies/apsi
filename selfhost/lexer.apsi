@@ -24,7 +24,33 @@ let HEX_ESC = {"x": 2, "u": 4, "U": 8}
 let HEXD = "0123456789abcdefABCDEF"
 
 # the reference's LexError: "message (line L, column C)" as a ValueError
+use units
+
 fn LexError(message, line, col) = ValueError(f"{message} (line {line}, column {col})")
+
+# 2x3: a tensor shape as Apsi prints it (Tensor[2x3, float64]), not a unit
+fn _shape_suffix(u):
+    if len(u) < 2:
+        return false
+    var k = 0
+    while k < len(u):
+        if u[k] != "x":
+            return false
+        k += 1
+        let s = k
+        while k < len(u) and u[k] >= "0" and u[k] <= "9":
+            k += 1
+        if k == s:
+            return false
+    return true
+
+# a unit checked as the reference lexer checks it: an unknown one is a lexing error at (line, col)
+fn _check_unit(unit, line, col, shape_ok):
+    try:
+        parse_unit(unit)
+    except ValueError as e:
+        if not (shape_ok and _shape_suffix(unit)):
+            raise LexError(str(e), line, col)
 
 fn _is_digit(ch) = ch >= "0" and ch <= "9"
 fn _ascii(ch) = ord(ch) < 128
@@ -260,6 +286,8 @@ fn tokenize(source):
                     j += 1
                 unit = _text(cs, i, j)
                 i = j
+            if unit != none:
+                _check_unit(unit, line, start_col, true)
             toks.append(["NUMBER", text, line, start_col, unit, none])
             continue
         # raw strings r#"..."#
@@ -418,7 +446,9 @@ fn tokenize(source):
                         let j = _find(cs, "]", k)
                         if j < 0:
                             raise LexError("unclosed unit bracket", line, i - line_start + 1)
-                        toks.append(["UNIT", _text(cs, k + 1, j).strip(), line, k - line_start + 1, none, none])
+                        let unit = _text(cs, k + 1, j).strip()
+                        _check_unit(unit, line, k - line_start + 1, false)
+                        toks.append(["UNIT", unit, line, k - line_start + 1, none, none])
                         i = j + 1
             else:
                 toks.append(["NAME", word, line, start_col, none, none])

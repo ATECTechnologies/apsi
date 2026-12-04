@@ -1,0 +1,19 @@
+# Prints the check errors of a file as JSON ([kind, message, line, column], one a line; a parse error is one line
+# ["SyntaxError", message]), as tests/test_selfhost.py compares them with apsi/checker.py's.
+#   checkdump FILE LIB_DIR        (LIB_DIR: apsi/aot/lib, where the shared standard modules are)
+use parser
+use checker
+let path = args()[0]
+let lib = args()[1] if len(args()) > 1 else "apsi/aot/lib"
+fn dir_name(p):
+    let q = p.replace("\\", "/")
+    let i = q.rfind("/")
+    return "." if i < 0 else (p[0:i] if i > 0 else p[0:1])
+var prog = none
+try:
+    prog = parse(read_text(path))
+except ValueError as e:
+    print(json_str(["SyntaxError", str(e)], ensure_ascii=true))
+if prog != none:
+    for e in check_program(prog, dir_name(path), lib):
+        print(json_str(e, ensure_ascii=true))

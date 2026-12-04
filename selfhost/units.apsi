@@ -1,0 +1,387 @@
+# Physical units for the self-hosted front-end (apsi/units.py is the reference): dimensions, unit parsing, names.
+# A dimension is a list of the 7 SI base-unit exponents (m, kg, s, A, K, mol, cd), each a rational [num, den] in
+# lowest terms with den > 0, so two dimensions are equal exactly when their lists are.
+
+fn gcd_(a, b):
+    var x = abs(a)
+    var y = abs(b)
+    while y != 0:
+        let t = x % y
+        x = y
+        y = t
+    return x
+
+fn Q(n, d=1):
+    if d == 0:
+        raise ValueError("division by zero in a rational")
+    let g = gcd_(n, d)
+    let s = -1 if d < 0 else 1
+    return [s * n // g, s * d // g] if g != 0 else [0, 1]
+fn q_add(a, b) = Q(a[0] * b[1] + b[0] * a[1], a[1] * b[1])
+fn q_sub(a, b) = Q(a[0] * b[1] - b[0] * a[1], a[1] * b[1])
+fn q_mul(a, b) = Q(a[0] * b[0], a[1] * b[1])
+fn q_div(a, b) = Q(a[0] * b[1], a[1] * b[0])
+fn q_neg(a) = [-a[0], a[1]]
+fn q_sign(a) = 1 if a[0] > 0 else (-1 if a[0] < 0 else 0)
+fn q_float(a) = a[0] / a[1]
+
+# Python's Fraction(text) for a decimal number: "0.5", "1e-3", "2.50E+2"
+fn q_parse(text):
+    var t = text.strip()
+    var sign = 1
+    if t.startswith("-"):
+        sign = -1
+        t = t[1:]
+    elif t.startswith("+"):
+        t = t[1:]
+    var exp = 0
+    let lo = t.lower()
+    let at_e = lo.find("e")
+    if at_e >= 0:
+        exp = int(t[at_e + 1:])
+        t = t[:at_e]
+    if "/" in t:
+        let parts = t.split("/")
+        return Q(sign * int(parts[0]), int(parts[1]))
+    var num = 0
+    var den = 1
+    let dot = t.find(".")
+    if dot >= 0:
+        let frac = t[dot + 1:]
+        let whole = t[:dot]
+        num = int((whole if whole != "" else "0") + frac) if (whole + frac) != "" else 0
+        den = 10 ** len(frac)
+    else:
+        num = int(t)
+    if exp > 0:
+        num *= 10 ** exp
+    elif exp < 0:
+        den *= 10 ** (-exp)
+    return Q(sign * num, den)
+
+# Fraction.limit_denominator(max_den)
+fn q_limit(a, max_den):
+    if a[1] <= max_den:
+        return a
+    var p0 = 0
+    var q0 = 1
+    var p1 = 1
+    var q1 = 0
+    var n = a[0]
+    var d = a[1]
+    while true:
+        let k = n // d
+        let q2 = q0 + k * q1
+        if q2 > max_den:
+            break
+        let np0 = p1
+        let nq0 = q1
+        p1 = p0 + k * p1
+        q1 = q2
+        p0 = np0
+        q0 = nq0
+        let nn = d
+        d = n - k * d
+        n = nn
+    let k = (max_den - q0) // q1
+    let b1 = Q(p0 + k * p1, q0 + k * q1)
+    let b2 = Q(p1, q1)
+    # the closer of the two (b2 on a tie, as Python)
+    let d1 = q_sub(b1, a)
+    let d2 = q_sub(b2, a)
+    let a1 = q_mul(d1, [q_sign(d1), 1])
+    let a2 = q_mul(d2, [q_sign(d2), 1])
+    return b2 if a2[0] * a1[1] <= a1[0] * a2[1] else b1
+
+fn D(m=0, kg=0, s=0, A=0, K=0, mol=0, cd=0) = [[m, 1], [kg, 1], [s, 1], [A, 1], [K, 1], [mol, 1], [cd, 1]]
+let DIMLESS = D()
+fn d_mul(a, b) = [q_add(a[k], b[k]) for k in range(7)]
+fn d_div(a, b) = [q_sub(a[k], b[k]) for k in range(7)]
+fn d_pow(a, p0):
+    let p = q_limit(p0, 1000)
+    return [q_mul(x, p) for x in a]
+fn d_dimless(a):
+    for x in a:
+        if x[0] != 0:
+            return false
+    return true
+
+let BASE_NAMES = ["m", "kg", "s", "A", "K", "mol", "cd"]
+let DIM_TABLE = [
+    ["Dimensionless", DIMLESS], ["Angle", DIMLESS],
+    ["Length", D(m=1)], ["Mass", D(kg=1)], ["Time", D(s=1)], ["Current", D(A=1)],
+    ["Temperature", D(K=1)], ["Amount", D(mol=1)], ["LuminousIntensity", D(cd=1)],
+    ["Area", D(m=2)], ["Volume", D(m=3)],
+    ["Velocity", D(m=1, s=-1)], ["Speed", D(m=1, s=-1)],
+    ["Acceleration", D(m=1, s=-2)], ["Jerk", D(m=1, s=-3)],
+    ["Force", D(m=1, kg=1, s=-2)],
+    ["Energy", D(m=2, kg=1, s=-2)], ["Work", D(m=2, kg=1, s=-2)], ["Torque", D(m=2, kg=1, s=-2)],
+    ["Power", D(m=2, kg=1, s=-3)],
+    ["Pressure", D(m=-1, kg=1, s=-2)], ["Stress", D(m=-1, kg=1, s=-2)],
+    ["Momentum", D(m=1, kg=1, s=-1)], ["Impulse", D(m=1, kg=1, s=-1)],
+    ["AngularMomentum", D(m=2, kg=1, s=-1)], ["Action", D(m=2, kg=1, s=-1)],
+    ["Frequency", D(s=-1)], ["AngularVelocity", D(s=-1)],
+    ["Density", D(m=-3, kg=1)], ["Charge", D(s=1, A=1)],
+    ["Voltage", D(m=2, kg=1, s=-3, A=-1)], ["Resistance", D(m=2, kg=1, s=-3, A=-2)],
+    ["Capacitance", D(m=-2, kg=-1, s=4, A=2)], ["Inductance", D(m=2, kg=1, s=-2, A=-2)],
+    ["MagneticField", D(kg=1, s=-2, A=-1)], ["MagneticFlux", D(m=2, kg=1, s=-2, A=-1)],
+    ["ElectricField", D(m=1, kg=1, s=-3, A=-1)],
+    ["Entropy", D(m=2, kg=1, s=-2, K=-1)], ["HeatCapacity", D(m=2, kg=1, s=-2, K=-1)],
+    ["Viscosity", D(m=-1, kg=1, s=-1)], ["Diffusivity", D(m=2, s=-1)],
+    ["KinematicViscosity", D(m=2, s=-1)], ["WaveNumber", D(m=-1)],
+    ["Concentration", D(m=-3, mol=1)], ["MolarMass", D(kg=1, mol=-1)],
+    ["ThermalConductivity", D(m=1, kg=1, s=-3, K=-1)],
+    ["SpringConstant", D(kg=1, s=-2)]]
+let DIM_ALIASES = {"Speed", "Work", "Torque", "Stress", "Impulse", "Action", "AngularVelocity", "HeatCapacity",
+                   "KinematicViscosity", "Angle", "SpringConstant"}
+fn build_dim_names():
+    var out = {}
+    for row in DIM_TABLE:
+        out[row[0]] = row[1]
+    return out
+let DIM_NAMES = build_dim_names()
+fn name_of_dim(d):
+    for row in DIM_TABLE:
+        if not (row[0] in DIM_ALIASES) and row[1] == d:
+            return row[0]
+    return none
+
+let J_ = D(m=2, kg=1, s=-2)
+let PA_ = D(m=-1, kg=1, s=-2)
+let PI_ = 3.141592653589793
+let UNITS = {
+    "m": [1.0, D(m=1)], "g": [1e-3, D(kg=1)], "s": [1.0, D(s=1)], "A": [1.0, D(A=1)],
+    "K": [1.0, D(K=1)], "mol": [1.0, D(mol=1)], "cd": [1.0, D(cd=1)],
+    "Hz": [1.0, D(s=-1)], "N": [1.0, D(m=1, kg=1, s=-2)], "Pa": [1.0, PA_],
+    "J": [1.0, J_], "W": [1.0, D(m=2, kg=1, s=-3)], "Wh": [3600.0, J_],
+    "C": [1.0, D(s=1, A=1)], "V": [1.0, D(m=2, kg=1, s=-3, A=-1)],
+    "F": [1.0, D(m=-2, kg=-1, s=4, A=2)], "ohm": [1.0, D(m=2, kg=1, s=-3, A=-2)],
+    "Ω": [1.0, D(m=2, kg=1, s=-3, A=-2)], "S": [1.0, D(m=-2, kg=-1, s=3, A=2)],
+    "Wb": [1.0, D(m=2, kg=1, s=-2, A=-1)], "T": [1.0, D(kg=1, s=-2, A=-1)],
+    "H": [1.0, D(m=2, kg=1, s=-2, A=-2)],
+    "eV": [1.602176634e-19, J_], "L": [1e-3, D(m=3)], "bar": [1e5, PA_],
+    "rad": [1.0, DIMLESS], "sr": [1.0, DIMLESS], "deg": [PI_ / 180, DIMLESS],
+    "min": [60.0, D(s=1)], "h": [3600.0, D(s=1)], "day": [86400.0, D(s=1)],
+    "yr": [365.25 * 86400.0, D(s=1)],
+    "au": [1.495978707e11, D(m=1)], "ly": [9.4607304725808e15, D(m=1)],
+    "pc": [3.0856775814913673e16, D(m=1)], "Å": [1e-10, D(m=1)],
+    "atm": [101325.0, PA_], "mmHg": [133.322387415, PA_], "psi": [6894.757293168, PA_],
+    "cal": [4.184, J_], "kcal": [4184.0, J_], "Da": [1.66053906660e-27, D(kg=1)],
+    "ft": [0.3048, D(m=1)], "inch": [0.0254, D(m=1)], "mi": [1609.344, D(m=1)],
+    "lb": [0.45359237, D(kg=1)], "mph": [0.44704, D(m=1, s=-1)],
+    "kn": [1852.0 / 3600.0, D(m=1, s=-1)], "rpm": [2 * PI_ / 60, D(s=-1)]}
+let PREFIXABLE = {"m", "g", "s", "A", "K", "mol", "cd", "Hz", "N", "Pa", "J", "W", "Wh", "C", "V", "F", "ohm", "Ω",
+                  "S", "Wb", "T", "H", "eV", "L", "bar", "rad"}
+let PREFIXES = {"Y": 1e24, "Z": 1e21, "E": 1e18, "P": 1e15, "T": 1e12, "G": 1e9, "M": 1e6, "k": 1e3, "h": 1e2,
+                "da": 1e1, "d": 1e-1, "c": 1e-2, "m": 1e-3, "u": 1e-6, "µ": 1e-6, "μ": 1e-6, "n": 1e-9, "p": 1e-12,
+                "f": 1e-15, "a": 1e-18}
+# the prefixes longest first, in the order Python's sorted(key=len, reverse=True) leaves them
+let PREFIX_ORDER = ["da", "Y", "Z", "E", "P", "T", "G", "M", "k", "h", "d", "c", "m", "u", "µ", "μ", "n", "p", "f", "a"]
+
+fn UnitError(msg) = ValueError(msg)
+
+fn lookup_unit(name):
+    if name in UNITS:
+        return UNITS[name]
+    for p in PREFIX_ORDER:
+        if name.startswith(p) and name[len(p):] in PREFIXABLE:
+            let u = UNITS[name[len(p):]]
+            return [PREFIXES[p] * u[0], u[1]]
+    raise UnitError(f"unknown unit '{name}'")
+
+let SUPER = [["⁻¹", "^-1"], ["⁻²", "^-2"], ["⁻³", "^-3"], ["¹", "^1"], ["²", "^2"], ["³", "^3"], ["⁴", "^4"]]
+fn name_start(c) = (c >= "A" and c <= "Z") or (c >= "a" and c <= "z") or c in "µμΩÅ_"
+fn name_char(c) = name_start(c) or (c >= "0" and c <= "9")
+fn digit(c) = c >= "0" and c <= "9"
+
+fn tokenize_unit(text0):
+    var text = text0
+    for ab in SUPER:
+        text = text.replace(ab[0], ab[1])
+    text = text.strip()
+    var toks = []
+    var pos = 0
+    let n = len(text)
+    while pos < n:
+        var p = pos
+        while p < n and text[p] in " \t\n\r\f\v":
+            p += 1
+        if p >= n:
+            raise UnitError(f"cannot parse unit '{text}' near '{text[pos:]}'")
+        let c = text[p]
+        if digit(c):
+            var q = p
+            while q < n and digit(text[q]):
+                q += 1
+            if q < n and text[q] == ".":
+                q += 1
+                while q < n and digit(text[q]):
+                    q += 1
+            if q < n and (text[q] == "e" or text[q] == "E"):
+                var r = q + 1
+                if r < n and (text[r] == "+" or text[r] == "-"):
+                    r += 1
+                if r < n and digit(text[r]):
+                    while r < n and digit(text[r]):
+                        r += 1
+                    q = r
+            toks.append(["num", text[p:q]])
+            pos = q
+        elif name_start(c):
+            var q = p
+            while q < n and name_char(text[q]):
+                q += 1
+            toks.append(["name", text[p:q]])
+            pos = q
+        elif c == "*" and p + 1 < n and text[p + 1] == "*":
+            toks.append(["op", "**"])
+            pos = p + 2
+        elif c in "*·/^()-":
+            toks.append(["op", c])
+            pos = p + 1
+        else:
+            raise UnitError(f"cannot parse unit '{text}' near '{text[pos:]}'")
+    return toks
+
+var U_toks = []
+var U_pos = 0
+var U_text = ""
+fn u_peek() = U_toks[U_pos] if U_pos < len(U_toks) else [none, none]
+fn u_take():
+    let t = u_peek()
+    U_pos += 1
+    return t
+fn u_is(t, k, v) = t[0] == k and t[1] == v
+
+fn u_exponent():
+    var sign = 1
+    if u_is(u_peek(), "op", "-"):
+        u_take()
+        sign = -1
+    let t = u_take()
+    if t[0] == "num":
+        return q_mul([sign, 1], q_parse(t[1]))
+    if u_is(t, "op", "("):
+        var s2 = 1
+        if u_is(u_peek(), "op", "-"):
+            u_take()
+            s2 = -1
+        let a = u_take()[1]
+        var val = none
+        if u_is(u_peek(), "op", "/"):
+            u_take()
+            let b = u_take()[1]
+            val = Q(int(a), int(b))
+        else:
+            val = q_parse(a)
+        if not u_is(u_take(), "op", ")"):
+            raise UnitError(f"bad exponent in unit '{U_text}'")
+        return q_mul([sign * s2, 1], val)
+    raise UnitError(f"bad exponent in unit '{U_text}'")
+
+fn u_atom():
+    let t = u_take()
+    if t[0] == "name":
+        return lookup_unit(t[1])
+    if t[0] == "num":
+        return [float(t[1]), DIMLESS]
+    if u_is(t, "op", "("):
+        let r = u_expr()
+        if not u_is(u_take(), "op", ")"):
+            raise UnitError(f"missing ')' in unit '{U_text}'")
+        return r
+    raise UnitError(f"cannot parse unit '{U_text}'")
+
+fn u_factor():
+    let sd = u_atom()
+    let t = u_peek()
+    if u_is(t, "op", "^") or u_is(t, "op", "**"):
+        u_take()
+        let e = u_exponent()
+        return [sd[0] ** q_float(e), d_pow(sd[1], e)]
+    return sd
+
+fn u_expr():
+    var sd = u_factor()
+    var scale = sd[0]
+    var dim = sd[1]
+    while true:
+        let t = u_peek()
+        if u_is(t, "op", "*") or u_is(t, "op", "·"):
+            u_take()
+            let f = u_factor()
+            scale = scale * f[0]
+            dim = d_mul(dim, f[1])
+        elif u_is(t, "op", "/"):
+            u_take()
+            let f = u_factor()
+            scale = scale / f[0]
+            dim = d_div(dim, f[1])
+        elif t[0] == "name" or t[0] == "num" or u_is(t, "op", "("):
+            let f = u_factor()
+            scale = scale * f[0]
+            dim = d_mul(dim, f[1])
+        else:
+            return [scale, dim]
+
+var UNIT_CACHE = {}
+
+# "kg*m/s^2" -> [scale, dim]; raises ValueError(message) for a unit that is not one
+fn parse_unit(text):
+    if text in UNIT_CACHE:
+        let hit = UNIT_CACHE[text]
+        if type(hit) == type(""):
+            raise UnitError(hit)
+        return hit
+    try:
+        let toks = tokenize_unit(text)
+        if len(toks) == 0:
+            raise UnitError("empty unit")
+        U_toks = toks
+        U_pos = 0
+        U_text = text
+        let r = u_expr()
+        if U_pos != len(U_toks):
+            raise UnitError(f"cannot parse unit '{U_text}'")
+        UNIT_CACHE[text] = r
+        return r
+    except ValueError as e:
+        UNIT_CACHE[text] = str(e)
+        raise e
+
+let DISPLAY = [
+    ["m", D(m=1)], ["kg", D(kg=1)], ["s", D(s=1)], ["A", D(A=1)], ["K", D(K=1)],
+    ["mol", D(mol=1)], ["cd", D(cd=1)], ["Hz", D(s=-1)], ["m/s", D(m=1, s=-1)], ["m/s^2", D(m=1, s=-2)],
+    ["N", D(m=1, kg=1, s=-2)], ["J", J_], ["W", D(m=2, kg=1, s=-3)], ["Pa", PA_],
+    ["kg·m/s", D(m=1, kg=1, s=-1)], ["J·s", D(m=2, kg=1, s=-1)], ["C", D(s=1, A=1)],
+    ["V", D(m=2, kg=1, s=-3, A=-1)], ["Ω", D(m=2, kg=1, s=-3, A=-2)],
+    ["F", D(m=-2, kg=-1, s=4, A=2)], ["H", D(m=2, kg=1, s=-2, A=-2)],
+    ["T", D(kg=1, s=-2, A=-1)], ["Wb", D(m=2, kg=1, s=-2, A=-1)], ["S", D(m=-2, kg=-1, s=3, A=2)],
+    ["J/K", D(m=2, kg=1, s=-2, K=-1)], ["V/m", D(m=1, kg=1, s=-3, A=-1)],
+    ["W/(m·K)", D(m=1, kg=1, s=-3, K=-1)], ["N/m", D(kg=1, s=-2)]]
+
+fn fmt_exp(e) = str(e[0]) if e[1] == 1 else f"({e[0]}/{e[1]})"
+
+fn unit_string(dim):
+    for row in DISPLAY:
+        if row[1] == dim:
+            return row[0]
+    var num = []
+    var den = []
+    for k in range(7):
+        let e = dim[k]
+        let name = BASE_NAMES[k]
+        if e[0] > 0:
+            num.append(name if e == [1, 1] else f"{name}^{fmt_exp(e)}")
+        elif e[0] < 0:
+            den.append(name if e == [-1, 1] else f"{name}^{fmt_exp(q_neg(e))}")
+    var s = "·".join(num) if len(num) > 0 else "1"
+    if len(den) > 0:
+        s += "/" + (den[0] if len(den) == 1 else "(" + "·".join(den) + ")")
+    return s
+
+fn dim_name(dim):
+    if d_dimless(dim):
+        return "Dimensionless"
+    let n = name_of_dim(dim)
+    return f"{n} [{unit_string(dim)}]" if n != none else f"[{unit_string(dim)}]"

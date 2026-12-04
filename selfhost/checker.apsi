@@ -1,0 +1,1194 @@
+# Apsi's static checker written in Apsi: the self-hosted front-end, step 3 (apsi/checker.py is the reference; for
+# every program both must report the same errors, in the same order: tests/test_selfhost.py compares them).
+#
+#   use checker
+#   for e in check_program(parse(src), "dir/of/the/program", "path/to/apsi/aot/lib"):
+#       print(e)            # [kind, message, line, column], kind: "TypeError" | "UnitError" | "NameError"
+#
+# What it knows of the standard library (built-in names and their units, modules and their members) comes from
+# selfhost/checker_env.apsi, generated from the reference. Libraries installed with `apsi install` are not looked up
+# (a `use` of one reports an unknown module).
+use parser
+use units
+use checker_env
+
+let ZERO = "ZERO"
+let TENSOR_TYPES = {"Tensor", "Vec", "Mat", "Matrix", "Vec2", "Vec3", "Vec4"}
+let DTYPE_NAMES = {"f16", "f32", "f64", "i32", "i64", "bool", "bf16", "fp8_e4m3", "fp8_e5m2", "fp6_e3m2", "fp6_e2m3",
+                   "fp4_e2m1", "int8", "int4", "fp8", "bf8", "fp4", "fp6", "i16", "u8", "u16", "u32", "u64", "c64",
+                   "c128"}
+let PY_ANNOTATIONS = {"set", "frozenset", "bytes", "bytearray", "object", "complex", "Set", "Callable", "Optional",
+                      "Union", "Iterable", "Iterator", "Sequence", "Mapping", "type", "Type"}
+let PLAIN_TYPES = {"Bool", "Str", "List", "Tuple", "Dict", "Any", "Fn", "Record", "None", "Range", "Module", "Exact",
+                   "Uncertain", "Traced", "Set", "Bytes"}
+let NUM_TYPES = {"Float", "Number", "Real", "Int", "f64", "f32", "f16", "bf16"}
+let DIMLESS_FNS = {"exp", "log", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
+                   "sigmoid", "softmax", "log_softmax", "gelu", "softplus"}
+let SAME_FNS = {"abs", "sum", "mean", "std", "norm", "relu", "clip", "roll", "floor", "ceil", "round", "cumsum",
+                "sort", "flatten", "reshape", "transpose", "zeros_like", "ones_like"}
+let KIND_SET = set(ERROR_KINDS)
+let PY_EXC_SET = set(PY_EXCEPTIONS)
+let PY_MOD_SET = set(PY_MODULES)
+let SHARED_SET = set(SHARED_MODULES)
+
+fn isD(x) = type(x) == type([])
+
+# ---------------------------------------------------------------- did you mean (Python's difflib, for names)
+fn longest_match(a, b, b2j, alo, ahi, blo, bhi):
+    var besti = alo
+    var bestj = blo
+    var bestsize = 0
+    var j2len = {}
+    for i in range(alo, ahi):
+        var newj2len = {}
+        if a[i] in b2j:
+            for j in b2j[a[i]]:
+                if j < blo:
+                    continue
+                if j >= bhi:
+                    break
+                let k = j2len.get(j - 1, 0) + 1
+                newj2len[j] = k
+                if k > bestsize:
+                    besti = i - k + 1
+                    bestj = j - k + 1
+                    bestsize = k
+        j2len = newj2len
+    return [besti, bestj, bestsize]
+
+fn matching_total(a, b):
+    var b2j = {}
+    var j = 0
+    for c in b:
+        if c in b2j:
+            b2j[c].append(j)
+        else:
+            b2j[c] = [j]
+        j += 1
+    var total = 0
+    var queue = [[0, len(a), 0, len(b)]]
+    while len(queue) > 0:
+        let q = queue.pop()
+        let m = longest_match(a, b, b2j, q[0], q[1], q[2], q[3])
+        let k = m[2]
+        if k > 0:
+            total += k
+            if q[0] < m[0] and q[2] < m[1]:
+                queue.append([q[0], m[0], q[2], m[1]])
+            if m[0] + k < q[1] and m[1] + k < q[3]:
+                queue.append([m[0] + k, q[1], m[1] + k, q[3]])
+    return total
+
+fn ratio_of(m, la, lb) = 2.0 * m / (la + lb) if la + lb > 0 else 1.0
+
+fn quick_ratio(a, b):
+    var avail = {}
+    for c in b:
+        avail[c] = avail.get(c, 0) + 1
+    var m = 0
+    for c in a:
+        let n = avail.get(c, 0)
+        avail[c] = n - 1
+        if n > 0:
+            m += 1
+    return ratio_of(m, len(a), len(b))
+
+fn close_match(word, pool):
+    var best = none
+    var best_score = -1.0
+    for x in pool:
+        let la = len(x)
+        let lb = len(word)
+        if ratio_of(min(la, lb), la, lb) < 0.7:
+            continue
+        if quick_ratio(x, word) < 0.7:
+            continue
+        let r = ratio_of(matching_total(list(x), list(word)), la, lb)
+        if r < 0.7:
+            continue
+        if r > best_score or (r == best_score and x > best):
+            best_score = r
+            best = x
+    return best
+
+fn did_you_mean(name, candidates):
+    if name == "":
+        return ""
+    var pool = set()
+    for c in candidates:
+        if type(c) == type("") and c != "" and not c.startswith("_"):
+            pool.add(c)
+    let ordered = sorted(list(pool))
+    if len(ordered) > 20000:
+        return ""
+    var close = close_match(name, ordered)
+    if close == none:
+        for c in ordered:
+            if c.lower() == name.lower():
+                close = c
+                break
+    if close == none:
+        return ""
+    return f" (did you mean '{close}'?)"
+
+# ---------------------------------------------------------------- state
+var C_errors = []
+var C_fn_stack = []
+var C_evolve_stack = []
+var C_deferred = []
+var C_struct_names = set()
+var C_pyc = false
+var C_base = "."
+var C_lib = "."
+
+fn Info(dim=none, mutable=false, sig=none, kind="var") = {"dim": dim, "mutable": mutable, "sig": sig, "kind": kind}
+fn Scope(parent=none) = {"names": {}, "parent": parent, "fn_root": false, "is_class": false, "is_comp": false}
+fn Sig(name, params, ret) = {"name": name, "params": params, "ret": ret, "varargs": false, "varkw": false}
+
+fn sc_lookup(sc, n):
+    var s = sc
+    while s != none:
+        if n in s["names"]:
+            return s["names"][n]
+        s = s["parent"]
+    return none
+
+fn err(node, msg, kind="TypeError"):
+    C_errors.append([kind, msg, LN(node), CL(node)])
+
+fn lookup(name, sc, node):
+    let info = sc_lookup(sc, name)
+    if info != none:
+        return info
+    if name == "__name__" or name == "__file__" or name == "__doc__":
+        return Info(none, false, none, "builtin")
+    if name in BUILTINS:
+        return Info(BUILTINS[name][1], false, none, "builtin")
+    if node != none and not C_pyc:
+        var known = set(BUILTINS.keys())
+        var s = sc
+        while s != none:
+            for k in s["names"].keys():
+                known.add(k)
+            s = s["parent"]
+        let lits = {"True": "true", "False": "false", "None": "none", "null": "none", "nil": "none", "NULL": "none",
+                    "undefined": "none", "this": "self"}
+        var hint = ""
+        if name in lits:
+            hint = f" (Apsi writes '{lits[name]}')"
+        elif name in MODULES:
+            hint = f" ('{name}' is a module: write `use {name}` (or `import {name}`) first)"
+        else:
+            hint = did_you_mean(name, known)
+        err(node, f"'{name}' is not defined" + hint, "NameError")
+    return none
+
+fn unit_dim(text) = parse_unit(text)[1]
+
+fn type_dim(t, sc, node):
+    if t == none:
+        return none
+    if K(t, "TUnit"):
+        return unit_dim(F(t, 0))
+    let n = F(t, 0)
+    if n in DIM_NAMES:
+        return DIM_NAMES[n]
+    if n in NUM_TYPES:
+        return DIMLESS
+    if n in TENSOR_TYPES:
+        var dim = DIMLESS
+        for a in F(t, 1):
+            if K(a, "TUnit"):
+                dim = unit_dim(F(a, 0))
+            elif K(a, "TName") and F(a, 0) in DIM_NAMES:
+                dim = DIM_NAMES[F(a, 0)]
+        return dim
+    if n in PLAIN_TYPES:
+        return none
+    let found = sc_lookup(sc, n)
+    if n in C_struct_names or (found != none and found["kind"] == "struct"):
+        return none
+    if found != none or n in PY_ANNOTATIONS:
+        return none
+    err(t, f"unknown type '{n}'")
+    return none
+
+fn shape_symbols(t, out):
+    if K(t, "TName") and F(t, 0) in TENSOR_TYPES:
+        for a in F(t, 1):
+            if K(a, "TName") and len(F(a, 1)) == 0 and not (F(a, 0) in DIM_NAMES) and not (F(a, 0) in DTYPE_NAMES) and F(a, 0) != "_":
+                out.add(F(a, 0))
+
+fn const_num(e):
+    if K(e, "Num") and F(e, 2) == none:
+        return q_parse(str(F(e, 0)))
+    if K(e, "Unary") and F(e, 0) == "-":
+        let v = const_num(F(e, 1))
+        return q_neg(v) if v != none else none
+    if K(e, "Binary") and F(e, 0) == "/":
+        let a = const_num(F(e, 1))
+        let b = const_num(F(e, 2))
+        if a != none and b != none and b[0] != 0:
+            return q_div(a, b)
+    return none
+
+# ---------------------------------------------------------------- program
+fn is_python_mode(prog):
+    let body = F(prog, 0)
+    for s in body[:40]:
+        if K(s, "Use") and F(s, 0) == "pycompat" and F(s, 1) == none:
+            return true
+    return false
+
+fn check_program(prog, base_dir, lib_dir):
+    C_errors = []
+    C_fn_stack = []
+    C_evolve_stack = []
+    C_deferred = []
+    C_struct_names = set()
+    C_base = base_dir
+    C_lib = lib_dir
+    C_pyc = is_python_mode(prog)
+    for s in F(prog, 0):
+        if KS(s, {"StructDef", "ClassDef"}):
+            C_struct_names.add(F(s, 0))
+    let top = Scope()
+    block(F(prog, 0), top, true)
+    while len(C_deferred) > 0:
+        let item = C_deferred.pop(0)
+        if item[0] == "body":
+            fn_body(item[1], item[2], item[3])
+        else:
+            block(item[1], item[2], false)
+    return C_errors
+
+fn block(stmts, sc, top=false):
+    for s in stmts:
+        stmt(s, sc, top)
+
+fn stmt(s, sc, top):
+    let k = s[0]
+    if k == "ExprStmt":
+        infer(F(s, 0), sc)
+    elif k == "Let":
+        c_let(s, sc)
+    elif k == "Assign":
+        let d = infer(F(s, 1), sc)
+        target(F(s, 0), d, sc, s)
+        if F(s, 2) != none:
+            for t in F(s, 2):
+                target(t, d, sc, s)
+    elif k == "AugAssign":
+        c_aug(s, sc)
+    elif k == "FnDef":
+        c_fndef(s, sc, top)
+    elif k == "Return":
+        c_return(s, sc)
+    elif k == "StructDef":
+        c_struct(s, sc)
+    elif k == "ClassDef":
+        c_class(s, sc)
+    elif k == "FieldDef":
+        if F(s, 2) != none:
+            infer(F(s, 2), sc)
+        decl(sc, F(s, 0), Info(none, true), s)
+    elif k == "With":
+        c_with(s, sc)
+    elif k == "Match":
+        infer(F(s, 0), sc)
+        for c in F(s, 1):
+            let inner = Scope(sc)
+            pattern(c[1], sc, inner, s)
+            if c[2] != none:
+                infer(c[2], inner)
+            block(c[3], inner)
+    elif k == "Del":
+        for t in F(s, 0):
+            if K(t, "Name"):
+                lookup(F(t, 0), sc, t)
+            else:
+                infer(t, sc)
+    elif k == "Declare":
+        for n in F(s, 0):
+            if not (n in sc["names"]):
+                sc["names"][n] = Info(none, true)
+    elif k == "Global":
+        for n in F(s, 0):
+            if lookup(n, sc, none) == none:
+                err(s, f"'{n}' is not defined in an enclosing scope (declare it there with var)", "NameError")
+    elif k == "If":
+        for br in F(s, 0):
+            infer(br[1], sc)
+            block(br[2], Scope(sc))
+        if F(s, 1) != none and len(F(s, 1)) > 0:
+            block(F(s, 1), Scope(sc))
+    elif k == "Try":
+        c_try(s, sc)
+    elif k == "Yield":
+        if len(C_fn_stack) == 0:
+            err(s, "'yield' is only allowed inside a function")
+        if F(s, 0) != none:
+            infer(F(s, 0), sc)
+    elif k == "Raise":
+        if F(s, 0) != none:
+            infer(F(s, 0), sc)
+        if F(s, 1) != none:
+            infer(F(s, 1), sc)
+    elif k == "While":
+        infer(F(s, 0), sc)
+        block(F(s, 1), Scope(sc))
+        if F(s, 2) != none and len(F(s, 2)) > 0:
+            block(F(s, 2), Scope(sc))
+    elif k == "For":
+        infer(F(s, 1), sc)
+        let fs = Scope(sc)
+        for n in pattern_names_of(F(s, 0)):
+            if C_pyc and local_lookup(sc, n) != none:
+                continue
+            decl(fs, n, Info(none, C_pyc), s)
+        block(F(s, 2), fs)
+        if F(s, 4) != none and len(F(s, 4)) > 0:
+            block(F(s, 4), Scope(sc))
+    elif k == "Use":
+        c_use(s, sc)
+    elif k == "Import":
+        c_import(s, sc)
+    elif k == "Test":
+        C_deferred.append(["block", F(s, 1), Scope(sc)])
+    elif k == "Assert":
+        infer(F(s, 0), sc)
+        if F(s, 1) != none:
+            infer(F(s, 1), sc)
+    elif k == "Evolve":
+        c_evolve(s, sc)
+    elif k == "Deriv":
+        c_deriv(s, sc)
+
+fn c_let(s, sc):
+    let d = infer(F(s, 2), sc) if F(s, 2) != none else none
+    let targets = F(s, 0)
+    if len(targets) == 1:
+        let declared = type_dim(F(s, 1), sc, s) if F(s, 1) != none else none
+        if isD(declared) and isD(d) and d != declared:
+            err(s, f"'{targets[0]}' is declared as {dim_name(declared)} but the value is {dim_name(d)}", "UnitError")
+        let dim = declared if declared != none else (none if d == ZERO else d)
+        decl(sc, targets[0], Info(dim, F(s, 3)), s)
+    else:
+        for n in pattern_names_of(targets):
+            decl(sc, n, Info(none, F(s, 3)), s)
+
+fn assign_name(node, name, d, sc):
+    let info = lookup(name, sc, none)
+    if info == none:
+        err(node, f"'{name}' is not defined; declare it first with let or var", "NameError")
+        return none
+    if not info["mutable"] and not C_pyc:
+        let kd = info["kind"]
+        let what = "a parameter" if kd == "param" else ("a function" if kd == "fn" or kd == "builtin" else "declared with let")
+        err(node, f"cannot assign to '{name}': it is {what} (use var for mutable variables)")
+        return none
+    return info
+
+fn target(t, d, sc, s):
+    if K(t, "Name"):
+        let info = assign_name(t, F(t, 0), d, sc)
+        if info != none and isD(info["dim"]) and isD(d) and info["dim"] != d:
+            err(t, f"'{F(t, 0)}' holds {dim_name(info['dim'])}; cannot assign {dim_name(d)}", "UnitError")
+    elif KS(t, {"TupleLit", "ListLit"}):
+        for x in F(t, 0):
+            target(x, none, sc, s)
+    elif K(t, "Spread"):
+        target(F(t, 0), none, sc, s)
+    elif K(t, "Attr"):
+        infer(F(t, 0), sc)
+    elif K(t, "Index"):
+        infer(F(t, 0), sc)
+        infer_index(F(t, 1), sc)
+
+fn c_aug(s, sc):
+    let d = infer(F(s, 2), sc)
+    let t = F(s, 0)
+    let op = F(s, 1)
+    if K(t, "Name"):
+        let info = assign_name(t, F(t, 0), d, sc)
+        if info != none and isD(info["dim"]) and isD(d):
+            if (op == "+" or op == "-") and info["dim"] != d:
+                let verb = "add" if op == "+" else "subtract"
+                let prep = "to" if op == "+" else "from"
+                err(s, f"cannot {verb} {dim_name(d)} {prep} '{F(t, 0)}' ({dim_name(info['dim'])})", "UnitError")
+            if (op == "*" or op == "/") and d != DIMLESS:
+                err(s, f"'{F(t, 0)} {op}= ...' would change the units of '{F(t, 0)}'", "UnitError")
+    else:
+        target(t, none, sc, s)
+
+fn plain_params(s) = [p for p in F(s, 2) if F(p, 3) == none]
+
+fn make_sig(s, sc):
+    let params = [[F(p, 0), type_dim(F(p, 1), sc, p) if F(p, 1) != none else none, F(p, 2) != none] for p in plain_params(s)]
+    for p in F(s, 2):
+        if (F(p, 3) == "*" or F(p, 3) == "/") and F(p, 0) == none:
+            var sig = Sig(F(s, 0), params, none)
+            sig["varargs"] = true
+            sig["varkw"] = true
+            return sig
+    let ret = type_dim(F(s, 3), sc, s) if F(s, 3) != none else none
+    var sig = Sig(F(s, 0), params, ret)
+    for p in F(s, 2):
+        if F(p, 3) == "*":
+            sig["varargs"] = true
+        if F(p, 3) == "**":
+            sig["varkw"] = true
+    return sig
+
+fn c_fndef(s, sc, top):
+    for d in F(s, 6):
+        infer(d, sc)
+    var sig = make_sig(s, sc)
+    if len(F(s, 6)) > 0 and C_pyc:
+        sig = none
+    decl(sc, F(s, 0), Info(none, C_pyc, sig, "fn"), s)
+    if sig == none:
+        sig = make_sig(s, sc)
+    if top or C_pyc:
+        C_deferred.append(["body", s, sc, sig])
+    else:
+        fn_body(s, sc, sig)
+
+fn fn_body(s, sc, sig):
+    var fsc = Scope(sc)
+    fsc["fn_root"] = true
+    var syms = set(F(s, 1))
+    for p in F(s, 2):
+        shape_symbols(F(p, 1), syms)
+    if F(s, 3) != none:
+        shape_symbols(F(s, 3), syms)
+    for sym in syms:
+        fsc["names"][sym] = Info(DIMLESS, false, none, "param")
+    for p in F(s, 2):
+        if F(p, 3) != none and F(p, 0) != none:
+            decl(fsc, F(p, 0), Info(none, C_pyc, none, "param"), p)
+    let plain = plain_params(s)
+    let pdims = [type_dim(F(p, 1), sc, p) if F(p, 1) != none else none for p in plain]
+    var pi = 0
+    for p in plain:
+        let d = pdims[pi]
+        pi += 1
+        if F(p, 2) != none:
+            let pd = infer(F(p, 2), sc)
+            if isD(d) and isD(pd) and pd != d:
+                err(p, f"default value of '{F(p, 0)}' is {dim_name(pd)}, expected {dim_name(d)}", "UnitError")
+        decl(fsc, F(p, 0), Info(d, C_pyc, none, "param"), p)
+    C_fn_stack.append(sig)
+    if F(s, 5):
+        check_ret(F(s, 4), infer(F(s, 4), fsc), sig)
+    else:
+        block(F(s, 4), fsc)
+    C_fn_stack.pop()
+
+fn check_ret(node, d, sig):
+    if isD(sig["ret"]) and isD(d) and d != sig["ret"]:
+        err(node, f"{sig['name']}() should return {dim_name(sig['ret'])} but this returns {dim_name(d)}", "UnitError")
+
+fn c_return(s, sc):
+    if len(C_fn_stack) == 0:
+        err(s, "'return' outside of a function")
+        return
+    let d = infer(F(s, 0), sc) if F(s, 0) != none else none
+    check_ret(s, d, C_fn_stack[-1])
+
+fn c_struct(s, sc):
+    decl(sc, F(s, 0), Info(none, false, none, "struct"), s)
+    for f in F(s, 1):
+        type_dim(F(f, 1), sc, f)
+        if F(f, 2) != none:
+            infer(F(f, 2), sc)
+    for m in F(s, 2):
+        let sig = make_sig(m, sc)
+        C_deferred.append(["body", m, sc, sig])
+
+fn c_class(s, sc):
+    for d in F(s, 4):
+        infer(d, sc)
+    for b in F(s, 1):
+        infer(b, sc)
+    for kv in F(s, 2):
+        infer(kv[2], sc)
+    decl(sc, F(s, 0), Info(none, C_pyc, none, "struct"), s)
+    var csc = Scope(sc)
+    csc["is_class"] = true
+    for item in F(s, 3):
+        if K(item, "FieldDef"):
+            if F(item, 2) != none:
+                infer(F(item, 2), csc)
+            decl(csc, F(item, 0), Info(none, true), item)
+        elif K(item, "FnDef"):
+            for d in F(item, 6):
+                infer(d, csc)
+            let sig = make_sig(item, sc)
+            csc["names"][F(item, 0)] = Info(none, true, none, "fn")
+            C_deferred.append(["body", item, sc, sig])
+        else:
+            stmt(item, csc, false)
+
+fn c_with(s, sc):
+    let ws = Scope(sc) if not C_pyc else sc
+    for it in F(s, 0):
+        infer(it[1], sc)
+        if it[2] != none:
+            for n in pattern_names_of(it[2]):
+                if C_pyc and local_lookup(sc, n) != none:
+                    continue
+                decl(ws, n, Info(none, true), s)
+    block(F(s, 1), ws if not C_pyc else Scope(sc))
+
+fn pattern(p, sc, inner, node):
+    let k = p[1]
+    if k == "capture":
+        decl(inner, p[2], Info(none, true), node)
+    elif k == "star" and p[2] != none and p[2] != "":
+        decl(inner, p[2], Info(none, true), node)
+    elif k == "as":
+        pattern(p[2], sc, inner, node)
+        decl(inner, p[3], Info(none, true), node)
+    elif k == "or" or k == "seq":
+        for x in p[2]:
+            pattern(x, sc, inner, node)
+    elif k == "map":
+        for kv in p[2]:
+            if not is_tup(kv[1]):
+                infer(kv[1], sc)
+            pattern(kv[2], sc, inner, node)
+        if p[3] != none and p[3] != "":
+            decl(inner, p[3], Info(none, true), node)
+    elif k == "class":
+        lookup(p[2].split(".")[0], sc, node)
+        for x in p[3]:
+            pattern(x, sc, inner, node)
+        for kv in p[4]:
+            pattern(kv[2], sc, inner, node)
+    elif k == "value":
+        lookup(p[2].split(".")[0], sc, node)
+    elif k == "lit" and not is_tup(p[2]):
+        infer(p[2], sc)
+
+fn c_try(s, sc):
+    block(F(s, 0), Scope(sc))
+    let kpos = F(s, 5) ?? []
+    var hi = 0
+    for h in F(s, 1):
+        let kinds = h[1]
+        var ki = 0
+        for k in kinds:
+            var at = s
+            if hi < len(kpos) and ki < len(kpos[hi]):
+                at = mk("Name", [k], kpos[hi][ki][1], kpos[hi][ki][2])
+            ki += 1
+            let base = ERROR_ALIASES.get(k, k)
+            if base in KIND_SET or (C_pyc and base in PY_EXC_SET):
+                continue
+            let root = base.split(".")[0]
+            let info = sc_lookup(sc, root)
+            var not_type = false
+            if info != none:
+                not_type = not ("." in base) and (info["kind"] == "fn" or info["kind"] == "param")
+            elif root in BUILTINS:
+                not_type = not ("." in base) and BUILTINS[root][0] != "exc"
+            elif not (root in ("__name__", "__file__", "__doc__")):
+                err(at, f"unknown error kind '{k}' (use a kind such as ValueError, KeyError, IndexError, ZeroDivisionError, UnitError, OSError, or `except as e` for every error)", "NameError")
+                continue
+            if not_type:
+                err(at, f"'except {k}:' catches only errors of the type named {k}, and '{k}' is not an error type; to catch every error and name it {k}, write 'except Exception as {k}:' (or 'except as {k}:')")
+        let hs = Scope(sc)
+        if h[2] != none and h[2] != "":
+            decl(hs, h[2], Info(none, false), s)
+        block(h[3], hs)
+        hi += 1
+    if F(s, 2) != none and len(F(s, 2)) > 0:
+        block(F(s, 2), Scope(sc))
+    if F(s, 3) != none and len(F(s, 3)) > 0:
+        block(F(s, 3), Scope(sc))
+
+# ---------------------------------------------------------------- use / import
+fn join_path(a, b):
+    if b.startswith("/") or (len(b) > 1 and b[1] == ":"):
+        return b
+    if a == "" or a.endswith("/") or a.endswith("\\"):
+        return a + b
+    return a + "/" + b
+
+fn dir_of(p):
+    let q = p.replace("\\", "/")
+    let i = q.rfind("/")
+    return "" if i < 0 else (p[0:i] if i > 0 else p[0:1])
+
+fn is_ident(s):
+    if s == "":
+        return false
+    let first = s[0]
+    if not (first == "_" or first.isalpha()):
+        return false
+    for c in s:
+        if not (c == "_" or c.isalnum()):
+            return false
+    return true
+
+fn is_file(p) = __fs("isfile", p)
+
+fn local_module(name, base0):
+    if base0 == none or base0 == "" or name == "":
+        return none
+    var base = base0
+    let rest = name.lstrip(".")
+    let dots = len(name) - len(rest)
+    for k in range(max(0, dots - 1)):
+        base = dir_of(base)
+    if rest == "":
+        return none
+    for part in rest.split("."):
+        if not is_ident(part):
+            return none
+    var p = base
+    for part in rest.split("."):
+        p = join_path(p, part)
+    for cand in [p + ".apsi", join_path(p, "__init__.apsi"), join_path(p, "main.apsi")]:
+        if is_file(cand):
+            return cand
+    return none
+
+fn py_exists(path) = path.split(".")[0] in PY_MOD_SET
+
+fn import_target(path, base, names, py):
+    let local = local_module(path, base)
+    if path.startswith("."):
+        return ["local", local] if local != none else [none, none]
+    if py:
+        if local != none:
+            return ["local", local]
+        if path == "asyncio" and path in MODULES:
+            return ["module", path]
+        if py_exists(path):
+            return ["python", path]
+        if path in MODULES:
+            return ["module", path]
+        return [none, none]
+    if path in MODULES:
+        let mem = MODULES[path]
+        if names != none and py_exists(path):
+            for na in names:
+                if not (na[1] in mem):
+                    return ["python", path]
+        return ["module", path]
+    if local != none:
+        return ["local", local]
+    if path.replace("_", "").isalnum() and path in SHARED_SET:
+        return ["local", join_path(C_lib, path + ".apsi")]
+    if names != none and py_exists(path):
+        return ["python", path]
+    return [none, none]
+
+fn static_public(prog):
+    var out = {}
+    var listed = none
+    for st in F(prog, 0):
+        var names = []
+        if K(st, "Let"):
+            names = [t for t in F(st, 0) if type(t) == type("")]
+        elif K(st, "Assign") and K(F(st, 0), "Name"):
+            names = [F(F(st, 0), 0)]
+        elif KS(st, {"FnDef", "StructDef", "ClassDef"}):
+            names = [F(st, 0)]
+        elif K(st, "Use") and F(st, 2) != none:
+            names = [na[2] if na[2] != none and na[2] != "" else na[1] for na in F(st, 2)]
+        if names == ["__all__"]:
+            let v = F(st, 2) if K(st, "Let") else F(st, 1)
+            if KS(v, {"ListLit", "TupleLit"}):
+                var all_str = true
+                for x in F(v, 0):
+                    if not K(x, "Str"):
+                        all_str = false
+                if all_str:
+                    listed = [F(x, 0) for x in F(v, 0)]
+            continue
+        for n in names:
+            if not n.startswith("_"):
+                out[n] = "struct" if KS(st, {"StructDef", "ClassDef"}) else "builtin"
+    if listed != none:
+        var res = {}
+        for n in listed:
+            res[n] = out.get(n, "builtin")
+        return res
+    return out
+
+# the message of a parse error without its " (line L, column C)"
+fn bare_message(e):
+    let s = str(e)
+    let i = s.rfind(" (line ")
+    return s[:i] if i >= 0 else s
+
+fn file_names(s, path, shown):
+    var prog = none
+    try:
+        prog = parse(read_text(path))
+    except ValueError as e:
+        err(s, f"cannot parse '{shown}': {bare_message(e)}")
+        return none
+    return static_public(prog)
+
+fn decl_names(s, names, what, sc, dims):
+    for na in F(s, 2):
+        let n = na[1]
+        let a = na[2]
+        if n.startswith("_") or not (n in names):
+            err(s, f"'{what}' has no public name '{n}'" + did_you_mean(n, list(names.keys())), "NameError")
+            continue
+        sc["names"][a if a != none and a != "" else n] = Info(dims[n] if dims != none else none, false, none, names[n])
+
+fn c_use(s, sc):
+    let path = F(s, 0)
+    let alias = F(s, 1)
+    let snames = F(s, 2)
+    let py = F(s, 3) == true
+    let kw = import_target(path, C_base, snames, py)
+    let kind = kw[0]
+    if kind == none:
+        err(s, f"unknown module '{path}'. Available: {', '.join(sorted(list(MODULES.keys())))}. Install a library with: apsi install {path}, or put {path.replace('.', '/')}.apsi next to this file", "NameError")
+        return
+    if kind == "python":
+        if snames != none:
+            for na in snames:
+                sc["names"][na[2] if na[2] != none and na[2] != "" else na[1]] = Info(none, false, none, "builtin")
+        else:
+            sc["names"][alias if alias != none and alias != "" else path.split(".")[0]] = Info(none, false, none, "module")
+        return
+    var names = {}
+    var dims = none
+    if kind == "local":
+        names = file_names(s, kw[1], path)
+        if names == none:
+            return
+    else:
+        let members = MODULES[path]
+        for k in members.keys():
+            names[k] = "builtin"
+        dims = members
+    if snames != none:
+        decl_names(s, names, path, sc, dims)
+        return
+    if (alias != none and alias != "") or py:
+        if py and (alias == none or alias == "") and "." in path:
+            err(s, f"write `import {path} as name` (or `use {path}`) for an Apsi module", "NameError")
+            return
+        sc["names"][alias if alias != none and alias != "" else path] = Info(none, false, none, "module")
+        return
+    for k in names.keys():
+        sc["names"][k] = Info(dims[k] if dims != none else none, false, none, names[k])
+    if not ("." in path) and not (path in names) and sc_lookup(sc, path) == none and (kind == "local" or not (path in BUILTINS)):
+        sc["names"][path] = Info(none, false, none, "module")
+
+fn c_import(s, sc):
+    let p0 = F(s, 0)
+    let path = p0 if p0.startswith("/") or (len(p0) > 1 and p0[1] == ":") else join_path(C_base, p0)
+    if not (__fs("isfile", path) or __fs("isdir", path)):
+        err(s, f"cannot find file '{p0}'", "NameError")
+        return
+    if F(s, 1) != none and F(s, 1) != "":
+        decl(sc, F(s, 1), Info(none, false, none, "module"), s)
+        return
+    let names = file_names(s, path, p0)
+    if names == none:
+        return
+    if F(s, 2) != none:
+        decl_names(s, names, p0, sc, none)
+        return
+    for n in names.keys():
+        sc["names"][n] = Info(none, false, none, names[n])
+
+# ---------------------------------------------------------------- evolve
+fn c_evolve(s, sc):
+    var state_dims = {}
+    for n in F(s, 0):
+        let info = lookup(n, sc, none)
+        if info == none:
+            err(s, f"evolve state '{n}' is not defined", "NameError")
+        elif not info["mutable"]:
+            err(s, f"evolve state '{n}' must be declared with var")
+        state_dims[n] = info["dim"] if info != none else none
+    var tdim = none
+    let rng = F(s, 2)
+    if K(rng, "Range"):
+        let a = infer(F(rng, 0), sc)
+        let b = infer(F(rng, 1), sc)
+        if isD(a) and isD(b) and a != b:
+            err(rng, f"time range mixes {dim_name(a)} and {dim_name(b)}", "UnitError")
+        tdim = a if isD(a) else (b if isD(b) else none)
+    else:
+        infer(rng, sc)
+    let sd = infer(F(s, 3), sc)
+    if isD(tdim) and isD(sd) and tdim != sd:
+        err(F(s, 3), f"step is {dim_name(sd)} but the time range is {dim_name(tdim)}", "UnitError")
+    tdim = tdim if isD(tdim) else (sd if isD(sd) else none)
+    if F(s, 5) != none:
+        infer(F(s, 5), sc)
+    if F(s, 8) != none:
+        let td = infer(F(s, 8), sc)
+        if isD(td) and td != DIMLESS:
+            err(F(s, 8), "tol is a relative tolerance and must be dimensionless", "UnitError")
+    if F(s, 4) == "verlet" and len(F(s, 0)) != 2:
+        err(s, "verlet needs exactly two states: position, velocity")
+    var esc = Scope(sc)
+    esc["names"][F(s, 1)] = Info(tdim, false)
+    for n in F(s, 0):
+        esc["names"][n] = Info(state_dims[n], false)
+    var ctx = {"states": state_dims, "tdim": tdim, "seen": set()}
+    C_evolve_stack.append(ctx)
+    block(F(s, 7), esc)
+    C_evolve_stack.pop()
+    for n in F(s, 0):
+        if not (n in ctx["seen"]):
+            err(s, f"evolve has no derivative for '{n}' (add a line: {n}' = ...)")
+    if F(s, 6) != none and F(s, 6) != "":
+        decl(sc, F(s, 6), Info(none, false), s)
+
+fn c_deriv(s, sc):
+    let d = infer(F(s, 1), sc)
+    let name = F(s, 0)
+    if len(C_evolve_stack) == 0:
+        err(s, f"{name}' = ... is only allowed inside an evolve block")
+        return
+    var ctx = C_evolve_stack[-1]
+    if not (name in ctx["states"]):
+        err(s, f"'{name}' is not a state of this evolve")
+        return
+    ctx["seen"].add(name)
+    let sd = ctx["states"][name]
+    let td = ctx["tdim"]
+    if isD(sd) and isD(td) and isD(d):
+        let want = d_div(sd, td)
+        if d != want:
+            err(s, f"{name}' must have units of {dim_name(want)} ({name} per unit time), but this is {dim_name(d)}", "UnitError")
+
+# ---------------------------------------------------------------- scopes
+fn decl(sc0, name, info, node):
+    var sc = sc0
+    if C_pyc:
+        while sc["parent"] != none and not (sc["fn_root"] or sc["is_class"] or sc["is_comp"]):
+            sc = sc["parent"]
+        info["mutable"] = true
+    sc["names"][name] = info
+    return info
+
+fn local_lookup(sc, name):
+    var s = sc
+    while s != none:
+        if name in s["names"]:
+            return s["names"][name]
+        if s["fn_root"] or s["is_class"]:
+            return none
+        s = s["parent"]
+    return none
+
+# every name a target pattern binds: a name, ("*", name), ("expr", target), or a sequence of them
+fn pattern_names_of(p):
+    if type(p) == type(""):
+        return [p]
+    if is_tup(p):
+        return [] if p[1] == "expr" else [p[2]]
+    var out = []
+    for x in (pl_items(p) if is_pl(p) else p):
+        for n in pattern_names_of(x):
+            out.append(n)
+    return out
+
+# ---------------------------------------------------------------- expressions
+fn infer_index(e, sc):
+    if K(e, "Slice"):
+        for x in [F(e, 0), F(e, 1), F(e, 2)]:
+            if x != none:
+                infer(x, sc)
+    elif K(e, "TupleLit"):
+        for x in F(e, 0):
+            infer_index(x, sc)
+    else:
+        infer(e, sc)
+
+fn infer(e, sc):
+    if not is_node(e):
+        return none
+    let k = e[0]
+    if k == "Num":
+        if F(e, 2) != none:
+            return unit_dim(F(e, 2))
+        return ZERO if F(e, 0) == 0 else DIMLESS
+    if k == "Name":
+        let info = lookup(F(e, 0), sc, e)
+        return info["dim"] if info != none else none
+    if k == "Unary":
+        let d = infer(F(e, 1), sc)
+        if F(e, 0) == "not":
+            return none
+        return DIMLESS if d == ZERO else d
+    if k == "Binary":
+        return i_binary(e, sc)
+    if k == "Logic":
+        infer(F(e, 1), sc)
+        infer(F(e, 2), sc)
+        return none
+    if k == "IfExpr":
+        infer(F(e, 0), sc)
+        let a = infer(F(e, 1), sc)
+        let b = infer(F(e, 2), sc)
+        if isD(a) and isD(b) and a != b:
+            err(e, f"both branches must have the same units: {dim_name(a)} vs {dim_name(b)}", "UnitError")
+        return a if isD(a) else (b if isD(b) else none)
+    if k == "Spread" or k == "Await" or k == "AsyncIter":
+        infer(F(e, 0), sc)
+        return none
+    if k == "Call":
+        return i_call(e, sc)
+    if k == "Index":
+        let o = infer(F(e, 0), sc)
+        infer_index(F(e, 1), sc)
+        return o if isD(o) and o != DIMLESS else none
+    if k == "Slice":
+        infer_index(e, sc)
+        return none
+    if k == "Attr":
+        infer(F(e, 0), sc)
+        return none
+    if k == "ListLit" or k == "TupleLit" or k == "SetLit":
+        for x in F(e, 0):
+            infer(x, sc)
+        return none
+    if k == "DictLit":
+        for kv in F(e, 0):
+            if kv[1] != none:
+                infer(kv[1], sc)
+            infer(kv[2], sc)
+        return none
+    if k == "ListComp" or k == "SetComp" or k == "GenExp":
+        let cs = comp_scope(e, 1, sc)
+        infer(F(e, 0), cs)
+        return none
+    if k == "DictComp":
+        let cs = comp_scope(e, 2, sc)
+        infer(F(e, 0), cs)
+        infer(F(e, 1), cs)
+        return none
+    if k == "Chain":
+        let ds = [infer(x, sc) for x in F(e, 1)]
+        let ops = F(e, 0)
+        for i in range(len(ops)):
+            let a = ds[i]
+            let b = ds[i + 1]
+            if ops[i] in ("<", "<=", ">", ">=", "==", "!=") and isD(a) and isD(b) and a != b:
+                err(F(e, 1)[i + 1], f"cannot compare {dim_name(a)} and {dim_name(b)}", "UnitError")
+        return none
+    if k == "NamedExpr":
+        infer(F(e, 1), sc)
+        if sc_lookup(sc, F(e, 0)) == none:
+            var t = sc
+            while t["is_comp"] and t["parent"] != none:
+                t = t["parent"]
+            t["names"][F(e, 0)] = Info(none, true)
+        return none
+    if k == "YieldExpr":
+        if F(e, 0) != none:
+            infer(F(e, 0), sc)
+        return none
+    if k == "Lambda":
+        var ls = Scope(sc)
+        for p in F(e, 0):
+            if F(p, 2) != none:
+                infer(F(p, 2), sc)
+            if F(p, 0) != none:
+                ls["names"][F(p, 0)] = Info(type_dim(F(p, 1), sc, p) if F(p, 1) != none else none, false, none, "param")
+        C_fn_stack.append(Sig("<lambda>", [], none))
+        infer(F(e, 1), ls)
+        C_fn_stack.pop()
+        return none
+    if k == "Range":
+        let a = infer(F(e, 0), sc)
+        let b = infer(F(e, 1), sc)
+        if isD(a) and isD(b) and a != b:
+            err(e, f"range mixes {dim_name(a)} and {dim_name(b)}", "UnitError")
+        return none
+    if k == "As":
+        let d = infer(F(e, 0), sc)
+        let text = F(e, 1)
+        let dim = unit_dim(text)
+        if isD(d) and d != dim:
+            err(e, f"cannot express {dim_name(d)} in [{text}] ({dim_name(dim)})", "UnitError")
+        return DIMLESS if d_dimless(dim) else dim
+    if k == "FStr":
+        for p in F(e, 0):
+            if type(p) != type(""):
+                infer(p[1], sc)
+                if K(p[2], "FStr"):
+                    infer(p[2], sc)
+        return none
+    return none
+
+# the scope of a comprehension; `at`: where its targets, iter, cond and more fields start
+fn comp_scope(e, at, sc):
+    var cs = sc
+    var clauses = [[F(e, at), F(e, at + 1), F(e, at + 2)]]
+    if F(e, at + 3) != none:
+        for c in F(e, at + 3):
+            clauses.append([c[1], c[2], c[3]])
+    for c in clauses:
+        infer(c[1], cs)
+        cs = Scope(cs)
+        cs["is_comp"] = true
+        for n in pattern_names_of(c[0]):
+            cs["names"][n] = Info(none, false)
+        if c[2] != none:
+            infer(c[2], cs)
+    return cs
+
+fn i_binary(e, sc):
+    let l = infer(F(e, 1), sc)
+    let r = infer(F(e, 2), sc)
+    let op = F(e, 0)
+    if op == "±":
+        if isD(l) and isD(r) and l != r:
+            err(e, f"value and uncertainty must have the same units: {dim_name(l)} ± {dim_name(r)}", "UnitError")
+        return l if isD(l) else (r if isD(r) else none)
+    if op in ("+", "-", "%", "//"):
+        if isD(l) and isD(r) and l != r:
+            let verb = {"+": "add", "-": "subtract", "%": "take modulo of", "//": "floor-divide"}[op]
+            var hint = ""
+            if l == DIMLESS or r == DIMLESS:
+                let other = dim_name(r if l == DIMLESS else l)
+                var unit = ""
+                if "[" in other:
+                    let parts = other.split("[")
+                    unit = parts[-1].rstrip("]")
+                hint = f" (give the number a unit too, e.g. 1[{unit}])" if unit != "" else ""
+            err(e, f"cannot {verb} {dim_name(l)} and {dim_name(r)}{hint}", "UnitError")
+        if op == "//":
+            return DIMLESS if isD(l) and isD(r) else none
+        if isD(l):
+            return l
+        if isD(r):
+            return r
+        return ZERO if l == ZERO and r == ZERO else none
+    let L = DIMLESS if l == ZERO else l
+    let R = DIMLESS if r == ZERO else r
+    if op == "*" or op == "@":
+        return d_mul(L, R) if isD(L) and isD(R) else none
+    if op == "/":
+        return d_div(L, R) if isD(L) and isD(R) else none
+    if op == "**":
+        if isD(R) and R != DIMLESS:
+            err(e, f"exponent must be dimensionless, got {dim_name(R)}", "UnitError")
+        if L == DIMLESS:
+            return DIMLESS
+        let k = const_num(F(e, 2))
+        if isD(L) and k != none:
+            return d_pow(L, k)
+        return none
+    if op in ("==", "!=", "<", "<=", ">", ">=", "~="):
+        if isD(l) and isD(r) and l != r:
+            err(e, f"cannot compare {dim_name(l)} and {dim_name(r)}", "UnitError")
+    return none
+
+fn i_call(e, sc):
+    let args = [infer(a, sc) for a in F(e, 1)]
+    var kws = {}
+    for kv in F(e, 2):
+        if kv[1] != none:
+            kws[kv[1]] = infer(kv[2], sc)
+    for kv in F(e, 2):
+        if kv[1] == none:
+            infer(kv[2], sc)
+    let f = F(e, 0)
+    var spread = false
+    for a in F(e, 1):
+        if K(a, "Spread"):
+            spread = true
+    for kv in F(e, 2):
+        if kv[1] == none:
+            spread = true
+    if spread:
+        if not K(f, "Name"):
+            infer(f, sc)
+        else:
+            lookup(F(f, 0), sc, f)
+        return none
+    if not K(f, "Name"):
+        infer(f, sc)
+        return none
+    let info = lookup(F(f, 0), sc, f)
+    if info == none:
+        return none
+    if info["sig"] != none:
+        return check_call(e, info["sig"], args, kws)
+    if info["kind"] == "builtin":
+        return builtin_rule(F(f, 0), e, args)
+    return none
+
+fn check_call(e, sig, args, kws):
+    let ps = sig["params"]
+    let name = sig["name"]
+    if len(args) > len(ps) and not sig["varargs"]:
+        err(e, f"{name}() takes {len(ps)} argument(s) but {len(args)} were given")
+        return sig["ret"]
+    var names = set()
+    for p in ps:
+        names.add(p[0])
+    for k in kws.keys():
+        if not (k in names) and not sig["varkw"]:
+            err(e, f"{name}() has no parameter '{k}'")
+    var i = 0
+    for p in ps:
+        var ad = none
+        if i < len(args):
+            ad = args[i]
+        elif p[0] in kws:
+            ad = kws[p[0]]
+        else:
+            if not p[2]:
+                err(e, f"{name}() is missing argument '{p[0]}'")
+            i += 1
+            continue
+        if isD(p[1]) and isD(ad) and ad != p[1]:
+            err(e, f"argument '{p[0]}' of {name}() must be {dim_name(p[1])}, got {dim_name(ad)}", "UnitError")
+        i += 1
+    return sig["ret"]
+
+fn builtin_rule(name, e, args):
+    var a0 = args[0] if len(args) > 0 else none
+    a0 = DIMLESS if a0 == ZERO else a0
+    if name == "sqrt":
+        return d_pow(a0, [1, 2]) if isD(a0) else none
+    if name == "cbrt":
+        return d_pow(a0, [1, 3]) if isD(a0) else none
+    if name in DIMLESS_FNS:
+        if isD(a0) and a0 != DIMLESS:
+            err(e, f"{name}() needs a dimensionless argument, got {dim_name(a0)} (divide by a reference value first)", "UnitError")
+        return DIMLESS
+    if name in SAME_FNS:
+        return a0 if isD(a0) else none
+    if (name == "max" or name == "min") and len(args) > 1:
+        var ds = [a for a in args if isD(a)]
+        var distinct = []
+        for d in ds:
+            if not (d in distinct):
+                distinct.append(d)
+        if len(distinct) > 1:
+            err(e, f"{name}() arguments have different units")
+        return ds[0] if len(ds) > 0 else none
+    if name in ("dot", "cross", "outer", "matmul") and len(args) >= 2:
+        let a1 = DIMLESS if args[1] == ZERO else args[1]
+        return d_mul(a0, a1) if isD(a0) and isD(a1) else none
+    if name == "laplacian" and len(args) >= 2:
+        let a1 = args[1]
+        return d_div(a0, d_mul(a1, a1)) if isD(a0) and isD(a1) else none
+    if name == "gradient" and len(args) >= 2:
+        let a1 = args[1]
+        return d_div(a0, a1) if isD(a0) and isD(a1) else none
+    if name == "atan2" and len(args) == 2:
+        if isD(args[0]) and isD(args[1]) and args[0] != args[1]:
+            err(e, "atan2() needs both arguments in the same units", "UnitError")
+        return DIMLESS
+    return none

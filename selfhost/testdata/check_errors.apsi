@@ -1,0 +1,41 @@
+let x = 3[m] + 2[s]
+let y: Velocity = 3[m]
+var p = 1[kg]
+p += 2[m]
+p *= 2[m]
+fn f(a: Length, b: Time = 3[kg]) -> Velocity:
+    return a * b
+let q = f(1[s], 2[s], 3)
+let r = f(c=2)
+let z = sqrt(4[m^2]) + 1[s]
+let w = exp(2[m])
+let v = (3[m]) ** 0.5 + 1[s]
+let u = prnt(3)
+let t = Tru
+var pos = 0[m]
+var vel = 1[m/s]
+evolve pos, vel over t2 in 0[s]..1[m] step 1[ms]:
+    pos' = vel
+    vel' = 3[m]
+let s = f"{1[m] + 2[s]} {nope}"
+try:
+    pass
+except Bogus:
+    pass
+except f:
+    pass
+let m = max(1[m], 2[s])
+let rr = 1[m] .. 2[s]
+let aa = 3[m] as [s]
+let bb = 1[m] if true else 2[s]
+let cc = 1[m] < 2[s] < 3[m]
+use nosuchmod
+use math.nope
+from math import sqrtt
+let dd: Florb = 1
+fn g[N](x: Tensor[N, Length]) -> Length = x[0] + 1[s]
+let h = 2[m] ± 1[s]
+let ii = 2 ^ 3[m]
+let jj = atan2(1[m], 1[s])
+y = 2
+return 3

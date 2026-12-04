@@ -8,6 +8,7 @@
 # starts with "$t"; a sequence pattern (the reference's PList) starts with "$p", line, col. A unit is kept as its
 # text (the reference also keeps its scale and dimension: not yet here). Errors raise ParseError(message, line, col).
 use lexer
+use units
 
 let NODE_KINDS = {"Num", "Str", "FStr", "Bool", "NoneLit", "Name", "Unary", "Binary", "Logic", "IfExpr", "Call",
                   "Index", "Slice", "Attr", "ListLit", "TupleLit", "DictLit", "ListComp", "DictComp", "Lambda",
@@ -38,6 +39,14 @@ let SCALAR_DTYPES = {"float64": "f64", "float32": "f32", "float16": "f16", "bflo
 let TENSOR_TYPE_NAMES = {"Tensor", "Vec", "Mat", "Matrix", "Vec2", "Vec3", "Vec4"}
 
 fn ParseError(message, line, col) = ValueError(f"{message} (line {line}, column {col})")
+
+# a unit's text, checked (the reference keeps its scale and dimension too: the checker works them out again)
+fn unit_info(text, line, col):
+    try:
+        parse_unit(text)
+    except ValueError as e:
+        raise ParseError(str(e), line, col)
+    return text
 
 # ---------------------------------------------------------------- nodes, tuples, patterns
 fn is_list(x) = type(x) == type([])
@@ -1464,6 +1473,7 @@ fn type_expr(in_tensor):
             parts.append(str(t[1]) + (t[4] ?? ""))
         nxt()
         let text = " ".join(parts)
+        unit_info(text, tok[2], tok[3])
         return mk("TUnit", [text, none, none], tok[2], tok[3])
     if at_kw("none"):
         nxt()
@@ -1690,7 +1700,7 @@ fn range_expr():
     while at_kw("as") and peek(1)[0] == "UNIT":
         let tok = nxt()
         let ut = nxt()
-        e = mk("As", [e, ut[1]], tok[2], tok[3])
+        e = mk("As", [e, unit_info(ut[1], ut[2], ut[3])], tok[2], tok[3])
     return e
 
 fn additive():
@@ -1893,7 +1903,7 @@ fn primary():
         let text = tok[1]
         let is_float = "." in text or "e" in text or "E" in text
         let value = float(text) if is_float else int(text)
-        return mk("Num", [value, text, tok[4]], L, C)
+        return mk("Num", [value, text, unit_info(tok[4], L, C) if tok[4] != none else none], L, C)
     if tok[0] == "STRING":
         nxt()
         return mk("Str", [tok[1]], L, C)
@@ -2002,6 +2012,17 @@ fn primary():
     error(f"unexpected {desc(tok)}")
 
 # ---------------------------------------------------------------- f-strings
+# "message (line L, column C)" -> [message, L, C]
+fn split_error(text):
+    let i = text.rfind(" (line ")
+    if i < 0 or not text.endswith(")"):
+        return [text, none, none]
+    let tail = text[i + 7:len(text) - 1]
+    let j = tail.find(", column ")
+    if j < 0:
+        return [text, none, none]
+    return [text[:i], int(tail[:j]), int(tail[j + 9:])]
+
 fn fstr_place(toks, text, base, pos):
     var starts = [0]
     var k = 0
@@ -2084,7 +2105,21 @@ fn parse_fstring(raw, line, col, pos0):
             let s_pp = P_pp
             let s_al = P_aliases
             start(toks)
-            let e = expr()
+            var e = none
+            try:
+                e = expr()
+            except ValueError as err:
+                P_t = s_t
+                P_i = s_i
+                P_last = s_last
+                P_pyc = s_pyc
+                P_queued = s_q
+                P_pp = s_pp
+                P_aliases = s_al
+                let m = split_error(str(err))
+                if pos != none and m[1] != none:
+                    raise ParseError(f"in f-string expression '{expr_text}': {m[0]}", m[1], m[2])
+                raise ParseError(f"in f-string expression '{expr_text}': {m[0]}", at_pos[0], at_pos[1])
             P_t = s_t
             P_i = s_i
             P_last = s_last
