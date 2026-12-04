@@ -78,3 +78,11 @@ let snet = resnet_mlp(2, 3, width=32, blocks=2)
 let sr = fit(snet, snet.init(seed=1), sX, sy, loss="cross_entropy", opt=adam(lr=0.01), epochs=40, batch_size=64, device="gpu", verbose=false)
 print("layers.fit on the card:", sr.device, round(sr.history[0], 3), "->", round(sr.history[-1], 3),
       "PASS" if sr.device == "gpu" and sr.history[-1] < 0.5 * sr.history[0] and accuracy(predict(snet, sr.params, sX), sy) > 0.8 else "FAIL")
+# vectors on the card: matrix @ vector, vector @ matrix and thin products without leaving the card
+let gA = randn(300, 200, seed=3)
+let gv = randn(200, seed=4)
+let gw = randn(300, seed=5)
+let gmv = to_gpu(tensor(gA, "float32")) @ to_gpu(tensor(gv, "float32"))
+let gvm = to_gpu(tensor(gw, "float32")) @ to_gpu(tensor(gA, "float32"))
+print("matrix @ vector on the card:", gmv.device, "PASS" if gmv.device == "gpu" and float(max(abs(gA @ gv - to_host(gmv)))) < 1e-3 else "FAIL")
+print("vector @ matrix on the card:", gvm.device, "PASS" if gvm.device == "gpu" and float(max(abs(gw @ gA - to_host(gvm)))) < 1e-3 else "FAIL")

@@ -289,7 +289,16 @@ static void rows_task_##S(void *p, int64_t t) {                                 
 static void run_##S(const GemmP *g, int parallel) {                                                               \
     if (g->M <= 0 || g->N <= 0) return;                                                                           \
     if (g->K <= 0) { if (!g->add) for (int64_t i = 0; i < g->M; i++) memset((T *)g->C + i * g->ldc, 0, sizeof(T) * (size_t)g->N); return; } \
-    double work = (double)g->M * g->N * g->K; int th = parallel && work > 2e5 ? a_threads() : 1;                  \
+    if (!g->ta && !g->tb && g->M <= 16 && g->N <= 16 && g->K <= 16 && g->M * g->N * g->K <= 1024) {   /* tiny: straight from A and B, no set-up */ \
+        const T *A = (const T *)g->A, *B = (const T *)g->B; T *C = (T *)g->C; int64_t N = g->N;                  \
+        for (int64_t i = 0; i < g->M; i++) {                                                                      \
+            T acc[16] = {0}; const T *a = A + i * g->lda;                                                         \
+            for (int64_t k = 0; k < g->K; k++) { T x = a[k]; const T *b = B + k * g->ldb; for (int64_t j = 0; j < N; j++) acc[j] += x * b[j]; } \
+            T *c = C + i * g->ldc; if (g->add) for (int64_t j = 0; j < N; j++) c[j] += acc[j]; else for (int64_t j = 0; j < N; j++) c[j] = acc[j]; \
+        }                                                                                                         \
+        return;                                                                                                   \
+    }                                                                                                             \
+    double work = (double)g->M * g->N * g->K; int th = parallel && work > 1.5e6 ? a_threads() : 1;   /* below ~115^3 waking threads costs more than it saves */                  \
     if (g->N <= 8 && g->N > 1 && g->K >= 32 && g->M >= 8 && !g->ta) {   /* a few columns: B's columns side by side */ \
         T *bt = (T *)malloc(sizeof(T) * (size_t)(g->N * g->K));                                                   \
         for (int64_t k = 0; k < g->K; k++) for (int64_t j = 0; j < g->N; j++) bt[j * g->K + k] = at_b_##S(g, k, j); \
@@ -298,7 +307,7 @@ static void run_##S(const GemmP *g, int parallel) {                             
         if (th > 1 && tasks > 1) a_parallel(rows_task_##S, &r, tasks); else for (int64_t t = 0; t < tasks; t++) rows_task_##S(&r, t); \
         free(bt); return;                                                                                         \
     }                                                                                                             \
-    if (g->M == 1 || g->N == 1 || g->K <= 8 || (g->K <= 32 && g->N >= 2048) || work <= 32.0 * 32 * 32 || (g->M < 4 && !g->ta)) {               \
+    if (g->M == 1 || g->N == 1 || g->K <= 8 || (g->K <= 32 && g->N >= 2048) || (g->M < 4 && !g->ta)) {               \
         Rows_##S r = {g, 1, NULL};                                                                                      \
         int64_t tasks;                                                                                            \
         if (g->M == 1) { r.step = 512; tasks = (g->N + 511) / 512; }                                              \

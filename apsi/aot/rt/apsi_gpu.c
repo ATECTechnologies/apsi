@@ -53,7 +53,7 @@ size_t a_dev_since = 0, a_dev_limit = (size_t)1 << 30;   /* card bytes allocated
 #ifdef APSI_GPU_EMU_BUILD
 /* ---- the emulated card: kernels.c compiled for the host */
 void k_binary(KArgs); void k_scalar(KArgs); void k_unary(KArgs); void k_fill(KArgs); void k_where(KArgs);
-void k_permute(KArgs); void k_reduce(KArgs); void k_softmax(KArgs); void k_gemm(KArgs); void k_gemm128(KArgs); void k_gather(KArgs);
+void k_permute(KArgs); void k_reduce(KArgs); void k_softmax(KArgs); void k_gemm(KArgs); void k_gemm128(KArgs); void k_gemv(KArgs); void k_gevm(KArgs); void k_gather(KArgs);
 void k_scatter_add(KArgs); void k_adam(KArgs);
 extern __thread unsigned emu_tid, emu_bid, emu_ntid, emu_nbid;
 static __thread pthread_barrier_t *emu_bar;
@@ -66,7 +66,7 @@ static void *emu_thread(void *p) {
 static struct { const char *name; void (*fn)(KArgs); int sync; } emu_table[] = {
     {"k_binary", k_binary, 0}, {"k_scalar", k_scalar, 0}, {"k_unary", k_unary, 0}, {"k_fill", k_fill, 0},
     {"k_where", k_where, 0}, {"k_permute", k_permute, 0}, {"k_reduce", k_reduce, 1}, {"k_softmax", k_softmax, 1},
-    {"k_gemm", k_gemm, 1}, {"k_gemm128", k_gemm128, 1}, {"k_gather", k_gather, 0}, {"k_scatter_add", k_scatter_add, 0}, {"k_adam", k_adam, 0}, {NULL, NULL, 0}};
+    {"k_gemm", k_gemm, 1}, {"k_gemm128", k_gemm128, 1}, {"k_gemv", k_gemv, 1}, {"k_gevm", k_gevm, 0}, {"k_gather", k_gather, 0}, {"k_scatter_add", k_scatter_add, 0}, {"k_adam", k_adam, 0}, {NULL, NULL, 0}};
 static void emu_launch(const char *name, KArgs *k, unsigned grid, unsigned block) {
     for (int i = 0; emu_table[i].name; i++) if (!strcmp(emu_table[i].name, name)) {
         for (unsigned b = 0; b < grid; b++) {
@@ -144,7 +144,13 @@ const char *a_gpu_name(void) { g_open(); return g_state > 0 ? g_name : g_why; }
 static struct { CUdeviceptr p; size_t bytes; } blk[GC_SLOTS * 2];          /* live blocks: pointer -> size (open addressing) */
 static struct { CUdeviceptr p; size_t bytes; } freel[GC_SLOTS]; static int nfree = 0;
 static size_t cached = 0;
-static size_t round_up(size_t b) { if (b < 512) return 512; if (b < ((size_t)1 << 20)) return (b + 511) & ~(size_t)511; return (b + ((size_t)1 << 20) - 1) & ~(((size_t)1 << 20) - 1); }
+/* size classes: 512-byte steps up to 4 KB, then 8 classes per power of two (at most 12.5 % unused), so blocks of
+   nearby sizes are reused instead of each size keeping its own */
+static size_t round_up(size_t b) {
+    if (b <= 4096) return b < 512 ? 512 : (b + 511) & ~(size_t)511;
+    int e = 63 - __builtin_clzll((unsigned long long)(b - 1)); size_t step = ((size_t)1 << e) / 8;
+    return (b + step - 1) & ~(step - 1);
+}
 static void blk_put(CUdeviceptr p, size_t bytes) {
     size_t h = (size_t)(p >> 8) % (GC_SLOTS * 2);
     for (int i = 0; i < GC_SLOTS * 2; i++, h = (h + 1) % (GC_SLOTS * 2)) if (!blk[h].p || blk[h].p == (CUdeviceptr)-1) { blk[h].p = p; blk[h].bytes = bytes; return; }
@@ -161,8 +167,16 @@ void *a_gpu_alloc(size_t bytes) {
     if (!bytes) bytes = 4;
     if (g_state == 2) { void *p = calloc(1, bytes); if (!p) a_error("MemoryError", "GPU memory"); return p; }
     size_t want = round_up(bytes);
-    for (int i = nfree - 1; i >= 0; i--) if (freel[i].bytes == want) {          /* a block of this size, from the cache */
-        CUdeviceptr p = freel[i].p; freel[i] = freel[--nfree]; cached -= want; blk_put(p, want); a_dev_since += want; return (void *)(size_t)p;
+    {   /* the smallest cached block that fits and wastes at most a quarter: the newest first among equals */
+        int best = -1; size_t limit = want + want / 4;
+        for (int i = nfree - 1; i >= 0; i--) {
+            size_t fb = freel[i].bytes;
+            if (fb >= want && fb <= limit && (best < 0 || fb < freel[best].bytes)) { best = i; if (fb == want) break; }
+        }
+        if (best >= 0) {
+            CUdeviceptr p = freel[best].p; size_t fb = freel[best].bytes; freel[best] = freel[--nfree]; cached -= fb;
+            blk_put(p, fb); a_dev_since += fb; return (void *)(size_t)p;
+        }
     }
     CUdeviceptr p = 0;
     CUresult r = cu.MemAlloc(&p, want);
@@ -183,6 +197,10 @@ void a_gpu_free(void *p) {
     if (g_state == 2) { free(p); return; }
     if (g_state != 1) return;
     CUdeviceptr d = (CUdeviceptr)(size_t)p; size_t b = blk_take(d);
+    if (b && cached + b > cache_cap && nfree) {     /* over the cap: give the oldest cached blocks back to the driver */
+        int k = 0; while (k < nfree && cached + b > cache_cap) { cu.MemFree(freel[k].p); cached -= freel[k].bytes; k++; }
+        memmove(freel, freel + k, sizeof freel[0] * (size_t)(nfree - k)); nfree -= k;
+    }
     if (b && nfree < GC_SLOTS && cached + b <= cache_cap) { freel[nfree].p = d; freel[nfree++].bytes = b; cached += b; return; }
     cu.MemFree(d);
 }

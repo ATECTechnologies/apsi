@@ -1328,6 +1328,25 @@ static AV d_matmul(AV av, AV bv) {
     ATensor *a = TT(da), *b = TT(db);
     int ok = a->nd >= 2 && b->nd >= 2;
     int64_t M = 0, K = 0, N = 0, batch = 1, sa0 = 0, sb0 = 0; int64_t osh[MAXD]; int ond = 0;
+    if (a->nd >= 1 && b->nd >= 1 && (a->nd == 1) != (b->nd == 1) && !(a->nd == 1 && b->nd > 2)) {
+        /* vectors stay on the card: matrix @ vector, vector @ matrix, vector @ vector */
+        K = a->sh[a->nd - 1];
+        int64_t kb = b->sh[0];
+        if (kb != K) a_error("ValueError", "matmul: inner sizes differ (%lld and %lld)", (long long)K, (long long)kb);
+        if (b->nd == 1) {                         /* (..., M, K) @ (K,) -> (..., M) */
+            N = 1; M = a->n / (K ? K : 1);
+            for (int i = 0; i < a->nd - 1; i++) osh[ond++] = a->sh[i];
+        } else {                                  /* (K,) @ (K, N) -> (N,) */
+            M = 1; N = b->sh[1]; osh[ond++] = N;
+        }
+        ATensor *o = d_new(DT_F32, ond, osh);
+        if (!K) { d_fill(o, 0.0f); a_ntmp = sp; return a_obj(o); }
+        KArgs k = kargs(); k.M = M; k.N = N; k.K = K; k.a = (float *)a->p; k.b = (float *)b->p; k.c = (float *)o->p;
+        if (N == 1) a_gpu_launch("k_gemv", &k, (unsigned)M, 256);
+        else a_gpu_launch("k_gevm", &k, (unsigned)((N + 255) / 256), 256);
+        a_ntmp = sp;
+        return a_obj(o);
+    }
     if (ok) {
         K = a->sh[a->nd - 1]; N = b->sh[b->nd - 1];
         if (b->sh[b->nd - 2] != K) a_error("ValueError", "matmul: inner sizes differ (%lld and %lld)", (long long)K, (long long)b->sh[b->nd - 2]);
@@ -1348,7 +1367,9 @@ static AV d_matmul(AV av, AV bv) {
     /* large products: 128 x 128 tiles (8 x 8 a thread); small or thin ones: 64 x 64 tiles, so the card has blocks
        enough to fill it and no tile is mostly padding */
     int64_t big = ((M + 127) / 128) * ((N + 127) / 128) * batch;
-    if (M >= 128 && N >= 128 && big >= 24) a_gpu_launch("k_gemm128", &k, (unsigned)big, 256);
+    if (N == 1) a_gpu_launch("k_gemv", &k, (unsigned)(M * batch), 256);            /* thin shapes: no empty tiles */
+    else if (M == 1) a_gpu_launch("k_gevm", &k, (unsigned)(((N + 255) / 256) * batch), 256);
+    else if (M >= 128 && N >= 128 && big >= 24) a_gpu_launch("k_gemm128", &k, (unsigned)big, 256);
     else a_gpu_launch("k_gemm", &k, (unsigned)(((M + 63) / 64) * ((N + 63) / 64) * batch), 256);
     a_ntmp = sp;
     return a_obj(o);

@@ -247,6 +247,29 @@ KERNEL void k_gemm128(KArgs k) {
         if (gm < k.M && gn < k.N) C[gm * k.N + gn] = acc[i][j];
     }
 }
+/* matrix times vector (N = 1): one block of 256 threads per row of C, the row's dot product split over the threads
+   and summed in shared memory; a 64 x 64 tile would leave 63 of every 64 columns empty */
+KERNEL void k_gemv(KArgs k) {
+    SHARED float part[256];
+    long long row = BID % k.M, batch = BID / k.M;
+    const float *A = k.a + batch * k.sa[0] + row * k.K, *B = k.b + batch * k.sb[0];
+    float sum = 0;
+    for (long long j = TID; j < k.K; j += NTID) sum += A[j] * B[j];
+    part[TID] = sum; SYNC();
+    for (unsigned s = NTID / 2; s > 0; s >>= 1) { if (TID < s) part[TID] += part[TID + s]; SYNC(); }
+    if (TID == 0) k.c[batch * k.M + row] = part[0];
+}
+/* vector times matrix (M = 1): one thread per column of C, reading B row by row (neighbouring threads read
+   neighbouring words) */
+KERNEL void k_gevm(KArgs k) {
+    long long blocks = (k.N + 255) / 256;
+    long long batch = BID / blocks, j = (BID % blocks) * 256 + TID;
+    if (j >= k.N) return;
+    const float *A = k.a + batch * k.sa[0], *B = k.b + batch * k.sb[0];
+    float acc = 0;
+    for (long long q = 0; q < k.K; q++) acc += A[q] * B[q * k.N + j];
+    k.c[batch * k.N + j] = acc;
+}
 /* gather rows: c[i, :] = a[idx[i], :] (row length k.len); idx are floats holding whole numbers */
 KERNEL void k_gather(KArgs k) {
     long long i = (long long)BID * NTID + TID;
