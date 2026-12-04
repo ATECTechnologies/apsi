@@ -666,6 +666,35 @@ AV a_idiom_reduce(AV sv, AV av, AV bv, AV Nv) {
 }
 /* a matrix times a vector written as two loops (apsi/idioms.py match_gemv): y[:M] (+)= a[:M, :N] @ x[:N], or with
    a[:N, :M] transposed; 0 = the loops run (nothing was written) */
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+#define GEMV_EXACT(NAME, T) \
+static void NAME(int mode, int trans, int64_t M, int64_t N, const T *a, int64_t lda, const T *x, T *y) { \
+    if (!trans) { \
+        for (int64_t i = 0; i < M; i++) { \
+            const T *r = a + i * lda; T acc = mode == 1 ? (T)0 : y[i]; \
+            for (int64_t j = 0; j < N; j++) { T p = r[j] * x[j]; acc = acc + p; } \
+            y[i] = acc; \
+        } \
+    } else { \
+        if (mode == 1) for (int64_t i = 0; i < M; i++) y[i] = (T)0; \
+        for (int64_t j = 0; j < N; j++) { \
+            const T *r = a + j * lda; T xj = x[j]; \
+            for (int64_t i = 0; i < M; i++) { T p = r[i] * xj; y[i] = y[i] + p; } \
+        } \
+    } \
+}
+GEMV_EXACT(gemv_exact_d, double)
+GEMV_EXACT(gemv_exact_f, float)
+#if defined(__clang__)
+#pragma clang fp contract(on)
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
 int a_idiom_gemv(int mode, int trans, AV av, AV xv, AV yv, AV Mv, AV Nv) {
     if (!is_t(av) || !is_t(xv) || !is_t(yv) || Mv.t != T_INT || Nv.t != T_INT) return 0;
     ATensor *a = TT(av), *x = TT(xv), *y = TT(yv);
@@ -678,8 +707,11 @@ int a_idiom_gemv(int mode, int trans, AV av, AV xv, AV yv, AV Mv, AV Nv) {
     char *yp = (char *)y->p, *ye = yp + y->n * es;
     if (((char *)a->p < ye && yp < (char *)a->p + a->n * es) || ((char *)x->p < ye && yp < (char *)x->p + x->n * es)) return 0;
     if (N <= 0) { if (mode == 1) memset(yp, 0, (size_t)(M * es)); return 1; }
-    if (a->dt == DT_F64) a_gemm_ex_d(trans, 0, M, 1, N, (const double *)a->p, a->sh[1], (const double *)x->p, 1, (double *)y->p, 1, mode != 1, 1);
-    else a_gemm_ex_f(trans, 0, M, 1, N, (const float *)a->p, a->sh[1], (const float *)x->p, 1, (float *)y->p, 1, mode != 1, 1);
+    /* the loops' own order, so the result is the one the loops give, bit for bit: each y[i] adds a(i, j) * x[j] for
+       j = 0, 1, ... one after another (no fused multiply-add) */
+    int64_t lda = a->sh[1];
+    if (a->dt == DT_F64) gemv_exact_d(mode, trans, M, N, (const double *)a->p, lda, (const double *)x->p, (double *)y->p);
+    else gemv_exact_f(mode, trans, M, N, (const float *)a->p, lda, (const float *)x->p, (float *)y->p);
     return 1;
 }
 /* a matrix product written as three loops (apsi/idioms.py found it): c[:M, :N] (+)= a[:M, :K] @ b[:K, :N] with the

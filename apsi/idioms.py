@@ -387,12 +387,14 @@ def gemv(mode, trans, a, x, y, M, N):
             if mode == 1:
                 y[:M] = 0
             return True
+        # the loops' own order (each y[i] adds a(i, j) * x[j] for j = 0, 1, ... in turn), so the result is the
+        # loops' result bit for bit: one vector step per j, every row at once
         m = a[:N, :M].T if trans else a[:M, :N]
-        r = m @ x[:N]
-        if mode == 1:
-            y[:M] = r
-        else:
-            y[:M] += r
+        acc = np.zeros(M, dtype=y.dtype) if mode == 1 else y[:M].copy()
+        xs = x[:N]
+        for j in range(N):
+            acc += m[:, j] * xs[j]
+        y[:M] = acc
         return True
     except Exception:                                     # noqa: BLE001
         return False
