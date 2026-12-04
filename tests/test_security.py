@@ -104,7 +104,15 @@ class Scanner(unittest.TestCase):
         self.assertIn("trojan-source", self.scan('print("a ‮ b")\n'))
 
     def test_homoglyph_but_not_physics_greek(self):
-        self.assertIn("homoglyph", self.scan("let pаss = 1\n"))
+        import tempfile
+        from apsi.errors import ApsiError
+        with self.assertRaises(ApsiError):           # the language refuses another script in a name ...
+            parse("let pаss = 1\n")
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "spoof.apsi")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("let pаss = 1\n")
+        self.assertIn("homoglyph", {f.rule for f in guard.scan_file(p)[1]})   # ... and Guard still names it
         self.assertEqual(set(), self.scan("let ωt = 1.0\nlet πx = 2.0\n"))
 
     def test_ransomware_shape(self):
