@@ -230,13 +230,13 @@ def stage_speed(r):
             r.item("speed", name, "FAIL", bsec, "native build failed: " + _last(log))
             continue
         nout = subprocess.run([exe], capture_output=True, text=True, timeout=900).stdout
-        hout = subprocess.run([PY, "-m", "apsi", "run", src], capture_output=True, text=True, timeout=1800,
+        hout = subprocess.run([PY, "-m", "apsi", "run", "--python", src], capture_output=True, text=True, timeout=1800,
                               env=r.env, cwd=ROOT).stdout
         if nout != hout:
             r.item("speed", name, "FAIL", 0.0, f"native printed {nout[:60]!r}, apsi run {hout[:60]!r}")
             continue
         rc1, tn = _timed(r, [exe], log)
-        rc2, th = _timed(r, [PY, "-m", "apsi", "run", src], log, best_of=2)
+        rc2, th = _timed(r, [PY, "-m", "apsi", "run", "--python", src], log, best_of=2)
         ok = rc1 == 0 and rc2 == 0
         rows.append((name, tn, th))
         r.item("speed", name, "PASS" if ok else "FAIL", tn,

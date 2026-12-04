@@ -2568,8 +2568,9 @@ def compile_c(src, filename="<program>", sources_out=None):
     g = CGen(filename, src)
     g.py_needed = []
     if sources_out is not None and os.environ.get("APSI_NATIVE_LLVM", "1") != "0":
-        from .llvm_native import compile_function, native_options
+        from .llvm_native import compile_function, native_options, program_table
         from ..compile_cache import cache_dir
+        table = program_table(prog.body)
         for st in prog.body:                 # top-level functions with Int / Float / Bool parameters
             if not isinstance(st, A.FnDef):
                 continue
@@ -2578,7 +2579,7 @@ def compile_c(src, filename="<program>", sources_out=None):
             if explicit or auto:
                 # without @native the machine code is only a faster way to the same result: any error in it
                 # (an Int past 64 bits, an index) runs the ordinary body instead, which behaves as apsi run
-                nat = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=not explicit)
+                nat = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=not explicit, table=table)
                 if nat is not None:
                     nat["auto"] = not explicit
                     g.llvm_natives[id(st)] = nat

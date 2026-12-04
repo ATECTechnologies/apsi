@@ -53,7 +53,27 @@ def _kinds(fd):
     return kinds
 
 
-def compile_function(fd, cache_dir, auto=False):
+class _TopFn:
+    """A top-level function of the program as the native compiler's resolver sees one: its definition, and the
+    program's other top-level functions as its globals (so @native code calls them natively too)."""
+
+    def __init__(self, fd, table):
+        self._apsi_def = fd
+        self._apsi_free = None
+        self.__globals__ = table
+
+
+def program_table(prog_body):
+    """{name: _TopFn} of every top-level function of a program (plain ones: no decorators other than @native)."""
+    table = {}
+    for st in prog_body:
+        if isinstance(st, A.FnDef) and (not st.decorators or native_options(st) is not None) \
+                and not st.shape_params and not st.is_async:
+            table[st.name] = _TopFn(st, table)
+    return table
+
+
+def compile_function(fd, cache_dir, auto=False, table=None):
     """{"sym", "kinds", "ret", "obj", "errors"} for a top-level @native function, or None (keeps the ordinary body)."""
     opts = {} if auto else native_options(fd)
     if opts is None:
@@ -74,7 +94,7 @@ def compile_function(fd, cache_dir, auto=False):
             return None
         mc = C.ModuleCtx(dict(opts))
         targs = [C.TV({"i": C.I64, "f": C.F64, "b": C.BOOL}[k], DIMLESS) for k in kinds]
-        root = mc.spec(low, targs, C.Resolver(None, {}, dict(opts)))
+        root = mc.spec(low, targs, C.Resolver(_TopFn(fd, table or {}), {}, dict(opts)))
         rt = root.ret.t if root.ret is not None else C.NONE
         if isinstance(fd.ret, A.TName) and fd.ret.name == "Int" and rt not in (C.I64, C.BOOL):
             return None
