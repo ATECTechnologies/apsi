@@ -1508,6 +1508,29 @@ if {done}:
                 self.fn.ind -= 1
                 self.emit("}")
                 return
+            from ..idioms import match_reduce
+            rd = match_reduce(s) if ENABLED else None
+            if rd is not None:                   # a sum / dot product as a loop: one compiled pass, same order
+                sv = self.hold(self.expr(A.Name(rd.s)))
+                av = self.hold(self.expr(A.Name(rd.a)))
+                bv = self.hold(self.expr(A.Name(rd.b))) if rd.b else "A_NONE"
+                nv = self.hold(self.expr(rd.N))
+                r = self.tmp()
+                self.emit(f"{r} = a_idiom_reduce({sv}, {av}, {bv}, {nv});")
+                self.emit(f"if ({r}.t == T_NONE) {{")
+                self.fn.ind += 1
+                self.gemm_done.add(id(s))
+                try:
+                    self.s_For(s)
+                finally:
+                    self.gemm_done.discard(id(s))
+                self.fn.ind -= 1
+                self.emit("} else {")
+                self.fn.ind += 1
+                self.store(rd.s, r)
+                self.fn.ind -= 1
+                self.emit("}")
+                return
             from ..idioms import match_gemv
             v = match_gemv(s) if ENABLED else None
             if v is not None:                    # a matrix times a vector written as loops

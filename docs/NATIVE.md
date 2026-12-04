@@ -376,7 +376,8 @@ cases there is no choice to make by hand:
 |---|---|
 | a matrix product as three loops (`c[i, j] += a[i, k] * b[k, j]`) | the compiler runs the product kernel instead (both engines) |
 | a matrix times a vector as two loops (`y[i] += a[i, j] * x[j]`, also `a[j, i]`) | the product kernel instead (both engines) |
-| any loop inside a `@native` or `@gpu` function | machine code (processor or card), no hint |
+| a sum or a dot product as one loop over a float64 vector (`s += x[i]`, `s += a[i] * b[i]`) | one compiled pass, the same additions in the same order: the loop's result to the last bit (both engines) |
+| any loop inside a `@native` or `@gpu` function | machine code (processor or card), no hint; a `parallel for` there uses every core |
 | a softmax, a layer norm, a convolution, a sum or an element-by-element loop elsewhere | the loop runs; `apsi check` and `apsi build` print a hint naming the function to call |
 
 ```text
@@ -384,6 +385,10 @@ $ apsi check model.apsi
 ✓ model.apsi: no errors
 model.apsi:12:1: hint: this loop computes a softmax; softmax(x, axis=-1) is one fused pass on the processor and on the card
 ```
+
+A softmax, a layer norm or a convolution written as loops is not replaced: the built-in functions compute `exp`,
+`sqrt` and their sums in another order (and on the card), so the last digits would change without the program
+asking for it. The hint says which function to call; calling it is the choice to take those digits.
 
 The functions: `softmax(x, axis=-1)`, `layer_norm(x)` (use nn), `conv2d(x, w)` (use nn), `sum(x)`, `dot(a, b)`,
 `a @ b`, and whole-tensor expressions (`y = 2.0 * x + 1.0`). A hint never changes what a program does; a loop
@@ -521,8 +526,10 @@ A `@gpu` function runs its `parallel for` with one GPU thread per iteration.
 - **Several GPUs:** the iterations are split evenly across all GPUs (choose them with `APSI_GPUS=0,1`). When every
   tensor write is to row `i` of the loop (`out[i] = …`, `out[i, j] = …`), each GPU copies back only its own rows;
   otherwise one GPU is used. Reductions from all GPUs are added together.
-- **Shape of a GPU function:** optional `let`/`var` lines, one `parallel for` over a range, then optionally
-  `return` of a `+=` reduction variable. The loop body may use arithmetic, comparisons, `if`/`while`/`for`, tensor
+- **Shape of a GPU function:** optional `let`/`var` lines, one or more `parallel for` loops over ranges (with
+  `let`/`var` lines between them: one kernel per loop, run in order, all on the card or all on the processor), then
+  optionally `return` of a `+=` reduction variable of the last loop. Programs on the own runtime carry the kernels'
+  PTX inside them (made at build time, float32 and float64 variants): no Python and no CUDA toolkit at run time. The loop body may use arithmetic, comparisons, `if`/`while`/`for`, tensor
   element reads and writes, `sqrt abs floor ceil min max where clip round int float` and functions that follow the
   same rules. `exp`, `log`, trigonometric functions, `**` with exponents other than 1 and 2 (any integer up to 16
   with `@gpu("fast")`), Float `//` and `%`, `print`

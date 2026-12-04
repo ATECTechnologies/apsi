@@ -47,7 +47,8 @@ def _fingerprint():
 
 
 def _key(source):
-    return hashlib.sha256((_fingerprint() + "\0" + source).encode("utf-8")).hexdigest()
+    idioms = os.environ.get("APSI_IDIOMS", "1")          # the loops replaced or not: different compiled code
+    return hashlib.sha256((_fingerprint() + "\0" + idioms + "\0" + source).encode("utf-8")).hexdigest()
 
 
 def _secret():

@@ -1,0 +1,19 @@
+# a sum and a dot product written as loops: one compiled pass, the loop's result to the last bit
+let a = randn(100000, seed=1)
+let b = randn(100000, seed=2)
+var s = 0.0
+for i in 0..len(a):
+    s += a[i]
+var d = 1.5
+for i in range(len(a)):
+    d += a[i] * b[i]
+var t = 0.0
+for i in 0..1000:
+    t += b[i] * a[i]
+print(s, d, t)
+var bad = 0.0
+try:
+    for i in 0..100001:
+        bad += a[i]
+except IndexError as e:
+    print("IndexError")

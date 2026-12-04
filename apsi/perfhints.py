@@ -113,10 +113,10 @@ def _layernorm(body):
 
 def loop_hint(s):
     """The hint for one top-level loop statement, or None."""
-    from .idioms import match_gemm, match_gemv
+    from .idioms import match_gemm, match_gemv, match_reduce
     if not isinstance(s, A.For) or s.is_async:
         return None
-    if match_gemm(s) is not None or match_gemv(s) is not None:
+    if match_gemm(s) is not None or match_gemv(s) is not None or match_reduce(s) is not None:
         return None                                   # replaced by the compiler already
     body = s.body
     vars_ = _loop_vars(s)

@@ -585,6 +585,22 @@ class CodeGen:
                 self._for(s, scope)
                 self.indent -= 1
                 return
+            from .idioms import match_reduce
+            rd = match_reduce(s)
+            if rd is not None:                       # a sum / dot product as a loop: one compiled pass, same order
+                r = self.fresh("r")
+                bb = self.load(rd.b, scope) if rd.b else "None"
+                self.emit(f"{r} = {HELPER_PREFIX}reduce({self.load(rd.s, scope)}, {self.load(rd.a, scope)}, {bb}, "
+                          f"{self.expr(rd.N, scope)})")
+                self.emit(f"if {r} is None:")
+                self.indent += 1
+                self._for(s, scope)
+                self.indent -= 1
+                self.emit("else:")
+                self.indent += 1
+                self.emit(f"{self.store_target(rd.s, scope)} = {r}")
+                self.indent -= 1
+                return
             from .idioms import match_gemv
             v = match_gemv(s)
             if v is not None:                        # a matrix times a vector written as loops
@@ -2077,7 +2093,7 @@ def _dual(f, fe):
     return f
 
 
-from .idioms import gemm as _gemm, gemv as _gemv  # noqa: E402
+from .idioms import gemm as _gemm, gemv as _gemv, reduce as _reduce  # noqa: E402
 
 
 def _irange(a, b, inclusive):
@@ -2240,7 +2256,7 @@ class Compiled:
             f"{HELPER_PREFIX}twin": _twin, f"{HELPER_PREFIX}dual": _dual,
             f"{HELPER_PREFIX}auto_native": _auto_native, f"{HELPER_PREFIX}native_e": _native_e,
             f"{HELPER_PREFIX}truth": _truth, f"{HELPER_PREFIX}T": _truth, f"{HELPER_PREFIX}all": _all,
-            f"{HELPER_PREFIX}irange": _irange, f"{HELPER_PREFIX}gemm": _gemm, f"{HELPER_PREFIX}gemv": _gemv,
+            f"{HELPER_PREFIX}irange": _irange, f"{HELPER_PREFIX}gemm": _gemm, f"{HELPER_PREFIX}gemv": _gemv, f"{HELPER_PREFIX}reduce": _reduce,
             f"{HELPER_PREFIX}int": int, f"{HELPER_PREFIX}float": float, f"{HELPER_PREFIX}bool": bool, f"{HELPER_PREFIX}iterable": _iterable,
             f"{HELPER_PREFIX}idx": _idx, f"{HELPER_PREFIX}unpack": _unpack,
             f"{HELPER_PREFIX}unpack_failed": _unpack_failed,

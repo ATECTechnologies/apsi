@@ -28,6 +28,10 @@ A matrix times a vector written as two loops is recognised the same way (`match_
 
 (also with a[j, i]: the transposed matrix) and runs `y[:M] (+)= a[:M, :N] @ x[:N]` with the product kernel.
 
+A sum or a dot product written as one loop over a float64 vector (`s += x[i]`, `s += a[i] * b[i]`) runs as one
+pass of compiled code (`match_reduce`): the same additions in the same order, so the result is the loop's to the
+last bit; only the per-element steps of the interpreter are gone.
+
 APSI_IDIOMS=0 turns the replacement off.
 """
 import os
@@ -392,3 +396,63 @@ def gemv(mode, trans, a, x, y, M, N):
         return True
     except Exception:                                     # noqa: BLE001
         return False
+
+
+class Reduce:
+    __slots__ = ("s", "a", "b", "N")
+
+    def __init__(self, s, a, b, N):
+        self.s, self.a, self.b, self.N = s, a, b, N
+
+
+def match_reduce(s):
+    """`for i in 0..N: acc += a[i]` or `acc += a[i] * b[i]` (a scalar accumulator), else None."""
+    if not ENABLED:
+        return None
+    l1 = _loop(s, 1)
+    if l1 is None:
+        return None
+    i, n, body = l1
+    st = body[0]
+    if not (isinstance(st, A.AugAssign) and st.op == "+" and isinstance(st.target, A.Name)):
+        return None
+    acc = st.target.id
+    v = st.value
+    a = b = None
+    one = _idx1(v)
+    if one is not None and one[1] == i:
+        a = one[0]
+    elif isinstance(v, A.Binary) and v.op == "*":
+        x, y = _idx1(v.left), _idx1(v.right)
+        if x is None or y is None or x[1] != i or y[1] != i:
+            return None
+        a, b = x[0], y[0]
+    else:
+        return None
+    if acc in (i, a, b) or a == i or b == i:
+        return None
+    used = set()
+    if not _names(n, used) or i in used or acc in used:
+        return None
+    return Reduce(acc, a, b, n)
+
+
+def reduce(s, a, b, N):
+    """The loop's sum (s plus every a[i] (* b[i]) in order), or None when the loop must run itself."""
+    import numpy as np
+    try:
+        if type(s) not in (float, np.float64) or type(a) is not np.ndarray or a.ndim != 1 or a.dtype != np.float64:
+            return None
+        if b is not None and (type(b) is not np.ndarray or b.ndim != 1 or b.dtype != np.float64):
+            return None
+        if isinstance(N, bool) or not isinstance(N, (int, np.integer)):
+            return None
+        N = int(N)
+        if N <= 0:
+            return s
+        if N > a.shape[0] or (b is not None and N > b.shape[0]):
+            return None                                   # the loop raises the index error itself
+        vals = a[:N] if b is None else a[:N] * b[:N]
+        return np.add.accumulate(np.concatenate(([float(s)], vals)))[-1]
+    except Exception:                                     # noqa: BLE001
+        return None

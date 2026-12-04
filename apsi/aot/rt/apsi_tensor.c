@@ -649,6 +649,21 @@ static void mm_one(void *p, int64_t q) {
     if (j->dt == DT_F64) a_gemm_d((double *)a->p + ia * M * K, (double *)b->p + ib * K * N, (double *)j->o->p + q * M * N, M, N, K, j->par, 0);
     else a_gemm_f((float *)a->p + ia * M * K, (float *)b->p + ib * K * N, (float *)j->o->p + q * M * N, M, N, K, j->par, 0);
 }
+/* a sum / dot product written as one loop over float64 vectors (apsi/idioms.py match_reduce): the same additions
+   in the same order as the loop; None = the loop runs */
+AV a_idiom_reduce(AV sv, AV av, AV bv, AV Nv) {
+    if (sv.t != T_FLOAT || !is_t(av) || Nv.t != T_INT) return A_NONE;
+    ATensor *a = TT(av), *b = NULL;
+    if (a->dev || a->nd != 1 || a->dt != DT_F64) return A_NONE;
+    if (bv.t != T_NONE) { if (!is_t(bv)) return A_NONE; b = TT(bv); if (b->dev || b->nd != 1 || b->dt != DT_F64) return A_NONE; }
+    int64_t N = Nv.i;
+    if (N <= 0) return sv;
+    if (N > a->sh[0] || (b && N > b->sh[0])) return A_NONE;
+    const double *x = (const double *)a->p; double s = sv.f;
+    if (b) { const double *y = (const double *)b->p; for (int64_t i = 0; i < N; i++) { double p = x[i] * y[i]; s += p; } }
+    else for (int64_t i = 0; i < N; i++) s += x[i];
+    return a_float(s);
+}
 /* a matrix times a vector written as two loops (apsi/idioms.py match_gemv): y[:M] (+)= a[:M, :N] @ x[:N], or with
    a[:N, :M] transposed; 0 = the loops run (nothing was written) */
 int a_idiom_gemv(int mode, int trans, AV av, AV xv, AV yv, AV Mv, AV Nv) {
