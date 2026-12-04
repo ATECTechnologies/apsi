@@ -77,6 +77,43 @@ class WebServer(unittest.TestCase):
         r = self.raw(data, timeout)
         return int(r.split(b" ", 2)[1]) if r else None
 
+    def test_http2_with_prior_knowledge(self):
+        """Under apsi run --python too (the h2 package): several streams at once, the answers the same as over
+        HTTP/1.1."""
+        try:
+            import h2.connection
+            import h2.config
+            import h2.events
+        except ImportError:
+            self.skipTest("the h2 package is not installed")
+        import json
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        c = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True))
+        c.initiate_connection()
+        for sid, n in ((1, 1), (3, 2), (5, 3)):
+            c.send_headers(sid, [(":method", "POST"), (":path", "/echo"), (":scheme", "http"), (":authority", "x")])
+            c.send_data(sid, json.dumps({"n": n}).encode(), end_stream=True)
+        c.send_headers(7, [(":method", "GET"), (":path", "/v1/big"), (":scheme", "http"), (":authority", "x")],
+                       end_stream=True)
+        s.sendall(c.data_to_send())
+        got, ended, status = {}, set(), {}
+        while len(ended) < 4:
+            data = s.recv(65536)
+            self.assertTrue(data)
+            for ev in c.receive_data(data):
+                if isinstance(ev, h2.events.ResponseReceived):
+                    status[ev.stream_id] = dict(ev.headers)[b":status"]
+                elif isinstance(ev, h2.events.DataReceived):
+                    got[ev.stream_id] = got.get(ev.stream_id, b"") + ev.data
+                    c.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+                elif isinstance(ev, h2.events.StreamEnded):
+                    ended.add(ev.stream_id)
+            s.sendall(c.data_to_send())
+        s.close()
+        self.assertEqual([json.loads(got[i])["got"]["n"] for i in (1, 3, 5)], [1, 2, 3])
+        self.assertEqual(json.loads(got[7])["text"], "apsi " * 400)
+        self.assertEqual(status[1], b"200")
+
     def test_gzip_and_groups_over_the_wire(self):
         import gzip
         import json

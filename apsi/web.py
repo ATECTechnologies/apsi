@@ -814,7 +814,7 @@ class App:
             ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ssl_ctx.load_cert_chain(tls_cert, tls_key)
-            ssl_ctx.set_alpn_protocols(["http/1.1"])
+            ssl_ctx.set_alpn_protocols(["h2", "http/1.1"] if _h2_available() else ["http/1.1"])
             self.tls = True
         if str(processes).lower() == "auto":
             try:
@@ -1121,6 +1121,12 @@ class _HTTPProtocol(asyncio.Protocol):
 
     def data_received(self, data):
         self.buf += data
+        if self.first and self.buf[:3] == b"PRI" and _h2_available():     # HTTP/2 with prior knowledge / ALPN h2
+            if len(self.buf) < 24 and _H2_PREFACE.startswith(bytes(self.buf)):
+                return
+            if self.buf.startswith(_H2_PREFACE):
+                _H2Conn.take_over(self)
+                return
         if not self.busy:
             self._process()
 
@@ -1412,6 +1418,170 @@ _TOKEN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _HDR_BLOCK = re.compile(r"(?:[!#$%&'*+\-.^_`|~0-9A-Za-z]+:[^\r\n]*\r\n)*")
 _HDR_LINE = re.compile(r"([!#$%&'*+\-.^_`|~0-9A-Za-z]+):[ \t]*([^\r\n]*?)[ \t]*\r\n")
 _GUARDED = ("content-length", "host", "transfer-encoding")
+_H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+_H2_OK = None
+
+
+def _h2_available():
+    """HTTP/2 under apsi run --python: with the h2 package (pip install h2); without it the server speaks HTTP/1.1.
+    Programs built natively have their own HTTP/2."""
+    global _H2_OK
+    if _H2_OK is None:
+        try:
+            import h2.connection  # noqa: F401
+            _H2_OK = os.environ.get("APSI_NO_HTTP2", "") in ("", "0")
+        except ImportError:
+            _H2_OK = False
+    return _H2_OK
+
+
+class _H2Conn(asyncio.Protocol):
+    """One HTTP/2 connection (the h2 package's state machine): each stream's request goes through app.dispatch as
+    an HTTP/1.1 request would (on the worker threads), its answer goes out as the window allows."""
+
+    @classmethod
+    def take_over(cls, old):
+        new = cls(old.app, old.t, old.client)
+        if old.timer is not None:
+            old.timer.cancel()
+            old.timer = None
+        old.t.set_protocol(new)
+        new.data_received(bytes(old.buf))
+        old.buf.clear()
+        old.closed = True                               # the connection is counted by the new protocol now
+        return new
+
+    def __init__(self, app, transport, client):
+        import h2.config
+        import h2.connection
+        import h2.settings
+        self.app, self.t, self.client = app, transport, client
+        self.loop = asyncio.get_running_loop()
+        self.c = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False, header_encoding="utf-8"))
+        self.c.local_settings = h2.settings.Settings(client=False, initial_values={
+            h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: 100,
+            h2.settings.SettingCodes.MAX_HEADER_LIST_SIZE: 65536})
+        self.c.initiate_connection()
+        self.reqs, self.out = {}, {}
+        self.closed = False
+        self._flush()
+
+    def _flush(self):
+        data = self.c.data_to_send()
+        if data and not self.closed:
+            self.t.write(data)
+
+    def data_received(self, data):
+        import h2.events
+        import h2.exceptions
+        try:
+            events = self.c.receive_data(data)
+        except h2.exceptions.ProtocolError:
+            self._flush()
+            self._close()
+            return
+        for ev in events:
+            if isinstance(ev, h2.events.RequestReceived):
+                self.reqs[ev.stream_id] = [dict(ev.headers), bytearray()]
+            elif isinstance(ev, h2.events.DataReceived):
+                r = self.reqs.get(ev.stream_id)
+                self.c.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+                if r is None:
+                    continue
+                r[1] += ev.data
+                if len(r[1]) > self.app.max_body:
+                    self.reqs.pop(ev.stream_id, None)
+                    self.c.reset_stream(ev.stream_id, 11)
+            elif isinstance(ev, h2.events.StreamEnded):
+                r = self.reqs.pop(ev.stream_id, None)
+                if r is not None:
+                    self._request(ev.stream_id, r[0], bytes(r[1]))
+            elif isinstance(ev, h2.events.WindowUpdated):
+                self._pump()
+            elif isinstance(ev, h2.events.StreamReset):
+                self.reqs.pop(ev.stream_id, None)
+                self.out.pop(ev.stream_id, None)
+            elif isinstance(ev, h2.events.ConnectionTerminated):
+                self._flush()
+                self._close()
+                return
+        self._flush()
+
+    def _request(self, sid, hd, body):
+        app = self.app
+        method, target = hd.get(":method", "GET"), hd.get(":path", "/")
+        headers = {k: v for k, v in hd.items() if not k.startswith(":")}
+        if ":authority" in hd:
+            headers.setdefault("host", hd[":authority"])
+        path, _, qs = target.partition("?")
+        if not path.startswith("/") or "\x00" in path:
+            self._answer(sid, _json_response({"error": "bad request target"}, 400), False)
+            return
+        if "%" in path and "%2f" not in path.lower():
+            path = unquote(path)
+        req = Request(method, path, _query(qs), headers, body, self.client)
+        fut = self.loop.run_in_executor(None, _timed, app.dispatch, req)
+        timer = self.loop.call_later(app.handler_timeout, lambda f=fut: f.cancel())
+
+        def done(f):
+            timer.cancel()
+            resp = _json_response({"error": "handler timed out", "id": req.id}, 504) if f.cancelled() else f.result()[0]
+            self._answer(sid, resp, method == "HEAD")
+        fut.add_done_callback(done)
+
+    def _answer(self, sid, resp, head_only):
+        if self.closed:
+            return
+        hs = [(":status", str(resp.status))]
+        for k, v in resp.headers.items():
+            lk = str(k).lower()
+            if lk in ("connection", "keep-alive", "transfer-encoding", "upgrade", "content-length") or \
+                    "\r" in f"{k}{v}" or "\n" in f"{k}{v}":
+                continue
+            hs.append((lk, str(v)))
+        if "Server" not in resp.headers:
+            hs.append(("server", "apsi"))
+        hs.append(("content-length", str(len(resp.body))))
+        try:
+            body = b"" if head_only else resp.body
+            self.c.send_headers(sid, hs, end_stream=not body)
+            if body:
+                self.out[sid] = [memoryview(body), 0]
+                self._pump()
+        except Exception:                                 # noqa: BLE001 - the stream was reset meanwhile
+            self.out.pop(sid, None)
+        self._flush()
+
+    def _pump(self):
+        for sid in list(self.out):
+            buf, at = self.out[sid]
+            try:
+                while at < len(buf):
+                    room = min(self.c.local_flow_control_window(sid), self.c.max_outbound_frame_size)
+                    if room <= 0:
+                        break
+                    chunk = buf[at:at + room]
+                    at += len(chunk)
+                    self.c.send_data(sid, bytes(chunk), end_stream=at >= len(buf))
+            except Exception:                             # noqa: BLE001
+                self.out.pop(sid, None)
+                continue
+            if at >= len(buf):
+                self.out.pop(sid, None)
+            else:
+                self.out[sid][1] = at
+        self._flush()
+
+    def connection_lost(self, exc):
+        if not self.closed:
+            self.closed = True
+            self.app.metrics.active -= 1
+
+    def _close(self):
+        if not self.closed:
+            self.closed = True
+            self.app.metrics.active -= 1
+            self.t.close()
 
 
 def _dechunk(buf, start, max_body):
