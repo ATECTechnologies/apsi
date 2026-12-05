@@ -799,7 +799,8 @@ class App:
         return Record(status=resp.status, body=data, headers=dict(resp.headers))
 
     # ------------------------------------------------------------- network server
-    def run(self, host="127.0.0.1", port=8080, tls_cert=None, tls_key=None, processes=1, workers=None):
+    def run(self, host="127.0.0.1", port=8080, tls_cert=None, tls_key=None, processes=1, workers=None, shed_after=0.5,
+            max_per_client=1000):   # shed_after, max_per_client: the native server (SERVER.md)
         """Start serving (blocks). processes > 1 forks workers sharing the port (Linux, macOS); processes="auto"
         uses one per CPU this process may run on. Each process has its own memory: share state through a
         database, memory.store() or rooms only within one process."""

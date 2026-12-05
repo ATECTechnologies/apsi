@@ -659,9 +659,11 @@ class App:
             hs.append([k, resp.headers[k]])
         return (resp.status, hs, resp.body)
 
-    fn run(self, host="127.0.0.1", port=8080, tls_cert=none, tls_key=none, processes=1, workers=none):
+    fn run(self, host="127.0.0.1", port=8080, tls_cert=none, tls_key=none, processes=1, workers=none, shed_after=0.5,
+           max_per_client=1000):
         let opts = {"max_body": self.max_body, "header_timeout": float(self.header_timeout), "body_timeout": float(self.body_timeout),
-                    "keepalive_timeout": float(self.keepalive_timeout), "max_connections": self.max_connections, "log": false}
+                    "keepalive_timeout": float(self.keepalive_timeout), "max_connections": self.max_connections, "log": false,
+                    "shed_after": float(shed_after), "max_per_client": int(max_per_client)}
         if self.security_headers:
             opts["default_headers"] = _SECURITY_LIST
         if tls_cert != none:

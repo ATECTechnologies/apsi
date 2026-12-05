@@ -91,7 +91,7 @@ route matching reads each part from its fixed place.
 
 ### Overload and abusive clients
 
-- `shed_after` (seconds, default 0.5): when one round of the event loop has run longer than this, the requests still
+- `app.run(..., shed_after=0.5, max_per_client=1000)`. `shed_after` (seconds): when one round of the event loop has run longer than this, the requests still
   waiting in it are answered at once with `503` and `Retry-After: 1`, so the server keeps answering quickly instead
   of answering everyone late.
 - `max_per_client` (default 1,000): the connections one address may hold; loopback is exempt. Past it a new
