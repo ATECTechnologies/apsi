@@ -46,8 +46,8 @@ let wrong = 5m + 2s                    # ✗ UnitError before running: cannot ad
 ```
 
 ```bash
-apsi run physics.apsi                  # run it straight away
-apsi build --native physics.apsi       # or make physics.exe: machine code, no Python inside
+apsi run physics.apsi                  # compiled to machine code once (cached) and run on Apsi's own runtime
+apsi build --native physics.apsi       # or make physics.exe: one file, no Python inside
 ```
 
 ## A new architecture (since 2.6.6)
@@ -56,13 +56,20 @@ Until 2.6.2, every Apsi program ran on top of a Python host. 2.6.6 adds a second
 ground up for it:
 
 ```
-            ┌──────────── apsi run ──────────────┐
- app.apsi → │ checker → Python host (NumPy, …)   │   quick to start, every library, the REPL and debugger
+            ┌──────── apsi run (3.07.2) ─────────┐
+ app.apsi → │ checker → C → machine code (cached)│   the default: Apsi's own runtime, no Python at run time
             └────────────────────────────────────┘
             ┌──────── apsi build --native ───────┐
  app.apsi → │ checker → C → machine code         │   app.exe: one file, no Python, Apsi's own runtime
             └────────────────────────────────────┘
+            ┌──────── apsi run --python ─────────┐
+ app.apsi → │ checker → Python host (NumPy, …)   │   pyimport of Python libraries, the REPL and debugger
+            └────────────────────────────────────┘
 ```
+
+Since 3.07.2, `apsi run` builds the program with Apsi's own runtime (once, cached) and runs the machine code; the
+Python host runs a program only when asked (`--python`) or when the program calls a Python library. The front-end
+itself is written in Apsi too (`apsi/selfhost/`, see [SELFHOST.md](docs/SELFHOST.md)).
 
 - **Apsi's own runtime.** Values, memory management, strings, collections, closures, classes, exceptions,
   generators, units, tensors, automatic differentiation and the GPU are implemented in Apsi's runtime, written in C.

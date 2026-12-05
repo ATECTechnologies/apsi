@@ -46,6 +46,11 @@ Hello, hello!
 a stone falls 19.62 m in 2.0 s
 ```
 
+`apsi run` compiles the program to machine code with Apsi's own runtime and runs that: there is no Python at run
+time. The build is cached, so the next run starts at once; a first build that takes longer than a few seconds goes
+on in the background while that one run is made on the Python host. `apsi run --python` always uses the host (for
+`pyimport` of Python libraries, the REPL and the debugger).
+
 ### Units are checked before anything runs
 
 Physical units are part of the language: `9.81[m/s^2] * (2s) ** 2` is a length, and mixing a length with something

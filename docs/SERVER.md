@@ -71,6 +71,32 @@ The 24-hour soak was not run here: `python tests/run_all.py --only servers` with
 connection holds none), and the server raises its open-file limit to `max_connections` (10,000) on start where the
 system allows it.
 
+### Latency against Node.js (the native server)
+
+`benchmarks/web/realistic` (a shop API: SQLite lookups, a search over 5,000 rows, an HTML page, a static file),
+built with `apsi build --native` and run against the same API in Node.js 22 (`node:http`, `node:sqlite`) on the same
+2-vCPU VM, the two runs back to back, 32 connections at 3,000 requests/s for 6 s, four rounds:
+
+| | p50 | p90 | p99 |
+|---|---|---|---|
+| Apsi, one process | 0.71–0.78 ms | 1.46–1.67 ms | 2.5–4.0 ms |
+| Node.js 22 | 0.71–0.76 ms | 1.43–1.55 ms | 2.2–3.6 ms |
+| Apsi before the changes of December 2026 | 0.77–0.85 ms | 1.65–2.00 ms | 4.2–8.4 ms |
+
+The search route alone at 1,000 requests/s: Apsi p99 3.2–3.3 ms, Node.js 2.6–3.5 ms (before: 5.3–6.1 ms). The VM
+has pauses of 20 ms and more now and then, which land in either server's p99.9. What changed: the answer is sent in
+the same round of the event loop (not one poll later), connection buffers are reused, the default security headers
+are added in C, SQLite statements are reused in place without a copy, `Result.dicts()` and JSON are made in C, and
+route matching reads each part from its fixed place.
+
+### Overload and abusive clients
+
+- `shed_after` (seconds, default 0.5): when one round of the event loop has run longer than this, the requests still
+  waiting in it are answered at once with `503` and `Retry-After: 1`, so the server keeps answering quickly instead
+  of answering everyone late.
+- `max_per_client` (default 1,000): the connections one address may hold; loopback is exempt. Past it a new
+  connection is refused.
+
 ## Security (on by default)
 
 | Threat | Protection |

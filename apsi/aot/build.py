@@ -69,6 +69,10 @@ def runtime_objects(cc, flags, names, target):
     final = os.path.join(root, key)
     objs = [os.path.join(final, n[:-2] + ".o") for n in names]
     if all(os.path.isfile(o) for o in objs):
+        try:
+            os.utime(final, None)                # used now: the cache keeps it longest
+        except OSError:
+            pass
         return objs
     os.makedirs(root, exist_ok=True)
     tmp = tempfile.mkdtemp(prefix=key + "-", dir=root)
@@ -279,7 +283,10 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     cached = os.path.join(_cache_root(), "programs", key + (".exe" if out.lower().endswith(".exe") else ""))
     t0 = _t.perf_counter()
     if os.path.isfile(cached):
+        from .cache_limits import touch, maybe_prune
+        touch(cached)
         shutil.copy2(cached, out)
+        maybe_prune(keep=[cached])
         shutil.rmtree(work, ignore_errors=True)
         LAST_REPORT.append((f"program ({opt}) and link", "from the cache", _t.perf_counter() - t0))
         return out
@@ -298,6 +305,8 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     if r.returncode != 0:
         raise NativeError("C compiler failed:\n" + r.stderr[-4000:])
     LAST_REPORT.append((f"program ({opt}) and link", "rebuilt", _t.perf_counter() - t0))
+    from .cache_limits import maybe_prune
+    maybe_prune(keep=[cached])                 # the build caches stay under APSI_CACHE_MB
     _keep(out, cached)
     return out
 
@@ -335,6 +344,10 @@ def _build_units(cmd, cfile, units, cc, work):
         objs.append(o)
         if os.path.isfile(o):
             hits += 1
+            try:
+                os.utime(o, None)                  # used now: kept longest
+            except OSError:
+                pass
             continue
         src = os.path.join(work, f"unit{i}.c")
         with open(src, "w", encoding="utf-8") as f:

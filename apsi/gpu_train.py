@@ -1548,26 +1548,26 @@ class Gpu(_Ops):
     def rowbias(self, Y, B, rows, F):
         self._go("rowbias", self.blocks(rows * F), 256, self.p(Y), self.p(B), ("u", rows), ("u", F))
 
-    def _rec(self, name, B, H, *bufs, T, t):
+    def _recur(self, name, B, H, *bufs, T, t):      # (not _rec: that is the step being recorded)
         self._go(name, self.blocks(B * H), 256, *[self.p(x) for x in bufs], ("u", B), ("u", H), ("u", T), ("u", t))
 
     def lstm_f(self, Z, CS, HS, B, H, T, t):
-        self._rec("lstm_f", B, H, Z, CS, HS, T=T, t=t)
+        self._recur("lstm_f", B, H, Z, CS, HS, T=T, t=t)
 
     def lstm_b(self, Z, CS, DY, DHN, DCN, DZ, B, H, T, t):
-        self._rec("lstm_b", B, H, Z, CS, DY, DHN, DCN, DZ, T=T, t=t)
+        self._recur("lstm_b", B, H, Z, CS, DY, DHN, DCN, DZ, T=T, t=t)
 
     def gru_a(self, ZR, HS, RH, B, H, T, t):
-        self._rec("gru_a", B, H, ZR, HS, RH, T=T, t=t)
+        self._recur("gru_a", B, H, ZR, HS, RH, T=T, t=t)
 
     def gru_b(self, CX, ZR, HS, B, H, T, t):
-        self._rec("gru_b", B, H, CX, ZR, HS, T=T, t=t)
+        self._recur("gru_b", B, H, CX, ZR, HS, T=T, t=t)
 
     def gru_b1(self, CX, ZR, HS, DY, DHN, DCX, DZR, DHP, B, H, T, t):
-        self._rec("gru_b1", B, H, CX, ZR, HS, DY, DHN, DCX, DZR, DHP, T=T, t=t)
+        self._recur("gru_b1", B, H, CX, ZR, HS, DY, DHN, DCX, DZR, DHP, T=T, t=t)
 
     def gru_b2(self, DRH, ZR, HS, DZR, DHP, B, H, T, t):
-        self._rec("gru_b2", B, H, DRH, ZR, HS, DZR, DHP, T=T, t=t)
+        self._recur("gru_b2", B, H, DRH, ZR, HS, DZR, DHP, T=T, t=t)
 
     def im2col(self, X, COL, N, C, H, W, kh, kw, s, p, OH, OW):
         self._go("im2col", self.blocks(N * OH * OW * C * kh * kw), 256, self.p(X), self.p(COL),

@@ -2069,7 +2069,10 @@ static int gen_resume(AGen *g, AV send, AV *out) {
         a_handler = NULL;
 #ifdef _WIN32
         g->caller_fiber = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiber(NULL);
-        g->fiber = CreateFiber(GEN_STACK, gen_entry, g);
+        /* 512 KB reserved, 16 KB committed: the stack grows as it is used, so 10,000 waiting tasks do not
+           commit 5 GB at once (CreateFiber commits its whole size) */
+        g->fiber = CreateFiberEx(16 * 1024, GEN_STACK, 0, gen_entry, g);
+        if (!g->fiber) a_error("MemoryError", "out of memory (a task's stack)");
         SwitchToFiber(g->fiber);
 #else
         g->stack = (char *)xmalloc(GEN_STACK);

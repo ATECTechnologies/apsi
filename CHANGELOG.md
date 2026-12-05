@@ -34,7 +34,30 @@
   `tools/check_release.py`.
 - **Names in code are English**: another script in a name is an error (Greek letters and math marks are allowed).
 
+- **A self-hosted front-end**: the lexer, parser, checker and C code generator written in Apsi
+  (`apsi/selfhost/`), compiled by Apsi's own runtime into `apsic`. It gives the same tokens, trees, errors and C,
+  byte for byte, as the Python front-end on every program of the repository, and compiles its own source to the
+  same C. `apsi build --native --selfhost` / `APSI_FRONTEND=selfhost` build with it; typed C (unboxed int64 /
+  double for functions with Int / Float / Bool parameters) stands in for LLVM. See [SELFHOST.md](docs/SELFHOST.md).
+- **Servers for heavy load**: HTTP/2 (TLS with ALPN, cleartext with prior knowledge); 10,000 keep-alive connections
+  and 1,000 WebSockets with 0 errors on a 2-vCPU VM; `processes=N` / `"auto"`; overload shedding (a quick 503 with
+  `Retry-After` when an event-loop round runs past `shed_after`, default 0.5 s) and a cap on connections per client
+  (`max_per_client`, default 1,000; loopback exempt); answers sent in the same loop round; SQLite statements reused
+  in place; `Result.dicts()` and JSON made in C. On the realistic shop API at 3,000 requests/s (32 connections,
+  same VM, back to back with Node.js 22): p99 2.5–4.0 ms (Node.js 2.2–3.6 ms; before these changes 4.2–8.4 ms).
+- **rt vision**: light taken out per tile, from the neighbouring tile and as a gain; shadows told apart from
+  objects; a 3×3 majority vote; the scene learned again when all of it changes; ghosts of what stood in the scene
+  while learning gone after `ghost` frames; people side by side split at the valley between them or by `aspect`;
+  parts of one body joined; occluded tracks kept with their ids; sudden turns followed. The same answers natively and
+  under `apsi run`. `rt.background(device="gpu")` keeps the model on the card.
+- **On the card**: `argmax` / `argmin` (first index on a tie), `std` / `var` with or without an axis.
+- **Cache limits**: native builds (the runtime's objects, linked programs, parts, programs `apsi run` built) stay
+  under `APSI_CACHE_MB` (default 4096), least recently used first; `apsi cache` shows them as `builds` and
+  `apsi cache clean` removes what is past the limit.
+
 ### Fixed (found in 2.6.6)
+- `apsi run`'s background -O3 build had been removed by mistake (`_aot_full` was called but no longer defined): a
+  program built by `apsi run` stayed at the quick -O1 build. It is back, and the -O3 build replaces the quick one.
 - **Model files keep empty layers:** `.apsim` (also sharded) and `.apsipkg` keep empty records and lists, so a model
   with activation layers loads back with all its entries (host and own runtime).
 - **`load_params` refuses the file of another model**, naming the first parameter whose path or shape differs;

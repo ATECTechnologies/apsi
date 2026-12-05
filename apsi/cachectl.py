@@ -19,6 +19,7 @@ KINDS = {
     "int8": "int8 copies of models for the processor",
     "native": "machine code of @native functions",
     "compiled": "compiled Apsi programs",
+    "builds": "native builds: the runtime's objects and linked programs (kept under APSI_CACHE_MB)",
 }
 
 
@@ -31,7 +32,13 @@ def roots():
     c = os.path.join(_home(), "cache")
     return {"models": os.environ.get("APSI_HUB_CACHE") or os.path.join(os.path.expanduser("~"), ".apsi", "hub"),
             "gpu": os.path.join(c, "gpu"), "int8": os.path.join(c, "cpu-int8"),
-            "native": os.path.join(c, "native"), "compiled": os.path.join(c, "compiled")}
+            "native": os.path.join(c, "native"), "compiled": os.path.join(c, "compiled"),
+            "builds": os.path.join(c, "rt")}
+
+
+def _build_base():
+    from .aot.cache_limits import base
+    return base()
 
 
 def size(path):
@@ -117,6 +124,13 @@ def stale():
                         out.append((p, "a compiled program not used in 30 days"))
                 except OSError:
                     pass
+    from .aot import cache_limits
+    if os.path.abspath(cache_limits.base()) != os.path.abspath(os.path.join(_home(), "cache")):
+        return out                                   # the native builds are kept somewhere else (APSI_CACHE)
+    for p, _n in cache_limits.over_limit():
+        out.append((p, "a native build past the cache limit (APSI_CACHE_MB), used least recently"))
+    for p in cache_limits.leftovers():
+        out.append((p, "a runtime build that was stopped"))
     return out
 
 

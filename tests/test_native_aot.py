@@ -27,7 +27,7 @@ def test_native_matches_run(prog, tmp_path):
     from apsi.aot.build import build
     exe = build(prog, str(tmp_path / "prog"))
     env = dict(os.environ, PYTHONPATH=os.path.dirname(HERE) + os.pathsep + os.environ.get("PYTHONPATH", ""))
-    want = subprocess.run([sys.executable, "-m", "apsi", "run", prog], capture_output=True, text=True,
+    want = subprocess.run([sys.executable, "-m", "apsi", "run", "--python", prog], capture_output=True, text=True,
                           cwd=str(tmp_path), env=env)                 # files a program writes stay in tmp_path
     got = subprocess.run([exe], capture_output=True, text=True, cwd=str(tmp_path))
     assert got.stdout == want.stdout
@@ -70,7 +70,7 @@ def test_c_and_cpp_sources(tmp_path):
     from apsi.aot.build import build
     prog = os.path.join(HERE, "native_ffi", "app.apsi")
     exe = build(prog, str(tmp_path / "app"), perms=15)
-    want = subprocess.run([sys.executable, "-m", "apsi", "run", prog, "--allow-ffi"], capture_output=True, text=True,
+    want = subprocess.run([sys.executable, "-m", "apsi", "run", "--python", prog, "--allow-ffi"], capture_output=True, text=True,
                           cwd=os.path.dirname(HERE))
     got = subprocess.run([exe], capture_output=True, text=True)
     assert got.stdout == want.stdout == "32.0\n[10., 20., 30.]\n5\n3.0\n5.0\n"
@@ -82,7 +82,7 @@ def test_ffi_module(tmp_path):
     from apsi.aot.build import build
     prog = os.path.join(HERE, "native_ffi", "app_module.apsi")
     exe = build(prog, str(tmp_path / "app_module"), perms=15)
-    want = subprocess.run([sys.executable, "-m", "apsi", "run", prog, "--allow-ffi"], capture_output=True, text=True,
+    want = subprocess.run([sys.executable, "-m", "apsi", "run", "--python", prog, "--allow-ffi"], capture_output=True, text=True,
                           cwd=os.path.dirname(HERE))
     got = subprocess.run([exe], capture_output=True, text=True)
     assert got.stdout == want.stdout == "32.0\n[10., 20., 30.]\n5\n3.0\n5.0\n"
@@ -329,7 +329,7 @@ def test_mysql_native(tmp_path):
         outs.append(got.stdout)
     assert outs[0] == outs[1] == outs[2]
     assert "error: MySQL error 1064" in outs[0] and "42 2.5 héllo none" in outs[0]
-    want = subprocess.run([sys.executable, "-m", "apsi", "run", "--allow-net", "--allow-env", prog], capture_output=True,
+    want = subprocess.run([sys.executable, "-m", "apsi", "run", "--python", "--allow-net", "--allow-env", prog], capture_output=True,
                           text=True, timeout=120, env=dict(os.environ, PORT=str(port), PYTHONPATH=os.path.dirname(os.path.abspath(HERE))))
     assert want.stdout == outs[0], want.stderr
 
@@ -362,7 +362,7 @@ def test_mongo_native(tmp_path):
     assert bad.returncode != 0 and "Authentication failed" in bad.stderr
     p = port()
     fake_mongo.serve(p)
-    want = subprocess.run([sys.executable, "-m", "apsi", "run", "--allow-net", "--allow-env", prog], capture_output=True,
+    want = subprocess.run([sys.executable, "-m", "apsi", "run", "--python", "--allow-net", "--allow-env", prog], capture_output=True,
                           text=True, timeout=120, env=dict(os.environ, PORT=str(p), PYTHONPATH=os.path.dirname(os.path.abspath(HERE))))
     assert want.stdout == outs[0], want.stderr
 
@@ -431,7 +431,7 @@ def _native_matches_host(tmp_path, src_text, name):
     src = tmp_path / f"{name}.apsi"
     src.write_text(src_text, encoding="utf-8")
     env = dict(os.environ, PYTHONPATH=os.path.dirname(HERE) + os.pathsep + os.environ.get("PYTHONPATH", ""))
-    want = subprocess.run([sys.executable, "-m", "apsi", "run", "--allow-net", "--allow-env", str(src)], capture_output=True,
+    want = subprocess.run([sys.executable, "-m", "apsi", "run", "--python", "--allow-net", "--allow-env", str(src)], capture_output=True,
                           text=True, cwd=str(tmp_path), env=env, timeout=120)
     exe = build(str(src), str(tmp_path / name), perms=15)
     got = subprocess.run([exe], capture_output=True, text=True, cwd=str(tmp_path), timeout=120)
@@ -592,7 +592,7 @@ def test_rt_stream_and_camera_native(tmp_path):
         "print(cam.width, cam.height, r2.fps > 40 and r2.fps < 60, r2.latency_p50_ms < 30)\n")
     exe = build(str(src), str(tmp_path / "cam"), perms=15)
     env = dict(os.environ, PYTHONPATH=os.path.dirname(HERE) + os.pathsep + os.environ.get("PYTHONPATH", ""))
-    want = subprocess.run([sys.executable, "-m", "apsi", "run", str(src), "--allow-ffi"], capture_output=True,
+    want = subprocess.run([sys.executable, "-m", "apsi", "run", "--python", str(src), "--allow-ffi"], capture_output=True,
                           text=True, env=env, timeout=120)
     got = subprocess.run([exe], capture_output=True, text=True, timeout=120)
     assert got.returncode == 0, got.stderr

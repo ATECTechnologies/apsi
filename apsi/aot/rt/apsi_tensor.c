@@ -86,9 +86,12 @@ static ATensor *t_like(ATensor *a, int dt) {
     if (a->dev) { ATensor *o = d_new(dt, a->nd, a->sh); d_fill(o, 0.0f); return o; }
     return t_zeros(dt, a->nd, a->sh);
 }
-static inline double t_get(ATensor *t, int64_t i) {
 #ifdef APSI_CHECK_DEV
-    if (t->dev) a_error("RuntimeError", "internal: a host read of a tensor on the card");
+static inline double t_get_at(ATensor *t, int64_t i, const char *fn, int line) {
+    if (t->dev) a_error("RuntimeError", "internal: a host read of a tensor on the card (%s, line %d)", fn, line);
+#define t_get(t, i) t_get_at((t), (i), __func__, __LINE__)
+#else
+static inline double t_get(ATensor *t, int64_t i) {
 #endif
     switch (t->dt) {
     case DT_F64: return ((double *)t->p)[i];
@@ -1607,6 +1610,16 @@ static AV unary_grad(int u, AV x, AV y, AV g) {     /* d op(x) / dx times g, fro
         /* d/dx 0.5 x (1 + tanh(k (x + c x^3))) */
         if (!is_t(x)) { double v = x.t == T_FLOAT ? x.f : (double)x.i, k = 0.7978845608028654, u = k * (v + 0.044715 * v * v * v), t = tanh(u);
             d = a_float(0.5 * (1 + t) + 0.5 * v * (1 - t * t) * k * (1 + 3 * 0.044715 * v * v)); break; }
+        if (TT(x)->dev) {        /* on the card: the same formula in card operations, no copy to the processor */
+            AV x2 = a_binop(OP_MUL, x, x); A_PUSH(x2);
+            AV in = a_binop(OP_ADD, x, a_binop(OP_MUL, a_binop(OP_MUL, x2, x), a_float(0.044715))); A_PUSH(in);
+            AV t = a_tensor_unary(U_TANH, a_binop(OP_MUL, in, a_float(0.7978845608028654))); A_PUSH(t);
+            AV p1 = a_binop(OP_MUL, a_binop(OP_ADD, t, a_float(1.0)), a_float(0.5)); A_PUSH(p1);
+            AV om = a_binop(OP_SUB, a_float(1.0), a_binop(OP_MUL, t, t)); A_PUSH(om);
+            AV q = a_binop(OP_ADD, a_binop(OP_MUL, x2, a_float(3 * 0.044715)), a_float(1.0)); A_PUSH(q);
+            AV p2 = a_binop(OP_MUL, a_binop(OP_MUL, a_binop(OP_MUL, x, om), q), a_float(0.5 * 0.7978845608028654)); A_PUSH(p2);
+            d = a_binop(OP_ADD, p1, p2); break;
+        }
         ATensor *X = TT(x), *o = t_new(X->dt == DT_F32 ? DT_F32 : DT_F64, X->nd, X->sh);
         if (X->dt == DT_F64) { const double *xs = (const double *)X->p; double *r = (double *)o->p;
             for (int64_t i = 0; i < X->n; i++) { double v = xs[i], k = 0.7978845608028654, u = k * (v + 0.044715 * v * v * v), t = vtanh(u);
@@ -1617,6 +1630,12 @@ static AV unary_grad(int u, AV x, AV y, AV g) {     /* d op(x) / dx times g, fro
     }
     case U_GELU_ERF: {
         if (!is_t(x)) { double v = x.t == T_FLOAT ? x.f : (double)x.i; d = a_float(0.5 * (1 + erf(v * 0.7071067811865476)) + v * exp(-0.5 * v * v) * 0.3989422804014327); break; }
+        if (TT(x)->dev) {        /* on the card: 0.5 (1 + erf(x / sqrt 2)) + x exp(-x^2 / 2) / sqrt(2 pi) */
+            AV e = a_tensor_unary(U_ERF, a_binop(OP_MUL, x, a_float(0.7071067811865476))); A_PUSH(e);
+            AV p1 = a_binop(OP_MUL, a_binop(OP_ADD, e, a_float(1.0)), a_float(0.5)); A_PUSH(p1);
+            AV g2 = a_tensor_unary(U_EXP, a_binop(OP_MUL, a_binop(OP_MUL, x, x), a_float(-0.5))); A_PUSH(g2);
+            d = a_binop(OP_ADD, p1, a_binop(OP_MUL, a_binop(OP_MUL, x, g2), a_float(0.3989422804014327))); break;
+        }
         ATensor *X = TT(x), *o = t_like(X, X->dt == DT_F32 ? DT_F32 : DT_F64);
         for (int64_t i = 0; i < X->n; i++) { double v = t_get(X, i); t_set(o, i, 0.5 * (1 + erf(v * 0.7071067811865476)) + v * exp(-0.5 * v * v) * 0.3989422804014327); }
         d = a_obj(o); break;
@@ -3040,6 +3059,9 @@ TMD(transpose, tb_transpose) TMD(permute, tb_permute) TMD(tolist, tb_tolist) TMD
 TMD(squeeze, tb_squeeze) TMD(unsqueeze, tb_unsqueeze) TMD(any, tb_any_bi) TMD(all, tb_all_bi) TMD(cumsum, tb_cumsum)
 TMD(clip, tb_clip) TMD(norm, tb_norm) TMD(softmax, tb_softmax) TMD(swapaxes, tb_swapaxes) TMD(exp, tb_t_exp)
 TMD(log, tb_t_log) TMD(sqrt, tb_t_sqrt) TMD(abs, tb_t_abs) TMD(tanh, tb_t_tanh) TMD(relu, tb_relu) TMD(sigmoid, tb_sigmoid)
+TMD(gelu, tb_gelu) TMD(silu, tb_silu) TMD(softplus, tb_softplus) TMD(log_softmax, tb_log_softmax) TMD(sin, tb_t_sin)
+TMD(cos, tb_t_cos) TMD(sign, tb_sign) TMD(floor, tb_t_floor) TMD(matmul, tb_matmul) TMD(numpy, tb_to_host) TMD(cpu, tb_to_host)
+TMD(to_host, tb_to_host) TMD(to_gpu, tb_to_gpu) TMD(cuda, tb_to_gpu)
 static A_CC AV tmm_copy(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; AV x = val_of(self); return tcopy(TT(x), -1); }
 AV a_tensor_attr(AV v, const char *name) {
     AV x = val_of(v);
@@ -3056,6 +3078,8 @@ AV a_tensor_attr(AV v, const char *name) {
     M(sum); M(mean); M(max); M(min); M(std); M(var); M(argmax); M(argmin); M(prod); M(reshape); M(flatten);
     M(transpose); M(permute); M(tolist); M(item); M(astype); M(squeeze); M(unsqueeze); M(any); M(all); M(cumsum);
     M(clip); M(norm); M(softmax); M(swapaxes); M(exp); M(log); M(sqrt); M(abs); M(tanh); M(relu); M(sigmoid); M(copy);
+    M(gelu); M(silu); M(softplus); M(log_softmax); M(sin); M(cos); M(sign); M(floor); M(matmul); M(numpy); M(cpu);
+    M(to_host); M(to_gpu); M(cuda);
     #undef M
     if (!strcmp(name, "view")) return method_bound("view", tmm_reshape, v);
     AV none; none.tw = 255; none.i = 0; return none;

@@ -5,6 +5,9 @@
 [What's new in 2.6.6](WHATS-NEW-2.6.6.md).
 
 - [`apsi run` without Python](#apsi-run-without-python)
+- [A front-end written in Apsi](#a-front-end-written-in-apsi)
+- [Servers for heavy load](#servers-for-heavy-load)
+- [Real-time vision](#real-time-vision)
 - [The language](#the-language)
 - [Errors that point at the exact place](#errors-that-point-at-the-exact-place)
 - [Async without Python](#async-without-python)
@@ -26,6 +29,34 @@
   folders and hosts closed for good, the wiper monitor's limit. A project's `apsi.toml [policy]` can only make a run
   stricter. `drop_permissions("net", ...)` gives permissions up for the rest of a run. See [Security](SECURITY.md).
 - A large native build is compiled in parts on all cores, each part cached: a one-line change rebuilds its part only.
+
+## A front-end written in Apsi
+
+- The lexer, parser, checker and C code generator are written in Apsi (`apsi/selfhost/`) and compiled by Apsi's own
+  runtime into `apsic`. They give the same tokens, trees, errors and C, byte for byte, as the Python front-end on
+  every program of the repository, and `apsic` compiles its own source to the same C.
+- `apsi build --native --selfhost` (or `APSI_FRONTEND=selfhost`) builds with it. Functions whose parameters are all
+  Int / Float / Bool become unboxed int64 / double C; anything Apsi would do differently (Int past 64 bits, division
+  by zero, deep recursion) hands the call back to the ordinary body. See [SELFHOST.md](SELFHOST.md).
+
+## Servers for heavy load
+
+- HTTP/2 (TLS with ALPN, cleartext with prior knowledge), 10,000 keep-alive connections and 1,000 WebSockets,
+  `processes=N` / `"auto"` (one process per core sharing the port).
+- Overload shedding: when a round of the event loop runs past `shed_after` (default 0.5 s) the requests still
+  waiting get a quick `503` with `Retry-After` instead of a late answer; `max_per_client` caps the connections of one
+  address (default 1,000; loopback exempt).
+- Less work per request: the answer goes out in the same loop round, buffers are reused, SQLite statements are
+  reused in place, `Result.dicts()` and JSON are made in C. Measured in [SERVER.md](SERVER.md).
+
+## Real-time vision
+
+- `rt.background` takes light out per tile, from the neighbouring tile and as a gain; tells shadows from objects;
+  cleans single noisy pixels; learns the scene again when all of it changes; drops ghosts of what stood in the scene
+  while it learned; runs on the card with `device="gpu"`.
+- `rt.blobs` splits people walking side by side (at the valley between them, or by `aspect`) and keeps the parts of
+  one body together; `rt.tracker` keeps occluded tracks with their ids and follows sudden turns.
+  See [REALTIME.md](REALTIME.md).
 
 ## The language
 

@@ -297,6 +297,11 @@ def _run_aot(args):
                                                                       and not os.path.exists(exe)):
                     return None                                    # the host runs it this time
                 time.sleep(0.02)
+    try:                                                           # run now: the cache keeps it longest
+        with open(os.path.join(out_dir, "used"), "w", encoding="utf-8") as fh:
+            fh.write("")
+    except OSError:
+        pass
     from .security import policy_env
     env = dict(os.environ, APSI_SHOW_FILE=entry + "\n" + args.file,   # errors name the program as it was given
                APSI_POLICY=policy_env(args, entry))              # the host's file / net / env rules, enforced natively
@@ -317,6 +322,70 @@ def _run_aot(args):
     except KeyboardInterrupt:
         p.wait()
         return 130
+
+
+def _aot_full(argv):
+    """apsi _aot_full ENTRY EXE PERMS: the -O3 build that replaces the quick one (run in the background); then the
+    cache of built programs is kept under its size limit."""
+    from .aot.build import build
+    entry, exe, perms = argv[0], argv[1], int(argv[2])
+    tmp = exe + ".full" + (".exe" if os.name == "nt" else "")
+    try:
+        build(entry, tmp, opt="-O3", perms=perms)
+        os.replace(tmp, exe)
+    except Exception:                                              # noqa: BLE001 - the quick build stays
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    try:
+        _aot_prune(os.path.dirname(os.path.dirname(exe)), keep=os.path.dirname(exe))
+    except OSError:
+        pass
+    return 0
+
+
+def _dir_size(d):
+    n = 0
+    for root, _, files in os.walk(d):
+        for f in files:
+            try:
+                n += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return n
+
+
+def _aot_prune(base, keep=None):
+    """The built programs apsi run keeps (one folder each) stay under APSI_CACHE_MB (default 2048 MB) and
+    APSI_CACHE_PROGRAMS (default 300): the ones run least recently go first. A folder that is being built is left."""
+    try:
+        limit_mb = float(os.environ.get("APSI_CACHE_MB", "2048"))
+        limit_n = int(os.environ.get("APSI_CACHE_PROGRAMS", "300"))
+    except ValueError:
+        limit_mb, limit_n = 2048.0, 300
+    entries = []
+    for name in os.listdir(base):
+        d = os.path.join(base, name)
+        if not os.path.isdir(d) or os.path.abspath(d) == os.path.abspath(keep or ""):
+            continue
+        if os.path.exists(os.path.join(d, "building")):
+            continue
+        try:
+            used = max(os.path.getmtime(os.path.join(d, f)) for f in os.listdir(d)) if os.listdir(d) else os.path.getmtime(d)
+        except (OSError, ValueError):
+            continue
+        entries.append([used, d, _dir_size(d)])
+    total = sum(e[2] for e in entries) + (_dir_size(keep) if keep else 0)
+    count = len(entries) + (1 if keep else 0)
+    entries.sort()
+    import shutil
+    for used, d, size in entries:
+        if total <= limit_mb * 1048576 and count <= limit_n:
+            break
+        shutil.rmtree(d, ignore_errors=True)
+        total -= size
+        count -= 1
 
 
 def _aot_build(argv):
