@@ -129,7 +129,30 @@ class Asm:
         self.fix.append((len(self.b), label))
         self.b.extend(b"\0\0\0\0")
 
+    def const_f64(self, x, bits):                    # movsd x, [rip + constant]  (the constants follow the code)
+        if bits == 0:
+            self._rr([0x0F, 0x57], x, x, w=False, pre=(0x66,))     # xorpd x, x
+            return
+        self.b.append(0xF2)
+        if x & 8:
+            self.b.append(0x44)
+        self.b.extend([0x0F, 0x10, 0x05 | ((x & 7) << 3)])
+        self.cfix = getattr(self, "cfix", [])
+        self.cfix.append((len(self.b), bits))
+        self.b.extend(b"\0\0\0\0")
+
     def finish(self):
+        cfix = getattr(self, "cfix", [])
+        if cfix:                                        # the constant pool, after the code (8-byte aligned)
+            while len(self.b) % 16:
+                self.b.append(0xCC)
+            where = {}
+            for _, bits in cfix:
+                if bits not in where:
+                    where[bits] = len(self.b)
+                    self.b.extend(struct.pack("<Q", bits))
+            for pos, bits in cfix:
+                struct.pack_into("<i", self.b, pos, where[bits] - (pos + 4))
         for pos, lab in self.fix:
             if lab not in self.labels:
                 raise Unsupported(f"label {lab}")
@@ -445,8 +468,7 @@ class FnGen:
         if _tn(v) == "Constant":
             c = v.constant
             c = 0.0 if c is None or not isinstance(c, (int, float)) else float(c)
-            self.a.mov_imm(RAX, struct.unpack("<Q", struct.pack("<d", c))[0])
-            self.a.movq_x_r(x, RAX)
+            self.a.const_f64(x, struct.unpack("<Q", struct.pack("<d", c))[0])
             return
         self._value(v)
         c = self.cached(v, "x")
@@ -1454,6 +1476,51 @@ class FnGen:
             a.mov_imm(RCX, 1)
             a.alu("xor", RAX, RCX)
 
+    def fcmp_branch(self, cond, label, negate):
+        """ucomisd and conditional jumps: to label when cond is false (true with negate)"""
+        a = self.a
+        op = cond.op
+        jump_when_true = negate
+        if op[0] == "u" and op != "uno":                    # unordered-or-x = not (ordered-and-not-x)
+            jump_when_true = not jump_when_true
+            op = {"ueq": "one", "une": "oeq", "ult": "oge", "ule": "ogt", "ugt": "ole", "uge": "olt"}[op]
+        x, y = cond.operands
+        if op in ("olt", "ole"):
+            x, y = y, x
+            op = {"olt": "ogt", "ole": "oge"}[op]
+        wx = self.where(x, "x")
+        rx = wx[1] if wx is not None and wx[0] == "reg" else None
+        if rx is None:
+            self.dbl_into(0, x)
+            rx = 0
+        wy = self.where(y, "x")
+        if wy is not None and wy[0] == "reg":
+            a.ucomisd(rx, wy[1])
+        else:
+            self.dbl_into(1, y)
+            a.ucomisd(rx, 1)
+        # now: op is ogt / oge / oeq / one / ord / uno; jump to label when (op holds) == jump_when_true
+        if op == "ogt":
+            a.jcc(CC["a"] if jump_when_true else CC["be"], label)
+        elif op == "oge":
+            a.jcc(CC["ae"] if jump_when_true else CC["b"], label)
+        elif op == "ord":
+            a.jcc(CC["np"] if jump_when_true else CC["p"], label)
+        elif op == "uno":
+            a.jcc(CC["p"] if jump_when_true else CC["np"], label)
+        elif op in ("oeq", "one"):
+            eq = op == "oeq"
+            if eq != jump_when_true:                          # jump when not (ordered and equal / not equal)
+                a.jcc(CC["p"], label)
+                a.jcc(CC["ne"] if eq else CC["e"], label)
+            else:                                             # jump when ordered and (not) equal
+                skip = self.newlab()
+                a.jcc(CC["p"], skip)
+                a.jcc(CC["e"] if eq else CC["ne"], label)
+                a.label(skip)
+        else:
+            raise Unsupported(f"fcmp {op}")
+
     def op_select(self, ins, bb):
         a = self.a
         cond, x, y = ins.operands
@@ -1539,13 +1606,15 @@ class FnGen:
         base, disp = self.ptr_base(ins.operands[0], scalar=_scalar_int(t) or _is_dbl(t))
         s, _ = size_align(t)
         if _scalar_int(t):
-            a.load(RAX, base, disp, s)
+            d = self.dest(ins, "i")
+            a.load(d, base, disp, s)
             if _is_int(t) and 1 < t.width < 8 * s:
-                self.mask(RAX, t.width)
-            self.put_int(ins, clean=True)
+                self.mask(d, t.width)
+            self.put_int(ins, r=d, clean=True)
         elif _is_dbl(t):
-            a.movsd_load(0, base, disp)
-            self.put_dbl(ins)
+            d = self.dest(ins, "x")
+            a.movsd_load(d, base, disp)
+            self.put_dbl(ins, d)
         else:
             self.copy_mem(base, disp, RBP, self.slot(ins), s)
 
@@ -1686,27 +1755,49 @@ class FnGen:
         self.last = None
 
         def loc(x):
-            return ("r", self.inreg[id(x)][0]) if id(x) in self.inreg else ("m", id(x))
-        dsts = {loc(p) for p, _ in moves}
-        srcs = {loc(v) for _, v in moves if hasattr(v, "opname") or _tn(v) == "Argument"}
-        if not (dsts & srcs):                               # no move reads what another writes: directly
-            for p, v in moves:
-                self.put_phi(p, v)
-            return
-        for p, v in moves:                                  # all read first, then all written (parallel copy)
-            self.copy_value_to(v, RBP, self.phitmp[id(p)], _slot(p.type) if not (
-                _scalar_int(p.type) or _is_dbl(p.type)) else 8)
-        for p, _ in moves:
+            if id(x) in self.inreg:
+                r, kind = self.inreg[id(x)]
+                return (kind, r)
+            return ("m", id(x))
+        src_loc = {id(p): loc(v) for p, v in moves if hasattr(v, "opname") or _tn(v) == "Argument"}
+        pending = list(moves)
+        # sequential order for the parallel copy: a move whose destination no other pending move still reads goes
+        # first; a cycle is broken by moving one value into its temporary slot
+        diverted = {}
+        while pending:
+            progress = False
+            for k, (p, v) in enumerate(pending):
+                d = loc(p)
+                if any(src_loc.get(id(q)) == d for q, _ in pending if q is not p):
+                    continue
+                self.put_phi(p, diverted.get(id(p), v))
+                pending.pop(k)
+                progress = True
+                break
+            if progress:
+                continue
+            p, _ = pending[0]                                  # a cycle: what reads p's place reads a copy
+            d = loc(p)
+            for q, w in pending:
+                if q is not p and src_loc.get(id(q)) == d and id(q) not in diverted:
+                    self.copy_value_to(w, RBP, self.phitmp[id(q)], _slot(q.type) if not (
+                        _scalar_int(q.type) or _is_dbl(q.type)) else 8)
+                    diverted[id(q)] = ("tmp", q)
+                    src_loc[id(q)] = ("m", ("tmp", id(q)))
+        return
+
+    def put_phi(self, p, v):
+        if isinstance(v, tuple) and v[0] == "tmp":             # from its temporary slot
+            off = self.phitmp[id(v[1])]
             if id(p) in self.inreg:
                 r, kind = self.inreg[id(p)]
                 if kind == "i":
-                    self.a.load(r, RBP, self.phitmp[id(p)])
+                    self.a.load(r, RBP, off)
                 else:
-                    self.a.movsd_load(r, RBP, self.phitmp[id(p)])
+                    self.a.movsd_load(r, RBP, off)
             else:
-                self.copy_mem(RBP, self.phitmp[id(p)], RBP, self.slot(p), _slot(p.type))
-
-    def put_phi(self, p, v):
+                self.copy_mem(RBP, off, RBP, self.slot(p), _slot(p.type))
+            return
         if id(p) in self.inreg:
             r, kind = self.inreg[id(p)]
             if kind == "i":
@@ -1771,7 +1862,8 @@ class FnGen:
                 cc = CC[ICC[cond.op]]
                 a.jcc(cc if negate else cc ^ 1, label)       # x86: cc ^ 1 is the opposite condition
                 return
-            # fcmp: its value into rax, then test
+            if cond.opname == "fcmp" and cond.op not in ("false", "true"):
+                return self.fcmp_branch(cond, label, negate)
             self.fcmp_value(cond)
         else:
             self.int_into(RAX, cond)

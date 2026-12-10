@@ -648,24 +648,26 @@ def simplify(f):
             f.blocks = [x for x in f.blocks if id(x) in reach]
             changed = True
             del dead
-        # dead code
-        users = users_map(f)
-        live_users = {k: len(v) for k, v in users.items()}
-        removed = True
-        while removed:
-            removed = False
-            for b in f.blocks:
-                keep = []
-                for i in b.instructions:
-                    if (is_pure(i) or i.opname in ("load", "alloca")) and live_users.get(id(i), 0) == 0 \
-                            and _tn(i.type) != "VoidType":
-                        for v in operands_of(i):
-                            if id(v) in live_users:
-                                live_users[id(v)] -= 1
-                        removed = changed = True
-                        continue
-                    keep.append(i)
-                b.instructions = keep
+        # dead code, mark and sweep: what a side effect, a branch or a return needs is live, the rest goes
+        # (including cycles of phis that only feed each other, such as a variable reassigned in every iteration)
+        live = set()
+        work = []
+        for b in f.blocks:
+            for i in b.instructions:
+                if not (is_pure(i) or i.opname in ("load", "alloca")) or _tn(i.type) == "VoidType":
+                    live.add(id(i))
+                    work.append(i)
+        while work:
+            i = work.pop()
+            for v in operands_of(i):
+                if isinstance(v, Instr) and id(v) not in live:
+                    live.add(id(v))
+                    work.append(v)
+        for b in f.blocks:
+            n0 = len(b.instructions)
+            b.instructions = [i for i in b.instructions if id(i) in live]
+            if len(b.instructions) != n0:
+                changed = True
         # merge a block into its only predecessor; bypass empty blocks
         if merge_blocks(f):
             changed = True
