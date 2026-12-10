@@ -113,7 +113,7 @@ class Asm:
     def e(self, *bs):
         self.b.extend(bs)
 
-    def label(self, name):
+    def label(self, name, keep=False):
         j = getattr(self, "last_jmp", None)            # a jump to the very next instruction: dropped
         if j is not None and j[0] + 5 == len(self.b) and j[1] == name and self.fix and self.fix[-1][0] == j[0] + 1:
             del self.b[j[0]:]
@@ -123,7 +123,8 @@ class Asm:
                     self.labels[k] = j[0]
         self.last_jmp = None
         self.labels[name] = len(self.b)
-        self.nlabels = getattr(self, "nlabels", 0) + 1   # a register's value from before a label is not known
+        if not keep:
+            self.nlabels = getattr(self, "nlabels", 0) + 1   # a register's value from before a label is not known
 
     def rel32_to(self, label):
         self.fix.append((len(self.b), label))
@@ -617,6 +618,7 @@ class FnGen:
         self.k = {}                     # id(value) -> int constant (zero-extended to its width)
         self.addr = {}                  # id(value) -> rbp offset of the memory it points to
         self.fused = set()              # comparisons emitted by their branch
+        self.testand = {}               # icmp (and x, imm), 0 -> (x, imm): test x, imm
         for bb in self.fn.blocks:
             ins_list = bb.instructions
             for ins in ins_list:
@@ -629,6 +631,14 @@ class FnGen:
                         break
                     if c.opname in ("icmp", "fcmp"):
                         self.fused.add(id(c))
+                        if c.opname == "icmp" and c.op in ("eq", "ne") and self.const_of(c.operands[1]) == 0:
+                            x = c.operands[0]
+                            if getattr(x, "opname", None) == "and" and self.uses.get(id(x), 0) == 1 and \
+                                    getattr(x, "parent", None) is bb and _is_int(x.type) and x.type.width == 64:
+                                im = self.imm32(x.operands[1])
+                                if im is not None:
+                                    self.fused.add(id(x))       # test x, imm and jump
+                                    self.testand[id(c)] = (x.operands[0], im)
                         break
                     if c.opname == "xor" and _is_int(c.type) and c.type.width == 1 and \
                             self.const_of(c.operands[1]) == 1:
@@ -876,6 +886,34 @@ class FnGen:
                     continue
                 if k in live_out[b] or any(q > c for q in uses_in.get((b, k), [])):
                     across.add(k)
+        # spill weight: uses, 8 times more for each loop around them, per unit of range length
+        depth = {id(bb): 0 for bb in blocks}
+        bidx = {id(bb): n for n, bb in enumerate(blocks)}
+        preds_ = {id(bb): [] for bb in blocks}
+        for bb in blocks:
+            for sb in succ[id(bb)]:
+                preds_[id(sb)].append(bb)
+        for bb in blocks:                              # back edges (to an earlier block): a loop body
+            for sb in succ[id(bb)]:
+                if bidx[id(sb)] <= bidx[id(bb)]:
+                    body, work = {id(sb)}, [bb]
+                    while work:
+                        x = work.pop()
+                        if id(x) in body:
+                            continue
+                        body.add(id(x))
+                        work.extend(preds_[id(x)])
+                    for x in body:
+                        depth[x] += 1
+        blk_at = {}
+        for bb in blocks:
+            for q in range(start[id(bb)], end[id(bb)] + 1):
+                blk_at[q] = id(bb)
+        weight = {}
+        for k in cand:
+            w = sum(8.0 ** min(depth.get(blk_at.get(q), 0), 6) for q in use_at.get(k, []))
+            w += 8.0 ** min(depth.get(blk_at.get(pos[k]), 0), 6)
+            weight[k] = w / (hi[k] - lo[k] + 1)
         cls_of = {}
         for k in sorted((k for k in cand if k in use_at), key=lambda k: lo[k]):
             dbl = _is_dbl(cand[k].type)
@@ -893,12 +931,12 @@ class FnGen:
             if free[kind]:
                 self.inreg[k] = (free[kind].pop(), rk)
                 active.append(k)
-            else:                                      # none free: the range that ends last gives its register
-                same = [e for e in active if cls_of[e] == kind]
-                far = max(same, key=lambda e: hi[e]) if same else None
-                if far is not None and hi[far] > hi[k]:
-                    self.inreg[k] = self.inreg.pop(far)
-                    active.remove(far)
+            else:                                      # none free: the cheapest range to keep in memory gives
+                same = [e for e in active if cls_of[e] == kind]          # its register
+                low = min(same, key=lambda e: weight[e]) if same else None
+                if low is not None and weight[low] < weight[k]:
+                    self.inreg[k] = self.inreg.pop(low)
+                    active.remove(low)
                     active.append(k)
         self.poolable = set(self.inreg)
 
@@ -1079,9 +1117,18 @@ class FnGen:
             a.raw_rm([0x0F, 0x11], x, RBP, off, w=False, pre=(0x66,))     # movupd [rbp+off], x
         self.take_args()
         lay = self.layout()
+        npred = {}
+        for bb in lay:
+            t = bb.instructions[-1] if bb.instructions else None
+            for o in (t.operands if t is not None and t.opname == "br" else []):
+                if _tn(o) == "Block":
+                    npred.setdefault(id(o), set()).add(id(bb))
         for n, bb in enumerate(lay):
             self.next_block = lay[n + 1] if n + 1 < len(lay) else None
-            a.label(self.lab + "B" + bb.name)
+            # reached only by falling through from the block before: what the registers held is still known
+            only = npred.get(id(bb), set())
+            keep = n > 0 and only == {id(lay[n - 1])}
+            a.label(self.lab + "B" + bb.name, keep=keep)
             for i, ins in enumerate(bb.instructions):
                 self.ins(ins, bb)
                 self.release(i)
@@ -1856,6 +1903,14 @@ class FnGen:
         if id(cond) in self.fused:
             if cond.opname == "xor":
                 return self.branch_false(cond.operands[0], label, not negate)
+            if cond.opname == "icmp" and id(cond) in self.testand:
+                x, im = self.testand[id(cond)]
+                r = self.reg_of(x, RAX)
+                a.raw_rr([0xF7], 0, r)                        # test r, imm32
+                a.b.extend(struct.pack("<i", im))
+                cc = CC["e" if cond.op == "eq" else "ne"]
+                a.jcc(cc if negate else cc ^ 1, label)
+                return
             if cond.opname == "icmp":
                 lhs, rhs = cond.operands
                 self.compare(lhs, rhs, cond.op)
@@ -1989,30 +2044,33 @@ class FnGen:
             if base in ("sadd", "smul") and self.imm32(x) is not None and self.imm32(y) is None:
                 x, y = y, x                                   # (commutative: the constant second)
             im = self.imm32(y)
-            self.int_into(RAX, x)
+            D = RAX
+            if id(ins) in self.ovf and self.ovf[id(ins)][2] is not None:
+                D = self.dest(self.ovf[id(ins)][2], "i")      # straight into the result's register
+            self.int_into(D, x)
             if im is not None and base in ("sadd", "ssub", "smul"):
                 if base == "smul":
-                    a.raw_rr([0x69], RAX, RAX)                # imul rax, rax, imm32
+                    a.raw_rr([0x69], D, D)                    # imul d, d, imm32
                     a.b.extend(struct.pack("<i", im))
                 else:
-                    a.alu_imm("add" if base == "sadd" else "sub", RAX, im)
+                    a.alu_imm("add" if base == "sadd" else "sub", D, im)
             else:
                 self.int_into(RCX, y)
                 if base in ("sadd", "uadd"):
-                    a.alu("add", RAX, RCX)
+                    a.alu("add", D, RCX)
                 elif base in ("ssub", "usub"):
-                    a.alu("sub", RAX, RCX)
+                    a.alu("sub", D, RCX)
                 elif base == "smul":
-                    a.imul(RAX, RCX)
+                    a.imul(D, RCX)
                 else:
                     raise Unsupported(name)
             if id(ins) in self.ovf:                           # jo straight to the failure block
                 fail, ok, e0 = self.ovf[id(ins)]
                 a.jcc(CC["o"], self.lab + "B" + fail.name)
                 if e0 is not None:
-                    self.put_int(e0)
+                    self.put_int(e0, r=D)
                 else:
-                    a.store(RBP, self.slot(ins), RAX)
+                    a.store(RBP, self.slot(ins), D)
                 return
             a.setcc(CC["o"] if base[0] == "s" else CC["b"], RCX)   # (setcc keeps the flags until it writes rcx)
             d = self.slot(ins)
