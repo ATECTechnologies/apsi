@@ -220,6 +220,18 @@ app.apsi:12:15: RuntimeError: index out of range for this List (positions start 
 An error caught with `except IndexError as e` holds Python's text (`list index out of range`) on both engines.
 `tests/test_error_parity.py` runs each program in `tests/error_parity` both ways and compares the reports.
 
+### Functions without types
+
+In a program built with Apsi's own runtime (`apsi run`, `apsi build --native`), a top-level function whose
+parameters have no types becomes machine code too when its body shows what they are: `range(n)`, `xs[n]`, `n % 2`
+make `n` an Int, `x * 1.5` or `x ** 0.5` make `x` a Float, and a direct call with numbers (`f(60, 1000)`) says the
+same. Lists of floats made inside it (`[i / 10.0 for i in range(n)]`, `[0.0] * n`) become arrays of machine numbers.
+Each call checks the arguments: when they have the guessed types the machine code runs, otherwise (or when an Int
+outgrows 64 bits, an index is out of range, a list would get a value of another type) the ordinary compiled body
+runs, so the results are always those of `apsi run --python`. Code converted from Python (`apsi convert`) gets this
+without any change. `APSI_NATIVE_GUESS=0` turns it off. Recursive functions keep the ordinary body (it checks the
+recursion depth; machine code would not).
+
 ## `@native` functions
 
 Apsi compiles functions to machine code. A function marked `@native` is specialised on the types and units of
@@ -498,6 +510,16 @@ fn mean_and_max(x):
 - Reductions (`+=`, `-=`, `*=`, `x = min(x, …)`, `x = max(x, …)`) use private copies that are combined in a fixed
   order. The work is always split into the same 256 chunks, so **the result is bit-identical for any number of
   threads and on every machine**.
+
+  Why this holds: floating-point addition is not associative, so a sum's last bits depend on the order its terms
+  are added in. A loop of `n` iterations is cut into 256 chunks whose bounds depend only on `n` (chunk `k` is
+  iterations `k·n/256` to `(k+1)·n/256`). Each chunk is added up in its own order, from its first iteration to its
+  last, into a private total; the 256 totals are then combined in chunk order 0, 1, …, 255 by one thread. Which
+  thread ran which chunk, and when, changes nothing: the additions and their order are the same with 1, 2 or 64
+  threads. `tests/native_aot/threads_bit_exact.apsi` checks it: the same sums, dot products, means and matrix
+  products with `native_threads(1)`, `native_threads(2)` and `native_threads(8)`, compared bit for bit with
+  `x.hex()`. (The order is not the plain left-to-right order of a sequential loop, so the result can differ in the
+  last bits from `for` without `parallel`; it does not differ from one run, machine or thread count to another.)
 - Outer variables that are not reductions are read-only inside the loop; a loop that assigns them, or contains
   `return`, `break` or `print`, runs sequentially, and the note says why.
 - A `parallel for` inside another one runs sequentially in the thread that reaches it.

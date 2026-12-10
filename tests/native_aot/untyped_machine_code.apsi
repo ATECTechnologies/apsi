@@ -1,0 +1,64 @@
+# Functions without parameter types become machine code when their arguments have the guessed types (range(n),
+# n % 2, x * 1.5 ...), and run the ordinary body otherwise: the results are always those of `apsi run`.
+use pycompat
+
+fn collatz(limit):
+    var best = 0
+    var best_n = 0
+    for n in range(1, limit):
+        var x = n
+        var steps = 0
+        while x != 1:
+            if x % 2 == 0:
+                x = x // 2
+            else:
+                x = 3 * x + 1
+            steps += 1
+        if steps > best:
+            best = steps
+            best_n = n
+    return best_n * 1000 + best
+
+fn grow(n, k):
+    var x = n
+    for _ in range(k):
+        x = x * 3 + 1
+    return x
+
+fn energy(n, steps):
+    let x = [i * 37 % 101 / 10.0 for i in range(n)]
+    let m = [1.0 + i % 5 * 0.5 for i in range(n)]
+    var v = [0.0] * n
+    for _ in range(steps):
+        for i in range(n):
+            var a = 0.0
+            for j in range(n):
+                if i != j:
+                    var d = x[j] - x[i]
+                    var d2 = d * d + 0.01
+                    a += m[j] * d / (d2 * d2 ** 0.5)
+            v[i] += a * 0.001
+    var e = 0.0
+    for i in range(n):
+        e += 0.5 * m[i] * v[i] * v[i]
+    return e
+
+fn mixed(n):
+    var xs = [i / 2.0 for i in range(n)]
+    xs[0] = 7
+    var s = 0
+    for i in range(n):
+        s = s + xs[i] // 1
+    return s
+
+fn roots(x):
+    return x ** 0.5 + 1.5
+
+print(collatz(3000))
+print(grow(5, 10))
+print(grow(5, 60))
+print(grow(5.0, 3))
+print(round(energy(20, 50), 9))
+print(mixed(5))
+print(roots(2.0), roots(-0.0), roots(float("inf")), roots(float("-inf")))
+print(roots(4))

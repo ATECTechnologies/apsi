@@ -623,7 +623,7 @@ class Analyzer:
             if p.default is not None:
                 self.expr(p.default, sc)
             fs.bind(p.name)
-        for sp in getattr(node, "shape_params", None) or []:
+        for sp in shape_syms(node):
             fs.bind(sp)
         if body is not None:
             self.block(body, fs)
@@ -1152,7 +1152,7 @@ class CGen:
             self.emit(f"if (!({cond.format(v=v)})) {{ fr.pos = {(line << 12) | min(col, 4095)}; "
                       f"a_error(\"TypeError\", \"argument '%s' of %s() must be {what}, got %s\", {cstr(p.name)}, "
                       f"{cstr(name.split('.')[-1])}, a_type_label({v})); }}")
-        for sp in getattr(scope.node, "shape_params", None) or []:     # fn f[B](x: Tensor[B, _]): B from x's shape
+        for sp in shape_syms(scope.node):     # fn f[B](x: Tensor[B, _]) or fn f(x: Tensor[n, f64]): from x's shape
             for p in params or []:
                 args = getattr(p.type, "args", None) or []
                 hit = [i for i, a in enumerate(args) if getattr(a, "name", None) == sp]
@@ -2739,13 +2739,35 @@ def _own_parse(text):
     return copy.deepcopy(parse(text))
 
 
+_SHAPE_TENSORS = ("Tensor", "Vec", "Mat", "Matrix", "Vec2", "Vec3", "Vec4")
+_SHAPE_DTYPES = ("f16", "f32", "f64", "i32", "i64", "bool", "bf16", "fp8_e4m3", "fp8_e5m2", "fp6_e3m2", "fp6_e2m3",
+                 "fp4_e2m1", "int8", "int4", "fp8", "bf8", "fp4", "fp6", "i16", "u8", "u16", "u32", "u64", "c64", "c128")
+
+
+def shape_syms(node):
+    """The size names of a function: fn f[B](...) and the lower-case names in its parameters' tensor types
+    (x: Tensor[n, f64] binds n to len(x)), as the checker reads them."""
+    out = list(getattr(node, "shape_params", None) or [])
+    if not isinstance(node, A.FnDef):
+        return out
+    pn = [p.name for p in node.params or [] if isinstance(p, A.Param)]
+    for p in node.params or []:
+        t = getattr(p, "type", None) if isinstance(p, A.Param) else None
+        if isinstance(t, A.TName) and t.name in _SHAPE_TENSORS:
+            for a in t.args or []:
+                if isinstance(a, A.TName) and not a.args and a.name and "a" <= a.name[0] <= "z" \
+                        and a.name not in _SHAPE_DTYPES and a.name not in out and a.name not in pn:
+                    out.append(a.name)
+    return out
+
+
 def compile_c(src, filename="<program>", sources_out=None):
     _EV[0] = 0                               # evolve_deriv_1 … numbered per program: the same source, the same C
     prog = _own_parse(src)
     g = CGen(filename, src)
     g.py_needed = []
     if sources_out is not None and os.environ.get("APSI_NATIVE_LLVM", "1") != "0":
-        from .llvm_native import compile_function, native_options, program_table
+        from .llvm_native import compile_function, guess_kinds, native_options, program_table
         from ..compile_cache import cache_dir
         table = program_table(prog.body)
         from . import gpu_kernels as GK
@@ -2770,10 +2792,14 @@ def compile_c(src, filename="<program>", sources_out=None):
                 continue
             explicit = len(st.decorators or []) == 1 and native_options(st) is not None
             auto = not st.decorators and st.params and all(getattr(p, "type", None) is not None for p in st.params)
+            guess = None
+            if not explicit and not auto and os.environ.get("APSI_NATIVE_GUESS", "1") != "0":
+                guess = guess_kinds(st, prog.body)     # parameters without types: their likely types, checked per call
+                auto = guess is not None
             if explicit or auto:
                 # without @native the machine code is only a faster way to the same result: any error in it
                 # (an Int past 64 bits, an index) runs the ordinary body instead, which behaves as apsi run
-                nat = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=not explicit, table=table)
+                nat = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=not explicit, table=table, guess=guess)
                 if nat is not None:
                     nat["auto"] = not explicit
                     g.llvm_natives[id(st)] = nat

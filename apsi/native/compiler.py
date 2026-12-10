@@ -2796,8 +2796,16 @@ class FnEmitter:
                 return Val(t, av.v, d)
             if self.fast and isinstance(c, (int, float)) and float(c).is_integer() and 0 <= c <= 16:
                 return self.ipow_float(av, int(c), t, d)
-            if c == 0.5 and self.fast:
-                return Val(t, self.f.b.call(self.mc.decl(f"llvm.sqrt.{_sfx(t)}", lltype(t), [lltype(t)]), [av.v]), d)
+            if c == 0.5:
+                sq = self.f.b.call(self.mc.decl(f"llvm.sqrt.{_sfx(t)}", lltype(t), [lltype(t)]), [av.v])
+                if self.fast:
+                    return Val(t, sq, d)
+                # pow(x, 0.5) as IEEE 754 defines it: sqrt (one rounding: never less exact than pow), with
+                # pow(-0.0, 0.5) == +0.0 and pow(-inf, 0.5) == +inf
+                bd = self.f.b
+                z = bd.fadd(sq, ir.Constant(lltype(t), 0.0))
+                ninf = bd.fcmp_ordered("==", av.v, ir.Constant(lltype(t), float("-inf")))
+                return Val(t, bd.select(ninf, ir.Constant(lltype(t), float("inf")), z), d)
         if self.dry:
             return Val(t, None, d)
         bv = self.convert(b, t, node)

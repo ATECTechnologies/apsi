@@ -2531,7 +2531,24 @@ static A_CC AV dm_ne(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return 
 static A_CC AV dm_lt(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_cmpv(OP_LT, s, a[0]); }
 static A_CC AV dm_add(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_binop(OP_ADD, s, a[0]); }
 static A_CC AV dm_mul(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_binop(OP_MUL, s, a[0]); }
+/* x.hex() and x.is_integer() of a Float, as Python writes them (x.hex() shows every bit: 0x1.8000000000000p+1) */
+static A_CC AV fm_hex(int n, AV *a, ADict *kw, AV s) {
+    (void)n; (void)a; (void)kw; double x = s.f; char buf[64];
+    if (isnan(x)) return a_str("nan");
+    if (isinf(x)) return a_str(x < 0 ? "-inf" : "inf");
+    uint64_t u; memcpy(&u, &x, 8);
+    int neg = (int)(u >> 63), e = (int)((u >> 52) & 0x7ff); uint64_t m = u & ((1ull << 52) - 1);
+    if (e == 0 && m == 0) return a_str(neg ? "-0x0.0p+0" : "0x0.0p+0");
+    int ex = e == 0 ? -1022 : e - 1023;
+    snprintf(buf, sizeof buf, "%s0x%d.%013llxp%+d", neg ? "-" : "", e == 0 ? 0 : 1, (unsigned long long)m, ex);
+    return a_str(buf);
+}
+static A_CC AV fm_is_integer(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return a_bool(isfinite(s.f) && s.f == floor(s.f)); }
 static AV builtin_dunder(AV o, const char *name) {
+    if (o.t == T_FLOAT) {
+        if (!strcmp(name, "hex")) return a_builtin("hex", fm_hex, o);
+        if (!strcmp(name, "is_integer")) return a_builtin("is_integer", fm_is_integer, o);
+    }
     static const struct { const char *n; ABuiltinFn f; } t[] = {{"__len__", dm_len}, {"__str__", dm_str}, {"__repr__", dm_repr},
         {"__hash__", dm_hash}, {"__contains__", dm_contains}, {"__getitem__", dm_getitem}, {"__iter__", dm_iter},
         {"__eq__", dm_eq}, {"__ne__", dm_ne}, {"__lt__", dm_lt}, {"__add__", dm_add}, {"__mul__", dm_mul}};

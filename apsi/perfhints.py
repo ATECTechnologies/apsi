@@ -162,6 +162,17 @@ def _compiled(fd):
     return False
 
 
+def _machine_code(fd, body):
+    """A top-level function the build makes machine code of by itself (typed or guessed parameters): its loops are
+    fast already, so no hint about them."""
+    if fd.decorators or not fd.params or fd not in body:
+        return False
+    if all(getattr(p, "type", None) is not None for p in fd.params):
+        return True
+    from .aot.llvm_native import guess_kinds
+    return guess_kinds(fd, body) is not None
+
+
 def hints(prog):
     """[(line, col, message)] for a parsed program."""
     out = []
@@ -171,7 +182,7 @@ def hints(prog):
             return
         for s in stmts:
             if isinstance(s, A.FnDef):
-                if not _compiled(s) and not s.is_expr:
+                if not _compiled(s) and not s.is_expr and not _machine_code(s, prog.body):
                     visit(s.body)
                 continue
             if isinstance(s, A.For) and s.parallel:

@@ -76,7 +76,7 @@ def check(item):
     page, title, src, want, flags = item
     bad = []
     for engine in ("python", "aot"):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             rc, out, err = run(src, flags, engine, d)
         ok, why = _same(want, out)
         if not ok:

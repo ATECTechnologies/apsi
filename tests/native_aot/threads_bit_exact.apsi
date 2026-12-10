@@ -1,0 +1,36 @@
+# The same sums, bit for bit, on 1, 2 and 8 threads: a parallel reduction is cut into a fixed number of chunks that
+# depends only on the length of the data (never on the number of cores or threads), each chunk is added up in order,
+# and the chunk totals are combined in one fixed order. So the rounding is the same however many threads take part.
+
+@native
+fn psum(x: Tensor[n, float64]) -> Float:
+    var s = 0.0
+    parallel for i in 0..n:
+        s += x[i] * 1.0000001 + 0.1
+    return s
+
+@native
+fn pdot(x: Tensor[n, float64], y: Tensor[n, float64]) -> Float:
+    var s = 0.0
+    parallel for i in 0..n:
+        s += x[i] * y[i]
+    return s
+
+fn run_all():
+    seed(7)
+    let x = randn(1000003)
+    let y = randn(1000003)
+    let a = randn(300, 200)
+    let b = randn(200, 100)
+    var s = 0.0
+    parallel for i in 0..len(x):
+        s += x[i] * x[i]
+    return [psum(x).hex(), pdot(x, y).hex(), sum(x * y).hex(), dot(x, y).hex(), mean(x).hex(), s.hex(),
+            sum(matmul(a, b)).hex(), sum(a @ b * 0.5).hex()]
+
+var seen = []
+for t in [1, 2, 8]:
+    native_threads(t)
+    seen.append(run_all())
+for k in range(len(seen[0])):
+    print(k, "same on 1, 2, 8 threads:", seen[0][k] == seen[1][k] and seen[0][k] == seen[2][k])

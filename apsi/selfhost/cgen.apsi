@@ -21,6 +21,28 @@ let SAFE_SUB_SET = set(SAFE_SUBMODULES)
 let FFI_NAMES = {"cload", "ptr_f64", "ptr_f32", "ptr_i64", "ptr_i32", "ptr_u8", "ptr_void", "void", "u8", "u16", "u32",
                  "u64", "i8", "i16", "i32", "i64", "f32", "f64"}
 
+
+let SHAPE_TENSORS = ["Tensor", "Vec", "Mat", "Matrix", "Vec2", "Vec3", "Vec4"]
+let SHAPE_DTYPES = ["f16", "f32", "f64", "i32", "i64", "bool", "bf16", "fp8_e4m3", "fp8_e5m2", "fp6_e3m2", "fp6_e2m3", "fp4_e2m1", "int8", "int4", "fp8", "bf8", "fp4", "fp6", "i16", "u8", "u16", "u32", "u64", "c64", "c128"]
+
+# The size names of a function: fn f[B](...) and the lower-case names in its parameters' tensor types
+# (x: Tensor[n, f64] binds n to len(x)), as the checker reads them (aot/cgen.py shape_syms).
+fn shape_syms(node):
+    var out = list(F(node, 1) ?? [])
+    var pn = []
+    for p in F(node, 2) ?? []:
+        if K(p, "Param"):
+            pn.append(F(p, 0))
+    for p in F(node, 2) ?? []:
+        let t = F(p, 1) if K(p, "Param") else none
+        if K(t, "TName") and F(t, 0) in SHAPE_TENSORS:
+            for a in F(t, 1) ?? []:
+                if K(a, "TName") and len(F(a, 1) ?? []) == 0 and F(a, 0) != none and len(F(a, 0)) > 0:
+                    let nm = F(a, 0)
+                    if nm[0] >= "a" and nm[0] <= "z" and not (nm in SHAPE_DTYPES) and not (nm in out) and not (nm in pn):
+                        out.append(nm)
+    return out
+
 fn NativeError(msg, node=none):
     var line = 0
     if node != none and is_node(node):
@@ -655,7 +677,7 @@ fn a_function(node, params, body, expr_body, sc):
             a_expr(F(p, 2), sc)
         bind(fs, F(p, 0))
     if K(node, "FnDef"):
-        for sp in F(node, 1) ?? []:
+        for sp in shape_syms(node):
             bind(fs, sp)
     if body != none:
         a_block(body, fs)
@@ -1435,7 +1457,7 @@ fn function_body(cname, scope, name, params, body, expr_body):
         emit(f"if (!({cond})) {{ fr.pos = {ppos}; a_error(\"TypeError\", \"argument '%s' of %s() must be {what}, got %s\", {cstr(F(p, 0))}, {cstr(fname)}, a_type_label({v})); }}")
     let node = scope["node"]
     if K(node, "FnDef"):
-        for sp in F(node, 1) ?? []:
+        for sp in shape_syms(node):
             for p in params ?? []:
                 let ty = F(p, 1)
                 let args = F(ty, 1) if K(ty, "TName") else []

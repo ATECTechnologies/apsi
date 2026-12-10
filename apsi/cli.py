@@ -174,7 +174,7 @@ def _aot_key(args, entry, perms):
     from . import __version__
     h = hashlib.sha256(f"{__version__}|{perms}|{entry}|{os.environ.get('APSI_FRONTEND', 'python')}".encode())
     pkg = os.path.dirname(os.path.abspath(__file__))
-    for root, dirs, files in [w for d in ("aot", "selfhost") for w in os.walk(os.path.join(pkg, d))]:
+    for root, dirs, files in [w for d in ("aot", "selfhost", "native") for w in os.walk(os.path.join(pkg, d))]:
         # a changed runtime or compiler (the Python one or the self-hosted one): rebuild
         dirs[:] = sorted(d for d in dirs if d != "__pycache__")
         for f in sorted(files):
@@ -204,7 +204,16 @@ def _aot_explicit(args):
 
 def _spawn(argv):
     import subprocess
-    return subprocess.Popen([sys.executable, "-m", "apsi"] + argv,
+    # run from the cache folder, not the program's: on Windows a folder that a process runs in cannot be removed
+    # (a test's temporary folder, a project folder the user deletes) while the background build goes on
+    exe = argv[2] if len(argv) > 2 else None
+    cwd = os.path.dirname(os.path.abspath(exe)) if exe else None
+    if cwd and not os.path.isdir(cwd):
+        cwd = None
+    env = dict(os.environ)
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env["PYTHONPATH"] = pkg_parent + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    return subprocess.Popen([sys.executable, "-m", "apsi"] + argv, cwd=cwd, env=env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True, close_fds=True,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)

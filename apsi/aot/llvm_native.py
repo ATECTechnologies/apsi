@@ -39,18 +39,129 @@ def native_options(fd):
     return None
 
 
-def _kinds(fd):
+def _kinds(fd, guess=None):
     kinds = []
     if fd.shape_params or fd.is_async:
         return None
-    for p in fd.params:
+    for i, p in enumerate(fd.params):
         if not isinstance(p, A.Param) or p.default is not None or p.star:
             return None
         t = getattr(p, "type", None)
+        if t is None and guess and guess[i]:
+            kinds.append(guess[i])
+            continue
         if not (isinstance(t, A.TName) and t.name in SCALAR):
             return None
         kinds.append(SCALAR[t.name])
     return kinds
+
+
+def _children(n):
+    def flat(v):
+        if isinstance(v, A.AST):
+            yield v
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                yield from flat(x)
+    for f in n._fields:
+        yield from flat(getattr(n, f, None))
+
+
+def _all(nodes):
+    st = list(nodes) if isinstance(nodes, (list, tuple)) else [nodes]
+    while st:
+        n = st.pop()
+        if not isinstance(n, A.AST):
+            continue
+        yield n
+        st.extend(_children(n))
+
+
+_INT_OPS = {"%", "//", "<<", ">>", "&", "|", "^"}
+
+
+def guess_kinds(fd, prog_body=()):
+    """The likely kinds ("i" Int, "f" Float) of a function's parameters that have no annotation, from how its body
+    uses them (range(n), xs[n], n % 2, x * 1.5, ...) and from direct calls with number literals; None when some
+    parameter gives no sign. Only a guess: the program checks the arguments' types at each call and runs the
+    ordinary body when they differ, so a wrong guess costs one type test."""
+    if fd.shape_params or fd.is_async or not fd.params or fd.decorators:
+        return None
+    names = []
+    for p in fd.params:
+        if not isinstance(p, A.Param) or p.default is not None or p.star:
+            return None
+        names.append(p.name if getattr(p, "type", None) is None else None)
+    if not any(names):
+        return None
+    for n in _all(fd.body):                      # recursion: the ordinary body checks its depth, machine code not
+        if isinstance(n, A.Call) and isinstance(n.func, A.Name) and n.func.id == fd.name:
+            return None
+    local = {}                                   # names first bound to a number literal or a range() loop variable
+    for n in _all(fd.body):
+        if isinstance(n, A.Let) and isinstance(n.value, A.Num) and len(n.targets) == 1 and isinstance(n.targets[0], str):
+            local.setdefault(n.targets[0], "f" if isinstance(n.value.value, float) else "i")
+        elif isinstance(n, A.For) and len(n.targets) == 1 and isinstance(n.targets[0], str) and \
+                isinstance(n.iter, A.Call) and isinstance(n.iter.func, A.Name) and n.iter.func.id == "range":
+            local.setdefault(n.targets[0], "i")
+    votes = {x: set() for x in names if x}
+
+    def kind_of(e):
+        if isinstance(e, A.Num) and e.unit is None:
+            return "f" if isinstance(e.value, float) else "i"
+        if isinstance(e, A.Name) and e.id in local and e.id not in votes:
+            return local[e.id]
+        return None
+
+    for n in _all(fd.body):
+        if isinstance(n, A.Call) and isinstance(n.func, A.Name) and n.func.id == "range":
+            for a in n.args:
+                if isinstance(a, A.Name) and a.id in votes:
+                    votes[a.id].add("i")
+                elif isinstance(a, A.Binary) and a.op in ("+", "-"):
+                    for x in (a.left, a.right):
+                        if isinstance(x, A.Name) and x.id in votes:
+                            votes[x.id].add("i")
+        elif isinstance(n, A.Index) and isinstance(n.index, A.Name) and n.index.id in votes:
+            votes[n.index.id].add("i")
+        elif isinstance(n, (A.Binary, A.AugAssign)):
+            pairs = [(n.left, n.right), (n.right, n.left)] if isinstance(n, A.Binary) else [(n.target, n.value)]
+            for a, b in pairs:
+                if isinstance(a, A.Name) and a.id in votes:
+                    if n.op in _INT_OPS:
+                        votes[a.id].add("i")
+                    k = kind_of(b)
+                    if k == "f":
+                        votes[a.id].add("f")
+                    elif k == "i" and n.op not in ("/", "**"):
+                        votes[a.id].add("i")
+        elif isinstance(n, A.Chain):
+            ops = n.operands
+            for i, a in enumerate(ops):
+                if isinstance(a, A.Name) and a.id in votes:
+                    for b in ops[max(0, i - 1):i] + ops[i + 1:i + 2]:
+                        k = kind_of(b)
+                        if k:
+                            votes[a.id].add(k)
+    calls = []
+    for n in _all(prog_body):
+        if isinstance(n, A.Call) and isinstance(n.func, A.Name) and n.func.id == fd.name and \
+                len(n.args) == len(fd.params) and not n.kwargs:
+            calls.append(n.args)
+    for args in calls:
+        for x, a in zip(names, args):
+            if x and isinstance(a, A.Num) and a.unit is None:
+                votes[x].add("f" if isinstance(a.value, float) else "i")
+    out = []
+    for x in names:
+        if not x:
+            out.append(None)
+            continue
+        v = votes[x]
+        if not v:
+            return None
+        out.append("f" if "f" in v else "i")
+    return out
 
 
 class _TopFn:
@@ -73,12 +184,13 @@ def program_table(prog_body):
     return table
 
 
-def compile_function(fd, cache_dir, auto=False, table=None):
-    """{"sym", "kinds", "ret", "obj", "errors"} for a top-level @native function, or None (keeps the ordinary body)."""
+def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
+    """{"sym", "kinds", "ret", "obj", "errors"} for a top-level @native function, or None (keeps the ordinary body).
+    guess: kinds for parameters without an annotation (guess_kinds)."""
     opts = {} if auto else native_options(fd)
     if opts is None:
         return None
-    kinds = _kinds(fd)
+    kinds = _kinds(fd, guess)
     if kinds is None:
         return None
     try:

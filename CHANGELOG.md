@@ -3,6 +3,17 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- **Functions without types become machine code** in programs built with the own runtime: parameter types are read
+  from the body (`range(n)`, `n % 2`, `x * 1.5`) and checked at each call; float lists made inside the function
+  (`[i / 10.0 for i in range(n)]`, `[0.0] * n`) are arrays of machine numbers; any other argument, an Int past
+  64 bits or an index error runs the ordinary body, so results do not change. Python code converted by
+  `apsi convert` (a 5-task benchmark: n-body, Mandelbrot, Jacobi, Van der Pol, Collatz) went from 2.14 s to 0.10 s
+  on the Linux test machine, with the same printed results as CPython.
+- `x ** 0.5` in machine code is a square root (one rounding, as exact as `pow` or more; `(-0.0) ** 0.5` and
+  `(-inf) ** 0.5` as Python gives them); `Float.hex()` and `Float.is_integer()` in the own runtime.
+- `tests/native_aot/threads_bit_exact.apsi`: sums, dot products, means and matrix products bit for bit equal with
+  `native_threads(1)`, `(2)` and `(8)`; docs/NATIVE.md explains why (256 chunks fixed by the length, combined in order).
+- Tensor parameters with size names (`x: Tensor[n, f64]`) bind `n` in the own runtime as under `apsi run --python`.
 - **`apsi run` uses Apsi's own runtime by default**: the program is compiled to machine code once (cached) and runs
   without Python; a first build longer than `APSI_BUILD_WAIT` (3 s) goes on in the background while that run is made
   on the host; programs that need Python, stdin and host-only options run on the host; `--python` / `APSI_RUN=python`
