@@ -151,6 +151,10 @@ def guess_kinds(fd, prog_body=()):
     for x in votes:                              # a list only read (for v in xs, xs[i], len(xs)): an array of floats
         if not votes[x] and _read_only_list(fd, x):
             votes[x].add("L")
+        elif not votes[x]:
+            t = _tensor_use(fd, x)               # x[i, j] / x.shape: a float64 tensor of that rank
+            if t is not None:
+                votes[x].add(t)
     for args in calls:
         for x, a in zip(names, args):
             if x and isinstance(a, A.Num) and a.unit is None:
@@ -163,13 +167,55 @@ def guess_kinds(fd, prog_body=()):
         v = votes[x]
         if not v:
             return None
-        if "L" in v:
+        if "L" in v or any(k[0] in "DW" for k in v):
             if len(v) > 1:
                 return None
-            out.append("L")
+            out.append(next(iter(v)))
             continue
         out.append("f" if "f" in v else "i")
     return out
+
+
+def _tensor_use(fd, name):
+    """"D<rank>" (read) / "W<rank>" (written) when parameter `name` is used as a tensor: indexed with the same
+    number of indices everywhere (at least one use with two or more, or `.shape`), sizes from `.shape[k]` and
+    len(); never passed elsewhere, rebound or called"""
+    ranks, shape_used, written = set(), False, False
+    ok_ids = set()
+    for n in _all(fd.body):
+        if isinstance(n, A.Index) and isinstance(n.obj, A.Name) and n.obj.id == name:
+            ix = n.index
+            if isinstance(ix, A.Slice) or (isinstance(ix, A.TupleLit) and any(isinstance(e, A.Slice) for e in ix.items)):
+                return None
+            ranks.add(len(ix.items) if isinstance(ix, A.TupleLit) else 1)
+            ok_ids.add(id(n.obj))
+        elif isinstance(n, A.Attr) and isinstance(n.obj, A.Name) and n.obj.id == name:
+            if n.name != "shape":
+                return None
+            shape_used = True
+            ok_ids.add(id(n.obj))
+        elif isinstance(n, A.Call) and isinstance(n.func, A.Name) and n.func.id == "len" and len(n.args) == 1 and \
+                isinstance(n.args[0], A.Name) and n.args[0].id == name:
+            ok_ids.add(id(n.args[0]))
+    for n in _all(fd.body):
+        if isinstance(n, (A.Assign, A.AugAssign)):
+            for t in [n.target] + list(getattr(n, "more", None) or []):
+                if isinstance(t, A.Index) and isinstance(t.obj, A.Name) and t.obj.id == name:
+                    written = True
+                elif isinstance(t, A.Name) and t.id == name:
+                    return None
+        elif isinstance(n, A.Let) and name in [t for t in n.targets if isinstance(t, str)]:
+            return None
+        elif isinstance(n, A.For) and name in [t for t in n.targets if isinstance(t, str)]:
+            return None
+        elif isinstance(n, A.Name) and n.id == name and id(n) not in ok_ids:
+            return None
+    if len(ranks) != 1:
+        return None
+    r = next(iter(ranks))
+    if r > 8 or (r == 1 and not shape_used):
+        return None                              # (one index without .shape: a list more likely)
+    return ("W" if written else "D") + str(r)
 
 
 def _read_only_list(fd, name):
@@ -181,6 +227,8 @@ def _read_only_list(fd, name):
             used = True
             reads.add(id(n.iter))
         elif isinstance(n, A.Index) and isinstance(n.obj, A.Name) and n.obj.id == name:
+            if isinstance(n.index, (A.TupleLit, A.Slice)):
+                return False                     # (x[i, j]: a tensor, not a list)
             used = True
             reads.add(id(n.obj))
         elif isinstance(n, A.Call) and isinstance(n.func, A.Name) and n.func.id in ("len", "sum", "min", "max") \
@@ -253,7 +301,13 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
         # are 16 bytes (tag, number), so the numbers are 2 doubles apart
         # ("K": a list of Ints, the same way)
         larr = {"L": C.ARR(C.SCALAR_ELEM[C.F64], 1, False), "K": C.ARR(C.SCALAR_ELEM[C.I64], 1, False)}
-        targs = [C.TV(larr[k] if k in larr else {"i": C.I64, "f": C.F64, "b": C.BOOL}[k], DIMLESS) for k in kinds]
+        def tv(k):
+            if k in larr:
+                return larr[k]
+            if k[0] in "DW":                     # a float64 tensor of rank int(k[1:]), contiguous
+                return C.ARR(C.SCALAR_ELEM[C.F64], int(k[1:]), True)
+            return {"i": C.I64, "f": C.F64, "b": C.BOOL}[k]
+        targs = [C.TV(tv(k), DIMLESS) for k in kinds]
         root = mc.spec(low, targs, C.Resolver(_TopFn(fd, table or {}), {}, dict(opts)))
         rt = root.ret.t if root.ret is not None else C.NONE
         if isinstance(fd.ret, A.TName) and fd.ret.name == "Int" and rt not in (C.I64, C.BOOL):
@@ -267,6 +321,9 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
         m = mc.module
         params = []
         for k in kinds:
+            if k[0] in "DW":
+                params += [ir.DoubleType().as_pointer()] + [C.i64t()] * int(k[1:])
+                continue
             params += [ir.DoubleType().as_pointer(), C.i64t()] if k == "L" else \
                 [C.i64t().as_pointer(), C.i64t()] if k == "K" else \
                 [C.i64t() if k in "ib" else ir.DoubleType()]
@@ -277,6 +334,23 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
         vals, ai = [], 0
         for k in kinds:
             a = fn.args[ai]
+            if k[0] in "DW":                     # (pointer, shape...): strides of the row-major layout
+                nd = int(k[1:])
+                sh = [fn.args[ai + 1 + d] for d in range(nd)]
+                st = ir.Constant(C.arr_ll(C.SCALAR_ELEM[C.F64], nd), ir.Undefined)
+                st = b.insert_value(st, a, 0)
+                st = b.insert_value(st, ir.Constant(C.i8p(), None), 1)
+                stride = ir.Constant(C.i64t(), 1)
+                strides = [None] * nd
+                for d in range(nd - 1, -1, -1):
+                    strides[d] = stride
+                    stride = b.mul(stride, sh[d])
+                for d in range(nd):
+                    st = b.insert_value(st, sh[d], [2, d])
+                    st = b.insert_value(st, strides[d], [3, d])
+                vals.append(st)
+                ai += 1 + nd
+                continue
             if k in larr:
                 st = ir.Constant(C.arr_ll(larr[k][1], 1), ir.Undefined)
                 st = b.insert_value(st, a, 0)

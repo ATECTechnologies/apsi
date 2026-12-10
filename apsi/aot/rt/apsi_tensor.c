@@ -32,6 +32,14 @@ typedef struct ANode { AObj h; AV val; int op; AV a, b, x; AV grad; int64_t id; 
 #define ND(v) ((ANode *)(v).o)
 
 static int is_t(AV v) { return v.t == T_OBJ && v.o->kind == O_TENSOR; }
+int a_tensor_f64_view(AV v, int nd, double **p, int64_t *sh) {
+    if (!is_t(v)) return 0;
+    ATensor *t = TT(v);
+    if (t->dev || t->dt != DT_F64 || t->nd != nd) return 0;
+    *p = (double *)t->p;
+    for (int d = 0; d < nd; d++) sh[d] = t->sh[d];
+    return 1;
+}
 static int is_n(AV v) { return v.t == T_OBJ && v.o->kind == O_NODE; }
 static int is_num(AV v) { return v.t == T_INT || v.t == T_FLOAT || v.t == T_BOOL; }
 static AV tcopy(struct ATensor *a, int dt);

@@ -93,6 +93,7 @@ int a_gpu_kernel_run(const AGk *g, AV *a, AV ranger, AV *out);
 /* parallel for of ordinary code as machine code (aot/native_loops.py): kinds as AGkVar (i f, D<n> / S<n>) */
 typedef struct { int64_t (*fn)(int64_t *); const char *kinds; } ANLoopVar;
 int a_native_loop(int nvar, const ANLoopVar *vars, int n, AV *a, AV *red);
+int a_tensor_f64_view(AV v, int nd, double **p, int64_t *sh);   /* a host float64 tensor of rank nd: its data */
 int a_gpu_kernels_run(const AGk *const *gs, int n, AV *a, AV rangers, AV *out);   /* rangers: (body, ranger 0, ranger 1, ...) */
 extern char *a_stack_lo; A_CC void a_stack_overflow(void); A_CC void a_stack_rearm(char *p);
 #define A_STACK_CHECK(p) do { if ((char *)(p) < a_stack_lo) a_stack_overflow(); else if (!a_stack_lo) a_stack_rearm((char *)(p)); } while (0)

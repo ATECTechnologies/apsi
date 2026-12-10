@@ -1,0 +1,35 @@
+# Untyped functions over float tensors: compiled to machine code (shape and data read in place, c written in
+# place); other arguments (a tensor of another type, a list) take the ordinary body.
+fn loops_ikj(a, b, c):
+    let n = a.shape[0]
+    for i in 0..n:
+        for k in 0..b.shape[0]:
+            let aik = a[i, k]
+            for j in 0..c.shape[1]:
+                c[i, j] += aik * b[k, j]
+
+fn trace(a):
+    var s = 0.0
+    for i in 0..a.shape[0]:
+        s += a[i, i]
+    return s
+
+fn fill(t, v):
+    for i in 0..t.shape[0]:
+        t[i] = v * i
+
+let n = 37
+var a = zeros(n, n)
+var b = zeros(n, n - 2)
+for i in 0..n:
+    for j in 0..n:
+        a[i, j] = ((i * 7 + j * 3) % 11) * 0.25 - 1.0
+    for j in 0..n - 2:
+        b[i, j] = ((i * 5 + j) % 13) * 0.5 - 3.0
+var c = zeros(n, n - 2)
+loops_ikj(a, b, c)
+print(c[0, 0], c[3, 4], c[n - 1, n - 3])
+print(trace(a), trace(tensor([[1.0, 2.0], [3.0, 4.0]])))
+var v = zeros(5)
+fill(v, 1.5)
+print(v[4], v[1])

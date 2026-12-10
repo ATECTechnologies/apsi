@@ -1801,11 +1801,12 @@ if {done}:
         k = len(self.thunks)
         cty = {"i": "int64_t", "b": "int64_t", "f": "double"}
         ret = {"i": "int64_t", "b": "int64_t", "f": "double", "n": "void"}[nat["ret"]]
-        args = ", ".join("double *, int64_t" if x == "L" else cty[x] for x in nat["kinds"]) or "void"
+
         lines = []
         if not self.native_support:
             self.native_support = True
             lines.append("extern int64_t apsi_err[8];")
+            lines.append("void *malloc(size_t); void free(void *);")
             lines.append("static _Noreturn void a_native_fail(const char *fn) {")
             lines.append("    int64_t code = apsi_err[0], x = apsi_err[3], y = apsi_err[4]; apsi_err[0] = 0;")
             lines.append("    switch (code) {")
@@ -1819,26 +1820,54 @@ if {done}:
         for var in [nat] + list(nat.get("alts") or []):     # each compiled variant, in order: the first that fits
             kinds = var["kinds"]
             vret = {"i": "int64_t", "b": "int64_t", "f": "double", "n": "void"}[var["ret"]]
-            vargs = ", ".join("double *, int64_t" if x == "L" else "int64_t *, int64_t" if x == "K" else cty[x]
-                              for x in kinds) or "void"
+            def ct_of(x):
+                if x == "L":
+                    return "double *, int64_t"
+                if x == "K":
+                    return "int64_t *, int64_t"
+                if x[0] in "DW":
+                    return ", ".join(["double *"] + ["int64_t"] * int(x[1:]))
+                return cty[x]
+
+            def arg_of(i, x):
+                if x in ("L", "K"):
+                    return f"L{i}, ((AList *)a[{i}].o)->len"
+                if x[0] in "DW":
+                    return ", ".join([f"T{i}"] + [f"S{i}[{d}]" for d in range(int(x[1:]))])
+                return f"a[{i}].{'f' if x == 'f' else 'i'}"
+            vargs = ", ".join(ct_of(x) for x in kinds) or "void"
             self.thunks.append(f"extern {vret} {var['sym']}({vargs});")
-            tests = " && ".join(f"(a_is(a[{i}], O_LIST) || a_is(a[{i}], O_TUPLE))" if x in "LK" else
+            tests = " && ".join(f"(a_is(a[{i}], O_LIST) || a_is(a[{i}], O_TUPLE))" if x in ("L", "K") else
+                                f"a_tensor_f64_view(a[{i}], {int(x[1:])}, &T{i}, S{i})" if x[0] in "DW" else
                                 f"a[{i}].t == {'T_INT' if x == 'i' else 'T_FLOAT' if x == 'f' else 'T_BOOL'}"
                                 for i, x in enumerate(kinds))
-            call = f"{var['sym']}(" + ", ".join(f"L{i}, ((AList *)a[{i}].o)->len" if x in "LK" else
-                                                f"a[{i}].{'f' if x == 'f' else 'i'}"
-                                                for i, x in enumerate(kinds)) + ")"
+            call = f"{var['sym']}(" + ", ".join(arg_of(i, x) for i, x in enumerate(kinds)) + ")"
+            for i, x in enumerate(kinds):
+                if x[0] in "DW":
+                    lines.append(f"        double *T{i} = NULL; int64_t S{i}[8];")
             box = {"i": "a_int(r)", "b": "a_bool((int)r)", "f": "a_float(r)", "n": "A_NONE"}[var["ret"]]
             lines.append(f"        if ({tests or '1'}) {{")
             lines.append("            int ok = 1;")
+            writ = [i for i, x in enumerate(kinds) if x[0] == "W"]
             for i, x in enumerate(kinds):     # a list read in place: every item of the type (else the next way)
-                if x in "LK":
+                if x in ("L", "K"):
                     ct, tag, fld = ("double", "T_FLOAT", "f") if x == "L" else ("int64_t", "T_INT", "i")
                     lines.append(f"            AList *l{i} = (AList *)a[{i}].o; {ct} *L{i} = l{i}->len ? &l{i}->v[0].{fld} : NULL;")
                     lines.append(f"            for (int64_t j = 0; ok && j < l{i}->len; j++) if (l{i}->v[j].t != {tag}) ok = 0;")
             lines.append("            if (ok) {")
+            for i in writ:                    # a tensor the function writes: kept, so a failure can be undone
+                nd = int(kinds[i][1:])
+                size = " * ".join(f"S{i}[{d}]" for d in range(nd)) or "1"
+                lines.append(f"                size_t nb{i} = (size_t)({size}) * 8; void *B{i} = malloc(nb{i} ? nb{i} : 1);")
+                lines.append(f"                if (!B{i}) return a_call(self, n, a, kw);")
+                lines.append(f"                memcpy(B{i}, T{i}, nb{i});")
             lines.append("                apsi_err[0] = 0;")
             lines.append(f"                {'' if vret == 'void' else vret + ' r = '}{call};")
+            if writ:
+                undo = " ".join(f"memcpy(T{i}, B{i}, nb{i});" for i in writ)
+                frees = " ".join(f"free(B{i});" for i in writ)
+                lines.append(f"                if (apsi_err[0]) {{ {undo} }}")
+                lines.append(f"                {frees}")
             if nat.get("auto"):
                 lines.append("                if (apsi_err[0]) { apsi_err[0] = 0; return a_call(self, n, a, kw); }")
             else:

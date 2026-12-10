@@ -141,6 +141,8 @@ def convert(fn):
         b = vals[id(bb)]
         for ins in bb.instructions:
             op = ins.opname
+            if op == "ret void":
+                op = "ret"
             kw = {}
             if op in ("icmp", "fcmp"):
                 kw["op"] = ins.op
@@ -165,7 +167,7 @@ def convert(fn):
             ni.operands = []
         elif ins.opname == "call":
             ni.operands = [val(a) for a in ins.args]
-        elif ins.opname == "ret":
+        elif ins.opname in ("ret", "ret void"):
             rv = ins.return_value if hasattr(ins, "return_value") else (ins.operands[0] if ins.operands else None)
             ni.operands = [val(rv)] if rv is not None else []
         else:
@@ -902,13 +904,15 @@ def licm(f):
     # innermost first (smaller bodies first)
     loops.sort(key=lambda lb: len(lb[1]))
     for header, body in loops:
-        outside = [p for p in preds[id(header)] if id(p) not in body]
-        if len(outside) != 1:
+        outside = [p for p in preds_map(f)[id(header)] if id(p) not in body]
+        if not outside:
             continue
-        pre = outside[0]
-        t = pre.instructions[-1]
-        if t.opname != "br" or len(t.operands) != 1:
-            continue                                  # a preheader with only this successor
+        if len(outside) != 1 or outside[0].instructions[-1].opname != "br" or \
+                len(outside[0].instructions[-1].operands) != 1:
+            pre = make_preheader(f, header, outside)  # a block of its own in front of the loop
+            changed = True
+        else:
+            pre = outside[0]
         defined_in = {}
         for x in f.blocks:
             if id(x) in body:
@@ -1097,6 +1101,58 @@ def inline(f, bodies, limit=400):
     return changed
 
 
+def make_preheader(f, header, outside):
+    """a new block that the loop's outside predecessors jump to, and that jumps to the header (header phis take
+    the outside values through a phi there)"""
+    pre = Block(f"{header.name}.pre")
+    for p in [x for x in header.instructions if x.opname == "phi"]:
+        out_in = [(v, blk) for v, blk in p.incomings if blk in outside]
+        rest = [(v, blk) for v, blk in p.incomings if blk not in outside]
+        if len(out_in) == 1 or all(v is out_in[0][0] for v, _ in out_in):
+            v = out_in[0][0]
+        else:
+            q = Instr("phi", [], p.type)
+            q.incomings = out_in
+            q.parent = pre
+            pre.instructions.append(q)
+            v = q
+        p.incomings = rest + [(v, pre)]
+    j = Instr("br", [header], None)
+    j.parent = pre
+    pre.instructions.append(j)
+    for o in outside:
+        t = o.instructions[-1]
+        t.operands = [pre if x is header else x for x in t.operands]
+    f.blocks.insert(f.blocks.index(header), pre)
+    return pre
+
+
+def split_gep(f):
+    """getelementptr p, (a + b) over a flat array -> getelementptr (getelementptr p, a), b with b the loop
+    variable (a phi): the first part does not change in the inner loop, so it moves out of it"""
+    changed = False
+    for b in f.blocks:
+        for k in range(len(b.instructions) - 1, -1, -1):
+            g = b.instructions[k]
+            if g.opname != "getelementptr" or len(g.operands) != 2:
+                continue
+            ix = g.operands[1]
+            if not (isinstance(ix, Instr) and ix.opname == "add" and const_int(ix.operands[1]) is None and
+                    const_int(ix.operands[0]) is None):
+                continue
+            x, y = ix.operands
+            if isinstance(x, Instr) and x.opname == "phi" and not (isinstance(y, Instr) and y.opname == "phi"):
+                x, y = y, x
+            if not (isinstance(y, Instr) and y.opname == "phi"):
+                continue
+            g1 = Instr("getelementptr", [g.operands[0], x], g.type, source_etype=g.source_etype)
+            g1.parent = b
+            b.instructions.insert(k, g1)
+            g.operands = [g1, y]
+            changed = True
+    return changed
+
+
 def optimize(f, bodies=None):
     """the passes, in order; returns f (changed in place)"""
     if bodies is not None:
@@ -1104,6 +1160,8 @@ def optimize(f, bodies=None):
             pass
     simplify(f)
     mem2reg(f)
+    simplify(f)
+    split_gep(f)
     for _ in range(4):
         a = simplify(f)
         b = gvn(f)

@@ -1166,7 +1166,10 @@ class FnGen:
                 if ins.opname == "call":
                     out = max(out, sum(_slot(x.type) for x in ins.args) + _slot(ins.type) + 16)
         self.outp = self.alloc(out) if out else 0
-        frame = (self.frame + 32 + 15) // 16 * 16          # + Windows' 32-byte shadow space at the bottom
+        nargs = max([len(ins.args) for bb in fn.blocks for ins in bb.instructions if ins.opname == "call"] or [0])
+        bottom = 32 + 8 * max(0, nargs - 4)                 # Windows' 32-byte shadow space + stacked C arguments
+        frame = (self.frame + bottom + 15) // 16 * 16
+        self.rsp_off = -frame                               # rsp = rbp - frame (fixed for the whole body)
         # prologue: push rbp; mov rbp, rsp; push rsi; push rdi; sub rsp, frame - 16
         a.label(self.lab + "@start")
         a.e(0x55)
@@ -1258,28 +1261,44 @@ class FnGen:
             return
         ints = INT_REGS_WIN if self.win else INT_REGS_SYSV
         ni = nf = 0
+        nstack = 0                                   # arguments the caller put on the stack (past the registers)
+
+        def from_stack():
+            nonlocal nstack
+            off = (16 + 32 + 8 * nstack) if self.win else (16 + 8 * nstack)   # (above the return address)
+            nstack += 1
+            return off
         for k, arg in enumerate(self.fn.args):
             t = arg.type
             if _is_dbl(t):
                 if self.win:
                     if k >= 4:
-                        raise Unsupported("more than 4 arguments")
+                        off = 16 + 32 + 8 * (k - 4)
+                        a.movsd_load(0, RBP, off)
+                        a.movsd_store(RBP, self.slot(arg), 0)
+                        continue
                     a.movsd_store(RBP, self.slot(arg), k)
                 else:
                     if nf >= 8:
-                        raise Unsupported("more than 8 float arguments")
+                        a.movsd_load(0, RBP, from_stack())
+                        a.movsd_store(RBP, self.slot(arg), 0)
+                        continue
                     a.movsd_store(RBP, self.slot(arg), nf)
                     nf += 1
             elif _scalar_int(t):
                 if self.win:
                     if k >= 4:
-                        raise Unsupported("more than 4 arguments")
-                    r = ints[k]
+                        a.load(RAX, RBP, 16 + 32 + 8 * (k - 4))
+                        r = RAX
+                    else:
+                        r = ints[k]
                 else:
                     if ni >= 6:
-                        raise Unsupported("more than 6 integer arguments")
-                    r = ints[ni]
-                    ni += 1
+                        a.load(RAX, RBP, from_stack())
+                        r = RAX
+                    else:
+                        r = ints[ni]
+                        ni += 1
                 # rsi / rdi were pushed: their values are still in the registers (we have not changed them)
                 a.store(RBP, self.slot(arg), r)
                 if _is_int(t) and t.width < 64:
@@ -2086,7 +2105,7 @@ class FnGen:
         def ev(v, regs):
             """v into regs[0] (two lanes); regs[1:] free for subexpressions"""
             x = regs[0]
-            if getattr(v, "opname", None) == "load":
+            if getattr(v, "opname", None) == "load" and id(v) in mem:
                 b, disp = mem[id(v)]
                 a.movupd_load(x, (breg[id(b)], rj, 8), disp)
                 return
@@ -2197,6 +2216,9 @@ class FnGen:
                 self.copy_value_to(v, RDX, 0, size_align(t)[0])
         a.jmp(self.lab + "@exit")
 
+    def op_ret_void(self, ins, bb):
+        self.a.jmp(self.lab + "@exit")
+
     def op_unreachable(self, ins, bb):
         self.a.e(0x0F, 0x0B)                                  # ud2
 
@@ -2237,29 +2259,36 @@ class FnGen:
         ints = INT_REGS_WIN if self.win else INT_REGS_SYSV
         plan = []
         ni = nf = 0
+        stack = []                                            # (rsp offset, value): arguments past the registers
         for k, x in enumerate(args):
-            if _is_dbl(x.type):
-                if self.win:
-                    if k >= 4:
-                        raise Unsupported("a C call with more than 4 arguments")
-                    plan.append(("x", k, x))
+            if not (_is_dbl(x.type) or _scalar_int(x.type)):
+                raise Unsupported("a C call with a struct argument")
+            if self.win:
+                if k >= 4:
+                    stack.append((32 + 8 * (k - 4), x))
                 else:
-                    if nf >= 8:
-                        raise Unsupported("too many float arguments")
+                    plan.append(("x", k, x) if _is_dbl(x.type) else ("r", ints[k], x))
+            elif _is_dbl(x.type):
+                if nf >= 8:
+                    stack.append((8 * len(stack), x))
+                else:
                     plan.append(("x", nf, x))
                     nf += 1
-            elif _scalar_int(x.type):
-                if self.win:
-                    if k >= 4:
-                        raise Unsupported("a C call with more than 4 arguments")
-                    plan.append(("r", ints[k], x))
+            else:
+                if ni >= 6:
+                    stack.append((8 * len(stack), x))
                 else:
-                    if ni >= 6:
-                        raise Unsupported("too many integer arguments")
                     plan.append(("r", ints[ni], x))
                     ni += 1
+        for off, x in stack:
+            if _is_dbl(x.type):
+                self.dbl_into(0, x)
+                a.movsd_store(RBP, self.rsp_off + off, 0)
             else:
-                raise Unsupported("a C call with a struct argument")
+                self.int_into(RAX, x)
+                if _is_int(x.type) and 1 < x.type.width < 64:
+                    self.sext(RAX, x.type.width)
+                a.store(RBP, self.rsp_off + off, RAX)
         for kind, r, x in plan:                               # floats first (dbl_into uses rax)
             if kind == "x":
                 self.dbl_into(r, x)
