@@ -148,6 +148,9 @@ def guess_kinds(fd, prog_body=()):
         if isinstance(n, A.Call) and isinstance(n.func, A.Name) and n.func.id == fd.name and \
                 len(n.args) == len(fd.params) and not n.kwargs:
             calls.append(n.args)
+    for x in votes:                              # a list only read (for v in xs, xs[i], len(xs)): an array of floats
+        if not votes[x] and _read_only_list(fd, x):
+            votes[x].add("L")
     for args in calls:
         for x, a in zip(names, args):
             if x and isinstance(a, A.Num) and a.unit is None:
@@ -160,8 +163,45 @@ def guess_kinds(fd, prog_body=()):
         v = votes[x]
         if not v:
             return None
+        if "L" in v:
+            if len(v) > 1:
+                return None
+            out.append("L")
+            continue
         out.append("f" if "f" in v else "i")
     return out
+
+
+def _read_only_list(fd, name):
+    """`name` is only iterated, indexed for reading, or given to len / sum / min / max, and never bound again."""
+    used = False
+    reads = set()
+    for n in _all(fd.body):
+        if isinstance(n, A.For) and isinstance(n.iter, A.Name) and n.iter.id == name:
+            used = True
+            reads.add(id(n.iter))
+        elif isinstance(n, A.Index) and isinstance(n.obj, A.Name) and n.obj.id == name:
+            used = True
+            reads.add(id(n.obj))
+        elif isinstance(n, A.Call) and isinstance(n.func, A.Name) and n.func.id in ("len", "sum", "min", "max") \
+                and len(n.args) == 1 and isinstance(n.args[0], A.Name) and n.args[0].id == name:
+            used = True
+            reads.add(id(n.args[0]))
+    for n in _all(fd.body):
+        if isinstance(n, (A.Assign, A.AugAssign)):
+            for t in [n.target] + list(getattr(n, "more", None) or []):
+                r = t
+                while isinstance(r, (A.Index, A.Attr)):
+                    r = r.obj
+                if isinstance(r, A.Name) and r.id == name:
+                    return False
+        elif isinstance(n, A.Let) and name in [t for t in n.targets if isinstance(t, str)]:
+            return False
+        elif isinstance(n, A.For) and name in [t for t in n.targets if isinstance(t, str)]:
+            return False
+        elif isinstance(n, A.Name) and n.id == name and id(n) not in reads:
+            return False                         # used some other way (a call's argument, an attribute, returned)
+    return used
 
 
 class _TopFn:
@@ -205,7 +245,10 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
         if getattr(low, "shape_params", None):
             return None
         mc = C.ModuleCtx(dict(opts))
-        targs = [C.TV({"i": C.I64, "f": C.F64, "b": C.BOOL}[k], DIMLESS) for k in kinds]
+        # "L": a list of floats, read in place: (address of the first item's number, length); the runtime's values
+        # are 16 bytes (tag, number), so the numbers are 2 doubles apart
+        farr = C.ARR(C.SCALAR_ELEM[C.F64], 1, False)
+        targs = [C.TV(farr if k == "L" else {"i": C.I64, "f": C.F64, "b": C.BOOL}[k], DIMLESS) for k in kinds]
         root = mc.spec(low, targs, C.Resolver(_TopFn(fd, table or {}), {}, dict(opts)))
         rt = root.ret.t if root.ret is not None else C.NONE
         if isinstance(fd.ret, A.TName) and fd.ret.name == "Int" and rt not in (C.I64, C.BOOL):
@@ -217,12 +260,28 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
         if mc.print_sites or mc.gslots or mc.assert_msgs:
             return None                      # print / globals / assert messages need the host's callbacks
         m = mc.module
-        params = [C.i64t() if k in "ib" else ir.DoubleType() for k in kinds]
+        params = []
+        for k in kinds:
+            params += [ir.DoubleType().as_pointer(), C.i64t()] if k == "L" else \
+                [C.i64t() if k in "ib" else ir.DoubleType()]
         ret_ll = {C.I64: C.i64t(), C.BOOL: C.i64t(), C.F64: ir.DoubleType(), C.F32: ir.DoubleType(),
                   C.NONE: ir.VoidType()}[rt]
         fn = ir.Function(m, ir.FunctionType(ret_ll, params), name="apsi_direct_HASH")
         b = ir.IRBuilder(fn.append_basic_block("entry"))
-        vals = [b.trunc(a, ir.IntType(1)) if k == "b" else a for k, a in zip(kinds, fn.args)]
+        vals, ai = [], 0
+        for k in kinds:
+            a = fn.args[ai]
+            if k == "L":
+                st = ir.Constant(C.arr_ll(farr[1], 1), ir.Undefined)
+                st = b.insert_value(st, a, 0)
+                st = b.insert_value(st, ir.Constant(C.i8p(), None), 1)
+                st = b.insert_value(st, fn.args[ai + 1], [2, 0])
+                st = b.insert_value(st, ir.Constant(C.i64t(), 2), [3, 0])
+                vals.append(st)
+                ai += 2
+                continue
+            vals.append(b.trunc(a, ir.IntType(1)) if k == "b" else a)
+            ai += 1
         r = b.call(root.fn, vals)
         if dyn:
             r = b.extract_value(r, 0)

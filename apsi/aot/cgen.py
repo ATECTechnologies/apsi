@@ -1801,7 +1801,7 @@ if {done}:
         k = len(self.thunks)
         cty = {"i": "int64_t", "b": "int64_t", "f": "double"}
         ret = {"i": "int64_t", "b": "int64_t", "f": "double", "n": "void"}[nat["ret"]]
-        args = ", ".join(cty[x] for x in nat["kinds"]) or "void"
+        args = ", ".join("double *, int64_t" if x == "L" else cty[x] for x in nat["kinds"]) or "void"
         lines = []
         if not self.native_support:
             self.native_support = True
@@ -1815,12 +1815,19 @@ if {done}:
             lines.append("    a_error(\"RuntimeError\", \"native runtime error %lld in %s()\", (long long)code, fn);")
             lines.append("}")
         lines.append(f"extern {ret} {nat['sym']}({args});")
-        tests = " && ".join(f"a[{i}].t == {'T_INT' if x == 'i' else 'T_FLOAT' if x == 'f' else 'T_BOOL'}"
+        tests = " && ".join(f"(a_is(a[{i}], O_LIST) || a_is(a[{i}], O_TUPLE))" if x == "L" else
+                            f"a[{i}].t == {'T_INT' if x == 'i' else 'T_FLOAT' if x == 'f' else 'T_BOOL'}"
                             for i, x in enumerate(nat["kinds"]))
-        call = f"{nat['sym']}(" + ", ".join(f"a[{i}].{'f' if x == 'f' else 'i'}" for i, x in enumerate(nat["kinds"])) + ")"
+        call = f"{nat['sym']}(" + ", ".join(f"L{i}, ((AList *)a[{i}].o)->len" if x == "L" else
+                                            f"a[{i}].{'f' if x == 'f' else 'i'}"
+                                            for i, x in enumerate(nat["kinds"])) + ")"
+        lists = [i for i, x in enumerate(nat["kinds"]) if x == "L"]
         box = {"i": "a_int(r)", "b": "a_bool((int)r)", "f": "a_float(r)", "n": "A_NONE"}[nat["ret"]]
         lines.append(f"static A_CC AV natw_{k}(int n, AV *a, ADict *kw, AV self) {{")
         lines.append(f"    if (n == {len(nat['kinds'])} && !kw{' && ' + tests if tests else ''}) {{")
+        for i in lists:                      # a list of floats, read in place (any other item: the body)
+            lines.append(f"        AList *l{i} = (AList *)a[{i}].o; double *L{i} = l{i}->len ? &l{i}->v[0].f : NULL;")
+            lines.append(f"        for (int64_t j = 0; j < l{i}->len; j++) if (l{i}->v[j].t != T_FLOAT) return a_call(self, n, a, kw);")
         lines.append("        apsi_err[0] = 0;")
         lines.append(f"        {'' if ret == 'void' else ret + ' r = '}{call};")
         if nat.get("auto"):

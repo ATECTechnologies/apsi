@@ -62,3 +62,19 @@ print(round(energy(20, 50), 9))
 print(mixed(5))
 print(roots(2.0), roots(-0.0), roots(float("inf")), roots(float("-inf")))
 print(roots(4))
+
+fn sumsq(v):
+    var s = 0.0
+    for x in v:
+        s += x * x
+    return s
+
+fn first_big(v, lim):
+    for i in range(len(v)):
+        if v[i] > lim:
+            return i
+    return -1
+
+let xs = [i * 0.001 for i in range(100001)]
+print(sumsq(xs).hex(), sumsq([1.5, 2.5]), sumsq([1, 2.5]), sumsq((0.5, 0.25)), sumsq([]))
+print(first_big(xs, 50.0), first_big([1.0, 2.0], 5.0), first_big([1, 9], 5))

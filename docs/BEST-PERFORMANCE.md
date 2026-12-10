@@ -127,16 +127,20 @@ for case in [["loop over a list", with_loop, xs], ["tensor: sum(v * v)", with_te
 ```
 
 ```text
-loop over a list     3.333328e+11     17.53 ms
-tensor: sum(v * v)   3.333328e+11      0.86 ms
-tensor: dot(v, v)    3.333328e+11      0.81 ms
+loop over a list     3.333328e+11      1.38 ms
+tensor: sum(v * v)   3.333328e+11      1.82 ms
+tensor: dot(v, v)    3.333328e+11      1.40 ms
 ```
 
-Measured with `apsi run` (no `@native`, no llvmlite installed) on a 2-core cloud VM; your numbers will differ,
-the ratios less so.
+Measured with `apsi run` (Apsi's own runtime) on a 2-core cloud VM; your numbers will differ. Under
+`apsi run --python` the loop over the list takes about 16 ms on the same machine and the tensor forms 1.5 ms.
 
-* All three give the same answer; the tensor forms are about 20 times faster because their inner loop runs in compiled
-  code over contiguous memory.
+* All three give the same answer. With the own runtime `with_loop` is machine code although its parameter has no
+  type: the body only reads `v` as a list, so each call checks that every item is a Float and runs the loop over the
+  list's numbers in place, adding them in the order written (bit for bit the result of the plain loop). About
+  1.3 ms is the floor for that order: each addition waits for the one before it.
+* `dot(v, v)` may add in another order (several sums at once, combined at the end): as fast or faster on big
+  vectors, and the last bits can differ from the loop's.
 * `sum(v * v)` makes a temporary million-element tensor; `dot(v, v)` does not. Here the difference is small, with
   tensors of hundreds of millions of elements it decides whether the program fits in memory.
 * `clock()` returns seconds as a quantity; `best / 1[ms]` turns it into a plain number of milliseconds for
