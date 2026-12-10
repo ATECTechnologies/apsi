@@ -1,7 +1,17 @@
 # dataclasses for converted programs: a native class with annotated fields already has the constructor and the text
-fn dataclass(cls=none, **kw):
+fn _dc_eq(a, b) = type(a) == type(b) and a.__dict__ == b.__dict__
+fn dataclass(cls=none, eq=true, **kw):
     if cls == none:
-        return fn(c) => c
+        return fn(c) => dataclass(c, eq)
+    if eq and not hasattr(cls, "__eq__"):       # fields equal: objects equal (Python's dataclass)
+        setattr(cls, "__eq__", _dc_eq)
     return cls
-fn field(default=none, default_factory=none, **kw) = default_factory() if default_factory != none else default
+class _DefaultFactory:
+    var factory = none
+fn field(default=none, default_factory=none, **kw):
+    if default_factory == none:
+        return default
+    var f = _DefaultFactory()               # the constructor calls it for each new object
+    f.factory = default_factory
+    return f
 fn asdict(obj) = __rec_dict(obj) if __is_rec(obj) else {k: getattr(obj, k) for k in getattr(obj, "__dict__", {})}

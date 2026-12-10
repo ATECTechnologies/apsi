@@ -318,6 +318,32 @@ def lower_evolve(body):
     return out
 
 
+def _mangle_private(body, cls):
+    """Python's private names: inside class C, obj.__x is obj._C__x (`use pycompat`)."""
+    def walk(n, cls):
+        if isinstance(n, A.ClassDef):
+            for x in n.body:
+                walk(x, n.name.lstrip("_") or n.name)
+            for x in (n.bases or []) + (n.decorators or []):
+                walk(x, cls)
+            return
+        if isinstance(n, A.Attr) and cls and n.name.startswith("__") and not n.name.endswith("__"):
+            n.name = f"_{cls}{n.name}"
+        if isinstance(n, A.AST):
+            for f in n._fields:
+                v = getattr(n, f)
+                if isinstance(v, (list, tuple)):
+                    for x in v:
+                        walk(x, cls)
+                else:
+                    walk(v, cls)
+        elif isinstance(n, (list, tuple)):
+            for x in n:
+                walk(x, cls)
+    for st in body:
+        walk(st, cls)
+
+
 class Analyzer:
     """Walks the tree once: finds each function's bound and used names, renames comprehension variables apart,
     then works out cells and free variables."""
@@ -326,6 +352,8 @@ class Analyzer:
         self.scopes = {}
         self.comp_n = 0
         self.use_names = use_names or (lambda s: [])
+        self.maybe_unbound = set()     # names deleted, or declared without a value under `use pycompat`: loads check
+        self.pyc = False
 
     def run(self, prog):
         prog.body = lower_evolve(prog.body)
@@ -338,6 +366,10 @@ class Analyzer:
         lower_fns(prog.body)
         mod = Scope(prog, None, "module")
         self.scopes[id(prog)] = mod
+        from ..checker import is_python_mode
+        self.pyc = is_python_mode(prog)          # `use pycompat`: Python's late-binding closures, no per-iteration copy
+        if self.pyc:
+            _mangle_private(prog.body, None)
         self.block(prog.body, mod)
         self.resolve_plain(mod)
         self.resolve(mod)
@@ -404,6 +436,8 @@ class Analyzer:
         if k == "Let":
             if s.value is not None:
                 self.expr(s.value, sc)
+            elif self.pyc:
+                self.maybe_unbound |= {t for t in s.targets if isinstance(t, str)}
             for t in s.targets:
                 self.bind_pattern(t, sc)
                 if not s.mutable and sc.loop_names:
@@ -517,6 +551,8 @@ class Analyzer:
         elif k == "Del":
             for t in s.targets:
                 self.expr(t, sc)
+                if isinstance(t, A.Name):
+                    self.maybe_unbound.add(t.id)
         elif k == "With":
             for e, t in s.items:
                 self.expr(e, sc)
@@ -634,6 +670,8 @@ class Analyzer:
             return ren[p]
         if isinstance(p, tuple) and len(p) == 2 and p[0] == "*":
             return ("*", self.rename_pat(p[1], ren))
+        if isinstance(p, A.AST):                   # for b.v in ...: an attribute or an item is the target
+            return self.rename(p, ren)
         return [self.rename_pat(x, ren) for x in p]
 
     def rename(self, e, ren):
@@ -645,6 +683,9 @@ class Analyzer:
                 e.id = ren[e.id]
             return e
         if isinstance(e, A.Lambda):
+            for p in e.params:                     # defaults are evaluated outside: the comprehension's names
+                if p.default is not None:
+                    self.rename(p.default, ren)
             inner = {k: v for k, v in ren.items() if k not in {p.name for p in e.params}}
             self.rename(e.body, inner)
             return e
@@ -673,8 +714,9 @@ class Analyzer:
             self.comp(e, sc)
         elif k == "Lambda":
             fs = self.function(e, e.params, None, e.body, sc)
-            for names in sc.fn_scope().loop_names:
-                fs.snap |= names
+            if not getattr(self, "pyc", False):
+                for names in sc.fn_scope().loop_names:
+                    fs.snap |= names
         elif k == "NamedExpr":
             sc.bind(e.name)
             self.expr(e.value, sc)
@@ -1008,6 +1050,9 @@ class CGen:
 
     def load(self, name, node=None):
         w = self.where(name)
+        if name in self.analyzer.maybe_unbound and w[0] in ("local", "cell"):   # deleted, or `var z` (pycompat)
+            v = f"S[{w[1]}]" if w[0] == "local" else f"((ACell *)S[{w[1]}].o)->v"
+            return f"a_lload({v}, {cstr(name)})"
         if w[0] == "local":
             return f"S[{w[1]}]"
         if w[0] == "cell":
@@ -1094,6 +1139,19 @@ class CGen:
         self.fn = fn
         self.fns.append(fn)
         self.params(params or [])
+        checks = {"Int": ("an Int", "(({v}).t == T_INT || a_is({v}, O_BIG))"), "Str": ("a Str", "a_is({v}, O_STR)"),
+                  "Bool": ("a Bool", "({v}).t == T_BOOL")}
+        for p in params or []:                 # x: Int / Str / Bool: checked when called, as apsi run does
+            t = getattr(p, "type", None)
+            if p.star or p.default is not None or not isinstance(t, A.TName) or t.args or t.name not in checks:
+                continue
+            what, cond = checks[t.name]
+            v = self.load(p.name)
+            line = getattr(scope.node, "line", 0) or 0
+            col = getattr(scope.node, "col", 0) or 0
+            self.emit(f"if (!({cond.format(v=v)})) {{ fr.pos = {(line << 12) | min(col, 4095)}; "
+                      f"a_error(\"TypeError\", \"argument '%s' of %s() must be {what}, got %s\", {cstr(p.name)}, "
+                      f"{cstr(name.split('.')[-1])}, a_type_label({v})); }}")
         for sp in getattr(scope.node, "shape_params", None) or []:     # fn f[B](x: Tensor[B, _]): B from x's shape
             for p in params or []:
                 args = getattr(p.type, "args", None) or []
@@ -1153,6 +1211,8 @@ class CGen:
             slot = fn.local(p.name)
             if p.star == "*":
                 self.emit(f"S[{slot}] = a_rest_args(n, args, {npos});")
+                if getattr(self.analyzer, "pyc", False):           # Python: *args is a tuple
+                    self.emit(f"S[{slot}].o->kind = O_TUPLE;")
                 kwonly = True
             elif p.star == "**":
                 arr = ", ".join(cstr(x) for x in names) or "NULL"
@@ -1255,6 +1315,10 @@ class CGen:
 
     def s_Let(self, s):
         if s.value is None:
+            if getattr(self.analyzer, "pyc", False):   # Python: a name declared but not given a value is unbound
+                for t in s.targets:
+                    if isinstance(t, str):
+                        self.store(t, "a_undef()")
             return
         if len(s.targets) == 1:
             self.assign_pattern(s.targets[0], self.expr(s.value))
@@ -1972,7 +2036,10 @@ if {done}:
         if s.value is None:
             self.emit("a_raise(a_exc);")
             return
-        v = self.expr(s.value)
+        v = self.hold(self.expr(s.value))
+        if getattr(s, "cause", None) is not None:          # raise X from Y: Y is X.__cause__
+            c = self.expr(s.cause)
+            self.emit(f"{v} = a_with_cause({v}, {c});")
         self.emit(f"a_raise({v});")
 
     def s_Assert(self, s):
@@ -2014,7 +2081,7 @@ if {done}:
                 i = self.index(t.index)
                 self.emit(f"a_delitem({o}, {i});")
             elif isinstance(t, A.Name):
-                self.store(t.id, "A_NONE")
+                self.store(t.id, "a_undef()")            # read again: NameError (UnboundLocalError in a function)
             else:
                 raise NativeError("cannot delete this", t)
 
@@ -2534,10 +2601,11 @@ finally:
     def _e_call(self, e):
         f = e.func
         # pyimport("asyncio") / pyimport("math") / pyfrom("collections", "Counter"): the native stand-ins (lib/_py)
-        if isinstance(f, A.Name) and f.id in ("pyimport", "pyfrom") and f.id not in self.mod_scope.bound \
+        if isinstance(f, A.Name) and f.id in ("pyimport", "pyfrom", "pystar") and f.id not in self.mod_scope.bound \
                 and len(e.args) >= 1 and isinstance(e.args[0], A.Str) and e.args[0].value in PY_NATIVE \
                 and (f.id == "pyimport" and len(e.args) == 1 or f.id == "pyfrom" and len(e.args) == 2
-                     and isinstance(e.args[1], A.Str)):
+                     and isinstance(e.args[1], A.Str)
+                     or f.id == "pystar" and all(isinstance(x, A.Str) for x in e.args[1:])):
             r = self.resolve_use(A.Use(e.args[0].value, None, None, True))
             self.py_need(e.args[0].value, e)
             mid, cname, pub = self.local_module(r[1])
@@ -2547,8 +2615,17 @@ finally:
                 if n not in pub:
                     raise NativeError(f"cannot import name '{n}' from '{e.args[0].value}' in a native program", e)
                 return self.hold(f"a_gload(G[{self.gslot(n, mid)}], {cstr(n)})")
+            if f.id == "pystar":                       # from math import *: the names, in order
+                vals = []
+                for a in e.args[1:]:
+                    if a.value not in pub:
+                        raise NativeError(f"cannot import name '{a.value}' from '{e.args[0].value}' in a native program", e)
+                    vals.append(self.hold(f"a_gload(G[{self.gslot(a.value, mid)}], {cstr(a.value)})"))
+                t = self.tmp()
+                self.emit(f"{{ AV it[] = {{{', '.join(vals) or 'A_NONE'}}}; {t} = a_tuple({len(vals)}, it); }}")
+                return t
             return self.module_obj(e.args[0].value, [(n, f"a_gload(G[{self.gslot(n, mid)}], {cstr(n)})") for n in pub])
-        if isinstance(f, A.Name) and f.id in ("pyimport", "pyfrom", "pymodule") and f.id not in self.mod_scope.bound:
+        if isinstance(f, A.Name) and f.id in ("pyimport", "pyfrom", "pymodule", "pystar") and f.id not in self.mod_scope.bound:
             # a Python module: an error if the built program gets here; apsi run gives such a program to the host
             what = e.args[0].value if e.args and isinstance(e.args[0], A.Str) else "a module"
             for x in e.args:

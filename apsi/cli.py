@@ -166,7 +166,7 @@ def _aot_wanted(args):
         return False
     if "@" in str(getattr(args, "allow_ffi", "") or ""):          # pinned libraries (lib@sha256) are checked by the host
         return False
-    return getattr(args, "engine", "compile") in (None, "compile")
+    return getattr(args, "engine", None) is None               # --engine names a host engine: the host runs it
 
 
 def _aot_key(args, entry, perms):
@@ -312,15 +312,32 @@ def _run_aot(args):
         secs = parse_seconds(limit)
     p = subprocess.Popen([exe] + list(args.args or []), env=env)
     try:
-        return p.wait(timeout=secs)
+        import time as _time
+        end = None if secs is None else _time.monotonic() + secs
+        while True:                      # short waits: a Ctrl-C passed to this thread lands between them
+            try:
+                return p.wait(timeout=0.2 if end is None else max(0.0, min(0.2, end - _time.monotonic())))
+            except subprocess.TimeoutExpired:
+                if end is not None and _time.monotonic() >= end:
+                    raise
     except subprocess.TimeoutExpired:                          # --timeout, as on the host
         p.kill()
         p.wait()
         sys.stderr.write(f"\napsi: time limit of {secs:g} s exceeded \u2014 program stopped\n")
         sys.stderr.flush()
         return 124
-    except KeyboardInterrupt:
-        p.wait()
+    except KeyboardInterrupt:                                  # Ctrl-C reached apsi: the program gets it too
+        import signal as _sig
+        try:
+            if os.name != "nt":
+                p.send_signal(_sig.SIGINT)
+            p.wait(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            p.kill()
+            p.wait()
+        if p.returncode != 130:
+            sys.stderr.write("\napsi: interrupted (Ctrl-C)\n")
+            sys.stderr.flush()
         return 130
 
 
@@ -1116,8 +1133,9 @@ def _parser(light=False):
         g.add_argument("--sandbox", action="store_true", help="deny everything, including files")
         g.add_argument("--max-memory", metavar="SIZE", help="memory cap, e.g. 2GB")
         g.add_argument("--timeout", metavar="TIME", help="stop the program after e.g. 30s or 5min")
-        p.add_argument("--engine", choices=["compile", "interp"], default="compile",
-                       help="compile (default, fast) or interp (reference tree-walker)")
+        p.add_argument("--engine", choices=["compile", "interp"], default=None,
+                       help="the Python host's engine: compile (fast) or interp (reference tree-walker); "
+                            "naming one runs the program on the host")
 
     if light == "build":                          # apsi build: only its own parser (no other command's code)
         from . import build as _build

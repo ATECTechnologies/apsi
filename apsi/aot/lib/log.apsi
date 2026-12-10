@@ -231,10 +231,38 @@ fn _split_fields(text):
 
 fn _lv(name) = {"DEBUG": 10, "INFO": 20, "WARN": 30, "WARNING": 30, "ERROR": 40, "CRIT": 50, "CRITICAL": 50}.get(name, 20)
 
+fn _rotated(path):
+    # the older files of a rotated log, oldest first: app.3.log, app.2.log, app.1.log, then app.2026-11-10.log
+    let p = path.replace("\\", "/")
+    let cut = p.rfind("/")
+    let d = p[0:cut] if cut >= 0 else "."
+    let file = p[cut + 1:]
+    let dot = file.rfind(".")
+    let base = file[0:dot] if dot > 0 else file
+    let ext = file[dot:] if dot > 0 else ""
+    var nums = []
+    var days = []
+    for f in sorted(__fs("list", d, none)):
+        if f.startswith(base + ".") and f.endswith(ext if ext != "" else ".log"):
+            let mid = f[len(base) + 1:len(f) - len(ext if ext != "" else ".log")]
+            if mid.isdigit():
+                nums.append([int(mid), f])
+            elif len(mid) == 10 and mid[4] == "-" and mid[7] == "-" and mid.replace("-", "").isdigit():
+                days.append(f)
+    var out = []
+    for x in sorted(nums, key=lambda q: -q[0]):
+        out.append(d + "/" + x[1] if cut >= 0 else x[1])
+    for f in days:
+        out.append(d + "/" + f if cut >= 0 else f)
+    return out
+
 fn read(path, level=none, grep=none, last=none, name=none, older=false):
     let want = LEVELS.get(str(level).lower(), 0) if level != none else 0
     var out = []
-    for line in read_text(path).splitlines():
+    var text = ""
+    for p in (_rotated(path) if older else []):
+        text = text + read_text(p) + "\n"
+    for line in (text + read_text(path)).splitlines():
         if line.strip() == "":
             continue
         var rec = none

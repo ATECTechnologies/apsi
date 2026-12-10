@@ -167,8 +167,19 @@ int a_cplx_eq(AV a, AV b) {
 static void cx_num(char *out, size_t cap, double x) {
     if (isnan(x)) snprintf(out, cap, "nan"); else if (isinf(x)) snprintf(out, cap, x > 0 ? "inf" : "-inf"); else a_float_repr(x, out, cap);
 }
+extern int a_pymode;
+static void py_cx_num(char *out, size_t cap, double x) {       /* Python's complex parts: 2 not 2.0 */
+    cx_num(out, cap, x); size_t L = strlen(out);
+    if (L > 2 && !strcmp(out + L - 2, ".0")) out[L - 2] = 0;
+}
 char *a_cplx_scalar_text(AV v) {
-    char r[64], i[64], *s = (char *)malloc(160); double im = CX(v)->im;
+    char r[64], i[64], *s = (char *)malloc(160); double im = CX(v)->im, re = CX(v)->re;
+    if (a_pymode) {                                            /* use pycompat: (2+4j), 4j */
+        py_cx_num(i, sizeof i, fabs(im));
+        if (re == 0 && !signbit(re)) { snprintf(s, 160, "%s%sj", im < 0 ? "-" : "", i); return s; }
+        py_cx_num(r, sizeof r, re);
+        snprintf(s, 160, "(%s%s%sj)", r, im >= 0 || isnan(im) ? "+" : "-", i); return s;
+    }
     cx_num(r, sizeof r, CX(v)->re); cx_num(i, sizeof i, fabs(im));
     snprintf(s, 160, "%s%s%si", r, im >= 0 || isnan(im) ? "+" : "-", i); return s;
 }

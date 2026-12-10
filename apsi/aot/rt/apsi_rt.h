@@ -133,6 +133,7 @@ A_CC void a_overflow(void);
 extern AHandler *a_handler;
 extern AV a_exc;                           /* the exception being raised / handled (an instance) */
 _Noreturn void a_raise(AV exc);
+AV a_with_cause(AV e, AV cause);       /* raise e from cause */
 _Noreturn void a_error(const char *type, const char *fmt, ...);
 A_CC int a_exc_matches(AV exc, AV cls);
 extern const char *a_file, *a_source;
@@ -151,7 +152,7 @@ A_CC AV a_cplx_attr(AV v, const char *name);
 A_CC AV a_big_binop(int op, AV a, AV b); A_CC AV a_big_neg(AV a); A_CC char *a_big_text(AV v); A_CC char *a_big_format(AV v, const char *spec);
 A_CC uint64_t a_big_hash(AV v); A_CC double a_big_float(AV v); A_CC AV a_big_parse(const char *s); A_CC AV a_big_from_double(double d); A_CC AV a_dec_from_big(AV a);
 A_CC AV a_task_new(int n, AV *args, struct ADict *kw); A_CC int a_in_task(void); A_CC AV a_cplx_iter_list(AV v); A_CC const char *a_cplx_type(AV v);
-A_CC void a_float_repr(double x, char *out, size_t cap); A_CC const char *a_tname(AV v); A_CC void a_slice_bounds(AV slice, int64_t n, int64_t *lo, int64_t *hi, int64_t *st);
+A_CC void a_float_repr(double x, char *out, size_t cap); A_CC const char *a_tname(AV v); A_CC const char *a_type_label(AV v); A_CC void a_slice_bounds(AV slice, int64_t n, int64_t *lo, int64_t *hi, int64_t *st);
 A_CC AV a_list(int64_t n, AV *items);
 A_CC AV a_tuple(int64_t n, AV *items);
 A_CC AV a_dict(void);
@@ -332,4 +333,7 @@ static inline AV a_getitem_at(AV o, AV i, int pos) {      /* a list or tuple rea
 }
 static inline int a_test(AV v) { if (v.t == T_BOOL || v.t == T_INT) return v.i != 0; return a_truthy(v); }
 static inline AV a_gload(AV v, const char *name) { return (uint8_t)v.tw == 255 ? a_gundef(name) : v; }
+AV a_lundef(const char *name);
+static inline AV a_lload(AV v, const char *name) { return (uint8_t)v.tw == 255 ? a_lundef(name) : v; }   /* a deleted local */
+static inline AV a_undef(void) { AV v; v.tw = 255; v.i = 0; return v; }
 #endif

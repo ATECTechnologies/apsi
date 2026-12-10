@@ -99,7 +99,7 @@ void a_root(AV *slots, int n) {
 }
 
 /* the class objects of the built-in exceptions (kept alive as roots) */
-#define A_NEXC 46
+#define A_NEXC 47
 static AV a_exc_classes[A_NEXC];
 static const char *a_exc_names[A_NEXC] = {
     "BaseException", "Exception", "ArithmeticError", "ZeroDivisionError", "OverflowError", "ValueError", "TypeError",
@@ -108,9 +108,10 @@ static const char *a_exc_names[A_NEXC] = {
     "FloatingPointError", "FileNotFoundError", "FileExistsError", "PermissionError", "TimeoutError", "ConnectionError",
     "UnicodeError", "MemoryError", "EOFError", "ImportError", "ShapeError", "UserError", "IsADirectoryError",
     "ModuleNotFoundError", "UnicodeDecodeError", "UnicodeEncodeError", "ConnectionRefusedError", "ConnectionResetError",
-    "ConnectionAbortedError", "BrokenPipeError", "NotADirectoryError", "SystemExit", "GeneratorExit", "InvalidOperation", "DivisionByZero", "StopAsyncIteration"};
+    "ConnectionAbortedError", "BrokenPipeError", "NotADirectoryError", "SystemExit", "GeneratorExit", "InvalidOperation", "DivisionByZero", "StopAsyncIteration",
+    "UnboundLocalError"};
 static const int a_exc_base[A_NEXC] = {-1, 0, 1, 2, 2, 1, 1, 1, 7, 7, 1, 1, 1, 12, 1, 1, 5, 1, 12, 0,
-    2, 17, 17, 17, 17, 17, 5, 1, 1, 1, 5, 12, 17, 29, 26, 26, 25, 25, 25, 25, 17, 0, 0, 2, 3, 1};
+    2, 17, 17, 17, 17, 17, 5, 1, 1, 1, 5, 12, 17, 29, 26, 26, 25, 25, 25, 25, 17, 0, 0, 2, 3, 1, 11};
 
 static void mark(AV v);
 struct AGen; static void gen_mark(struct AGen *g); static void gen_free(struct AGen *g); static void gen_mark_callers(void); static const char *gen_name(AObj *o);
@@ -669,6 +670,9 @@ _Noreturn void a_raise(AV exc) {
             fprintf(stderr, "%s:%d:%d: ValueError: %s\n", file, line, col, STR(msg)->s);
         else if (shown_kind_only)                                                       /* as apsi run */
             fprintf(stderr, "%s:%d:%d: PermissionError: %s\n", file, line, col, STR(msg)->s);
+        else if (s && !strcmp(s->cls->name->s, "TypeError") && !a_pymode && !strncmp(STR(msg)->s, "argument '", 10)
+                 && strstr(STR(msg)->s, "() must be "))                                 /* x: Int checked at the call */
+            fprintf(stderr, "%s:%d:%d: TypeError: %s\n", file, line, col, STR(msg)->s);
         else if (s && !strcmp(s->cls->name->s, "AssertionError") && !a_pymode)          /* as apsi run */
             fprintf(stderr, "%s:%d:%d: AssertionError: %s\n", file, line, col, STR(msg)->s);
         else if (exc_reports_kind(s)) fprintf(stderr, "%s:%d:%d: %s: %s\n", file, line, col, s->cls->name->s, STR(msg)->s);
@@ -752,6 +756,11 @@ uint64_t a_hash(AV v) {
         return h;
     }
     case O_LIST: case O_DICT: case O_SET: case O_BYTEARRAY: a_error("TypeError", "unhashable type: '%s'", tname(v));
+    case O_INST: {                                /* a class's own __hash__ (with its __eq__: equal objects meet) */
+        AV h = a_getattr(v, "__hash__");
+        if (h.t != 255 && !a_is(h, O_BUILTIN)) { AV r = a_call(h, 0, NULL, NULL); if (r.t == T_INT) return (uint64_t)r.i * 0x9e3779b97f4a7c15ull + 1; }
+        return (uint64_t)(uintptr_t)v.o * 0x9e3779b97f4a7c15ull;
+    }
     default: return (uint64_t)(uintptr_t)v.o * 0x9e3779b97f4a7c15ull;
     }
 }
@@ -1053,7 +1062,15 @@ static void repr_into(SB *b, AV v, int repr) {
         for (AClass *c = ec; c; c = c->base) if ((AObj *)c == a_exc_classes[0].o) is_exc = 1;
         if (is_exc) {
             AV m = dict_get_str(s->attrs, "message");
-            if (repr) { sb_puts(b, ec->name->s); sb_puts(b, "("); if (m.t != 255 && a_is(m, O_STR)) py_str_repr(b, STR(m)); sb_puts(b, ")"); }
+            AV ar = dict_get_str(s->attrs, "args");
+            if (repr && a_is(ar, O_TUPLE) && LIST(ar)->len != 1) {          /* Python: repr of each argument */
+                sb_puts(b, ec->name->s); sb_puts(b, "(");
+                for (int64_t i = 0; i < LIST(ar)->len; i++) { if (i) sb_puts(b, ", "); if (a_is(LIST(ar)->v[i], O_STR)) py_str_repr(b, STR(LIST(ar)->v[i])); else repr_into(b, LIST(ar)->v[i], 1); }
+                sb_puts(b, ")");
+            }
+            else if (repr && a_is(ar, O_TUPLE) && !a_is(LIST(ar)->v[0], O_STR)) { sb_puts(b, ec->name->s); sb_puts(b, "("); repr_into(b, LIST(ar)->v[0], 1); sb_puts(b, ")"); }
+            else if (repr && a_is(ar, O_TUPLE)) { sb_puts(b, ec->name->s); sb_puts(b, "("); py_str_repr(b, STR(LIST(ar)->v[0])); sb_puts(b, ")"); }
+            else if (repr) { sb_puts(b, ec->name->s); sb_puts(b, "("); if (m.t != 255 && a_is(m, O_STR)) py_str_repr(b, STR(m)); sb_puts(b, ")"); }
             else if (m.t != 255) repr_into(b, m, 0);
             return;
         }
@@ -1801,7 +1818,10 @@ static _Noreturn void a_key_error(AV k) {
     SB b = {0};
     if (a_is(k, O_STR)) py_str_repr(&b, STR(k)); else repr_into(&b, k, 1);
     AV m = sb_done(&b);
-    a_error("KeyError", "%s", STR(m)->s);
+    AV e = make_exc(a_exc_classes[exc_index("KeyError")], m);    /* str(e) is the key's repr, e.args the key (Python) */
+    a_dict_set(((AInst *)e.o)->attrs, a_str("args"), a_tuple(1, &k));
+    a_dict_set(((AInst *)e.o)->attrs, a_str("__apsi_rt__"), a_bool(1));
+    a_raise(e);
 }
 int64_t a_len(AV o) {
     if (a_is_tn(o)) return a_tensor_len(o);
@@ -1990,6 +2010,7 @@ typedef struct AGen {
     AFrame *caller_frame; AHandler *caller_handler, *handler; int caller_ntmp;
     struct AGen *outer;
     AV ret; int coro;                         /* the body's return value; an async fn's coroutine */
+    int throwing; AV thrown;                  /* close() / throw(): raised where the generator waits */
 #ifdef _WIN32
     void *fiber, *caller_fiber;
 #else
@@ -2003,7 +2024,7 @@ static const char *gen_name(AObj *o) { return ((AGen *)o)->fn ? ((AGen *)o)->fn-
 #define GEN_STACK (512 * 1024)
 
 static void gen_mark(AGen *g) {
-    mark_obj((AObj *)g->fn); mark(g->args); mark(g->kw); mark(g->value); mark(g->exc); mark(g->ret);
+    mark_obj((AObj *)g->fn); mark(g->args); mark(g->kw); mark(g->value); mark(g->exc); mark(g->ret); mark(g->thrown);
     if (g->state == 1) {
         for (AFrame *f = g->top; f; f = f->prev) { for (int i = 0; i < f->n; i++) mark(f->slots[i]); if (f == g->base) break; }
         for (int i = 0; i < g->ntmp; i++) mark(g->tmp[i]);
@@ -2120,6 +2141,11 @@ AV a_yield(AV v) {
     g->base = f; g->top = a_frame; g->handler = a_handler;
     g->value = v; g->state = 1;
     gen_switch_out(g);
+    if (g->throwing) {                            /* close() or throw(): the exception comes out of this yield */
+        g->throwing = 0; AV e = g->thrown; g->thrown = A_NONE;
+        if (e.t == T_NONE) a_error("GeneratorExit", "");
+        a_raise(e);
+    }
     return g->value;                              /* what the caller sent (none for next()) */
 }
 /* a task of `use parallel`: any callable run on a stack of its own, switched to and from cooperatively */
@@ -2146,6 +2172,33 @@ AV a_gen_step(AV gv, AV send) {
     return a_tuple(2, p);
 }
 int a_is_coro(AV v) { return a_is(v, O_GEN) && ((AGen *)v.o)->coro; }
+static const char *exc_class_name(AV e) { return a_is(e, O_INST) ? ((AInst *)e.o)->cls->name->s : ""; }
+/* g.close(): GeneratorExit where it waits, so its finally blocks run; a generator not started just ends */
+static A_CC AV m_gen_close(int n, AV *a, ADict *kw, AV s) {
+    (void)n; (void)a; (void)kw; AGen *g = (AGen *)s.o;
+    if (g->state == 0) { g->state = 3; return A_NONE; }
+    if (g->state != 1) return A_NONE;
+    g->throwing = 1; g->thrown = A_NONE;
+    AHandler h; AV v;
+    if (!A_TRY(h)) {
+        int more = gen_resume(g, A_NONE, &v);
+        a_handler = h.prev;
+        if (more) a_error("RuntimeError", "generator ignored GeneratorExit");
+    } else {
+        a_handler = h.prev; a_frame = h.frame; a_ntmp = h.ntmp;
+        const char *k = exc_class_name(a_exc);
+        if (strcmp(k, "GeneratorExit") && strcmp(k, "StopIteration")) a_raise(a_exc);
+    }
+    return A_NONE;
+}
+/* g.throw(e): e raised where the generator waits; returns what it yields next */
+static A_CC AV m_gen_throw(int n, AV *a, ADict *kw, AV s) {
+    (void)kw; AGen *g = (AGen *)s.o; AV e = n ? a[0] : A_NONE;
+    if (a_is(e, O_CLASS)) e = a_call(e, 0, NULL, NULL);
+    if (g->state != 1) a_raise(e);
+    g->throwing = 1; g->thrown = e;
+    AV v; if (!gen_resume(g, A_NONE, &v)) a_error("StopIteration", ""); return v;
+}
 static A_CC AV m_gen_send(int n, AV *a, ADict *kw, AV s) { (void)kw; AV v; if (!gen_resume((AGen *)s.o, n ? a[0] : A_NONE, &v)) a_error("StopIteration", ""); return v; }
 
 /* =================================================================== iteration */
@@ -2465,12 +2518,46 @@ static _Noreturn void a_no_attr(AV o, const char *name, const char *hint) {
     AV tn = b_type(1, &o, NULL, A_NONE);
     a_error("AttributeError", "%s has no attribute '%s'%s", a_is(tn, O_STR) ? STR(tn)->s : tname(o), name, hb);
 }
+/* x.__len__() and the other special methods of the built-in types (Python programs call them by name) */
+static A_CC AV dm_len(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return a_int(a_len(s)); }
+static A_CC AV dm_str(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return a_to_str(s); }
+static A_CC AV dm_repr(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return a_repr(s); }
+static A_CC AV dm_hash(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return a_int((int64_t)a_hash(s)); }
+static A_CC AV dm_contains(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_bool(a_contains(s, a[0])); }
+static A_CC AV dm_getitem(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_getitem(s, a[0]); }
+static A_CC AV dm_iter(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return a_iter(s); }
+static A_CC AV dm_eq(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_cmpv(OP_EQ, s, a[0]); }
+static A_CC AV dm_ne(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_cmpv(OP_NE, s, a[0]); }
+static A_CC AV dm_lt(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_cmpv(OP_LT, s, a[0]); }
+static A_CC AV dm_add(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_binop(OP_ADD, s, a[0]); }
+static A_CC AV dm_mul(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_binop(OP_MUL, s, a[0]); }
+static AV builtin_dunder(AV o, const char *name) {
+    static const struct { const char *n; ABuiltinFn f; } t[] = {{"__len__", dm_len}, {"__str__", dm_str}, {"__repr__", dm_repr},
+        {"__hash__", dm_hash}, {"__contains__", dm_contains}, {"__getitem__", dm_getitem}, {"__iter__", dm_iter},
+        {"__eq__", dm_eq}, {"__ne__", dm_ne}, {"__lt__", dm_lt}, {"__add__", dm_add}, {"__mul__", dm_mul}};
+    if (name[0] != '_' || name[1] != '_' || a_is(o, O_INST) || a_is(o, O_CLASS)) return (AV){.tw = 255};
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) if (!strcmp(t[i].n, name)) return a_builtin(t[i].n, t[i].f, o);
+    return (AV){.tw = 255};
+}
+AV a_with_cause(AV e, AV cause) {
+    if (a_is(e, O_CLASS)) e = a_call(e, 0, NULL, NULL);
+    if (a_is(cause, O_CLASS)) cause = a_call(cause, 0, NULL, NULL);
+    if (a_is(e, O_INST)) { a_dict_set(((AInst *)e.o)->attrs, a_str("__cause__"), cause); a_dict_set(((AInst *)e.o)->attrs, a_str("__suppress_context__"), a_bool(1)); }
+    return e;
+}
 AV a_attr(AV o, const char *name) {
     if (a_is(o, O_QTY)) { AV r = qty_attr(o, name); if (r.t != 255) return r; }
     AV v = a_getattr(o, name);
     if (v.t == 255 && a_is(o, O_INST) && strcmp(name, "__getattr__")) {   /* the class's __getattr__, for names it lacks */
         AV f = inst_method(o, "__getattr__");
         if (f.t != 255) { AV k = a_str(name); return a_call(f, 1, &k, NULL); }
+    }
+    if (v.t == 255) v = builtin_dunder(o, name);
+    if (v.t == 255 && a_is(o, O_INST) && (!strcmp(name, "__cause__") || !strcmp(name, "__context__"))) v = A_NONE;
+    if (v.t == 255 && a_is(o, O_INST) && !strcmp(name, "__dict__")) {      /* the object's attributes, as a dict */
+        ADict *at = ((AInst *)o.o)->attrs; v = a_dict();
+        for (int64_t i = 0; i < at->nent; i++) if (at->e[i].used && !(a_is(at->e[i].k, O_STR) && !strncmp(STR(at->e[i].k)->s, "__apsi", 6)))
+            a_dict_set(DICT(v), at->e[i].k, at->e[i].v);
     }
     if (v.t == 255) {
         const char *h = attr_hint(o, name);
@@ -2555,6 +2642,8 @@ AV a_call(AV f, int n, AV *args, ADict *kw) {
             else {
                 AV d = class_lookup(c, chain[ci]->fields[i]->s);
                 if (d.t == 255) a_error("TypeError", "%s() missing field '%s'", c->name->s, chain[ci]->fields[i]->s);
+                if (a_is(d, O_INST) && !strcmp(((AInst *)d.o)->cls->name->s, "_DefaultFactory"))   /* field(default_factory=...): */
+                    d = a_call(a_getattr(d, "factory"), 0, NULL, NULL);                            /* a new value each time */
                 v = d;
             }
             a_dict_set(s->attrs, key, v);
@@ -2855,12 +2944,12 @@ static A_CC AV m_str_join(int n, AV *a, ADict *kw, AV s) {
     return sb_done(&b);
 }
 static A_CC AV m_str_replace(int n, AV *a, ADict *kw, AV s) {
-    (void)n; (void)kw;
     AStr *o = STR(a[0]), *w = STR(a[1]); const char *p = STR(s)->s; int64_t len = STR(s)->len;
-    if (o->len == 0) return s;
+    AV cv; int64_t count = n > 2 && a[2].t == T_INT ? a[2].i : (kw && a_dict_get(kw, a_str("count"), &cv) && cv.t == T_INT) ? cv.i : -1;
+    if (o->len == 0 || count == 0) return s;
     SB b = {0}; int64_t i = 0;
     while (i < len) {
-        if (i + o->len <= len && !memcmp(p + i, o->s, (size_t)o->len)) { sb_put(&b, w->s, w->len); i += o->len; }
+        if (count != 0 && i + o->len <= len && !memcmp(p + i, o->s, (size_t)o->len)) { sb_put(&b, w->s, w->len); i += o->len; if (count > 0) count--; }
         else { sb_put(&b, p + i, 1); i++; }
     }
     return sb_done(&b);
@@ -3269,7 +3358,7 @@ static AV method_of(AV o, const char *name) {
         M("pop", m_dict_pop); M("setdefault", m_dict_setdefault); M("update", m_dict_update); M("clear", m_list_clear);
         M("copy", m_list_copy); M("popitem", m_dict_popitem);
         break;
-    case O_GEN: M("send", m_gen_send); break;
+    case O_GEN: M("send", m_gen_send); M("close", m_gen_close); M("throw", m_gen_throw); break;
     case O_SET: M("add", m_set_add); M("discard", m_set_discard); M("remove", m_dict_pop); M("clear", m_list_clear); M("copy", m_list_copy);
         M("union", m_set_union); M("intersection", m_set_intersection); M("difference", m_set_difference);
         M("symmetric_difference", m_set_symdiff); M("update", m_set_update); M("issubset", m_set_issubset);
@@ -3318,7 +3407,15 @@ static A_CC AV b_int(int n, AV *a, ADict *kw, AV self) {
     if (a_is(v, O_BIG)) return v;
     if (a_is(v, O_STR)) {
         int base = n > 1 ? (int)a[1].i : 10; char *end; AV st = strip_any(v, 0, NULL, 1, 1);
-
+        {   /* as Python: a 0b / 0o / 0x prefix that matches the base (base 0: the prefix decides), _ between digits */
+            const char *q0 = STR(st)->s; size_t L = strlen(q0); char *cb = (char *)malloc(L + 2), *w = cb; const char *q = q0;
+            if (*q == '+' || *q == '-') *w++ = *q++;
+            char p1 = q[0] == '0' ? (char)(q[1] | 32) : 0;
+            if (base == 0) base = p1 == 'x' ? 16 : p1 == 'o' ? 8 : p1 == 'b' ? 2 : 10;
+            if ((p1 == 'x' && base == 16) || (p1 == 'o' && base == 8) || (p1 == 'b' && base == 2)) q += 2;
+            for (; *q; q++) if (*q != '_' || (q > q0 && q[1] && q[-1] != '_')) *w++ = *q;
+            *w = 0; st = a_str(cb); free(cb);
+        }
         errno = 0; long long r = strtoll(STR(st)->s, &end, base);
         if (errno == ERANGE && base == 10) { AV big = a_big_parse(STR(st)->s); if (big.t != T_NONE) return big; }
         if (errno == ERANGE && base >= 2 && base <= 36) {        /* beyond 64 bits in another base: digit by digit */
@@ -3362,7 +3459,13 @@ static A_CC AV b_tuple(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self;
 static A_CC AV b_dict(int n, AV *a, ADict *kw, AV self) {
     (void)self; AV d = a_dict();
     if (n) {
+        AV ks = a_is(a[0], O_INST) ? a_getattr(a[0], "keys") : (AV){.tw = 255};
         if (a_is(a[0], O_DICT)) m_dict_update(1, a, NULL, d);
+        else if (ks.t != 255) {             /* a mapping (defaultdict, Counter, ...): its keys, then each value */
+            int sp = a_ntmp; A_PUSH(d); AV it = a_iter(a_call(ks, 0, NULL, NULL)), k; A_PUSH(it);
+            while (a_next(it, &k)) { A_PUSH(k); a_dict_set(DICT(d), k, a_getitem(a[0], k)); a_ntmp--; }
+            a_ntmp = sp;
+        }
         else { int sp = a_ntmp; A_PUSH(d); AV it = a_iter(a[0]), x; A_PUSH(it); while (a_next(it, &x)) { AV kv[2]; A_PUSH(x); a_unpack(x, 2, kv); a_ntmp--; a_dict_set(DICT(d), kv[0], kv[1]); } a_ntmp = sp; }
     }
     if (kw) m_dict_update(0, NULL, kw, d);
@@ -3392,12 +3495,23 @@ static A_CC AV b_sum(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0]))
     if (n && (a[0].t == T_INT || a[0].t == T_FLOAT || a[0].t == T_BOOL || a_is(a[0], O_QTY)))   /* sum of one number, as numpy */
         return n > 1 ? a_add(a[1], a[0]) : (a[0].t == T_BOOL ? a_int(a[0].i) : a[0]);
     int sp = a_ntmp; AV acc = n > 1 ? a[1] : a_int(0), it = a_iter(a[0]), x; A_PUSH(it); A_PUSH(acc);
-    while (a_next(it, &x)) { acc = a_add(acc, x); a_tmp[sp + 1] = acc; }
+    int comp = 0; double f = 0, c = 0;   /* floats: Neumaier's compensated sum, as Python 3.12 (sum([0.1] * 10) == 1.0) */
+    while (a_next(it, &x)) {
+        if ((acc.t == T_FLOAT || comp) && (x.t == T_FLOAT || x.t == T_INT || x.t == T_BOOL)) {
+            if (!comp) { comp = 1; f = acc.f; c = 0; }
+            double y = x.t == T_FLOAT ? x.f : (double)x.i, t = f + y;
+            if (isfinite(t)) c += fabs(f) >= fabs(y) ? (f - t) + y : (y - t) + f;
+            f = t; continue;
+        }
+        if (comp) { acc = a_float(c && isfinite(c) ? f + c : f); comp = 0; }
+        acc = a_add(acc, x); a_tmp[sp + 1] = acc;
+    }
+    if (comp) acc = a_float(c && isfinite(c) ? f + c : f);
     a_ntmp = sp; return acc;
 }
 static A_CC AV b_sorted(int n, AV *a, ADict *kw, AV self) { (void)n; (void)self; AV l = collect(a[0]); sort_list(LIST(l), kwarg(kw, "key", A_NONE), a_truthy(kwarg(kw, "reverse", a_bool(0)))); return l; }
 static A_CC AV b_reversed(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; AV l = (a_is(a[0], O_LIST) || a_is(a[0], O_TUPLE)) ? a[0] : collect(a[0]); AV it = new_iter(IT_REV, l); ((AIter *)it.o)->pos = LIST(l)->len - 1; return it; }
-static A_CC AV b_enumerate(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV src = a_iter(a[0]); AV it = new_iter(IT_ENUM, a[0]); ((AIter *)it.o)->aux = src; ((AIter *)it.o)->pos = n > 1 ? a[1].i : 0; return it; }
+static A_CC AV b_enumerate(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV src = a_iter(a[0]); AV it = new_iter(IT_ENUM, a[0]); ((AIter *)it.o)->aux = src; AV st; ((AIter *)it.o)->pos = n > 1 ? a[1].i : (kw && a_dict_get(kw, a_str("start"), &st) && st.t == T_INT) ? st.i : 0; return it; }
 static A_CC AV b_zip(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AList *its = new_list(n, O_LIST); int sp = a_ntmp; A_PUSH(a_obj(its)); for (int i = 0; i < n; i++) its->v[i] = A_NONE; for (int i = 0; i < n; i++) its->v[i] = a_iter(a[i]); a_ntmp = sp; AV it = new_iter(IT_ZIP, A_NONE); ((AIter *)it.o)->aux = a_obj(its); return it; }
 static A_CC AV b_zip(int n, AV *a, ADict *kw, AV self);
 static A_CC AV b_map(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self;
@@ -4170,7 +4284,7 @@ char *a_stack_lo = NULL;
 static char *overflow_lo = NULL;
 void a_stack_overflow(void) {
     overflow_lo = a_stack_lo; a_stack_lo = NULL;     /* the last MB is room to build and report the error */
-    a_error("RuntimeError", "maximum recursion depth exceeded");
+    a_error("RecursionError", "maximum recursion depth exceeded");
 }
 void a_stack_rearm(char *p) {             /* the error was caught and the stack unwound: watch again */
     if (overflow_lo && p > overflow_lo + ((size_t)4 << 20)) { a_stack_lo = overflow_lo; overflow_lo = NULL; }
@@ -4180,12 +4294,12 @@ static void stack_init(void) {
 #ifndef _WIN32
     struct rlimit rl;
     if (!getrlimit(RLIMIT_STACK, &rl)) {
-        rlim_t want = (rlim_t)1 << 30;
+        rlim_t want = (rlim_t)1 << 28;        /* 256 MB, as on Windows: millions of calls deep, then a RecursionError */
         if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want) {
             rlim_t to = rl.rlim_max == RLIM_INFINITY || rl.rlim_max > want ? want : rl.rlim_max;
             if (to > rl.rlim_cur) { rl.rlim_cur = to; setrlimit(RLIMIT_STACK, &rl); getrlimit(RLIMIT_STACK, &rl); }
         }
-        room = rl.rlim_cur == RLIM_INFINITY ? ((size_t)1 << 30) : (size_t)rl.rlim_cur;
+        room = rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur > ((rlim_t)1 << 28) ? ((size_t)1 << 28) : (size_t)rl.rlim_cur;
     }
 #endif
 #ifdef _WIN32
@@ -4324,6 +4438,7 @@ void a_unpack_star(AV v, int before, int after, AV *out) {
     a_ntmp = sp;
 }
 AV a_gundef(const char *name) { a_error("NameError", "name '%s' is not defined", name); }
+AV a_lundef(const char *name) { a_error("UnboundLocalError", "cannot access local variable '%s' where it is not associated with a value", name); }
 AV a_fmt_spec(AV v, AV spec) { return a_format(v, STR(a_to_str(spec))->s); }
 
 AV a_module(const char *name, int n, const char **names, AV *vals) {
@@ -4402,6 +4517,13 @@ const char *a_c_str(AV v) { if (v.t == T_NONE) return NULL; return STR(a_to_str(
 /* for apsi_cplx.c */
 void a_float_repr(double x, char *out, size_t cap) { float_repr(x, out, cap); }
 const char *a_tname(AV v) { return tname(v); }
+static A_CC AV b_type(int n, AV *a, ADict *kw, AV self);
+const char *a_type_label(AV v) {               /* Apsi's name of a value's type: Int, Str, List, a class's name */
+    AV t = b_type(1, &v, NULL, A_NONE);
+    if (a_is(t, O_STR)) return STR(t)->s;
+    if (a_is(t, O_CLASS)) return ((AClass *)t.o)->name->s;
+    return tname(v);
+}
 void a_slice_bounds(AV sl, int64_t n, int64_t *lo, int64_t *hi, int64_t *st) { slice_bounds((ASlice *)sl.o, n, lo, hi, st); }
 
 /* ---- operations with their place in the source: the place is set only while the general path runs */

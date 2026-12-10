@@ -39,7 +39,7 @@ class GenCache(unittest.TestCase):
             fh.write(textwrap.dedent(src).lstrip())
 
     def run_main(self, name="main.apsi"):
-        r = subprocess.run([sys.executable, "-m", "apsi", "run", name], cwd=self.dir, env=self.env,
+        r = subprocess.run([sys.executable, "-m", "apsi", "run", "--python", name], cwd=self.dir, env=self.env,
                            capture_output=True, text=True, timeout=120)
         return (r.stdout + r.stderr).strip()
 

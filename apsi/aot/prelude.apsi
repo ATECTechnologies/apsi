@@ -1054,3 +1054,60 @@ fn cpu_peak():
     elif exists("/proc/cpuinfo") and " ht " in read_text("/proc/cpuinfo"):
         cores = max(1, threads // 2)
     return record(threads=threads, cores=cores, simd=name, ghz=ghz, peak_gflops=cores * lanes * 4 * ghz if ghz != none else none)
+
+# enumerations: `enum Color:` declarations call enum_type("Color", [["RED", none], ["GREEN", 5], ...]) (as apsi run)
+class _EnumMember:
+    var name = ""
+    var value = none
+    var _owner = ""
+    fn __repr__(self) = f"<{self._owner}.{self.name}: {repr(self.value)}>"
+    fn __str__(self) = f"{self._owner}.{self.name}"
+
+class _EnumType:
+    var __name__ = ""
+    var _members = []
+    var _by_name = {}
+    fn __getattr__(self, k):
+        if k in self._by_name:
+            return self._by_name[k]
+        raise AttributeError(f"{self.__name__} has no member '{k}'")
+    fn __getitem__(self, k):
+        if k in self._by_name:
+            return self._by_name[k]
+        raise KeyError(k)
+    fn __call__(self, v):
+        for m in self._members:
+            if m.value == v:
+                return m
+        raise ValueError(f"{repr(v)} is not a valid {self.__name__}")
+    fn __iter__(self) = iter(self._members)
+    fn __len__(self) = len(self._members)
+    fn __contains__(self, m) = m in self._members
+    fn __repr__(self) = f"<enum '{self.__name__}'>"
+
+fn enum_type(name, members):
+    var t = _EnumType()
+    t.__name__ = str(name)
+    var ms = []
+    var by = {}
+    var nxt = 0
+    for m in members:
+        let n = str(m[0])
+        var v = m[1]
+        if n in by:
+            raise RuntimeError(f"enum {name}: the member {n} twice")
+        if v == none:
+            v = nxt
+        if isinstance(v, bool) or not (isinstance(v, int) or isinstance(v, float) or isinstance(v, str)):
+            raise RuntimeError(f"enum {name}.{n}: a value is a number or text")
+        if isinstance(v, int):
+            nxt = v + 1
+        var e = _EnumMember()
+        e.name = n
+        e.value = v
+        e._owner = str(name)
+        ms.append(e)
+        by[n] = e
+    t._members = ms
+    t._by_name = by
+    return t

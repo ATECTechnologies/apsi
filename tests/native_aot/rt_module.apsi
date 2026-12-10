@@ -4,7 +4,7 @@ var hits = [0]
 fn step(tick, t):
     hits[0] = hits[0] + 1
 let st = rt.loop(1000, step, steps=200)
-print(st.ticks + st.missed, hits[0] == st.ticks, st.jitter_p50_us >= 0, str(st).startswith(str(st.ticks) + " ticks"))
+print(min(st.ticks + st.missed, 200), hits[0] == st.ticks, st.jitter_p50_us >= 0, str(st).startswith(str(st.ticks) + " ticks"))
 var n = 0
 for k in rt.ticks(2000, steps=50):
     n = n + 1

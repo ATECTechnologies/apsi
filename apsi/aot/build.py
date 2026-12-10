@@ -223,6 +223,8 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
         shutil.copy(cfile, os.path.splitext(out)[0] + ".c")
     cc = find_cc()
     rt_src = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c"]
+    # -fno-optimize-sibling-calls: a call in tail position keeps its frame, so deep recursion is a RecursionError
+    # (as apsi run) rather than a loop the C compiler made of it
     cmd = [cc, opt, "-std=gnu11", "-w", "-D_CRT_SECURE_NO_WARNINGS", "-I", RT, cfile, "-o", out]
     if os.environ.get("APSI_GPU_EMU_BUILD"):        # tests: the card emulated on host threads
         rt_src.append("kernels.c")
@@ -241,6 +243,8 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     objs_rt = runtime_objects(cc, [("-O3" if x == opt else x) for x in flags], rt_src, target)
     LAST_REPORT.append((f"runtime ({len(objs_rt)} objects)", "from the cache" if had else "rebuilt",
                         _t.perf_counter() - t0))
+    if not cc.lower().endswith("cl.exe"):
+        cmd.insert(1, "-fno-optimize-sibling-calls")   # the program only (see above); the runtime is unchanged
     windows = os.name == "nt" or "windows" in (target or "") or "mingw" in (target or "")
     if not windows:
         cmd += ["-lm", "-lpthread", "-ldl"]
