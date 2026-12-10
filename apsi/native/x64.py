@@ -1,0 +1,1265 @@
+"""Apsi's own machine-code back end: the LLVM IR the native compiler builds (llvmlite.ir objects, in memory) to an
+x86-64 object file (ELF on Linux, COFF on Windows) with no LLVM, no llvmlite binary and no C compiler.
+
+    obj_bytes = compile_module(module, exported=["apsi_direct_..."], fmt="elf")
+
+It takes the subset of LLVM IR that apsi/native/compiler.py writes for scalar code, lists and arrays: integer
+arithmetic of 1 to 64 bits, double arithmetic and comparisons, the overflow intrinsics, loads, stores, getelementptr,
+structs and arrays as values, phi, select, calls between the module's functions and calls of C library functions.
+Anything else raises Unsupported and the caller uses another way (clang or llvmlite), so a program never depends on
+what this back end lacks.
+
+The code is simple and checkable rather than fast: every IR value has its own stack slot, each instruction loads its
+operands into rax / rcx / xmm0 / xmm1, computes and stores the result. It is several times slower than LLVM -O3 on
+tight loops (docs/NATIVE.md has measurements) and many times faster than the ordinary compiled body.
+
+Calling conventions: functions the module exports follow the platform's C convention (System V or Windows x64) for
+scalar and pointer arguments; the module's own functions call each other with rdi = the address of their arguments
+(laid out one after the other, 8-byte aligned) and rsi = the address where the result goes.
+"""
+import struct
+
+INT_REGS_SYSV = [7, 6, 2, 1, 8, 9]          # rdi rsi rdx rcx r8 r9
+INT_REGS_WIN = [1, 2, 8, 9]                 # rcx rdx r8 r9
+RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = range(8)
+
+
+class Unsupported(Exception):
+    pass
+
+
+# ----------------------------------------------------------------------------------------------- types and layout
+def _tn(t):
+    n = type(t).__name__
+    return "PointerType" if n in ("_TypedPointerType", "PointerType") else n
+
+
+def size_align(t):
+    n = _tn(t)
+    if n == "IntType":
+        w = t.width
+        b = 1 if w <= 8 else 2 if w <= 16 else 4 if w <= 32 else 8 if w <= 64 else None
+        if b is None:
+            raise Unsupported(f"i{w}")
+        return b, b
+    if n == "DoubleType":
+        return 8, 8
+    if n == "FloatType":
+        return 4, 4
+    if n == "PointerType":
+        return 8, 8
+    if n in ("LiteralStructType", "IdentifiedStructType"):
+        if getattr(t, "packed", False):
+            raise Unsupported("packed struct")
+        off, al = 0, 1
+        for e in t.elements:
+            s, a = size_align(e)
+            off = (off + a - 1) // a * a + s
+            al = max(al, a)
+        return (off + al - 1) // al * al, al
+    if n == "ArrayType":
+        s, a = size_align(t.element)
+        return s * t.count, a
+    if n == "VoidType":
+        return 0, 1
+    raise Unsupported(f"type {t}")
+
+
+def field_offset(t, i):
+    n = _tn(t)
+    if n in ("LiteralStructType", "IdentifiedStructType"):
+        off = 0
+        for k, e in enumerate(t.elements):
+            s, a = size_align(e)
+            off = (off + a - 1) // a * a
+            if k == i:
+                return off, e
+            off += s
+        raise Unsupported("struct index")
+    if n == "ArrayType":
+        return size_align(t.element)[0] * i, t.element
+    raise Unsupported(f"field of {t}")
+
+
+def _slot(t):
+    s, _ = size_align(t)
+    return max(8, (s + 7) // 8 * 8)
+
+
+def _is_int(t):
+    return _tn(t) == "IntType"
+
+
+def _is_dbl(t):
+    return _tn(t) == "DoubleType"
+
+
+def _is_ptr(t):
+    return _tn(t) == "PointerType"
+
+
+def _scalar_int(t):
+    return _is_int(t) or _is_ptr(t)
+
+
+# ---------------------------------------------------------------------------------------------------- encoder
+class Asm:
+    def __init__(self):
+        self.b = bytearray()
+        self.labels = {}
+        self.fix = []              # (position of rel32, label)
+        self.relocs = []           # (position of rel32, symbol, kind) kind: "call" | "gotpc"
+
+    def e(self, *bs):
+        self.b.extend(bs)
+
+    def label(self, name):
+        j = getattr(self, "last_jmp", None)            # a jump to the very next instruction: dropped
+        if j is not None and j[0] + 5 == len(self.b) and j[1] == name and self.fix and self.fix[-1][0] == j[0] + 1:
+            del self.b[j[0]:]
+            self.fix.pop()
+            for k, v in self.labels.items():           # labels placed after the jump's start now point here
+                if v > j[0]:
+                    self.labels[k] = j[0]
+        self.last_jmp = None
+        self.labels[name] = len(self.b)
+
+    def rel32_to(self, label):
+        self.fix.append((len(self.b), label))
+        self.b.extend(b"\0\0\0\0")
+
+    def finish(self):
+        for pos, lab in self.fix:
+            if lab not in self.labels:
+                raise Unsupported(f"label {lab}")
+            struct.pack_into("<i", self.b, pos, self.labels[lab] - (pos + 4))
+
+    # REX + opcode + ModRM for register-register (reg, rm)
+    def _rr(self, ops, reg, rm, w=True, pre=()):
+        self.b.extend(pre)
+        rex = 0x40 | (8 if w else 0) | (4 if reg & 8 else 0) | (1 if rm & 8 else 0)
+        if rex != 0x40 or w:
+            self.b.append(rex)
+        self.b.extend(ops)
+        self.b.append(0xC0 | ((reg & 7) << 3) | (rm & 7))
+
+    # memory operand [base + disp32] (base is never rsp / r12)
+    def _rm(self, ops, reg, base, disp, w=True, pre=(), force_rex=False):
+        if (base & 7) == 4:
+            raise Unsupported("rsp base")
+        self.b.extend(pre)
+        rex = 0x40 | (8 if w else 0) | (4 if reg & 8 else 0) | (1 if base & 8 else 0)
+        if rex != 0x40 or force_rex:
+            self.b.append(rex)
+        self.b.extend(ops)
+        self.b.append(0x80 | ((reg & 7) << 3) | (base & 7))
+        self.b.extend(struct.pack("<i", disp))
+
+    # loads and stores
+    def load(self, r, base, disp, size=8):          # zero-extending
+        if size == 8:
+            self._rm([0x8B], r, base, disp)
+        elif size == 4:
+            self._rm([0x8B], r, base, disp, w=False)
+        elif size == 2:
+            self._rm([0x0F, 0xB7], r, base, disp)
+        elif size == 1:
+            self._rm([0x0F, 0xB6], r, base, disp)
+        else:
+            raise Unsupported("load size")
+
+    def store(self, base, disp, r, size=8):
+        if size == 8:
+            self._rm([0x89], r, base, disp)
+        elif size == 4:
+            self._rm([0x89], r, base, disp, w=False)
+        elif size == 2:
+            self._rm([0x89], r, base, disp, w=False, pre=(0x66,))
+        elif size == 1:
+            self._rm([0x88], r, base, disp, w=False, force_rex=True)
+        else:
+            raise Unsupported("store size")
+
+    def lea(self, r, base, disp):
+        self._rm([0x8D], r, base, disp)
+
+    def mov_imm(self, r, v):
+        v &= (1 << 64) - 1
+        if v == 0:                                      # xor r32, r32
+            self._rr([0x31], r, r, w=False)
+            return
+        if v < (1 << 32):                               # mov r32, imm32 (zero-extends)
+            if r & 8:
+                self.b.append(0x41)
+            self.b.append(0xB8 + (r & 7))
+            self.b.extend(struct.pack("<I", v))
+            return
+        if v >= (1 << 64) - (1 << 31):                  # mov r64, simm32
+            self._rr([0xC7], 0, r)
+            self.b.extend(struct.pack("<i", v - (1 << 64)))
+            return
+        self.b.append(0x48 | (1 if r & 8 else 0))
+        self.b.append(0xB8 + (r & 7))
+        self.b.extend(struct.pack("<Q", v))
+
+    def mov_rr(self, dst, src):
+        self._rr([0x89], src, dst)
+
+    def alu(self, op, dst, src):                    # add or and sub xor cmp: dst op= src
+        code = {"add": 0x01, "or": 0x09, "and": 0x21, "sub": 0x29, "xor": 0x31, "cmp": 0x39, "test": 0x85}[op]
+        self._rr([code], src, dst)
+
+    def imul(self, dst, src):
+        self._rr([0x0F, 0xAF], dst, src)
+
+    def shift_cl(self, kind, r):                    # r <<= cl ...
+        self._rr([0xD3], {"shl": 4, "shr": 5, "sar": 7}[kind], r)
+
+    def shift_imm(self, kind, r, n):
+        self._rr([0xC1], {"shl": 4, "shr": 5, "sar": 7}[kind], r)
+        self.b.append(n & 63)
+
+    def cqo(self):
+        self.e(0x48, 0x99)
+
+    def idiv(self, r):
+        self._rr([0xF7], 7, r)
+
+    def div(self, r):
+        self._rr([0xF7], 6, r)
+
+    def setcc(self, cc, r=RAX):                     # r = cc ? 1 : 0 (64 bits)
+        self.e(0x40 | (1 if r & 8 else 0), 0x0F, 0x90 | cc, 0xC0 | (r & 7))
+        self._rr([0x0F, 0xB6], r, r)               # movzx r64, r8
+
+    def jcc(self, cc, label):
+        self.e(0x0F, 0x80 | cc)
+        self.rel32_to(label)
+
+    def jmp(self, label):
+        start = len(self.b)
+        self.e(0xE9)
+        self.rel32_to(label)
+        self.last_jmp = (start, label)
+
+    def call_label(self, label):
+        self.e(0xE8)
+        self.rel32_to(label)
+
+    def call_sym(self, sym):
+        self.e(0xE8)
+        self.relocs.append((len(self.b), sym, "call"))
+        self.b.extend(b"\0\0\0\0")
+
+    def load_sym_addr(self, r, sym):                # r = &sym (through the GOT on ELF, directly on COFF)
+        self.b.append(0x48 | (4 if r & 8 else 0))
+        self.b.extend([0x8B, 0x05 | ((r & 7) << 3)])   # mov r, [rip + disp32]  (patched to lea for COFF)
+        self.relocs.append((len(self.b), sym, "gotpc"))
+        self.b.extend(b"\0\0\0\0")
+
+    # SSE
+    def movsd_load(self, x, base, disp):
+        self._rm([0x0F, 0x10], x, base, disp, w=False, pre=(0xF2,))
+
+    def movsd_store(self, base, disp, x):
+        self._rm([0x0F, 0x11], x, base, disp, w=False, pre=(0xF2,))
+
+    def sse(self, op, dst, src):                    # addsd subsd mulsd divsd sqrtsd
+        code = {"add": 0x58, "mul": 0x59, "sub": 0x5C, "div": 0x5E, "sqrt": 0x51, "min": 0x5D, "max": 0x5F}[op]
+        self._rr([0x0F, code], dst, src, w=False, pre=(0xF2,))
+
+    def ucomisd(self, a, b):
+        self._rr([0x0F, 0x2E], a, b, w=False, pre=(0x66,))
+
+    def cvtsi2sd(self, x, r):
+        self._rr([0x0F, 0x2A], x, r, pre=(0xF2,))
+
+    def cvttsd2si(self, r, x):
+        self._rr([0x0F, 0x2C], r, x, pre=(0xF2,))
+
+    def movq_x_r(self, x, r):
+        self._rr([0x0F, 0x6E], x, r, pre=(0x66,))
+
+    def movq_r_x(self, r, x):
+        self._rr([0x0F, 0x7E], x, r, pre=(0x66,))
+
+    def ret(self):
+        self.e(0xC3)
+
+
+# condition codes
+CC = {"o": 0, "no": 1, "b": 2, "ae": 3, "e": 4, "ne": 5, "be": 6, "a": 7, "s": 8, "ns": 9, "p": 10, "np": 11,
+      "l": 12, "ge": 13, "le": 14, "g": 15}
+ICC = {"eq": "e", "ne": "ne", "slt": "l", "sle": "le", "sgt": "g", "sge": "ge", "ult": "b", "ule": "be", "ugt": "a",
+       "uge": "ae"}
+
+# llvm intrinsics that are calls of C functions (double arguments)
+_CFUN = {"pow": "pow", "exp": "exp", "log": "log", "log10": "log10", "log2": "log2", "sin": "sin", "cos": "cos",
+         "floor": "floor", "ceil": "ceil", "trunc": "trunc", "round": "round", "rint": "rint",
+         "nearbyint": "nearbyint", "minnum": "fmin", "maxnum": "fmax", "fma": "fma", "exp2": "exp2",
+         "copysign": "copysign", "tan": "tan", "atan": "atan", "atan2": "atan2", "tanh": "tanh", "sinh": "sinh",
+         "cosh": "cosh", "asin": "asin", "acos": "acos", "expm1": "expm1", "log1p": "log1p", "cbrt": "cbrt",
+         "hypot": "hypot", "fmod": "fmod", "erf": "erf", "erfc": "erfc"}
+
+
+# -------------------------------------------------------------------------------------------------- functions
+class FnGen:
+    def __init__(self, mod, fn, asm, win, internal_names):
+        self.mod, self.fn, self.a, self.win = mod, fn, asm, win
+        self.internal = internal_names
+        self.slots = {}            # id(value) -> rbp offset (negative)
+        self.frame = 16            # bytes used below rbp: saved rsi, rdi
+        self.out_area = 0          # outgoing arguments of the module's own calls
+        self.exported = fn.linkage not in ("internal", "private")
+        self.lab = f"F{id(fn)}_"
+
+    def alloc(self, size, align=8):
+        self.frame = (self.frame + size + align - 1) // align * align
+        return -self.frame
+
+    def slot(self, v):
+        k = id(v)
+        if k not in self.slots:
+            self.slots[k] = self.alloc(_slot(v.type))
+        return self.slots[k]
+
+    # ------------------------------------------------------------------- values into registers
+    def is_const(self, v):
+        return _tn(v) in ("Constant", "GlobalVariable", "Function")
+
+    def int_into(self, r, v):
+        """an integer or pointer value into r (zero-extended to 64 bits)"""
+        n = _tn(v)
+        if id(v) in self.k:
+            self.a.mov_imm(r, self.k[id(v)])
+            return
+        ka = self.known_addr(v) if n != "Constant" else None
+        if ka is not None:
+            self.a.lea(r, RBP, ka)
+            return
+        c = self.cached(v, "i")
+        if c is not None:
+            if c != r:
+                self.a.mov_rr(r, c)
+            return
+        if n == "Constant":
+            c = v.constant
+            if c is None or _tn(c) == "_Undefined" or str(c) in ("undef", "poison"):
+                c = 0
+            if isinstance(c, bool):
+                c = int(c)
+            if not isinstance(c, int):
+                raise Unsupported(f"constant {v}")
+            w = v.type.width if _is_int(v.type) else 64
+            self.a.mov_imm(r, c & ((1 << w) - 1))
+            return
+        if n == "GlobalVariable":
+            self.a.load_sym_addr(r, v.name)
+            return
+        if n == "Function":
+            raise Unsupported("function pointer")
+        self._value(v)
+        self.a.load(r, RBP, self.slot(v), 8)
+
+    def dbl_into(self, x, v):
+        if _tn(v) == "Constant":
+            c = v.constant
+            c = 0.0 if c is None or not isinstance(c, (int, float)) else float(c)
+            self.a.mov_imm(RAX, struct.unpack("<Q", struct.pack("<d", c))[0])
+            self.a.movq_x_r(x, RAX)
+            return
+        self._value(v)
+        c = self.cached(v, "x")
+        if c is not None:
+            if c != x:
+                self.a._rr([0x0F, 0x28], x, c, w=False, pre=(0x66,))   # movapd x, c
+            return
+        self.a.movsd_load(x, RBP, self.slot(v))
+
+    def put_int(self, ins, r=RAX):
+        w = ins.type.width if _is_int(ins.type) else 64
+        if w < 64:
+            self.mask(r, w)
+        self.a.store(RBP, self.slot(ins), r)
+        self.last = (len(self.a.b), id(ins), r, "i")      # still in r for an instruction right after
+
+    def put_dbl(self, ins, x=0):
+        self.a.movsd_store(RBP, self.slot(ins), x)
+        self.last = (len(self.a.b), id(ins), x, "x")
+
+    def cached(self, v, kind):
+        last = getattr(self, "last", None)
+        if last and last[0] == len(self.a.b) and last[1] == id(v) and last[3] == kind:
+            return last[2]
+        return None
+
+    def mask(self, r, w):
+        if w >= 64:
+            return
+        self.a.shift_imm("shl", r, 64 - w)
+        self.a.shift_imm("shr", r, 64 - w)
+
+    def sext(self, r, w):
+        if w >= 64:
+            return
+        self.a.shift_imm("shl", r, 64 - w)
+        self.a.shift_imm("sar", r, 64 - w)
+
+    # copy a value of any type (its slot bytes) to memory at [base + disp]
+    def copy_value_to(self, v, base, disp, size):
+        t = v.type
+        if _tn(v) == "Constant" and not (_scalar_int(t) or _is_dbl(t)):
+            c = v.constant
+            if isinstance(c, (list, tuple)):                  # a constant aggregate: element by element
+                for i, e in enumerate(c):
+                    off, et = field_offset(t, i)
+                    if not hasattr(e, "type"):
+                        raise Unsupported("constant aggregate")
+                    self.copy_value_to(e, base, disp + off, size_align(et)[0])
+                return
+            if c is None:                                     # zeroinitializer
+                self.a.alu("xor", RCX, RCX)
+                o = 0
+                while o < size:
+                    n = 8 if size - o >= 8 else 4 if size - o >= 4 else 2 if size - o >= 2 else 1
+                    self.a.store(base, disp + o, RCX, n)
+                    o += n
+                return
+            if _tn(c) == "_Undefined":
+                return
+            raise Unsupported(f"constant {v}")
+        if _scalar_int(t):
+            self.int_into(RCX, v)
+            self.a.store(base, disp, RCX, size)
+            return
+        if _is_dbl(t):
+            self.dbl_into(1, v)
+            self.a.movsd_store(base, disp, 1)
+            return
+        self._value(v)
+        src = self.slot(v)
+        self.copy_mem(RBP, src, base, disp, size)
+
+    def _value(self, v):
+        if not (hasattr(v, "opname") or _tn(v) == "Argument"):
+            raise Unsupported(f"operand {_tn(v)}")            # a constant expression, a metadata value
+
+    def copy_mem(self, sbase, sdisp, dbase, ddisp, size):
+        o = 0
+        while o < size:
+            n = 8 if size - o >= 8 else 4 if size - o >= 4 else 2 if size - o >= 2 else 1
+            self.a.load(RCX, sbase, sdisp + o, n)
+            self.a.store(dbase, ddisp + o, RCX, n)
+            o += n
+
+    # ---------------------------------------------------------------------------------------- body
+    def analyse(self):
+        """uses of each value; values that are constants (folded here); addresses known at compile time
+        (rbp + offset: allocas and constant getelementptrs of them); comparisons fused into their branch"""
+        self.uses = {}
+        for bb in self.fn.blocks:
+            for ins in bb.instructions:
+                ops = [v for v, _ in ins.incomings] if ins.opname == "phi" else list(ins.operands)
+                for v in ops:
+                    self.uses[id(v)] = self.uses.get(id(v), 0) + 1
+        self.k = {}                     # id(value) -> int constant (zero-extended to its width)
+        self.addr = {}                  # id(value) -> rbp offset of the memory it points to
+        self.fused = set()              # comparisons emitted by their branch
+        for bb in self.fn.blocks:
+            ins_list = bb.instructions
+            for ins in ins_list:
+                self.fold(ins)
+            term = ins_list[-1] if ins_list else None
+            if term is not None and term.opname == "br" and len(term.operands) == 3:
+                c = term.operands[0]
+                while True:
+                    if id(c) in self.k or self.uses.get(id(c), 0) != 1 or getattr(c, "parent", None) is not bb:
+                        break
+                    if c.opname in ("icmp", "fcmp"):
+                        self.fused.add(id(c))
+                        break
+                    if c.opname == "xor" and _is_int(c.type) and c.type.width == 1 and \
+                            self.const_of(c.operands[1]) == 1:
+                        self.fused.add(id(c))
+                        c = c.operands[0]
+                        continue
+                    break
+
+    def const_of(self, v):
+        if id(v) in self.k:
+            return self.k[id(v)]
+        if _tn(v) == "Constant" and (_is_int(v.type) or _is_ptr(v.type)):
+            c = v.constant
+            if c is None:
+                return 0
+            if isinstance(c, bool):
+                c = int(c)
+            if isinstance(c, int):
+                w = v.type.width if _is_int(v.type) else 64
+                return c & ((1 << w) - 1)
+        return None
+
+    def fold(self, ins):
+        op = ins.opname
+        if op == "alloca":
+            return                                            # (its address: self.slots[("mem", ..)])
+        if op in ("bitcast",) and _is_ptr(ins.type) and self.known_addr(ins.operands[0]) is not None:
+            self.addr[id(ins)] = self.known_addr(ins.operands[0])
+            return
+        if op == "getelementptr":
+            base = self.known_addr(ins.pointer)
+            if base is not None and all(self.const_of(i) is not None for i in ins.indices):
+                try:
+                    self.addr[id(ins)] = base + self.gep_const(ins)
+                except Unsupported:
+                    pass
+            return
+        if not _is_int(ins.type):
+            return
+        w = ins.type.width
+        mask = (1 << w) - 1
+
+        def sx(v, bits):
+            return v - (1 << bits) if v >> (bits - 1) & 1 else v
+        vals = [self.const_of(x) for x in ins.operands] if op != "phi" else [None]
+        if any(v is None for v in vals):
+            return
+        r = None
+        if op in ("add", "sub", "mul", "and", "or", "xor"):
+            x, y = vals
+            r = {"add": x + y, "sub": x - y, "mul": x * y, "and": x & y, "or": x | y, "xor": x ^ y}[op]
+        elif op == "icmp":
+            ow = ins.operands[0].type.width if _is_int(ins.operands[0].type) else 64
+            x, y = vals
+            if ins.op.startswith("s"):
+                x, y = sx(x, ow), sx(y, ow)
+            r = int({"eq": x == y, "ne": x != y, "slt": x < y, "sle": x <= y, "sgt": x > y, "sge": x >= y,
+                     "ult": x < y, "ule": x <= y, "ugt": x > y, "uge": x >= y}[ins.op])
+        elif op == "select":
+            c, x, y = vals
+            r = x if c else y
+        elif op in ("zext", "trunc"):
+            r = vals[0]
+        elif op == "sext":
+            r = sx(vals[0], ins.operands[0].type.width)
+        if r is not None:
+            self.k[id(ins)] = r & mask
+
+    def known_addr(self, v):
+        if _tn(v) != "Constant" and getattr(v, "opname", None) == "alloca" and ("mem", id(v)) in self.slots:
+            return self.slots[("mem", id(v))]
+        return self.addr.get(id(v))
+
+    def gep_const(self, ins):
+        t = ins.source_etype if hasattr(ins, "source_etype") else ins.pointer.type.pointee
+        total, cur = 0, None
+        for k, idx in enumerate(ins.indices):
+            c = self.const_of(idx)
+            if _is_int(idx.type) and idx.type.width < 64 and c >> (idx.type.width - 1) & 1:
+                c -= 1 << idx.type.width
+            elif c >> 63 & 1:
+                c -= 1 << 64
+            if k == 0:
+                cur = t
+                total += c * size_align(t)[0]
+            elif _tn(cur) in ("LiteralStructType", "IdentifiedStructType"):
+                off, cur = field_offset(cur, c)
+                total += off
+            elif _tn(cur) == "ArrayType":
+                cur = cur.element
+                total += c * size_align(cur)[0]
+            else:
+                raise Unsupported("gep")
+        return total
+
+    def gen(self):
+        a, fn = self.a, self.fn
+        # slots for arguments and every value first (frame size known before the prologue is patched)
+        for arg in fn.args:
+            self.slot(arg)
+        for bb in fn.blocks:
+            for ins in bb.instructions:
+                if _tn(ins.type) != "VoidType" and ins.opname not in ("store", "br", "ret"):
+                    self.slot(ins)
+                if ins.opname == "alloca":
+                    if ins.operands:
+                        raise Unsupported("alloca with a count")
+                    s, al = size_align(ins.allocated_type)
+                    self.slots[("mem", id(ins))] = self.alloc(max(s, 1), max(al, 8))
+        self.analyse()
+        self.retp = self.alloc(8)
+        self.phitmp = {}
+        for bb in fn.blocks:
+            for ins in bb.instructions:
+                if ins.opname == "phi":
+                    self.phitmp[id(ins)] = self.alloc(_slot(ins.type))
+        # outgoing area for the module's own calls and C calls with stacked arguments
+        out = 0
+        for bb in fn.blocks:
+            for ins in bb.instructions:
+                if ins.opname == "call":
+                    out = max(out, sum(_slot(x.type) for x in ins.args) + _slot(ins.type) + 16)
+        self.outp = self.alloc(out) if out else 0
+        frame = (self.frame + 32 + 15) // 16 * 16          # + Windows' 32-byte shadow space at the bottom
+        # prologue: push rbp; mov rbp, rsp; push rsi; push rdi; sub rsp, frame - 16
+        a.label(self.lab + "@start")
+        a.e(0x55)
+        a.mov_rr(RBP, RSP)
+        a.e(0x56, 0x57)
+        a._rr([0x81], 5, RSP)
+        a.b.extend(struct.pack("<i", frame - 16))
+        self.take_args()
+        for bb in fn.blocks:
+            a.label(self.lab + "B" + bb.name)
+            for ins in bb.instructions:
+                self.ins(ins, bb)
+        a.label(self.lab + "@exit")
+        a.lea(RSP, RBP, -16)
+        a.e(0x5F, 0x5E, 0x5D)                               # pop rdi; pop rsi; pop rbp
+        a.ret()
+
+    def take_args(self):
+        a = self.a
+        if not self.exported:                                # rdi: the arguments, rsi: where the result goes
+            a.store(RBP, self.retp, RSI)
+            off = 0
+            for arg in self.fn.args:
+                n = _slot(arg.type)
+                self.copy_mem(RDI, off, RBP, self.slot(arg), n)
+                off += n
+            return
+        ints = INT_REGS_WIN if self.win else INT_REGS_SYSV
+        ni = nf = 0
+        for k, arg in enumerate(self.fn.args):
+            t = arg.type
+            if _is_dbl(t):
+                if self.win:
+                    if k >= 4:
+                        raise Unsupported("more than 4 arguments")
+                    a.movsd_store(RBP, self.slot(arg), k)
+                else:
+                    if nf >= 8:
+                        raise Unsupported("more than 8 float arguments")
+                    a.movsd_store(RBP, self.slot(arg), nf)
+                    nf += 1
+            elif _scalar_int(t):
+                if self.win:
+                    if k >= 4:
+                        raise Unsupported("more than 4 arguments")
+                    r = ints[k]
+                else:
+                    if ni >= 6:
+                        raise Unsupported("more than 6 integer arguments")
+                    r = ints[ni]
+                    ni += 1
+                # rsi / rdi were pushed: their values are still in the registers (we have not changed them)
+                a.store(RBP, self.slot(arg), r)
+                if _is_int(t) and t.width < 64:
+                    a.load(RAX, RBP, self.slot(arg))
+                    self.mask(RAX, t.width)
+                    a.store(RBP, self.slot(arg), RAX)
+            else:
+                raise Unsupported("an exported function with a struct argument")
+
+    # -------------------------------------------------------------------------------------- instructions
+    def ins(self, ins, bb):
+        a = self.a
+        op = ins.opname
+        if id(ins) in self.k or id(ins) in self.fused or id(ins) in self.addr:
+            return
+        m = getattr(self, "op_" + op.replace(" ", "_"), None)
+        if m is not None:
+            return m(ins, bb)
+        if op in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "sdiv", "srem", "udiv", "urem"):
+            return self.int_binop(ins)
+        if op in ("fadd", "fsub", "fmul", "fdiv"):
+            if not _is_dbl(ins.type):
+                raise Unsupported(f"{op} on {ins.type}")
+            self.dbl_into(0, ins.operands[0])
+            self.dbl_into(1, ins.operands[1])
+            a.sse(op[1:], 0, 1)
+            self.put_dbl(ins)
+            return
+        if op in ("zext", "sext", "trunc", "bitcast", "ptrtoint", "inttoptr", "sitofp", "fptosi", "uitofp",
+                  "fptoui", "freeze"):
+            return self.cast(ins)
+        raise Unsupported(f"instruction {op}")
+
+    def int_binop(self, ins):
+        a, op = self.a, ins.opname
+        t = ins.type
+        if not _is_int(t):
+            raise Unsupported(f"{op} on {t}")
+        w = t.width
+        self.int_into(RAX, ins.operands[0])
+        self.int_into(RCX, ins.operands[1])
+        if op in ("add", "sub", "and", "or", "xor"):
+            a.alu(op, RAX, RCX)
+        elif op == "mul":
+            a.imul(RAX, RCX)
+        elif op in ("shl", "lshr", "ashr"):
+            if op == "ashr":
+                self.sext(RAX, w)
+            a.shift_cl({"shl": "shl", "lshr": "shr", "ashr": "sar"}[op], RAX)
+        else:
+            if op in ("sdiv", "srem"):
+                self.sext(RAX, w)
+                self.sext(RCX, w)
+                a.cqo()
+                a.idiv(RCX)
+            else:
+                a.alu("xor", RDX, RDX)
+                a.div(RCX)
+            if op in ("srem", "urem"):
+                a.mov_rr(RAX, RDX)
+        self.put_int(ins)
+
+    def cast(self, ins):
+        a, op = self.a, ins.opname
+        src = ins.operands[0]
+        st, dt = src.type, ins.type
+        if op in ("zext", "trunc", "ptrtoint", "inttoptr") or (op in ("bitcast", "freeze") and _scalar_int(st)
+                                                                and _scalar_int(dt)):
+            self.int_into(RAX, src)
+            return self.put_int(ins)
+        if op == "sext":
+            self.int_into(RAX, src)
+            self.sext(RAX, st.width)
+            return self.put_int(ins)
+        if op == "sitofp" and _is_dbl(dt):
+            self.int_into(RAX, src)
+            self.sext(RAX, st.width)
+            a.cvtsi2sd(0, RAX)
+            self.put_dbl(ins)
+            return
+        if op == "fptosi" and _is_dbl(st):
+            self.dbl_into(0, src)
+            a.cvttsd2si(RAX, 0)
+            return self.put_int(ins)
+        if op in ("bitcast", "freeze") and _is_dbl(st) and _is_dbl(dt):
+            self.dbl_into(0, src)
+            a.movsd_store(RBP, self.slot(ins), 0)
+            return
+        if op == "bitcast" and _is_dbl(st) and _is_int(dt) and dt.width == 64:
+            self.dbl_into(0, src)
+            a.movq_r_x(RAX, 0)
+            return self.put_int(ins)
+        if op == "bitcast" and _is_int(st) and st.width == 64 and _is_dbl(dt):
+            self.int_into(RAX, src)
+            a.store(RBP, self.slot(ins), RAX)
+            return
+        raise Unsupported(f"{op} {st} to {dt}")
+
+    def op_icmp(self, ins, bb):
+        a = self.a
+        lhs, rhs = ins.operands
+        self.int_into(RAX, lhs)
+        self.int_into(RCX, rhs)
+        w = lhs.type.width if _is_int(lhs.type) else 64
+        if ins.op.startswith("s") and w < 64:
+            self.sext(RAX, w)
+            self.sext(RCX, w)
+        a.alu("cmp", RAX, RCX)
+        a.setcc(CC[ICC[ins.op]])
+        self.put_int(ins)
+
+    def op_fcmp(self, ins, bb):
+        self.fcmp_value(ins)
+        self.put_int(ins)
+
+    def fcmp_value(self, ins):
+        a = self.a
+        op = ins.op
+        if op in ("false", "true"):
+            a.mov_imm(RAX, 1 if op == "true" else 0)
+            return
+        neg = False
+        if op[0] == "u" and op != "uno":                    # unordered-or-x = not (ordered-and-not-x)
+            neg = True
+            op = {"ueq": "one", "une": "oeq", "ult": "oge", "ule": "ogt", "ugt": "ole", "uge": "olt"}[op]
+        x, y = ins.operands
+        if op in ("olt", "ole"):
+            x, y = y, x
+            op = {"olt": "ogt", "ole": "oge"}[op]
+        self.dbl_into(0, x)
+        self.dbl_into(1, y)
+        a.ucomisd(0, 1)
+        if op == "ogt":
+            a.setcc(CC["a"])
+        elif op == "oge":
+            a.setcc(CC["ae"])
+        elif op == "ord":
+            a.setcc(CC["np"])
+        elif op == "uno":
+            a.setcc(CC["p"])
+        elif op in ("oeq", "one"):
+            a.setcc(CC["e" if op == "oeq" else "ne"], RAX)
+            a.setcc(CC["np"], RCX)
+            a.alu("and", RAX, RCX)
+        else:
+            raise Unsupported(f"fcmp {op}")
+        if neg:
+            a.mov_imm(RCX, 1)
+            a.alu("xor", RAX, RCX)
+
+    def op_select(self, ins, bb):
+        a = self.a
+        cond, x, y = ins.operands
+        n = _slot(ins.type)
+        d = self.slot(ins)
+        l1, l2 = self.newlab(), self.newlab()
+        self.int_into(RAX, cond)
+        a.alu("test", RAX, RAX)
+        a.jcc(CC["e"], l1)
+        self.copy_value_to(x, RBP, d, n if not (_scalar_int(ins.type) or _is_dbl(ins.type)) else 8)
+        a.jmp(l2)
+        a.label(l1)
+        self.copy_value_to(y, RBP, d, n if not (_scalar_int(ins.type) or _is_dbl(ins.type)) else 8)
+        a.label(l2)
+
+    def newlab(self):
+        self._n = getattr(self, "_n", 0) + 1
+        return f"{self.lab}@L{self._n}"
+
+    def op_alloca(self, ins, bb):
+        self.a.lea(RAX, RBP, self.slots[("mem", id(ins))])
+        self.a.store(RBP, self.slot(ins), RAX)
+
+    def ptr_base(self, p):
+        """(base register, displacement) of the memory p points to"""
+        ka = self.known_addr(p)
+        if ka is not None:
+            return RBP, ka
+        self.int_into(RDX, p)
+        return RDX, 0
+
+    def op_load(self, ins, bb):
+        a = self.a
+        base, disp = self.ptr_base(ins.operands[0])
+        t = ins.type
+        s, _ = size_align(t)
+        if _scalar_int(t):
+            a.load(RAX, base, disp, s)
+            if _is_int(t) and t.width < 8 * s:
+                self.mask(RAX, t.width)
+            self.put_int(ins)
+        elif _is_dbl(t):
+            a.movsd_load(0, base, disp)
+            self.put_dbl(ins)
+        else:
+            self.copy_mem(base, disp, RBP, self.slot(ins), s)
+
+    op_load_atomic = op_load
+
+    def op_store(self, ins, bb, atomic=False):
+        a = self.a
+        val, ptr = ins.operands
+        t = val.type
+        s, _ = size_align(t)
+        base, disp = self.ptr_base(ptr)
+        if atomic:
+            if not (_scalar_int(t) and s == 8):
+                raise Unsupported("atomic store size")
+            self.int_into(RCX, val)
+            a._rm([0x87], RCX, base, disp)                  # xchg [mem], rcx: a sequentially consistent store
+            return
+        self.copy_value_to(val, base, disp, s)
+
+    def op_store_atomic(self, ins, bb):
+        self.op_store(ins, bb, atomic=True)
+
+    def op_getelementptr(self, ins, bb):
+        a = self.a
+        t = ins.source_etype if hasattr(ins, "source_etype") else ins.pointer.type.pointee
+        self.int_into(RAX, ins.pointer)
+        cur = None
+        for k, idx in enumerate(ins.indices):
+            if k == 0:
+                step = size_align(t)[0]
+                cur = t
+            else:
+                if _tn(cur) in ("LiteralStructType", "IdentifiedStructType"):
+                    if _tn(idx) != "Constant":
+                        raise Unsupported("variable struct index")
+                    off, cur = field_offset(cur, int(idx.constant))
+                    if off:
+                        a.mov_imm(RCX, off)
+                        a.alu("add", RAX, RCX)
+                    continue
+                if _tn(cur) != "ArrayType":
+                    raise Unsupported(f"gep into {cur}")
+                cur = cur.element
+                step = size_align(cur)[0]
+            if _tn(idx) == "Constant":
+                off = int(idx.constant) * step
+                if off:
+                    a.mov_imm(RCX, off)
+                    a.alu("add", RAX, RCX)
+            else:
+                self.int_into(RCX, idx)
+                self.sext(RCX, idx.type.width)
+                if step != 1:
+                    a.mov_imm(RDX, step)
+                    a.imul(RCX, RDX)
+                a.alu("add", RAX, RCX)
+        a.store(RBP, self.slot(ins), RAX)
+
+    def _path(self, t, indices):
+        off = 0
+        for i in indices:
+            o, t = field_offset(t, int(i))
+            off += o
+        return off, t
+
+    def op_extractvalue(self, ins, bb):
+        agg = ins.aggregate
+        if _tn(agg) == "Constant":
+            raise Unsupported("extractvalue of a constant")
+        off, t = self._path(agg.type, ins.indices)
+        s, _ = size_align(t)
+        d = self.slot(ins)
+        src = self.slot(agg) + off
+        if _is_int(t) and s < 8:
+            self.a.load(RAX, RBP, src, s)
+            self.mask(RAX, t.width)
+            self.a.store(RBP, d, RAX)
+        else:
+            self.copy_mem(RBP, src, RBP, d, s)
+
+    def op_insertvalue(self, ins, bb):
+        d = self.slot(ins)
+        n = size_align(ins.type)[0]
+        agg = ins.aggregate
+        if _tn(agg) == "Constant":
+            if not (agg.constant is None or _tn(agg.constant) == "_Undefined"
+                    or str(agg.constant) in ("undef", "poison", "zeroinitializer")):
+                self.copy_value_to(agg, RBP, d, n)
+        else:
+            self.copy_mem(RBP, self.slot(agg), RBP, d, n)
+        off, t = self._path(ins.type, ins.indices)
+        self.copy_value_to(ins.value, RBP, d + off, size_align(t)[0])
+
+    # phi: values are copied on the edges
+    def op_phi(self, ins, bb):
+        pass
+
+    def edge(self, src_bb, dst_bb):
+        phis = [i for i in dst_bb.instructions if i.opname == "phi"]
+        if not phis:
+            return
+        for p in phis:                                       # all read first, then all written (parallel copy)
+            v = next((val for val, blk in p.incomings if blk is src_bb), None)
+            if v is None:
+                raise Unsupported("phi without this edge")
+            self.copy_value_to(v, RBP, self.phitmp[id(p)], _slot(p.type) if not (
+                _scalar_int(p.type) or _is_dbl(p.type)) else 8)
+        for p in phis:
+            self.copy_mem(RBP, self.phitmp[id(p)], RBP, self.slot(p), _slot(p.type))
+
+    def op_br(self, ins, bb):
+        a = self.a
+        if len(ins.operands) == 1:
+            self.edge(bb, ins.operands[0])
+            a.jmp(self.lab + "B" + ins.operands[0].name)
+            return
+        cond, tb, fb = ins.operands
+        c = self.const_of(cond)
+        if c is not None:                                     # a branch on a constant: a jump
+            dst = tb if c else fb
+            self.edge(bb, dst)
+            a.jmp(self.lab + "B" + dst.name)
+            return
+        lf = self.newlab()
+        self.branch_false(cond, lf)
+        self.edge(bb, tb)
+        a.jmp(self.lab + "B" + tb.name)
+        a.label(lf)
+        self.edge(bb, fb)
+        a.jmp(self.lab + "B" + fb.name)
+
+    def branch_false(self, cond, label, negate=False):
+        """jump to label when cond is false (true with negate), comparing in place when the condition was fused"""
+        a = self.a
+        if id(cond) in self.fused:
+            if cond.opname == "xor":
+                return self.branch_false(cond.operands[0], label, not negate)
+            if cond.opname == "icmp":
+                lhs, rhs = cond.operands
+                self.int_into(RAX, lhs)
+                self.int_into(RCX, rhs)
+                w = lhs.type.width if _is_int(lhs.type) else 64
+                if cond.op.startswith("s") and w < 64:
+                    self.sext(RAX, w)
+                    self.sext(RCX, w)
+                a.alu("cmp", RAX, RCX)
+                cc = CC[ICC[cond.op]]
+                a.jcc(cc if negate else cc ^ 1, label)       # x86: cc ^ 1 is the opposite condition
+                return
+            # fcmp: its value into rax, then test
+            self.fcmp_value(cond)
+        else:
+            self.int_into(RAX, cond)
+        a.alu("test", RAX, RAX)
+        a.jcc(CC["ne"] if negate else CC["e"], label)
+
+    def op_ret(self, ins, bb):
+        a = self.a
+        v = ins.return_value if hasattr(ins, "return_value") else (ins.operands[0] if ins.operands else None)
+        if v is not None:
+            t = v.type
+            if self.exported:
+                if _is_dbl(t):
+                    self.dbl_into(0, v)
+                elif _scalar_int(t):
+                    self.int_into(RAX, v)
+                else:
+                    raise Unsupported("an exported function returning a struct")
+            else:
+                a.load(RDX, RBP, self.retp)
+                self.copy_value_to(v, RDX, 0, size_align(t)[0])
+        a.jmp(self.lab + "@exit")
+
+    def op_unreachable(self, ins, bb):
+        self.a.e(0x0F, 0x0B)                                  # ud2
+
+    def op_call(self, ins, bb):
+        a = self.a
+        f = ins.callee
+        if _tn(f) != "Function":
+            raise Unsupported("indirect call")
+        name = f.name
+        args = list(ins.args)
+        if name.startswith("llvm."):
+            return self.intrinsic(ins, name, args)
+        if id(f) in self.internal:                            # one of the module's functions: our convention
+            off = self.outp
+            for x in args:
+                n = _slot(x.type)
+                self.copy_value_to(x, RBP, off, n if not (_scalar_int(x.type) or _is_dbl(x.type)) else 8)
+                off += n
+            a.lea(RDI, RBP, self.outp)
+            if _tn(ins.type) != "VoidType":
+                a.lea(RSI, RBP, self.slot(ins))
+            else:
+                a.lea(RSI, RBP, off)
+            a.call_label(self.internal[id(f)])
+            if _is_int(ins.type) and ins.type.width < 64:
+                a.load(RAX, RBP, self.slot(ins), size_align(ins.type)[0])
+                self.put_int(ins)
+            return
+        self.c_call(name, args, ins)
+
+    def c_call(self, name, args, ins):
+        """a C function: arguments in registers by the platform's convention"""
+        a = self.a
+        ints = INT_REGS_WIN if self.win else INT_REGS_SYSV
+        plan = []
+        ni = nf = 0
+        for k, x in enumerate(args):
+            if _is_dbl(x.type):
+                if self.win:
+                    if k >= 4:
+                        raise Unsupported("a C call with more than 4 arguments")
+                    plan.append(("x", k, x))
+                else:
+                    if nf >= 8:
+                        raise Unsupported("too many float arguments")
+                    plan.append(("x", nf, x))
+                    nf += 1
+            elif _scalar_int(x.type):
+                if self.win:
+                    if k >= 4:
+                        raise Unsupported("a C call with more than 4 arguments")
+                    plan.append(("r", ints[k], x))
+                else:
+                    if ni >= 6:
+                        raise Unsupported("too many integer arguments")
+                    plan.append(("r", ints[ni], x))
+                    ni += 1
+            else:
+                raise Unsupported("a C call with a struct argument")
+        for kind, r, x in plan:                               # floats first (dbl_into uses rax)
+            if kind == "x":
+                self.dbl_into(r, x)
+        for kind, r, x in plan:
+            if kind == "r":
+                if _is_int(x.type) and x.type.width < 64:
+                    self.int_into(r, x)
+                    self.sext(r, x.type.width) if x.type.width > 1 else None
+                else:
+                    self.int_into(r, x)
+        if not self.win:
+            a.mov_imm(RAX, nf)                                # al: vector registers used (varargs rule)
+        a.call_sym(name)
+        t = ins.type
+        if _is_dbl(t):
+            a.movsd_store(RBP, self.slot(ins), 0)
+        elif _scalar_int(t):
+            if _is_int(t) and t.width == 32:
+                a._rr([0x63], RAX, RAX)                       # movsxd rax, eax
+            self.put_int(ins)
+        elif _tn(t) != "VoidType":
+            raise Unsupported("a C call returning a struct")
+
+    def intrinsic(self, ins, name, args):
+        a = self.a
+        base = name.split(".")[1]
+        if base in ("sadd", "ssub", "smul", "uadd", "usub", "umul") and "with" in name:
+            w = args[0].type.width
+            if w != 64:
+                raise Unsupported(f"{name}")
+            self.int_into(RAX, args[0])
+            self.int_into(RCX, args[1])
+            if base in ("sadd", "uadd"):
+                a.alu("add", RAX, RCX)
+            elif base in ("ssub", "usub"):
+                a.alu("sub", RAX, RCX)
+            elif base == "smul":
+                a.imul(RAX, RCX)
+            else:
+                raise Unsupported(name)
+            a.setcc(CC["o"] if base[0] == "s" else CC["b"], RCX)   # (setcc keeps the flags until it writes rcx)
+            d = self.slot(ins)
+            a.store(RBP, d, RAX)
+            a.store(RBP, d + 8, RCX, 1)
+            return
+        if base == "sqrt" and _is_dbl(ins.type):
+            self.dbl_into(1, args[0])
+            a.sse("sqrt", 0, 1)
+            self.put_dbl(ins)
+            return
+        if base == "fabs" and _is_dbl(ins.type):
+            self.dbl_into(0, args[0])
+            a.movq_r_x(RAX, 0)
+            a.mov_imm(RCX, (1 << 63) - 1)
+            a.alu("and", RAX, RCX)
+            a.store(RBP, self.slot(ins), RAX)
+            return
+        if base in ("lifetime", "assume", "dbg", "experimental"):
+            return
+        if base in ("memcpy", "memmove", "memset"):
+            return self.c_call(base, args[:3], ins)
+        if base in _CFUN and _is_dbl(ins.type):
+            return self.c_call(_CFUN[base], args, ins)
+        raise Unsupported(f"intrinsic {name}")
+
+
+# --------------------------------------------------------------------------------------------- object files
+def compile_module(module, exported, fmt="elf"):
+    """bytes of an object file with the module's functions; `exported`: {function name: symbol} of the global
+    symbols (the module's other functions are local)."""
+    win = fmt == "coff"
+    for g in module.global_values:
+        if _tn(g) == "GlobalVariable" and g.name != "apsi_err":
+            raise Unsupported(f"global {g.name}")
+    asm = Asm()
+    fns = [f for f in module.functions if f.blocks]
+    labels = {id(f): f"F{id(f)}_@start" for f in fns}
+    starts = {}
+    for f in fns:
+        starts[f.name] = len(asm.b)
+        FnGen(module, f, asm, win, labels).gen()
+        while len(asm.b) % 16:
+            asm.b.append(0xCC)
+    asm.finish()
+    syms = {sym: starts[n] for n, sym in exported.items()}
+    if win:
+        for pos, sym, kind in asm.relocs:                   # COFF: data by address (static link), not the GOT
+            if kind == "gotpc":
+                asm.b[pos - 2] = 0x8D                         # mov r,[rip+x] -> lea r,[rip+x]
+        return _coff(bytes(asm.b), syms, asm.relocs)
+    return _elf(bytes(asm.b), syms, asm.relocs)
+
+
+def _elf(text, syms, relocs):
+    names = sorted({s for _, s, _ in relocs})
+    strtab = bytearray(b"\0")
+
+    def sname(n):
+        off = len(strtab)
+        strtab.extend(n.encode() + b"\0")
+        return off
+    # symbols: null, section, globals (defined), undefined
+    symtab = bytearray(24)
+    symtab += struct.pack("<IBBHQQ", 0, 3, 0, 1, 0, 0)           # STT_SECTION for .text
+    nlocal = 2
+    index = {}
+    for n, off in syms.items():
+        index[n] = len(symtab) // 24
+        symtab += struct.pack("<IBBHQQ", sname(n), 0x12, 0, 1, off, 0)   # GLOBAL FUNC in .text
+    for n in names:
+        if n in index:
+            continue
+        index[n] = len(symtab) // 24
+        symtab += struct.pack("<IBBHQQ", sname(n), 0x10, 0, 0, 0, 0)      # GLOBAL NOTYPE undefined
+    rela = bytearray()
+    for pos, s, kind in relocs:
+        typ = 4 if kind == "call" else 9                       # R_X86_64_PLT32, R_X86_64_GOTPCREL
+        rela += struct.pack("<QQq", pos, (index[s] << 32) | typ, -4)
+    shstr = b"\0.text\0.rela.text\0.symtab\0.strtab\0.shstrtab\0.note.GNU-stack\0"
+    pos = 64
+    parts = []
+
+    def place(data, align):
+        nonlocal pos
+        pos = (pos + align - 1) // align * align
+        start = pos
+        parts.append((start, data))
+        pos += len(data)
+        return start
+    o_text = place(text, 16)
+    o_rela = place(bytes(rela), 8)
+    o_sym = place(bytes(symtab), 8)
+    o_str = place(bytes(strtab), 1)
+    o_shs = place(shstr, 1)
+    shoff = (pos + 7) // 8 * 8
+    sh = bytearray(64)
+    sh += struct.pack("<IIQQQQIIQQ", 1, 1, 6, 0, o_text, len(text), 0, 0, 16, 0)          # .text
+    sh += struct.pack("<IIQQQQIIQQ", 7, 4, 0x40, 0, o_rela, len(rela), 3, 1, 8, 24)       # .rela.text
+    sh += struct.pack("<IIQQQQIIQQ", 18, 2, 0, 0, o_sym, len(symtab), 4, nlocal, 8, 24)   # .symtab
+    sh += struct.pack("<IIQQQQIIQQ", 26, 3, 0, 0, o_str, len(strtab), 0, 0, 1, 0)         # .strtab
+    sh += struct.pack("<IIQQQQIIQQ", 34, 3, 0, 0, o_shs, len(shstr), 0, 0, 1, 0)          # .shstrtab
+    sh += struct.pack("<IIQQQQIIQQ", 44, 1, 0, 0, o_shs, 0, 0, 0, 1, 0)                   # .note.GNU-stack
+    hdr = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)
+    hdr += struct.pack("<HHIQQQIHHHHHH", 1, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 7, 5)
+    out = bytearray(hdr)
+    for start, data in parts:
+        out.extend(b"\0" * (start - len(out)))
+        out.extend(data)
+    out.extend(b"\0" * (shoff - len(out)))
+    out.extend(sh)
+    return bytes(out)
+
+
+def _coff(text, syms, relocs):
+    names = sorted({s for _, s, _ in relocs} | set(syms))
+    strtab = bytearray()
+
+    def sym_name(n):
+        b = n.encode()
+        if len(b) <= 8:
+            return b.ljust(8, b"\0")
+        off = len(strtab) + 4
+        strtab.extend(b + b"\0")
+        return struct.pack("<II", 0, off)
+    symbols = bytearray()
+    index = {}
+    # .text section symbol (with its auxiliary record)
+    symbols += b".text\0\0\0" + struct.pack("<IhHBB", 0, 1, 0, 3, 1)
+    symbols += struct.pack("<IHHIHB3x", len(text), len(relocs), 0, 0, 0, 0)
+    for n in names:
+        index[n] = len(symbols) // 18
+        if n in syms:
+            symbols += sym_name(n) + struct.pack("<IhHBB", syms[n], 1, 0x20, 2, 0)   # function, external
+        else:
+            symbols += sym_name(n) + struct.pack("<IhHBB", 0, 0, 0, 2, 0)             # undefined, external
+    rel = bytearray()
+    for pos, s, kind in relocs:
+        rel += struct.pack("<IIH", pos, index[s], 4)                                 # IMAGE_REL_AMD64_REL32
+    o_text = 20 + 40
+    o_rel = o_text + len(text)
+    o_sym = o_rel + len(rel)
+    hdr = struct.pack("<HHIIIHH", 0x8664, 1, 0, o_sym, len(symbols) // 18, 0, 0)
+    sec = b".text\0\0\0" + struct.pack("<IIIIIIHHI", 0, 0, len(text), o_text, o_rel, 0, len(relocs), 0,
+                                       0x60500020)                                  # code, align 16, exec, read
+    return hdr + sec + text + bytes(rel) + bytes(symbols) + struct.pack("<I", len(strtab) + 4) + bytes(strtab)

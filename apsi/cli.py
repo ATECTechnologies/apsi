@@ -172,7 +172,7 @@ def _aot_wanted(args):
 def _aot_key(args, entry, perms):
     import hashlib
     from . import __version__
-    h = hashlib.sha256(f"{__version__}|{perms}|{entry}|{os.environ.get('APSI_FRONTEND', 'python')}|{os.environ.get('APSI_NATIVE_FAST', '0')}".encode())
+    h = hashlib.sha256(f"{__version__}|{perms}|{entry}|{os.environ.get('APSI_FRONTEND', 'python')}|{os.environ.get('APSI_NATIVE_FAST', '0')}|{os.environ.get('APSI_NATIVE_OBJ', '')}".encode())
     pkg = os.path.dirname(os.path.abspath(__file__))
     for root, dirs, files in [w for d in ("aot", "selfhost", "native") for w in os.walk(os.path.join(pkg, d))]:
         # a changed runtime or compiler (the Python one or the self-hosted one): rebuild

@@ -311,7 +311,7 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
             elif line.startswith("@") and " external " in line and not line.startswith('@"apsi_err"') \
                     and not line.startswith("@apsi_err"):
                 return None
-        obj = emit_object(text, cache_dir, "native")
+        obj = emit_object(text, cache_dir, "native", module=m, rename={"apsi_direct_HASH": sym})
         return {"sym": sym, "kinds": kinds, "ret": {C.I64: "i", C.BOOL: "b", C.F64: "f", C.F32: "f",
                                                      C.NONE: "n"}[rt], "obj": obj, "names": list(mc.fn_names)}
     except Exception:                            # noqa: BLE001 - Unsupported, no llvmlite, an LLVM error: the body
@@ -355,6 +355,8 @@ def _clang():
 
 def target_id():
     """What an object's code depends on besides its IR: the LLVM that makes it and the processor."""
+    if os.environ.get("APSI_NATIVE_OBJ", "") == "apsi":
+        return ("apsi", ("apsi-x64", "1"), None)
     if os.environ.get("APSI_NATIVE_OBJ", "") != "clang":
         try:
             from ..native import engine as E
@@ -365,14 +367,33 @@ def target_id():
             pass
     c = _clang()
     if c is None:
+        import platform
+        if platform.machine().lower() in ("x86_64", "amd64"):
+            return ("apsi", ("apsi-x64", "1"), None)        # Apsi's own x86-64 back end (apsi/native/x64.py)
         raise RuntimeError("no llvmlite and no clang to make machine code")
     return ("clang", c, None)
 
 
-def emit_object(text, cache_dir, prefix):
+def emit_object(text, cache_dir, prefix, module=None, rename=None):
     """The object file of LLVM IR text (cached): with llvmlite's LLVM when installed, otherwise with the clang that
     builds the program (llvm-mingw on Windows, the system clang elsewhere), so llvmlite is not needed for builds."""
     how, info, eng = target_id()
+    if how == "apsi":
+        if module is None:
+            raise RuntimeError("Apsi's x86-64 back end needs the IR module")
+        from ..native import x64
+        key = hashlib.sha256((text + "apsi-x64-1" + os.name + os.environ.get("APSI_X64_FORMAT", "")).encode()
+                             ).hexdigest()[:24]
+        os.makedirs(cache_dir, exist_ok=True)
+        obj = os.path.join(cache_dir, f"{prefix}-{key}.o")
+        if not os.path.exists(obj):
+            fmt = os.environ.get("APSI_X64_FORMAT") or ("coff" if os.name == "nt" else "elf")   # (tests: coff)
+            data = x64.compile_module(module, rename or {}, fmt)
+            tmp = obj + f".{os.getpid()}.tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, obj)
+        return obj
     if how == "llvmlite":
         ident = info + eng.cpu + eng.features + eng.llvm_version
     else:

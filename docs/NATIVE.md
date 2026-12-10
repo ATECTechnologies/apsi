@@ -634,6 +634,16 @@ by the clang that compiles the program (Apsi's LLVM IR builder is pure Python, b
 `APSI_NATIVE_OBJ=clang` chooses that way even when `llvmlite` is installed. Tested with llvmlite blocked: the
 converted 5-task benchmark ran in 0.110 s (0.100 s with llvmlite's LLVM), same results.
 
+Apsi also has its own x86-64 back end (`apsi/native/x64.py`): it turns the same LLVM IR into an object file
+(ELF on Linux, COFF on Windows) in Python, with no LLVM at all. It is used when neither llvmlite nor clang is there,
+or with `APSI_NATIVE_OBJ=apsi`. It covers the IR of scalar code, lists and arrays (integer and float arithmetic,
+the overflow checks, loads, stores, structs, phi, calls); `parallel for` loops and anything else it lacks keep the
+other ways or the ordinary body, never a wrong result. Its code is simple (every value in its own stack slot, with
+constant folding, direct stack addressing and compare-and-branch fusion), so it is slower than LLVM: the converted
+5-task benchmark took 0.85 s with it, 0.10 s with LLVM and 1.40 s as plain C (`apsi export`). Tested: the native
+test programs and random integer and float functions give the same output as with clang and as `apsi run
+--python` (tests/test_x64.py); the Windows object links with MinGW but has not been run on Windows.
+
 ## Limits
 
 - Native `Int` is 64-bit; bigger integers stay on the bytecode engine.

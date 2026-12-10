@@ -1,0 +1,136 @@
+"""Apsi's own x86-64 back end (apsi/native/x64.py, APSI_NATIVE_OBJ=apsi): the machine code it writes without LLVM
+gives what the ordinary body and clang's code give, bit for bit (random integer and float functions)."""
+import os
+import platform
+import random
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+pytestmark = pytest.mark.skipif(platform.machine().lower() not in ("x86_64", "amd64") or not (
+    shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")), reason="x86-64 with a C compiler")
+
+
+def _expr(rng, depth, names, fl):
+    if depth == 0 or rng.random() < 0.3:
+        if rng.random() < 0.5:
+            return rng.choice(names)
+        return repr(rng.choice([0.5, 1.25, -2.0, 3.0, 0.1])) if fl else str(rng.choice([0, 1, 2, 3, 7, -5, 1000003,
+                                                                                            2 ** 40]))
+    a, b = _expr(rng, depth - 1, names, fl), _expr(rng, depth - 1, names, fl)
+    ops = ["+", "-", "*"] + (["/"] if fl else ["//", "%"])
+    op = rng.choice(ops)
+    if op in ("//", "%", "/"):
+        b = f"({b} if {b} != 0 else 3)"
+    return f"({a} {op} {b})"
+
+
+def _program(seed, n=24):
+    rng = random.Random(seed)
+    out = ["use pycompat"]
+    calls = []
+    for k in range(n):
+        fl = k % 2 == 1
+        e1, e2 = _expr(rng, 3, ["a", "b", "s"], fl), _expr(rng, 2, ["a", "b", "i"], fl)
+        cmp = rng.choice(["<", "<=", ">", ">=", "==", "!="])
+        z = "0.0" if fl else "0"
+        out += [f"fn f{k}(a, b):",
+                f"    var s = {z}",
+                "    for i in range(5):",
+                f"        if {e2} {cmp} s:",
+                f"            s = s + {e1}",
+                "        else:",
+                f"            s = s - {e2}",
+                "    return s"]
+        args = [(rng.uniform(-9, 9), rng.uniform(-9, 9)) if fl else (rng.randint(-99, 99), rng.randint(-99, 99))
+                for _ in range(3)]
+        for x, y in args:
+            calls.append(f"print(f{k}({x!r}, {y!r}))" if fl else f"print(f{k}({x}, {y}))")
+        calls.append(f"print(f{k}(2 ** 61, 3))" if not fl else f"print(f{k}(1e308, -1e308))")
+    return "\n".join(out + calls) + "\n"
+
+
+def _build_run(src, tmp, obj):
+    p = tmp / f"prog_{obj}.apsi"
+    p.write_text(src)
+    env = dict(os.environ, PYTHONPATH=ROOT, APSI_NATIVE_OBJ=obj)
+    out = tmp / f"o_{obj}"
+    r = subprocess.run([sys.executable, "-m", "apsi", "build", "--native", str(p), "-o", str(out)],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    exe = next(x for x in out.iterdir() if x.is_file() and os.access(x, os.X_OK))
+    return subprocess.run([str(exe)], capture_output=True, text=True, timeout=120).stdout
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3, 4])
+def test_x64_matches_clang_and_python(tmp_path, seed):
+    src = _program(seed)
+    mine = _build_run(src, tmp_path, "apsi")
+    theirs = _build_run(src, tmp_path, "clang")
+    assert mine == theirs
+    p = tmp_path / "host.apsi"
+    p.write_text(src)
+    host = subprocess.run([sys.executable, "-m", "apsi", "run", "--python", str(p)], capture_output=True, text=True,
+                          env=dict(os.environ, PYTHONPATH=ROOT)).stdout
+    assert mine == host
+
+
+def test_x64_object_links_and_runs(tmp_path):
+    """the object file itself (ELF here) links with the system compiler and computes what Python does"""
+    if os.name == "nt":
+        pytest.skip("ELF test")
+    sys.path.insert(0, ROOT)
+    from apsi.aot.cgen import _own_parse
+    from apsi.aot import llvm_native as L
+    from apsi import ast as A
+    os.environ["APSI_NATIVE_OBJ"] = "apsi"
+    try:
+        src = "fn g(n):\n    var t = 0\n    for i in range(n):\n        t += i * i % 7\n    return t\nprint(g(10))\n"
+        prog = _own_parse(src)
+        fd = [s for s in prog.body if isinstance(s, A.FnDef)][0]
+        nat = L.compile_function(fd, str(tmp_path), auto=True, table=L.program_table(prog.body),
+                                 guess=L.guess_kinds(fd, prog.body))
+    finally:
+        os.environ.pop("APSI_NATIVE_OBJ", None)
+    assert nat is not None
+    c = tmp_path / "main.c"
+    c.write_text('#include <stdio.h>\n#include <stdint.h>\nint64_t apsi_err[8];\n'
+                 f'int64_t {nat["sym"]}(int64_t);\nint main(void) {{ printf("%lld\\n", (long long){nat["sym"]}(1000)); '
+                 'return 0; }\n')
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    exe = tmp_path / "m"
+    r = subprocess.run([cc, str(c), nat["obj"], "-o", str(exe)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    want = sum(i * i % 7 for i in range(1000))
+    assert subprocess.run([str(exe)], capture_output=True, text=True).stdout.strip() == str(want)
+
+
+@pytest.mark.skipif(not shutil.which("x86_64-w64-mingw32-gcc"), reason="MinGW gcc to link a Windows program")
+def test_x64_coff_links_with_mingw(tmp_path):
+    """the Windows object file (COFF) links into a Windows program (it is not run here)"""
+    sys.path.insert(0, ROOT)
+    from apsi.aot.cgen import _own_parse
+    from apsi.aot import llvm_native as L
+    from apsi import ast as A
+    os.environ.update(APSI_NATIVE_OBJ="apsi", APSI_X64_FORMAT="coff")
+    try:
+        src = "fn g(n):\n    var t = 0.0\n    for i in range(n):\n        t += (i * 0.5) ** 0.5\n    return t\n"
+        prog = _own_parse(src)
+        fd = [s for s in prog.body if isinstance(s, A.FnDef)][0]
+        nat = L.compile_function(fd, str(tmp_path), auto=True, table=L.program_table(prog.body),
+                                 guess=L.guess_kinds(fd, prog.body))
+    finally:
+        os.environ.pop("APSI_NATIVE_OBJ", None)
+        os.environ.pop("APSI_X64_FORMAT", None)
+    assert nat is not None
+    c = tmp_path / "main.c"
+    c.write_text('#include <stdio.h>\n#include <stdint.h>\nint64_t apsi_err[8];\n'
+                 f'double {nat["sym"]}(int64_t);\nint main(void) {{ printf("%f\\n", {nat["sym"]}(10)); return 0; }}\n')
+    r = subprocess.run(["x86_64-w64-mingw32-gcc", str(c), nat["obj"], "-o", str(tmp_path / "m.exe")],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
