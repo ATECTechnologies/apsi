@@ -30,13 +30,15 @@ def _expr(rng, depth, names, fl):
     return f"({a} {op} {b})"
 
 
-def _program(seed, n=24, depth=3):
+def _program(seed, n=24, depth=3, calls=False):
     rng = random.Random(seed)
     out = ["use pycompat"]
     calls = []
     for k in range(n):
         fl = k % 2 == 1
         e1, e2 = _expr(rng, depth, ["a", "b", "s"], fl), _expr(rng, depth - 1, ["a", "b", "i"], fl)
+        if calls and k >= 2:                          # calls of an earlier function (inlined by the back end)
+            e1 = f"({e1} + f{k - 2}(b, a))"
         cmp = rng.choice(["<", "<=", ">", ">=", "==", "!="])
         z = "0.0" if fl else "0"
         out += [f"fn f{k}(a, b):",
@@ -67,9 +69,10 @@ def _build_run(src, tmp, obj):
     return subprocess.run([str(exe)], capture_output=True, text=True, timeout=120).stdout
 
 
-@pytest.mark.parametrize("seed,depth", [(1, 3), (2, 3), (3, 3), (4, 3), (5, 6), (6, 6)])
-def test_x64_matches_clang_and_python(tmp_path, seed, depth):
-    src = _program(seed, depth=depth)
+@pytest.mark.parametrize("seed,depth,calls", [(1, 3, False), (2, 3, False), (3, 3, False), (4, 3, False),
+                                              (5, 6, False), (6, 6, False), (7, 3, True), (8, 4, True)])
+def test_x64_matches_clang_and_python(tmp_path, seed, depth, calls):
+    src = _program(seed, depth=depth, calls=calls)
     mine = _build_run(src, tmp_path, "apsi")
     theirs = _build_run(src, tmp_path, "clang")
     assert mine == theirs

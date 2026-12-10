@@ -601,6 +601,58 @@ class FnGen:
                         continue
                     break
 
+    def plan_overflow(self):
+        """`call llvm.sadd.with.overflow; extractvalue [1]; (xor true;) br`: the arithmetic and one `jo` to the
+        failure block, the result straight into the extractvalue [0] that reads it"""
+        self.ovf, self.ovf_br, self.early = {}, {}, {}
+        users = {}
+        for bb in self.fn.blocks:
+            for i in bb.instructions:
+                for v in ([x for x, _ in i.incomings] if i.opname == "phi" else i.operands):
+                    users.setdefault(id(v), []).append(i)
+        for bb in self.fn.blocks:
+            ins = bb.instructions
+            for k, c in enumerate(ins):
+                if c.opname != "call" or _tn(c.callee) != "Function":
+                    continue
+                nm = c.callee.name.split(".")
+                if len(nm) < 3 or nm[0] != "llvm" or nm[1] not in ("sadd", "ssub", "smul") or nm[2] != "with" \
+                        or c.operands[0].type.width != 64:
+                    continue
+                rest = ins[k + 1:]
+                if not rest or rest[-1].opname != "br" or len(rest[-1].operands) != 3:
+                    continue
+                term = rest[-1]
+                e1s = [x for x in rest[:-1] if x.opname == "extractvalue" and x.operands[0] is c and list(x.indices) == [1]]
+                if len(e1s) != 1:
+                    continue
+                e1 = e1s[0]
+                others = [x for x in rest[:-1] if x is not e1]
+                cond = term.operands[0]
+                if cond is e1 and not others:
+                    ok, fail = term.operands[2], term.operands[1]
+                elif len(others) == 1 and others[0] is cond and cond.opname == "xor" and cond.operands[0] is e1 \
+                        and self.const_of(cond.operands[1]) == 1:
+                    ok, fail = term.operands[1], term.operands[2]
+                else:
+                    continue
+                if len(users.get(id(e1), [])) != 1 or (cond is not e1 and len(users.get(id(cond), [])) != 1):
+                    continue
+                if any(i.opname == "phi" for i in fail.instructions) or ok is fail:
+                    continue
+                us = users.get(id(c), [])
+                e0s = [u for u in us if u.opname == "extractvalue" and list(u.indices) == [0]]
+                if len(e0s) + 1 != len(us):
+                    continue
+                e0 = e0s[0] if len(e0s) == 1 and _is_int(e0s[0].type) else None
+                self.ovf[id(c)] = (fail, ok, e0)
+                self.ovf_br[id(term)] = ok
+                self.fused.add(id(e1))
+                if cond is not e1:
+                    self.fused.add(id(cond))
+                if e0 is not None:
+                    self.early[id(e0)] = c
+
     def plan_pool(self):
         """Linear-scan register allocation over the whole function: a scalar value made through hold() gets one
         of rsi rdi r8-r11 (Int, pointer) or xmm2-xmm5 (Float) for its whole live range when no call happens
@@ -624,7 +676,7 @@ class FnGen:
         for bb in blocks:
             for ins in bb.instructions:
                 t = ins.type
-                if not (_scalar_int(t) or _is_dbl(t)) or ins.opname in ("call", "phi", "alloca"):
+                if not (_scalar_int(t) or _is_dbl(t)) or ins.opname in ("call", "alloca"):
                     continue
                 if id(ins) in self.k or id(ins) in self.addr or id(ins) in self.fused:
                     continue
@@ -682,8 +734,20 @@ class FnGen:
                 lo[k] = min(lo[k], start[id(bb)])
             for k in live_out[id(bb)]:
                 hi[k] = max(hi[k], end[id(bb)])
+        for k, c in self.early.items():               # written at the overflow check, read later
+            if k in lo and id(c) in pos:
+                lo[k] = min(lo[k], pos[id(c)])
+        for bb in blocks:                              # a phi is written at the end of each predecessor
+            for ins in bb.instructions:
+                if ins.opname == "phi" and id(ins) in cand:
+                    for _, pb in ins.incomings:
+                        if id(pb) in end:
+                            lo[id(ins)] = min(lo[id(ins)], end[id(pb)])
+                            hi[id(ins)] = max(hi[id(ins)], end[id(pb)])
+                    use_at.setdefault(id(ins), []).append(pos[id(ins)])
         self.inreg = {}
-        free = {"i": [11, 10, 9, 8, RDI, RSI], "x": [5, 4, 3, 2]}
+        callee = [r for r in (15, 14, 13, 12, RBX) if r not in set(self.preg.values())]
+        free = {"i": [11, 10, 9, 8, RDI, RSI], "x": [5, 4, 3, 2], "c": callee}
         active = []
         # values live across a call (precisely: live after the call in the call's block) keep their slot
         across = set()
@@ -704,20 +768,25 @@ class FnGen:
                     continue
                 if k in live_out[b] or any(q > c for q in uses_in.get((b, k), [])):
                     across.add(k)
-        for k in sorted((k for k in cand if k in use_at and k not in bad), key=lambda k: lo[k]):
-            if k in across:
-                continue                               # a call while it is alive would clobber the register
+        cls_of = {}
+        for k in sorted((k for k in cand if k in use_at), key=lambda k: lo[k]):
+            dbl = _is_dbl(cand[k].type)
+            if (k in across or k in bad) and dbl:
+                continue                               # (no callee-saved xmm registers on System V)
             for e in list(active):
                 if hi[e] < lo[k]:
                     active.remove(e)
-                    r, kind = self.inreg[e]
-                    free[kind].append(r)
-            kind = "x" if _is_dbl(cand[k].type) else "i"
+                    r, _ = self.inreg[e]
+                    free[cls_of[e]].append(r)
+            # live across a call, or a call's argument: a callee-saved register (rbx r12-r15)
+            kind = "c" if (k in across or k in bad) else ("x" if dbl else "i")
+            cls_of[k] = kind
+            rk = "x" if kind == "x" else "i"
             if free[kind]:
-                self.inreg[k] = (free[kind].pop(), kind)
+                self.inreg[k] = (free[kind].pop(), rk)
                 active.append(k)
             else:                                      # none free: the range that ends last gives its register
-                same = [e for e in active if self.inreg[e][1] == kind]
+                same = [e for e in active if cls_of[e] == kind]
                 far = max(same, key=lambda e: hi[e]) if same else None
                 if far is not None and hi[far] > hi[k]:
                     self.inreg[k] = self.inreg.pop(far)
@@ -867,6 +936,7 @@ class FnGen:
                     s, al = size_align(ins.allocated_type)
                     self.slots[("mem", id(ins))] = self.alloc(max(s, 1), max(al, 8))
         self.analyse()
+        self.plan_overflow()
         self.plan_lazy()
         self.plan_pool()
         self.retp = self.alloc(8)
@@ -1393,6 +1463,8 @@ class FnGen:
         return off, t
 
     def op_extractvalue(self, ins, bb):
+        if id(ins) in self.early:
+            return                                            # (written at its overflow check)
         agg = ins.aggregate
         if _tn(agg) == "Constant":
             raise Unsupported("extractvalue of a constant")
@@ -1434,17 +1506,56 @@ class FnGen:
         phis = [i for i in dst_bb.instructions if i.opname == "phi"]
         if not phis:
             return
-        for p in phis:                                       # all read first, then all written (parallel copy)
+        moves = []
+        for p in phis:
             v = next((val for val, blk in p.incomings if blk is src_bb), None)
             if v is None:
                 raise Unsupported("phi without this edge")
+            if v is not p:
+                moves.append((p, v))
+        if not moves:
+            return
+        self.last = None
+
+        def loc(x):
+            return ("r", self.inreg[id(x)][0]) if id(x) in self.inreg else ("m", id(x))
+        dsts = {loc(p) for p, _ in moves}
+        srcs = {loc(v) for _, v in moves if hasattr(v, "opname") or _tn(v) == "Argument"}
+        if not (dsts & srcs):                               # no move reads what another writes: directly
+            for p, v in moves:
+                self.put_phi(p, v)
+            return
+        for p, v in moves:                                  # all read first, then all written (parallel copy)
             self.copy_value_to(v, RBP, self.phitmp[id(p)], _slot(p.type) if not (
                 _scalar_int(p.type) or _is_dbl(p.type)) else 8)
-        for p in phis:
-            self.copy_mem(RBP, self.phitmp[id(p)], RBP, self.slot(p), _slot(p.type))
+        for p, _ in moves:
+            if id(p) in self.inreg:
+                r, kind = self.inreg[id(p)]
+                if kind == "i":
+                    self.a.load(r, RBP, self.phitmp[id(p)])
+                else:
+                    self.a.movsd_load(r, RBP, self.phitmp[id(p)])
+            else:
+                self.copy_mem(RBP, self.phitmp[id(p)], RBP, self.slot(p), _slot(p.type))
+
+    def put_phi(self, p, v):
+        if id(p) in self.inreg:
+            r, kind = self.inreg[id(p)]
+            if kind == "i":
+                self.int_into(r, v)
+            else:
+                self.dbl_into(r, v)
+            return
+        self.copy_value_to(v, RBP, self.slot(p), _slot(p.type) if not (_scalar_int(p.type) or _is_dbl(p.type))
+                           else 8)
 
     def op_br(self, ins, bb):
         a = self.a
+        if id(ins) in self.ovf_br:                            # (the failure jump was made at the check)
+            ok = self.ovf_br[id(ins)]
+            self.edge(bb, ok)
+            a.jmp(self.lab + "B" + ok.name)
+            return
         if len(ins.operands) == 1:
             self.edge(bb, ins.operands[0])
             a.jmp(self.lab + "B" + ins.operands[0].name)
@@ -1619,6 +1730,14 @@ class FnGen:
                 a.imul(RAX, RCX)
             else:
                 raise Unsupported(name)
+            if id(ins) in self.ovf:                           # jo straight to the failure block
+                fail, ok, e0 = self.ovf[id(ins)]
+                a.jcc(CC["o"], self.lab + "B" + fail.name)
+                if e0 is not None:
+                    self.put_int(e0)
+                else:
+                    a.store(RBP, self.slot(ins), RAX)
+                return
             a.setcc(CC["o"] if base[0] == "s" else CC["b"], RCX)   # (setcc keeps the flags until it writes rcx)
             d = self.slot(ins)
             a.store(RBP, d, RAX)
@@ -1658,12 +1777,43 @@ def compile_module(module, exported, fmt="elf"):
     labels = {id(f): f"F{id(f)}_@start" for f in fns}
     starts = {}
     import os as _os
-    for f in fns:
+    opt = _os.environ.get("APSI_X64_OPT", "1") != "0"
+    bodies = {}
+    if opt:
+        from .x64opt import convert, optimize, simplify
+        class _Bodies(dict):                           # the module's own functions, converted when inlined
+            def __init__(self, fs):
+                super().__init__()
+                self.fs = {id(f): f for f in fs if f.linkage in ("internal", "private")}
+
+            def __contains__(self, k):
+                if k in self.fs and not dict.__contains__(self, k):
+                    try:
+                        b = convert(self.fs[k])
+                        simplify(b)
+                        self[k] = b
+                    except Exception:                  # noqa: BLE001 - not inlined then
+                        self.fs.pop(k)
+                return dict.__contains__(self, k)
+        bodies = _Bodies(fns)
+    # only what the exported functions still call after inlining is compiled
+    order = [f for f in fns if f.linkage not in ("internal", "private")] if opt else list(fns)
+    done = {}
+    k = 0
+    while k < len(order):
+        f = order[k]
+        k += 1
+        g = optimize(convert(f), bodies) if opt else f          # inlining, mem2reg, folding, GVN, LICM
+        done[id(f)] = g
+        if opt:
+            for b in g.blocks:
+                for i in b.instructions:
+                    c = getattr(i, "callee", None) if i.opname == "call" else None
+                    if c is not None and getattr(c, "blocks", None) and id(c) not in done and c not in order:
+                        order.append(c)
+    for f in order:
         starts[f.name] = len(asm.b)
-        g = f
-        if _os.environ.get("APSI_X64_OPT", "1") != "0":
-            from .x64opt import convert, optimize
-            g = optimize(convert(f))                  # mem2reg, folding, value numbering, loop-invariant code
+        g = done[id(f)]
         FnGen(module, g, asm, win, labels, lab=f"F{id(f)}_").gen()
         while len(asm.b) % 16:
             asm.b.append(0xCC)

@@ -684,6 +684,7 @@ def jump_thread(f):
     phi value makes the decision known jumps straight to that target (the arena free loops that start empty)"""
     changed = False
     preds = preds_map(f)
+    users = None
     for b in list(f.blocks):
         ins = b.instructions
         if len(ins) < 3 or ins[-1].opname != "br" or len(ins[-1].operands) != 3:
@@ -695,7 +696,8 @@ def jump_thread(f):
         x, y = cmp.operands
         if not any(x is p for p in phis) or const_int(y) is None:
             continue
-        users = users_map(f)
+        if users is None:
+            users = users_map(f)
         if len(users.get(id(cmp), [])) != 1:
             continue
         phi_users = [u for p in phis for u in users.get(id(p), []) if u is not cmp]
@@ -746,6 +748,7 @@ def jump_thread(f):
             for p in phis:
                 p.incomings = [(val, blk) for val, blk in p.incomings if blk is not pr]
             preds = preds_map(f)
+            users = None
             changed = True
     return changed
 
@@ -928,8 +931,105 @@ def licm(f):
     return changed
 
 
-def optimize(f):
+def _clone_into(f, callee, args, tag):
+    """copies of callee's blocks (arguments replaced by `args`); returns (blocks, entry, rets)"""
+    m = {id(a): v for a, v in zip(callee.args, args)}
+    nb = []
+    for b in callee.blocks:
+        c = Block(f"{b.name}.{tag}")
+        m[id(b)] = c
+        nb.append(c)
+
+    def mp(v):
+        return m.get(id(v), v)
+    pend = []
+    for b in callee.blocks:
+        c = m[id(b)]
+        for i in b.instructions:
+            d = dict(i.__dict__)
+            d.pop("parent", None)
+            n = Instr.__new__(Instr)
+            n.__dict__.update(d)
+            n.parent = c
+            m[id(i)] = n
+            c.instructions.append(n)
+            pend.append((i, n))
+    for i, n in pend:
+        if i.opname == "phi":
+            n.incomings = [(mp(v), mp(blk)) for v, blk in i.incomings]
+        else:
+            n.operands = [mp(v) for v in i.operands]
+        if "idx" in i.__dict__:
+            n.idx = list(i.idx)
+    rets = [(m[id(b)], m[id(b)].instructions[-1]) for b in callee.blocks
+            if b.instructions and b.instructions[-1].opname == "ret"]
+    return nb, nb[0], rets
+
+
+_INL = [0]
+
+
+def inline(f, bodies, limit=400):
+    """calls of the module's own functions (`bodies`: {id(llvmlite function): Func}) replaced by their body"""
+    changed = False
+    for _ in range(3):
+        done = False
+        for b in list(f.blocks):
+            for k, call in enumerate(b.instructions):
+                if call.opname != "call" or id(call.callee) not in bodies:
+                    continue
+                callee = bodies[id(call.callee)]
+                if callee is f or sum(len(x.instructions) for x in callee.blocks) > limit:
+                    continue
+                if any(i.opname == "call" and i.callee is call.callee for x in callee.blocks
+                       for i in x.instructions):
+                    continue                          # (recursive)
+                _INL[0] += 1
+                n = _INL[0]
+                blocks, entry, rets = _clone_into(f, callee, call.operands, f"in{n}")
+                cont = Block(f"{b.name}.after{n}")
+                cont.instructions = b.instructions[k + 1:]
+                for i in cont.instructions:
+                    i.parent = cont
+                for sb in succs(cont):                # phis that came from b now come from cont
+                    for p in sb.instructions:
+                        if p.opname == "phi":
+                            p.incomings = [(v, cont if blk is b else blk) for v, blk in p.incomings]
+                jump = Instr("br", [entry], None)
+                jump.parent = b
+                b.instructions = b.instructions[:k] + [jump]
+                result = None
+                if _tn(call.type) != "VoidType" and rets:
+                    if len(rets) == 1:
+                        result = rets[0][1].operands[0]
+                    else:
+                        ph = Instr("phi", [], call.type)
+                        ph.incomings = [(r.operands[0], rb) for rb, r in rets]
+                        ph.parent = cont
+                        cont.instructions.insert(0, ph)
+                        result = ph
+                for rb, r in rets:
+                    j = Instr("br", [cont], None)
+                    j.parent = rb
+                    rb.instructions[-1] = j
+                at = f.blocks.index(b) + 1
+                f.blocks[at:at] = blocks + [cont]
+                if result is not None:
+                    replace_all(f, call, result)
+                changed = done = True
+                break
+            if done:
+                break
+        if not done:
+            break
+    return changed
+
+
+def optimize(f, bodies=None):
     """the passes, in order; returns f (changed in place)"""
+    if bodies:
+        while inline(f, bodies):
+            pass
     simplify(f)
     mem2reg(f)
     for _ in range(4):
