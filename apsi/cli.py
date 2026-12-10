@@ -1335,6 +1335,8 @@ def _parser(light=False):
     _remote.add_parser(sub)
     _editors.add_parser(sub)
     _convert.add_parser(sub)
+    from . import export as _export
+    _export.add_parser(sub)
     from . import cachectl as _cachectl
     _cachectl.add_parser(sub)
 

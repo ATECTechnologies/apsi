@@ -43,7 +43,13 @@ apsi build --native app.apsi             # -> app.exe (Windows) / app (Linux, ma
 apsi build --native app.apsi -o dist     # into another folder
 apsi build --native app.apsi --emit-c    # also keep the generated C next to the program
 apsi toolchain                           # which C compiler is used
+apsi export app.apsi --to c -o app_c     # a C project: program.c, rt/, build.sh, build.bat
 ```
+
+`apsi export --to c` writes the program as a C project that any C11 compiler builds with nothing of Apsi installed
+(`sh app_c/build.sh`, or `app_c\build.bat` with MinGW gcc / clang / zig cc on Windows); it prints what `apsi run`
+prints. Functions that `apsi build` makes LLVM machine code of keep their plain C body there, so number-heavy
+loops are slower than in `apsi build --native` (the converted 5-task benchmark: 1.40 s against 0.10 s).
 
 The program is checked first, exactly as `apsi run` checks it, and nothing is built if the checker finds an error.
 It is then translated to C and compiled together with Apsi's runtime:

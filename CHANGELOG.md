@@ -3,6 +3,8 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- `apsi export app.apsi --to c -o DIR`: the program as a standalone C project (program.c, the runtime, build.sh,
+  build.bat) for any C11 compiler; tested: built with cc, same output as `apsi run --python`.
 - `apsi run --fast` / `APSI_NATIVE_FAST=1` / `@native("fastfp")`: float sums in machine code may be reordered (SIMD,
   several accumulators, FMA) while Int overflow checks, NaN and infinity stay exact; a compute-bound float loop:
   22.7 ms -> 4.1 ms.
