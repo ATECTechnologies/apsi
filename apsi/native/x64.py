@@ -287,6 +287,41 @@ class Asm:
         self.e(0xC3)
 
 
+def _with_flush(cls):
+    """every instruction an Asm method writes first writes a store that was held back (FnGen.put_int: a result
+    that the next instruction may take from its register, so the store is not needed when that was its only use)"""
+    import functools
+    for name in list(vars(cls)):
+        if name.startswith("_") or name in ("finish", "rel32_to", "flush"):
+            continue
+        f = getattr(cls, name)
+        if not callable(f):
+            continue
+
+        def wrap(f):
+            @functools.wraps(f)
+            def g(self, *a, **k):
+                if self.pending is not None:
+                    self.flush()
+                return f(self, *a, **k)
+            return g
+        setattr(cls, name, wrap(f))
+    return cls
+
+
+def _flush(self):
+    disp, reg, kind = self.pending
+    self.pending = None
+    if kind == "i":
+        self.store(RBP, disp, reg)
+    else:
+        self.movsd_store(RBP, disp, reg)
+
+
+Asm.pending = None
+Asm.flush = _flush
+Asm = _with_flush(Asm)
+
 # condition codes
 CC = {"o": 0, "no": 1, "b": 2, "ae": 3, "e": 4, "ne": 5, "be": 6, "a": 7, "s": 8, "ns": 9, "p": 10, "np": 11,
       "l": 12, "ge": 13, "le": 14, "g": 15}
@@ -308,7 +343,7 @@ class FnGen:
         self.mod, self.fn, self.a, self.win = mod, fn, asm, win
         self.internal = internal_names
         self.slots = {}            # id(value) -> rbp offset (negative)
-        self.frame = 16            # bytes used below rbp: saved rsi, rdi
+        self.frame = 56            # bytes used below rbp: saved rsi, rdi, rbx, r12 - r15
         self.out_area = 0          # outgoing arguments of the module's own calls
         self.exported = fn.linkage not in ("internal", "private")
         self.lab = f"F{id(fn)}_"
@@ -380,16 +415,24 @@ class FnGen:
         w = ins.type.width if _is_int(ins.type) else 64
         if w < 64:
             self.mask(r, w)
-        self.a.store(RBP, self.slot(ins), r)
-        self.last = (len(self.a.b), id(ins), r, "i")      # still in r for an instruction right after
+        self.hold(ins, r, "i")
+
+    def hold(self, ins, r, kind):
+        """the result's store is held back: written before the next instruction unless that one takes the value
+        from r and is its only use"""
+        if self.a.pending is not None:
+            self.a.flush()
+        self.a.pending = (self.slot(ins), r, kind)
+        self.last = (len(self.a.b), id(ins), r, kind)      # still in r for an instruction right after
 
     def put_dbl(self, ins, x=0):
-        self.a.movsd_store(RBP, self.slot(ins), x)
-        self.last = (len(self.a.b), id(ins), x, "x")
+        self.hold(ins, x, "x")
 
     def cached(self, v, kind):
         last = getattr(self, "last", None)
         if last and last[0] == len(self.a.b) and last[1] == id(v) and last[3] == kind:
+            if self.uses.get(id(v), 0) == 1 and self.a.pending is not None and self.a.pending[0] == self.slot(v):
+                self.a.pending = None                     # its only use: no store
             return last[2]
         return None
 
@@ -462,6 +505,31 @@ class FnGen:
                 ops = [v for v, _ in ins.incomings] if ins.opname == "phi" else list(ins.operands)
                 for v in ops:
                     self.uses[id(v)] = self.uses.get(id(v), 0) + 1
+        # the most used 8-byte integer / pointer variables (allocas only loaded and stored) live in rbx, r12-r15
+        cand = {}
+        bad = set()
+        for bb in self.fn.blocks:
+            for ins in bb.instructions:
+                if ins.opname == "alloca":
+                    t = ins.allocated_type
+                    if not ins.operands and ((_is_int(t) and t.width == 64) or _is_ptr(t)):
+                        cand.setdefault(id(ins), [ins, 0])
+                    continue
+                ops = [v for v, _ in ins.incomings] if ins.opname == "phi" else list(ins.operands)
+                for k, v in enumerate(ops):
+                    if getattr(v, "opname", None) != "alloca":
+                        continue
+                    t = v.allocated_type
+                    if not ((_is_int(t) and t.width == 64) or _is_ptr(t)) or v.operands:
+                        continue
+                    if ins.opname in ("load", "load atomic") and k == 0:
+                        cand.setdefault(id(v), [v, 0])[1] += 1
+                    elif ins.opname == "store" and k == 1:
+                        cand.setdefault(id(v), [v, 0])[1] += 1
+                    else:
+                        bad.add(id(v))                        # its address escapes: stays in memory
+        best = sorted((c for k, c in cand.items() if k not in bad and c[1] > 0), key=lambda c: -c[1])[:5]
+        self.preg = {id(c[0]): r for c, r in zip(best, [RBX, 12, 13, 14, 15])}
         self.k = {}                     # id(value) -> int constant (zero-extended to its width)
         self.addr = {}                  # id(value) -> rbp offset of the memory it points to
         self.fused = set()              # comparisons emitted by their branch
@@ -546,6 +614,8 @@ class FnGen:
             self.k[id(ins)] = r & mask
 
     def known_addr(self, v):
+        if id(v) in getattr(self, "preg", {}):
+            return None
         if _tn(v) != "Constant" and getattr(v, "opname", None) == "alloca" and ("mem", id(v)) in self.slots:
             return self.slots[("mem", id(v))]
         return self.addr.get(id(v))
@@ -605,16 +675,17 @@ class FnGen:
         a.label(self.lab + "@start")
         a.e(0x55)
         a.mov_rr(RBP, RSP)
-        a.e(0x56, 0x57)
+        a.e(0x56, 0x57, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57)   # rsi rdi rbx r12 r13 r14 r15
         a._rr([0x81], 5, RSP)
-        a.b.extend(struct.pack("<i", frame - 16))
+        a.b.extend(struct.pack("<i", frame - 56))
         self.take_args()
         for bb in fn.blocks:
             a.label(self.lab + "B" + bb.name)
             for ins in bb.instructions:
                 self.ins(ins, bb)
         a.label(self.lab + "@exit")
-        a.lea(RSP, RBP, -16)
+        a.lea(RSP, RBP, -56)
+        a.e(0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B)  # pop r15 r14 r13 r12 rbx
         a.e(0x5F, 0x5E, 0x5D)                               # pop rdi; pop rsi; pop rbp
         a.ret()
 
@@ -691,6 +762,22 @@ class FnGen:
         if not _is_int(t):
             raise Unsupported(f"{op} on {t}")
         w = t.width
+        c = self.const_of(ins.operands[1])
+        if w == 64 and op in ("sdiv", "srem") and c is not None and 1 < c < (1 << 62) and c & (c - 1) == 0:
+            k = c.bit_length() - 1                          # by a power of two: shifts (rounding toward zero)
+            self.int_into(RAX, ins.operands[0])
+            a.mov_rr(RCX, RAX)
+            a.shift_imm("sar", RCX, 63)
+            a.shift_imm("shr", RCX, 64 - k)                 # bias: 2^k - 1 for negative x, else 0
+            a.alu("add", RCX, RAX)
+            if op == "sdiv":
+                a.shift_imm("sar", RCX, k)
+                a.mov_rr(RAX, RCX)
+            else:
+                a.mov_imm(RDX, -c)
+                a.alu("and", RCX, RDX)
+                a.alu("sub", RAX, RCX)
+            return self.put_int(ins)
         self.int_into(RAX, ins.operands[0])
         self.int_into(RCX, ins.operands[1])
         if op in ("add", "sub", "and", "or", "xor"):
@@ -822,6 +909,8 @@ class FnGen:
         return f"{self.lab}@L{self._n}"
 
     def op_alloca(self, ins, bb):
+        if id(ins) in self.preg:
+            return
         self.a.lea(RAX, RBP, self.slots[("mem", id(ins))])
         self.a.store(RBP, self.slot(ins), RAX)
 
@@ -835,6 +924,10 @@ class FnGen:
 
     def op_load(self, ins, bb):
         a = self.a
+        r = self.preg.get(id(ins.operands[0]))
+        if r is not None:                                     # a variable in a register
+            self.hold(ins, r, "i")
+            return
         base, disp = self.ptr_base(ins.operands[0])
         t = ins.type
         s, _ = size_align(t)
@@ -856,6 +949,10 @@ class FnGen:
         val, ptr = ins.operands
         t = val.type
         s, _ = size_align(t)
+        r = self.preg.get(id(ptr))
+        if r is not None:
+            self.int_into(r, val)
+            return
         base, disp = self.ptr_base(ptr)
         if atomic:
             if not (_scalar_int(t) and s == 8):

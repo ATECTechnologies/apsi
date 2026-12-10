@@ -134,3 +134,16 @@ def test_x64_coff_links_with_mingw(tmp_path):
     r = subprocess.run(["x86_64-w64-mingw32-gcc", str(c), nat["obj"], "-o", str(tmp_path / "m.exe")],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+def test_x64_division_by_powers_of_two(tmp_path):
+    """x // 2^k and x % 2^k with negative x: shifts with Python's floor rounding"""
+    src = ("fn h(n):\n    var t = 0\n    for i in range(n):\n        let x = i - 37\n"
+           "        t = t * 3 + x // 4 + x % 8 - x // 2 + x % 2 + (x * 1000003) // 64 % 16\n"
+           "        t = t % 1000000007\n    return t\nprint(h(75))\nprint(h(1000))\n")
+    mine = _build_run(src, tmp_path, "apsi")
+    p = tmp_path / "h.apsi"
+    p.write_text(src)
+    host = subprocess.run([sys.executable, "-m", "apsi", "run", "--python", str(p)], capture_output=True, text=True,
+                          env=dict(os.environ, PYTHONPATH=ROOT)).stdout
+    assert mine == host and mine.strip()

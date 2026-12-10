@@ -5,7 +5,7 @@
 ### Added
 - Apsi's own x86-64 back end (`apsi/native/x64.py`): LLVM IR to ELF / COFF object files in Python, no LLVM or C
   compiler needed for the machine code; used when neither llvmlite nor clang is available or with
-  `APSI_NATIVE_OBJ=apsi`. Same output as clang's code on the native test programs and random functions; 0.85 s on
+  `APSI_NATIVE_OBJ=apsi`. Same output as clang's code on the native test programs and random functions; 0.69 s on
   the converted 5-task benchmark (LLVM 0.10 s, plain C 1.40 s). COFF links with MinGW, not run on Windows yet.
 - Own-runtime builds no longer need llvmlite: the IR builder (llvmlite.ir, pure Python, BSD) is bundled and the
   object files are made by the clang that builds the program when llvmlite is missing (`APSI_NATIVE_OBJ=clang`
