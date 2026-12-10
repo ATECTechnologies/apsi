@@ -359,7 +359,7 @@ def _aot_full(argv):
     tmp = exe + ".full" + (".exe" if os.name == "nt" else "")
     try:
         build(entry, tmp, opt="-O3", perms=perms)
-        os.replace(tmp, exe)
+        _swap_exe(tmp, exe)
     except Exception:                                              # noqa: BLE001 - the quick build stays
         try:
             os.remove(tmp)
@@ -370,6 +370,28 @@ def _aot_full(argv):
     except OSError:
         pass
     return 0
+
+
+def _swap_exe(new, exe):
+    """Put the full build in place of the quick one. On Windows a running program cannot be replaced (the first run
+    is usually still going when the background build ends), but it can be renamed: it is moved aside (removed by a
+    later build once it has stopped) and the new one takes its name. Before, the quick -O1 build stayed for good."""
+    try:
+        os.replace(new, exe)
+        return
+    except PermissionError:
+        if os.name != "nt":
+            raise
+    d = os.path.dirname(exe)
+    old = exe + f".old{os.getpid()}"
+    os.replace(exe, old)
+    os.replace(new, exe)
+    for f in os.listdir(d):                       # earlier ones that have stopped running
+        if ".old" in f:
+            try:
+                os.remove(os.path.join(d, f))
+            except OSError:
+                pass
 
 
 def _dir_size(d):
