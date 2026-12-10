@@ -1,0 +1,27 @@
+# Untyped functions that set items of a list of floats: machine code writes the items in place (an Int stored
+# into the list, or an error part-way, takes the ordinary body, with the list as it was).
+fn back(a, d, n):
+    for j in range(d, n):
+        a[j] = a[j - d] * 1.5 + 1.0
+
+fn setint(a):
+    for j in range(len(a)):
+        a[j] = j
+
+fn bad(a, k):
+    for j in range(len(a)):
+        a[j] = a[j] * 2.0
+    a[k] = 0.5
+
+var a = [1.0, 2.0, 3.0, 4.0]
+back(a, 1, 4)
+print(a)
+setint(a)
+print(a, type(a[1]))
+var b = [1.0, 2.0, 3.0]
+try:
+    bad(b, 7)
+except IndexError as e:
+    print("err", b)
+bad(b, -1)
+print(b)

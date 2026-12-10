@@ -1,0 +1,48 @@
+# Loops that read and set the same list at small distances: the vector loops (2 and 4 at a time) must give
+# the results of the plain loop.
+fn back(a, d, n):
+    for j in range(d, n):
+        a[j] = a[j - d] * 1.5 + 1.0
+
+fn fwd(a, d, n):
+    for j in range(0, n - d):
+        a[j] = a[j + d] * 0.5 - 2.0
+
+fn two(a, b, n):
+    for j in range(0, n):
+        a[j] = b[j] + a[j] * 2.0
+
+for n in [5, 37, 1000]:
+    var s = 0.0
+    for d in range(1, 11):
+        var a = [i * 0.5 + 1.0 for i in range(n)]
+        back(a, d, n)
+        var b = [i * 0.25 for i in range(n)]
+        fwd(b, d, n)
+        for j in range(n):
+            s += a[j] * (d + 1.0) + b[j]
+    var x = [i * 1.0 for i in range(n)]
+    two(x, x, n)
+    var y = [i * 3.0 for i in range(n)]
+    two(x, y, n)
+    for j in range(n):
+        s += x[j]
+    print(s)
+
+fn shift(n, d):
+    var a = [i * 0.5 for i in range(n)]
+    for j in range(d, n):
+        a[j] = a[j - d] + 1.0
+    var b = [i * 0.25 for i in range(n)]
+    for j in range(0, n - d):
+        b[j] = b[j + d] * 2.0
+    var c = [i * 1.5 for i in range(n)]
+    for j in range(0, n):
+        c[j] = c[j] * c[j] - 0.5
+    var s = 0.0
+    for j in range(n):
+        s += a[j] * 3.0 + b[j] * 5.0 + c[j]
+    return s
+
+for d in range(1, 10):
+    print(d, shift(11, d), shift(1000, d))

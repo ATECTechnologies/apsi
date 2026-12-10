@@ -151,6 +151,8 @@ def guess_kinds(fd, prog_body=()):
     for x in votes:                              # a list only read (for v in xs, xs[i], len(xs)): an array of floats
         if not votes[x] and _read_only_list(fd, x):
             votes[x].add("L")
+        elif not votes[x] and _read_only_list(fd, x, writable=True) and _tensor_use(fd, x) is None:
+            votes[x].add("M")                    # a list of floats whose items the function sets
         elif not votes[x]:
             t = _tensor_use(fd, x)               # x[i, j] / x.shape: a float64 tensor of that rank
             if t is not None:
@@ -167,7 +169,7 @@ def guess_kinds(fd, prog_body=()):
         v = votes[x]
         if not v:
             return None
-        if "L" in v or any(k[0] in "DW" for k in v):
+        if "L" in v or "M" in v or any(k[0] in "DW" for k in v):
             if len(v) > 1:
                 return None
             out.append(next(iter(v)))
@@ -218,10 +220,12 @@ def _tensor_use(fd, name):
     return ("W" if written else "D") + str(r)
 
 
-def _read_only_list(fd, name):
-    """`name` is only iterated, indexed for reading, or given to len / sum / min / max, and never bound again."""
+def _read_only_list(fd, name, writable=False):
+    """`name` is only iterated, indexed for reading, or given to len / sum / min / max, and never bound again
+    (writable: items may also be set, `name[i] = v` / `name[i] += v`)."""
     used = False
     reads = set()
+    wrote = False
     for n in _all(fd.body):
         if isinstance(n, A.For) and isinstance(n.iter, A.Name) and n.iter.id == name:
             used = True
@@ -238,6 +242,10 @@ def _read_only_list(fd, name):
     for n in _all(fd.body):
         if isinstance(n, (A.Assign, A.AugAssign)):
             for t in [n.target] + list(getattr(n, "more", None) or []):
+                if writable and isinstance(t, A.Index) and isinstance(t.obj, A.Name) and t.obj.id == name and \
+                        not isinstance(t.index, (A.TupleLit, A.Slice)):
+                    wrote = True
+                    continue
                 r = t
                 while isinstance(r, (A.Index, A.Attr)):
                     r = r.obj
@@ -249,7 +257,7 @@ def _read_only_list(fd, name):
             return False
         elif isinstance(n, A.Name) and n.id == name and id(n) not in reads:
             return False                         # used some other way (a call's argument, an attribute, returned)
-    return used
+    return used and (wrote or not writable)
 
 
 class _TopFn:
@@ -300,7 +308,8 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
         # "L": a list of floats, read in place: (address of the first item's number, length); the runtime's values
         # are 16 bytes (tag, number), so the numbers are 2 doubles apart
         # ("K": a list of Ints, the same way)
-        larr = {"L": C.ARR(C.SCALAR_ELEM[C.F64], 1, False), "K": C.ARR(C.SCALAR_ELEM[C.I64], 1, False)}
+        larr = {"L": C.ARR(C.SCALAR_ELEM[C.F64], 1, False), "K": C.ARR(C.SCALAR_ELEM[C.I64], 1, False),
+                "M": C.ARR(C.SCALAR_ELEM[C.F64], 1, False)}     # ("M": floats set in place)
         def tv(k):
             if k in larr:
                 return larr[k]
@@ -324,7 +333,7 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
             if k[0] in "DW":
                 params += [ir.DoubleType().as_pointer()] + [C.i64t()] * int(k[1:])
                 continue
-            params += [ir.DoubleType().as_pointer(), C.i64t()] if k == "L" else \
+            params += [ir.DoubleType().as_pointer(), C.i64t()] if k in ("L", "M") else \
                 [C.i64t().as_pointer(), C.i64t()] if k == "K" else \
                 [C.i64t() if k in "ib" else ir.DoubleType()]
         ret_ll = {C.I64: C.i64t(), C.BOOL: C.i64t(), C.F64: ir.DoubleType(), C.F32: ir.DoubleType(),
@@ -456,13 +465,14 @@ def emit_object(text, cache_dir, prefix, module=None, rename=None):
         if module is None:
             raise RuntimeError("Apsi's x86-64 back end needs the IR module")
         from ..native import x64
-        key = hashlib.sha256((text + "apsi-x64-1" + os.name + os.environ.get("APSI_X64_FORMAT", "")).encode()
+        fmt = os.environ.get("APSI_X64_FORMAT") or ("coff" if os.name == "nt" else "elf")   # (tests: coff)
+        avx = fmt == ("coff" if os.name == "nt" else "elf") and x64.has_avx()   # (made for this machine)
+        key = hashlib.sha256((text + "apsi-x64-1" + os.name + fmt + ("avx" if avx else "")).encode()
                              ).hexdigest()[:24]
         os.makedirs(cache_dir, exist_ok=True)
         obj = os.path.join(cache_dir, f"{prefix}-{key}.o")
         if not os.path.exists(obj):
-            fmt = os.environ.get("APSI_X64_FORMAT") or ("coff" if os.name == "nt" else "elf")   # (tests: coff)
-            data = x64.compile_module(module, rename or {}, fmt)
+            data = x64.compile_module(module, rename or {}, fmt, avx=avx)
             tmp = obj + f".{os.getpid()}.tmp"
             with open(tmp, "wb") as fh:
                 fh.write(data)

@@ -1821,7 +1821,7 @@ if {done}:
             kinds = var["kinds"]
             vret = {"i": "int64_t", "b": "int64_t", "f": "double", "n": "void"}[var["ret"]]
             def ct_of(x):
-                if x == "L":
+                if x in ("L", "M"):
                     return "double *, int64_t"
                 if x == "K":
                     return "int64_t *, int64_t"
@@ -1830,7 +1830,7 @@ if {done}:
                 return cty[x]
 
             def arg_of(i, x):
-                if x in ("L", "K"):
+                if x in ("L", "K", "M"):
                     return f"L{i}, ((AList *)a[{i}].o)->len"
                 if x[0] in "DW":
                     return ", ".join([f"T{i}"] + [f"S{i}[{d}]" for d in range(int(x[1:]))])
@@ -1838,6 +1838,7 @@ if {done}:
             vargs = ", ".join(ct_of(x) for x in kinds) or "void"
             self.thunks.append(f"extern {vret} {var['sym']}({vargs});")
             tests = " && ".join(f"(a_is(a[{i}], O_LIST) || a_is(a[{i}], O_TUPLE))" if x in ("L", "K") else
+                                f"a_is(a[{i}], O_LIST)" if x == "M" else
                                 f"a_tensor_f64_view(a[{i}], {int(x[1:])}, &T{i}, S{i})" if x[0] in "DW" else
                                 f"a[{i}].t == {'T_INT' if x == 'i' else 'T_FLOAT' if x == 'f' else 'T_BOOL'}"
                                 for i, x in enumerate(kinds))
@@ -1850,11 +1851,15 @@ if {done}:
             lines.append("            int ok = 1;")
             writ = [i for i, x in enumerate(kinds) if x[0] == "W"]
             for i, x in enumerate(kinds):     # a list read in place: every item of the type (else the next way)
-                if x in ("L", "K"):
-                    ct, tag, fld = ("double", "T_FLOAT", "f") if x == "L" else ("int64_t", "T_INT", "i")
+                if x in ("L", "K", "M"):
+                    ct, tag, fld = ("int64_t", "T_INT", "i") if x == "K" else ("double", "T_FLOAT", "f")
                     lines.append(f"            AList *l{i} = (AList *)a[{i}].o; {ct} *L{i} = l{i}->len ? &l{i}->v[0].{fld} : NULL;")
                     lines.append(f"            for (int64_t j = 0; ok && j < l{i}->len; j++) if (l{i}->v[j].t != {tag}) ok = 0;")
             lines.append("            if (ok) {")
+            for i in [i for i, x in enumerate(kinds) if x == "M"]:   # a list it writes: its numbers kept
+                lines.append(f"                int64_t m{i} = l{i}->len; double *B{i} = malloc(m{i} ? m{i} * 8 : 1);")
+                lines.append(f"                if (!B{i}) return a_call(self, n, a, kw);")
+                lines.append(f"                for (int64_t j = 0; j < m{i}; j++) B{i}[j] = l{i}->v[j].f;")
             for i in writ:                    # a tensor the function writes: kept, so a failure can be undone
                 nd = int(kinds[i][1:])
                 size = " * ".join(f"S{i}[{d}]" for d in range(nd)) or "1"
@@ -1863,9 +1868,11 @@ if {done}:
                 lines.append(f"                memcpy(B{i}, T{i}, nb{i});")
             lines.append("                apsi_err[0] = 0;")
             lines.append(f"                {'' if vret == 'void' else vret + ' r = '}{call};")
-            if writ:
-                undo = " ".join(f"memcpy(T{i}, B{i}, nb{i});" for i in writ)
-                frees = " ".join(f"free(B{i});" for i in writ)
+            mw = [i for i, x in enumerate(kinds) if x == "M"]
+            if writ or mw:
+                undo = " ".join(f"memcpy(T{i}, B{i}, nb{i});" for i in writ) + \
+                    " ".join(f"for (int64_t j = 0; j < m{i}; j++) l{i}->v[j].f = B{i}[j];" for i in mw)
+                frees = " ".join(f"free(B{i});" for i in writ + mw)
                 lines.append(f"                if (apsi_err[0]) {{ {undo} }}")
                 lines.append(f"                {frees}")
             if nat.get("auto"):

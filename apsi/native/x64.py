@@ -24,6 +24,30 @@ INT_REGS_WIN = [1, 2, 8, 9]                 # rcx rdx r8 r9
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = range(8)
 
 
+def has_avx():
+    """the processor this runs on (and its operating system) has AVX: 256-bit ymm registers; APSI_X64_AVX=0 / 1
+    decides instead"""
+    import os
+    e = os.environ.get("APSI_X64_AVX")
+    if e in ("0", "1"):
+        return e == "1"
+    try:
+        if os.name == "nt":
+            import ctypes
+            return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(39))   # PF_AVX_INSTRUCTIONS_AVAILABLE
+        if os.path.exists("/proc/cpuinfo"):
+            with open("/proc/cpuinfo") as f:
+                for line in f:
+                    if line.startswith("flags"):
+                        return " avx " in line + " "
+            return False
+        import subprocess
+        r = subprocess.run(["sysctl", "-n", "hw.optional.avx1_0"], capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() == "1"
+    except Exception:                                   # noqa: BLE001 - unknown: SSE2 only
+        return False
+
+
 class Unsupported(Exception):
     pass
 
@@ -290,6 +314,54 @@ class Asm:
     def movupd_store(self, base, disp, x):
         self._rm([0x0F, 0x11], x, base, disp, w=False, pre=(0x66,))
 
+    def vex(self, op, reg, vvvv, rm, L=1, mmmmm=1, mem=None, imm=None):
+        """a VEX-encoded instruction (66 prefix, W0): reg in modrm.reg, rm a register or mem=(base, index, scale,
+        disp) / (base, disp)"""
+        X = B = 0
+        if mem is None:
+            B = rm >> 3
+        elif len(mem) == 4:
+            X, B = mem[1] >> 3, mem[0] >> 3
+        else:
+            B = mem[0] >> 3
+            if (mem[0] & 7) == 4:
+                raise Unsupported("rsp base")
+        R = reg >> 3
+        self.b.append(0xC4)
+        self.b.append(((R ^ 1) << 7) | ((X ^ 1) << 6) | ((B ^ 1) << 5) | mmmmm)
+        self.b.append((((~vvvv) & 15) << 3) | (L << 2) | 1)
+        self.b.append(op)
+        if mem is None:
+            self.b.append(0xC0 | ((reg & 7) << 3) | (rm & 7))
+        elif len(mem) == 4:
+            b, i, sc, disp = mem
+            if (i & 15) == 4:
+                raise Unsupported("rsp index")
+            self.b.append(0x80 | ((reg & 7) << 3) | 4)
+            self.b.append({1: 0, 2: 1, 4: 2, 8: 3}[sc] << 6 | (i & 7) << 3 | (b & 7))
+            self.b.extend(struct.pack("<i", disp))
+        else:
+            self.b.append(0x80 | ((reg & 7) << 3) | (mem[0] & 7))
+            self.b.extend(struct.pack("<i", mem[1]))
+        if imm is not None:
+            self.b.append(imm & 255)
+
+    def vpacked(self, op, dst, a, b):              # vaddpd ymm ... (dst = a op b); vsqrtpd dst, b
+        code = {"add": 0x58, "mul": 0x59, "sub": 0x5C, "div": 0x5E, "sqrt": 0x51}[op]
+        self.vex(code, dst, 0 if op == "sqrt" else a, b)
+
+    def vmovupd_load(self, y, mem):
+        self.vex(0x10, y, 0, 0, mem=mem)
+
+    def vmovupd_store(self, mem, y):
+        self.vex(0x11, y, 0, 0, mem=mem)
+
+    def vbroadcastsd(self, y, base, disp):         # ymm <- the double at [base + disp], in all four lanes
+        self.vex(0x19, y, 0, 0, mmmmm=2, mem=(base, disp))
+
+    def vzeroupper(self):
+        self.e(0xC5, 0xF8, 0x77)
+
     def packed(self, op, dst, src):                 # addpd subpd mulpd divpd sqrtpd unpcklpd
         code = {"add": 0x58, "mul": 0x59, "sub": 0x5C, "div": 0x5E, "sqrt": 0x51, "unpcklo": 0x14}[op]
         self._rr([0x0F, code], dst, src, w=False, pre=(0x66,))
@@ -427,8 +499,9 @@ _CFUN = {"pow": "pow", "exp": "exp", "log": "log", "log10": "log10", "log2": "lo
 
 # -------------------------------------------------------------------------------------------------- functions
 class FnGen:
-    def __init__(self, mod, fn, asm, win, internal_names, lab=None):
+    def __init__(self, mod, fn, asm, win, internal_names, lab=None, avx=False):
         self.mod, self.fn, self.a, self.win = mod, fn, asm, win
+        self.avx = avx
         self.internal = internal_names
         self.slots = {}            # id(value) -> rbp offset (negative)
         self.frame = 56            # bytes used below rbp: saved rsi, rdi, rbx, r12 - r15
@@ -2061,7 +2134,19 @@ class FnGen:
         if depth(stores[0].operands[0]) > len(xfree):
             return None
         loads = [i for i in body.instructions if i.opname == "load"]
-        return {"pre_br": pt, "h": h, "j": j, "limit": limit, "store": stores[0], "bases": bases,
+        leaves = []                                     # constants and values from outside the loop
+
+        def walk(v):
+            op = getattr(v, "opname", None)
+            if op in ("fadd", "fsub", "fmul", "fdiv"):
+                walk(v.operands[0])
+                walk(v.operands[1])
+            elif op == "call":
+                walk(v.operands[0])
+            elif not (op == "load" and id(v) in mem) and not any(v is x for x, _ in leaves):
+                leaves.append((v, self.alloc(8)))
+        walk(stores[0].operands[0])
+        return {"leaves": leaves, "pre_br": pt, "h": h, "j": j, "limit": limit, "store": stores[0], "bases": bases,
                 "loads": loads, "xfree": xfree, "limslot": self.alloc(8), "mem": mem, "iscratch": iscratch}
 
     def emit_vector(self, plan):
@@ -2098,6 +2183,8 @@ class FnGen:
             a.alu_imm("cmp", RAX, sd - ldd - 8)
             a.jcc(CC["e"], done)
         free = list(plan["xfree"])
+        if self.avx:
+            self.emit_vector4(plan, breg, free, scratch)
         a.label(again)
         a.alu_m("cmp", rj, RBP, plan["limslot"])
         a.jcc(CC["ge"], done)
@@ -2127,6 +2214,114 @@ class FnGen:
         a.alu_imm("add", rj, 2)
         a.jmp(again)
         a.label(done)
+        self.last = None
+
+    def emit_vector4(self, plan, breg, free, iscratch):
+        """four elements at a time in ymm registers (AVX), before the two-at-a-time loop: the same operations per
+        element. Loads one to three elements after the store's element would see old values: the overlap check
+        sends those to the narrower loops."""
+        a = self.a
+        rj = self.inreg[id(plan["j"])][0]
+        store, mem = plan["store"], plan["mem"]
+        done, again = self.newlab(), self.newlab()
+        sb, sd = mem[id(store)]
+        for ld in plan["loads"]:
+            lb, ldd = mem[id(ld)]
+            if lb is sb:
+                if ldd - sd in (-24, -16, -8):
+                    return a.label(done)
+                continue
+            # (lb + ldd) - (sb + sd) in {-24, -16, -8}: unsigned (diff + 24) < 24
+            a.mov_rr(RAX, breg[id(lb)])
+            a.alu("sub", RAX, breg[id(sb)])
+            a.alu_imm("add", RAX, ldd - sd + 24)
+            a.alu_imm("cmp", RAX, 24)
+            a.jcc(CC["b"], done)
+        leaves = plan["leaves"]
+        free = list(free)
+
+        def depth(v):
+            op = getattr(v, "opname", None)
+            if op in ("fadd", "fsub", "fmul", "fdiv"):
+                return max(depth(v.operands[0]), depth(v.operands[1]) + 1)
+            if op == "call":
+                return depth(v.operands[0])
+            return 1
+        pin = {}
+        if len(free) - len(leaves) >= depth(store.operands[0]):
+            for v, off in leaves:                             # constants and invariants: a register each
+                y = free.pop()
+                self.dbl_into(0, v)
+                a.movsd_store(RBP, off, 0)
+                pin[id(v)] = y
+        else:
+            for v, off in leaves:                             # ... or a slot each
+                self.dbl_into(0, v)
+                a.movsd_store(RBP, off, 0)
+        leaf = {id(v): off for v, off in leaves}
+        for v, off in leaves:
+            if id(v) in pin:
+                a.vbroadcastsd(pin[id(v)], RBP, off)
+        lim = iscratch[0] if iscratch else None
+        unroll = len(free) >= 2 * depth(store.operands[0])
+
+        def ev(v, regs, extra):
+            """v in a register: its own when pinned, else regs[0]; regs[1:] free for subexpressions"""
+            op = getattr(v, "opname", None)
+            if id(v) in pin:
+                return pin[id(v)]
+            y = regs[0]
+            if op == "load" and id(v) in mem:
+                b, disp = mem[id(v)]
+                a.vmovupd_load(y, (breg[id(b)], rj, 8, disp + extra))
+                return y
+            if op in ("fadd", "fsub", "fmul", "fdiv"):
+                r0 = ev(v.operands[0], regs, extra)
+                r1 = ev(v.operands[1], regs[1:] if r0 == y else regs, extra)
+                a.vpacked(op[1:], y, r0, r1)
+                return y
+            if op == "call":
+                r = ev(v.operands[0], regs, extra)
+                a.vpacked("sqrt", y, 0, r)
+                return y
+            a.vbroadcastsd(y, RBP, leaf[id(v)])
+            return y
+
+        def loop(step):
+            """j < limit - (step - 1): step elements per round"""
+            top, out = self.newlab(), self.newlab()
+            a.load(RAX, RBP, plan["limslot"])
+            a.alu_imm("sub", RAX, step - 2)                   # (limslot holds limit - 1)
+            a.jcc(CC["o"], done)
+            if lim is not None:
+                a.mov_rr(lim, RAX)
+            else:
+                lslot = self.alloc(8)
+                a.store(RBP, lslot, RAX)
+            a.align16()
+            a.label(top)
+            if lim is not None:
+                a.alu("cmp", rj, lim)
+            else:
+                a.alu_m("cmp", rj, RBP, lslot)
+            a.jcc(CC["ge"], out)
+            if step == 8:                                     # two independent halves: their own registers
+                half = len(free) // 2
+                r = ev(store.operands[0], free[:half], 0)
+                a.vmovupd_store((breg[id(sb)], rj, 8, sd), r)  # (stored first: a later load may read it)
+                r2 = ev(store.operands[0], free[half:], 32)
+                a.vmovupd_store((breg[id(sb)], rj, 8, sd + 32), r2)
+            else:
+                r = ev(store.operands[0], free, 0)
+                a.vmovupd_store((breg[id(sb)], rj, 8, sd), r)
+            a.alu_imm("add", rj, step)
+            a.jmp(top)
+            a.label(out)
+        if unroll:
+            loop(8)
+        loop(4)
+        a.label(done)
+        a.vzeroupper()
         self.last = None
 
     def op_br(self, ins, bb):
@@ -2383,7 +2578,7 @@ class FnGen:
 
 
 # --------------------------------------------------------------------------------------------- object files
-def compile_module(module, exported, fmt="elf"):
+def compile_module(module, exported, fmt="elf", avx=False):
     """bytes of an object file with the module's functions; `exported`: {function name: symbol} of the global
     symbols (the module's other functions are local)."""
     win = fmt == "coff"
@@ -2432,7 +2627,7 @@ def compile_module(module, exported, fmt="elf"):
     for f in order:
         starts[f.name] = len(asm.b)
         g = done[id(f)]
-        FnGen(module, g, asm, win, labels, lab=f"F{id(f)}_").gen()
+        FnGen(module, g, asm, win, labels, lab=f"F{id(f)}_", avx=avx).gen()
         while len(asm.b) % 16:
             asm.b.append(0xCC)
     asm.finish()

@@ -2452,6 +2452,9 @@ class FnEmitter:
     def store_to(self, arr, idxs, v, node):
         if arr.d != v.d and v.t != ANY and not (v.const == 0 and v.d.dimensionless):
             raise UnitError(f"cannot store {_dims(v.d)} in a tensor of {_dims(arr.d)}", node.line, node.col)
+        if self.pyelems and not arr.t[3] and arr.t[2] == 1 and arr.t[1] in ("f8", "i8") and \
+                v.t != {"f8": F64, "i8": I64}[arr.t[1]]:
+            raise Unsupported("an item of another type into a Python list (it would change the item's type)", node)
         if self.dry:
             self.view(arr, idxs, node)
             return
