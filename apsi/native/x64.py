@@ -146,6 +146,20 @@ class Asm:
 
     # memory operand [base + disp32] (base is never rsp / r12)
     def _rm(self, ops, reg, base, disp, w=True, pre=(), force_rex=False):
+        """memory operand [base + disp32], or [b + i*scale + disp32] when base is (b, i, scale)"""
+        if isinstance(base, tuple):
+            b, i, sc = base
+            if (i & 15) == 4:
+                raise Unsupported("rsp index")
+            self.b.extend(pre)
+            rex = 0x40 | (8 if w else 0) | (4 if reg & 8 else 0) | (2 if i & 8 else 0) | (1 if b & 8 else 0)
+            if rex != 0x40 or force_rex:
+                self.b.append(rex)
+            self.b.extend(ops)
+            self.b.append(0x80 | ((reg & 7) << 3) | 4)
+            self.b.append({1: 0, 2: 1, 4: 2, 8: 3}[sc] << 6 | (i & 7) << 3 | (b & 7))
+            self.b.extend(struct.pack("<i", disp))
+            return
         if (base & 7) == 4:
             raise Unsupported("rsp base")
         self.b.extend(pre)
@@ -601,6 +615,72 @@ class FnGen:
                         continue
                     break
 
+    def plan_addr(self):
+        """a getelementptr read only by loads and stores in its own block, with one variable index over elements
+        of 1, 2, 4 or 8 bytes, becomes their addressing mode [base + index*size + offset] (an index `i + c` folds
+        c into the offset); it is not computed on its own"""
+        self.agep = {}
+        self.addfold = set()
+        users = {}
+        for bb in self.fn.blocks:
+            for k, i in enumerate(bb.instructions):
+                for v in ([x for x, _ in i.incomings] if i.opname == "phi" else i.operands):
+                    users.setdefault(id(v), []).append((i, bb, k))
+        for bb in self.fn.blocks:
+            for k, g in enumerate(bb.instructions):
+                if g.opname != "getelementptr" or id(g) in self.addr or id(g) in self.k:
+                    continue
+                us = users.get(id(g), [])
+                if not us or any(b is not bb or kk <= k or not (
+                        (u.opname in ("load", "load atomic") and u.operands[0] is g) or
+                        (u.opname == "store" and u.operands[1] is g and u.operands[0] is not g))
+                        or not (_scalar_int(u.type if u.opname != "store" else u.operands[0].type)
+                                or _is_dbl(u.type if u.opname != "store" else u.operands[0].type))
+                        for u, b, kk in us):
+                    continue
+                t = g.source_etype if hasattr(g, "source_etype") else g.pointer.type.pointee
+                idxs = list(g.indices)
+                try:
+                    disp, var, scale, cur = 0, None, 1, t
+                    for n, ix in enumerate(idxs):
+                        if n == 0:
+                            step = size_align(cur)[0]
+                        elif _tn(cur) in ("LiteralStructType", "IdentifiedStructType"):
+                            c = self.const_of(ix)
+                            if c is None:
+                                raise Unsupported("var field")
+                            off, cur = field_offset(cur, c)
+                            disp += off
+                            continue
+                        elif _tn(cur) == "ArrayType":
+                            cur = cur.element
+                            step = size_align(cur)[0]
+                        else:
+                            raise Unsupported("gep")
+                        c = self.const_of(ix)
+                        if c is not None:
+                            w = ix.type.width
+                            disp += (c - (1 << w) if c >> (w - 1) & 1 else c) * step
+                        else:
+                            if var is not None or step not in (1, 2, 4, 8) or not _is_int(ix.type) or ix.type.width != 64:
+                                raise Unsupported("two variable indices")
+                            var, scale = ix, step
+                except Unsupported:
+                    continue
+                if not (-(1 << 31) < disp < (1 << 31)):
+                    continue
+                if var is not None and getattr(var, "opname", None) in ("add", "sub") and \
+                        getattr(var, "parent", None) is bb and len(users.get(id(var), [])) == 1:
+                    c = self.const_of(var.operands[1])
+                    if c is not None and var.type.width == 64:
+                        c = c - (1 << 64) if c >> 63 else c
+                        d2 = disp + (c if var.opname == "add" else -c) * scale
+                        if -(1 << 31) < d2 < (1 << 31):
+                            self.addfold.add(id(var))
+                            disp, var = d2, var.operands[0]
+                last = max(kk for _, _, kk in us)
+                self.agep[id(g)] = (g.pointer, var, scale, disp, last)
+
     def plan_overflow(self):
         """`call llvm.sadd.with.overflow; extractvalue [1]; (xor true;) br`: the arithmetic and one `jo` to the
         failure block, the result straight into the extractvalue [0] that reads it"""
@@ -678,7 +758,8 @@ class FnGen:
                 t = ins.type
                 if not (_scalar_int(t) or _is_dbl(t)) or ins.opname in ("call", "alloca"):
                     continue
-                if id(ins) in self.k or id(ins) in self.addr or id(ins) in self.fused:
+                if id(ins) in self.k or id(ins) in self.addr or id(ins) in self.fused or id(ins) in self.agep or \
+                        id(ins) in self.addfold:
                     continue
                 cand[id(ins)] = ins
         succ = {}
@@ -704,6 +785,10 @@ class FnGen:
                 at = term_i if id(ins) in self.fused else pos[id(ins)]
                 if id(ins) in self.lazy:
                     at = start[id(bb)] + self.lazy_end[id(ins)]
+                if id(ins) in self.agep:                    # read where its loads and stores are
+                    at = start[id(bb)] + self.agep[id(ins)][4]
+                if id(ins) in self.addfold:                 # (folded into such an address)
+                    at = end[id(bb)]
                 for v in ins.operands:
                     if id(v) in cand:
                         use_at.setdefault(id(v), []).append(at)
@@ -937,6 +1022,7 @@ class FnGen:
                     s, al = size_align(ins.allocated_type)
                     self.slots[("mem", id(ins))] = self.alloc(max(s, 1), max(al, 8))
         self.analyse()
+        self.plan_addr()
         self.plan_overflow()
         self.plan_lazy()
         self.plan_pool()
@@ -970,7 +1056,9 @@ class FnGen:
         for x, off in self.xsave.items():
             a.raw_rm([0x0F, 0x11], x, RBP, off, w=False, pre=(0x66,))     # movupd [rbp+off], x
         self.take_args()
-        for bb in fn.blocks:
+        lay = self.layout()
+        for n, bb in enumerate(lay):
+            self.next_block = lay[n + 1] if n + 1 < len(lay) else None
             a.label(self.lab + "B" + bb.name)
             for i, ins in enumerate(bb.instructions):
                 self.ins(ins, bb)
@@ -982,6 +1070,46 @@ class FnGen:
         a.e(0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B)  # pop r15 r14 r13 r12 rbx
         a.e(0x5F, 0x5E, 0x5D)                               # pop rdi; pop rsi; pop rbp
         a.ret()
+
+    def layout(self):
+        """the blocks in a good order: the entry first, then depth-first along the fall-through successors, with
+        the blocks of error paths (a store to apsi_err, and what only they reach) at the end"""
+        blocks = self.fn.blocks
+        if not blocks:
+            return blocks
+
+        def succ(b):
+            t = b.instructions[-1] if b.instructions else None
+            return [o for o in (t.operands if t is not None and t.opname == "br" else []) if _tn(o) == "Block"]
+        cold = set()
+        for b in blocks:
+            for i in b.instructions:
+                if i.opname == "store atomic":
+                    cold.add(id(b))
+        preds = {id(b): [] for b in blocks}
+        for b in blocks:
+            for x in succ(b):
+                preds[id(x)].append(b)
+        changed = True
+        while changed:                                        # blocks reached only from cold blocks are cold
+            changed = False
+            for b in blocks[1:]:
+                if id(b) not in cold and preds[id(b)] and all(id(p) in cold for p in preds[id(b)]):
+                    cold.add(id(b))
+                    changed = True
+        order, seen = [], set()
+        stack = [blocks[0]]
+        while stack:
+            b = stack.pop()
+            if id(b) in seen or id(b) in cold:
+                continue
+            seen.add(id(b))
+            order.append(b)
+            ss = succ(b)
+            for x in reversed(ss):                            # the first successor next (falls through)
+                stack.append(x)
+        rest = [b for b in blocks if id(b) not in seen and id(b) not in cold]
+        return order + rest + [b for b in blocks if id(b) in cold]
 
     def take_args(self):
         a = self.a
@@ -1030,7 +1158,8 @@ class FnGen:
     def ins(self, ins, bb):
         a = self.a
         op = ins.opname
-        if id(ins) in self.k or id(ins) in self.fused or id(ins) in self.addr:
+        if id(ins) in self.k or id(ins) in self.fused or id(ins) in self.addr or id(ins) in self.agep or \
+                id(ins) in self.addfold:
             return
         m = getattr(self, "op_" + op.replace(" ", "_"), None)
         if m is not None:
@@ -1187,7 +1316,11 @@ class FnGen:
         elif op in ("shl", "lshr", "ashr"):
             if op == "ashr":
                 self.sext(RAX, w)
-            a.shift_cl({"shl": "shl", "lshr": "shr", "ashr": "sar"}[op], RAX)
+            k = self.const_of(ins.operands[1])
+            if k is not None and k < 64:
+                a.shift_imm({"shl": "shl", "lshr": "shr", "ashr": "sar"}[op], RAX, k)
+            else:
+                a.shift_cl({"shl": "shl", "lshr": "shr", "ashr": "sar"}[op], RAX)
         else:
             if op in ("sdiv", "srem"):
                 self.sext(RAX, w)
@@ -1363,13 +1496,32 @@ class FnGen:
         self.a.lea(RAX, RBP, self.slots[("mem", id(ins))])
         self.a.store(RBP, self.slot(ins), RAX)
 
-    def ptr_base(self, p):
-        """(base register, displacement) of the memory p points to"""
+    def ptr_base(self, p, scalar=False):
+        """(base, displacement) of the memory p points to; base is a register, or (base, index, scale) for an
+        address-folded getelementptr (only for scalar loads and stores: scalar=True)"""
         ka = self.known_addr(p)
         if ka is not None:
             return RBP, ka
+        if id(p) in getattr(self, "agep", {}):
+            ptr, var, scale, disp = self.agep[id(p)][:4]
+            b = self.reg_of(ptr, RDX)
+            if var is None:
+                return b, disp
+            i = self.reg_of(var, RCX)
+            if not scalar:
+                self.a.lea(RDX, (b, i, scale), disp)
+                return RDX, 0
+            return (b, i, scale), disp
         self.int_into(RDX, p)
         return RDX, 0
+
+    def reg_of(self, v, scratch):
+        """the register holding v, or v loaded into scratch"""
+        w = self.where(v, "i") if (hasattr(v, "opname") or _tn(v) == "Argument") else None
+        if w is not None and w[0] == "reg":
+            return w[1]
+        self.int_into(scratch, v)
+        return scratch
 
     def op_load(self, ins, bb):
         a = self.a
@@ -1383,8 +1535,8 @@ class FnGen:
         if x is not None:
             self.hold(ins, x, "x")
             return
-        base, disp = self.ptr_base(ins.operands[0])
         t = ins.type
+        base, disp = self.ptr_base(ins.operands[0], scalar=_scalar_int(t) or _is_dbl(t))
         s, _ = size_align(t)
         if _scalar_int(t):
             a.load(RAX, base, disp, s)
@@ -1411,6 +1563,17 @@ class FnGen:
         x = self.xreg.get(id(ptr))
         if x is not None:
             self.dbl_into(x, val)
+            return
+        if id(ptr) in self.agep and (_scalar_int(t) or _is_dbl(t)) and not atomic:
+            # the value first (it may use rcx / rdx), then the address
+            if _is_dbl(t):
+                self.dbl_into(1, val)
+                base, disp = self.ptr_base(ptr, scalar=True)
+                a.movsd_store(base, disp, 1)
+            else:
+                self.int_into(RAX, val)
+                base, disp = self.ptr_base(ptr, scalar=True)
+                a.store(base, disp, RAX, s)
             return
         base, disp = self.ptr_base(ptr)
         if atomic:
@@ -1573,6 +1736,11 @@ class FnGen:
             a.jmp(self.lab + "B" + dst.name)
             return
         has_phi = lambda blk: any(i.opname == "phi" for i in blk.instructions)
+        if getattr(self, "next_block", None) is fb and not has_phi(tb):   # the false block falls through
+            self.branch_false(cond, self.lab + "B" + tb.name, negate=True)
+            self.edge(bb, fb)
+            a.jmp(self.lab + "B" + fb.name)
+            return
         if not has_phi(fb):                                   # straight to the false block
             self.branch_false(cond, self.lab + "B" + fb.name)
             self.edge(bb, tb)
@@ -1725,16 +1893,27 @@ class FnGen:
             w = args[0].type.width
             if w != 64:
                 raise Unsupported(f"{name}")
-            self.int_into(RAX, args[0])
-            self.int_into(RCX, args[1])
-            if base in ("sadd", "uadd"):
-                a.alu("add", RAX, RCX)
-            elif base in ("ssub", "usub"):
-                a.alu("sub", RAX, RCX)
-            elif base == "smul":
-                a.imul(RAX, RCX)
+            x, y = args
+            if base in ("sadd", "smul") and self.imm32(x) is not None and self.imm32(y) is None:
+                x, y = y, x                                   # (commutative: the constant second)
+            im = self.imm32(y)
+            self.int_into(RAX, x)
+            if im is not None and base in ("sadd", "ssub", "smul"):
+                if base == "smul":
+                    a.raw_rr([0x69], RAX, RAX)                # imul rax, rax, imm32
+                    a.b.extend(struct.pack("<i", im))
+                else:
+                    a.alu_imm("add" if base == "sadd" else "sub", RAX, im)
             else:
-                raise Unsupported(name)
+                self.int_into(RCX, y)
+                if base in ("sadd", "uadd"):
+                    a.alu("add", RAX, RCX)
+                elif base in ("ssub", "usub"):
+                    a.alu("sub", RAX, RCX)
+                elif base == "smul":
+                    a.imul(RAX, RCX)
+                else:
+                    raise Unsupported(name)
             if id(ins) in self.ovf:                           # jo straight to the failure block
                 fail, ok, e0 = self.ovf[id(ins)]
                 a.jcc(CC["o"], self.lab + "B" + fail.name)
