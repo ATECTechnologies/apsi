@@ -368,14 +368,14 @@ _CFUN = {"pow": "pow", "exp": "exp", "log": "log", "log10": "log10", "log2": "lo
 
 # -------------------------------------------------------------------------------------------------- functions
 class FnGen:
-    def __init__(self, mod, fn, asm, win, internal_names):
+    def __init__(self, mod, fn, asm, win, internal_names, lab=None):
         self.mod, self.fn, self.a, self.win = mod, fn, asm, win
         self.internal = internal_names
         self.slots = {}            # id(value) -> rbp offset (negative)
         self.frame = 56            # bytes used below rbp: saved rsi, rdi, rbx, r12 - r15
         self.out_area = 0          # outgoing arguments of the module's own calls
         self.exported = fn.linkage not in ("internal", "private")
-        self.lab = f"F{id(fn)}_"
+        self.lab = lab or f"F{id(fn)}_"
 
     def alloc(self, size, align=8):
         self.frame = (self.frame + size + align - 1) // align * align
@@ -1657,9 +1657,14 @@ def compile_module(module, exported, fmt="elf"):
     fns = [f for f in module.functions if f.blocks]
     labels = {id(f): f"F{id(f)}_@start" for f in fns}
     starts = {}
+    import os as _os
     for f in fns:
         starts[f.name] = len(asm.b)
-        FnGen(module, f, asm, win, labels).gen()
+        g = f
+        if _os.environ.get("APSI_X64_OPT", "1") != "0":
+            from .x64opt import convert, optimize
+            g = optimize(convert(f))                  # mem2reg, folding, value numbering, loop-invariant code
+        FnGen(module, g, asm, win, labels, lab=f"F{id(f)}_").gen()
         while len(asm.b) % 16:
             asm.b.append(0xCC)
     asm.finish()
