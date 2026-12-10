@@ -210,6 +210,17 @@ class Asm:
         code = {"add": 0x01, "or": 0x09, "and": 0x21, "sub": 0x29, "xor": 0x31, "cmp": 0x39, "test": 0x85}[op]
         self._rr([code], src, dst)
 
+    def alu_m(self, op, dst, base, disp):            # dst op= [base + disp]
+        code = {"add": 0x03, "or": 0x0B, "and": 0x23, "sub": 0x2B, "xor": 0x33, "cmp": 0x3B}[op]
+        self._rm([code], dst, base, disp)
+
+    def imul_m(self, dst, base, disp):
+        self._rm([0x0F, 0xAF], dst, base, disp)
+
+    def sse_m(self, op, dst, base, disp):            # addsd dst, [base + disp] ...
+        code = {"add": 0x58, "mul": 0x59, "sub": 0x5C, "div": 0x5E}[op]
+        self._rm([0x0F, code], dst, base, disp, w=False, pre=(0xF2,))
+
     def alu_imm(self, op, dst, v):                  # dst op= simm32
         ext = {"add": 0, "or": 1, "and": 4, "sub": 5, "xor": 6, "cmp": 7}[op]
         self._rr([0x81], ext, dst)
@@ -902,15 +913,63 @@ class FnGen:
         if op in ("fadd", "fsub", "fmul", "fdiv"):
             if not _is_dbl(ins.type):
                 raise Unsupported(f"{op} on {ins.type}")
-            self.dbl_into(0, ins.operands[0])
-            self.dbl_into(1, ins.operands[1])
-            a.sse(op[1:], 0, 1)
-            self.put_dbl(ins)
+            x, y = ins.operands
+            wx, wy = self.where(x, "x"), self.where(y, "x")
+            d = self.dest(ins, "x")
+            if op in ("fadd", "fmul") and wy is not None and wy[0] == "reg" and wy[1] == d and \
+                    not (wx is not None and wx[0] == "reg" and wx[1] == d):
+                x, y, wx, wy = y, x, wy, wx                  # commutative: d already holds an operand
+            if wy is not None and wy[0] == "reg" and wy[1] == d:
+                a.movapd(1, d)                               # y is in d, which receives x
+                wy = ("reg", 1)
+            if wx is not None and wx[0] == "reg":
+                if wx[1] != d:
+                    a.movapd(d, wx[1])
+            elif wx is not None and wx[0] == "mem":
+                a.movsd_load(d, RBP, wx[1])
+            else:
+                self.dbl_into(d, x)
+            if wy is not None and wy[0] == "reg":
+                a.sse(op[1:], d, wy[1])
+            elif wy is not None and wy[0] == "mem":
+                a.sse_m(op[1:], d, RBP, wy[1])
+            else:
+                t = 1 if d != 1 else 0
+                self.dbl_into(t, y)
+                a.sse(op[1:], d, t)
+            self.put_dbl(ins, d)
             return
         if op in ("zext", "sext", "trunc", "bitcast", "ptrtoint", "inttoptr", "sitofp", "fptosi", "uitofp",
                   "fptoui", "freeze"):
             return self.cast(ins)
         raise Unsupported(f"instruction {op}")
+
+    def where(self, v, kind):
+        """("imm", c) | ("reg", r) | ("mem", rbp offset) | None (needs loading) for an operand"""
+        if kind == "i":
+            c = self.imm32(v)
+            if c is not None:
+                return ("imm", c)
+        if _tn(v) == "Constant" or _tn(v) in ("GlobalVariable", "Function"):
+            return None
+        if kind == "i" and self.known_addr(v) is not None:
+            return None
+        if id(v) in self.k:
+            return None
+        c = self.cached(v, kind)
+        if c is not None:
+            return ("reg", c)
+        if id(v) in self.inreg:
+            return ("reg", self.inreg[id(v)][0])
+        if not (hasattr(v, "opname") or _tn(v) == "Argument"):
+            return None
+        return ("mem", self.slot(v))
+
+    def dest(self, ins, kind):
+        """the register a result is computed in: its own when it has one"""
+        if id(ins) in self.inreg:
+            return self.inreg[id(ins)][0]
+        return RAX if kind == "i" else 0
 
     def imm32(self, v):
         """the signed 32-bit immediate of a constant operand, or None"""
@@ -928,6 +987,46 @@ class FnGen:
         if not _is_int(t):
             raise Unsupported(f"{op} on {t}")
         w = t.width
+        if w == 64 and op in ("add", "sub", "and", "or", "xor", "mul"):
+            x, y = ins.operands
+            wx, wy = self.where(x, "i"), self.where(y, "i")
+            if op in ("add", "and", "or", "xor", "mul") and wx is not None and wx[0] == "imm" and \
+                    (wy is None or wy[0] != "imm"):
+                x, y, wx, wy = y, x, wy, wx                  # the constant second
+            d = self.dest(ins, "i")
+            if wy is not None and wy[0] == "reg" and wy[1] == d:
+                if op == "sub" or (wx is not None and wx[0] == "reg" and wx[1] == d):
+                    d = next(r for r in (RAX, RCX, RDX) if r != wy[1] and not (wx and wx[0] == "reg" and wx[1] == r))
+                else:
+                    x, y, wx, wy = y, x, wy, wx
+            if wx is not None and wx[0] == "reg":
+                if wx[1] != d:
+                    a.mov_rr(d, wx[1])
+            elif wx is not None and wx[0] == "mem":
+                a.load(d, RBP, wx[1])
+            else:
+                self.int_into(d, x)
+            if wy is not None and wy[0] == "imm" and op != "mul":
+                if wy[1] != 0 or op in ("and",):
+                    a.alu_imm(op, d, wy[1])
+            elif wy is not None and wy[0] == "reg":
+                if op == "mul":
+                    a.imul(d, wy[1])
+                else:
+                    a.alu(op, d, wy[1])
+            elif wy is not None and wy[0] == "mem":
+                if op == "mul":
+                    a.imul_m(d, RBP, wy[1])
+                else:
+                    a.alu_m(op, d, RBP, wy[1])
+            else:
+                r = next(q for q in (RCX, RDX, RAX) if q != d)
+                self.int_into(r, y)
+                if op == "mul":
+                    a.imul(d, r)
+                else:
+                    a.alu(op, d, r)
+            return self.put_int(ins, r=d, clean=True)
         c = self.const_of(ins.operands[1])
         if w == 64 and op in ("sdiv", "srem") and c is not None and 1 < c < (1 << 62) and c & (c - 1) == 0:
             k = c.bit_length() - 1                          # by a power of two: shifts (rounding toward zero)
@@ -1022,6 +1121,26 @@ class FnGen:
         a = self.a
         w = lhs.type.width if _is_int(lhs.type) else 64
         im = self.imm32(rhs)
+        if w == 64:
+            wl, wr = self.where(lhs, "i"), self.where(rhs, "i")
+            if wl is not None and wl[0] == "reg":
+                L = wl[1]
+            else:
+                self.int_into(RAX, lhs)
+                L = RAX
+            if wr is not None and wr[0] == "imm":
+                if wr[1] == 0:
+                    a.alu("test", L, L)
+                else:
+                    a.alu_imm("cmp", L, wr[1])
+            elif wr is not None and wr[0] == "reg":
+                a.alu("cmp", L, wr[1])
+            elif wr is not None and wr[0] == "mem":
+                a.alu_m("cmp", L, RBP, wr[1])
+            else:
+                self.int_into(RCX, rhs)
+                a.alu("cmp", L, RCX)
+            return
         self.int_into(RAX, lhs)
         if op.startswith("s") and w < 64:
             self.sext(RAX, w)
