@@ -641,8 +641,9 @@ the overflow checks, loads, stores, structs, phi, calls); `parallel for` loops a
 other ways or the ordinary body, never a wrong result. Its code is simple (every value in its own stack slot, with
 constant folding, direct stack addressing, compare-and-branch fusion, the five most used integer variables in
 registers, results passed in registers to the next instruction, divisions by powers of two as shifts, immediates, conditional moves, values given rsi / rdi / r8-r11 / xmm2-xmm5
-for their whole live range by a linear-scan allocator), so it is slower than LLVM: the converted 5-task benchmark
-took 0.53 s with it, 0.10 s with LLVM and 1.40 s as plain C (`apsi export`). Tested: the native
+for their whole live range by a linear-scan allocator, operands read straight from registers, memory or
+immediates, struct fields read where they were loaded), so it is slower than LLVM: the converted 5-task benchmark
+took 0.47 s with it, 0.10 s with LLVM and 1.40 s as plain C (`apsi export`). Tested: the native
 test programs and random integer and float functions give the same output as with clang and as `apsi run
 --python` (tests/test_x64.py); the Windows object links with MinGW but has not been run on Windows.
 

@@ -624,7 +624,7 @@ class FnGen:
         for bb in blocks:
             for ins in bb.instructions:
                 t = ins.type
-                if not (_scalar_int(t) or _is_dbl(t)) or ins.opname in ("call", "phi", "alloca", "extractvalue"):
+                if not (_scalar_int(t) or _is_dbl(t)) or ins.opname in ("call", "phi", "alloca"):
                     continue
                 if id(ins) in self.k or id(ins) in self.addr or id(ins) in self.fused:
                     continue
@@ -650,6 +650,8 @@ class FnGen:
                     defined.add(id(ins))
                     continue
                 at = term_i if id(ins) in self.fused else pos[id(ins)]
+                if id(ins) in self.lazy:
+                    at = start[id(bb)] + self.lazy_end[id(ins)]
                 for v in ins.operands:
                     if id(v) in cand:
                         use_at.setdefault(id(v), []).append(at)
@@ -711,6 +713,36 @@ class FnGen:
         if self.a.pending is not None:
             self.a.flush()
         self.last = None
+
+    def plan_lazy(self):
+        """aggregate loads whose only uses are extractvalues soon after in the same block, with no store or call
+        between: the fields are read from memory there instead of copying the whole aggregate"""
+        self.lazy = set()
+        self.lazy_end = {}
+        users = {}
+        for bb in self.fn.blocks:
+            for i, ins in enumerate(bb.instructions):
+                ops = [v for v, _ in ins.incomings] if ins.opname == "phi" else list(ins.operands)
+                for v in ops:
+                    users.setdefault(id(v), []).append((bb, i, ins))
+        for bb in self.fn.blocks:
+            insts = bb.instructions
+            for i, ins in enumerate(insts):
+                if ins.opname != "load" or _scalar_int(ins.type) or _is_dbl(ins.type):
+                    continue
+                us = users.get(id(ins), [])
+                if not us or any(b is not bb or u.opname != "extractvalue" or j <= i for b, j, u in us):
+                    continue
+                last = max(j for _, j, _ in us)
+                if any(insts[j].opname in ("store", "store atomic", "call", "atomicrmw", "cmpxchg")
+                       for j in range(i + 1, last)):
+                    continue
+                p = ins.operands[0]
+                if self.known_addr(p) is None and not (id(p) in self.inreg or hasattr(p, "opname")
+                                                        or _tn(p) == "Argument"):
+                    continue
+                self.lazy.add(id(ins))
+                self.lazy_end[id(ins)] = last          # its pointer is read there
 
     def const_of(self, v):
         if id(v) in self.k:
@@ -816,6 +848,7 @@ class FnGen:
                     s, al = size_align(ins.allocated_type)
                     self.slots[("mem", id(ins))] = self.alloc(max(s, 1), max(al, 8))
         self.analyse()
+        self.plan_lazy()
         self.plan_pool()
         self.retp = self.alloc(8)
         self.xsave = {x: self.alloc(16, 16) for x in sorted(set(self.xreg.values()))}   # callee-saved (Windows)
@@ -1246,6 +1279,8 @@ class FnGen:
 
     def op_load(self, ins, bb):
         a = self.a
+        if id(ins) in self.lazy:
+            return
         r = self.preg.get(id(ins.operands[0]))
         if r is not None:                                     # a variable in a register
             self.hold(ins, r, "i")
@@ -1344,14 +1379,20 @@ class FnGen:
             raise Unsupported("extractvalue of a constant")
         off, t = self._path(agg.type, ins.indices)
         s, _ = size_align(t)
-        d = self.slot(ins)
-        src = self.slot(agg) + off
-        if _is_int(t) and s < 8:
-            self.a.load(RAX, RBP, src, s)
-            self.mask(RAX, t.width)
-            self.a.store(RBP, d, RAX)
+        if id(agg) in self.lazy:                              # a field read straight from where it was loaded
+            base, disp = self.ptr_base(agg.operands[0])
+            disp += off
         else:
-            self.copy_mem(RBP, src, RBP, d, s)
+            base, disp = RBP, self.slot(agg) + off
+        if _scalar_int(t):
+            self.a.load(RAX, base, disp, s)
+            if _is_int(t) and t.width < 8 * s:
+                self.mask(RAX, t.width)
+            return self.put_int(ins, clean=True)
+        if _is_dbl(t):
+            self.a.movsd_load(0, base, disp)
+            return self.put_dbl(ins)
+        self.copy_mem(base, disp, RBP, self.slot(ins), s)
 
     def op_insertvalue(self, ins, bb):
         d = self.slot(ins)

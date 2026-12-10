@@ -162,3 +162,24 @@ def test_x64_floats_across_calls(tmp_path):
     mine = _build_run(src, tmp_path, "apsi")
     theirs = _build_run(src, tmp_path, "clang")
     assert mine == theirs and mine.strip()
+
+
+def test_x64_lists(tmp_path):
+    """lists of floats made inside the function and read in place: n-body and Jacobi style loops"""
+    src = ("fn nbody(n, steps):\n    let x = [i * 37 % 101 / 10.0 for i in range(n)]\n"
+           "    let m = [1.0 + i % 5 * 0.5 for i in range(n)]\n    var vx = [0.0] * n\n"
+           "    for _ in range(steps):\n        for i in range(n):\n            var ax = 0.0\n"
+           "            for j in range(n):\n                if i != j:\n                    var dx = x[j] - x[i]\n"
+           "                    var d2 = dx * dx + 0.01\n                    ax += m[j] * dx / (d2 * d2 ** 0.5)\n"
+           "            vx[i] += ax * 0.001\n        for i in range(n):\n            x[i] += vx[i] * 0.001\n"
+           "    var e = 0.0\n    for i in range(n):\n        e += m[i] * vx[i] * vx[i]\n    return e\n\n"
+           "fn jacobi(n, iters):\n    var g = [[0.0] * n for _ in range(n)]\n    var h = [[0.0] * n for _ in range(n)]\n"
+           "    for i in range(n):\n        g[0][i] = 100.0\n        h[0][i] = 100.0\n"
+           "    for _ in range(iters):\n        for i in range(1, n - 1):\n            for j in range(1, n - 1):\n"
+           "                h[i][j] = 0.25 * (g[i - 1][j] + g[i + 1][j] + g[i][j - 1] + g[i][j + 1])\n"
+           "        (g, h) = (h, g)\n    var s = 0.0\n    for row in g:\n        for v in row:\n            s += v\n"
+           "    return s\n\nfn total(xs):\n    var s = 0.0\n    for v in xs:\n        s += v * v\n    return s\n\n"
+           "print(nbody(30, 40))\nprint(jacobi(40, 30))\nprint(total([i * 0.5 for i in range(1000)]))\n")
+    mine = _build_run(src, tmp_path, "apsi")
+    theirs = _build_run(src, tmp_path, "clang")
+    assert mine == theirs and len(mine.split()) == 3
