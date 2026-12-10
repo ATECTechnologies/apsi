@@ -634,18 +634,21 @@ by the clang that compiles the program (Apsi's LLVM IR builder is pure Python, b
 `APSI_NATIVE_OBJ=clang` chooses that way even when `llvmlite` is installed. Tested with llvmlite blocked: the
 converted 5-task benchmark ran in 0.110 s (0.100 s with llvmlite's LLVM), same results.
 
-Apsi also has its own x86-64 back end (`apsi/native/x64.py`): it turns the same LLVM IR into an object file
-(ELF on Linux, COFF on Windows) in Python, with no LLVM at all. It is used when neither llvmlite nor clang is there,
-or with `APSI_NATIVE_OBJ=apsi`. It covers the IR of scalar code, lists and arrays (integer and float arithmetic,
-the overflow checks, loads, stores, structs, phi, calls); `parallel for` loops and anything else it lacks keep the
-other ways or the ordinary body, never a wrong result. Its code is simple (every value in its own stack slot, with
-constant folding, direct stack addressing, compare-and-branch fusion, the five most used integer variables in
-registers, results passed in registers to the next instruction, divisions by powers of two as shifts, immediates, conditional moves, values given rsi / rdi / r8-r11 / xmm2-xmm5
-for their whole live range by a linear-scan allocator, operands read straight from registers, memory or
-immediates, struct fields read where they were loaded), so it is slower than LLVM: the converted 5-task benchmark
-took 0.47 s with it, 0.10 s with LLVM and 1.40 s as plain C (`apsi export`). Tested: the native
-test programs and random integer and float functions give the same output as with clang and as `apsi run
---python` (tests/test_x64.py); the Windows object links with MinGW but has not been run on Windows.
+Apsi also has its own x86-64 back end (`apsi/native/x64.py`, optimizer in `apsi/native/x64opt.py`): it turns
+the same LLVM IR into an object file (ELF on Linux, COFF on Windows) in Python, with no LLVM at all. It is used when
+neither llvmlite nor clang is there, or with `APSI_NATIVE_OBJ=apsi`. Before making code it optimizes the IR:
+inlining, mem2reg (SSA), constant folding, dead code (mark and sweep), jump threading, value numbering, loop-invariant
+code motion, overflow checks a counting loop cannot fail, Python's `x % 2**k` / `x // 2**k` as masks and shifts.
+The code generator allocates registers over whole functions (linear scan with loop-depth spill weights, phi
+coalescing, callee-saved registers for values that live across calls), folds list indexing into addressing modes,
+turns overflow checks into `jo`, lays error paths out of the hot path, and runs map loops (`d[j] = f(a[j-1], b[j],
+...)`) two elements at a time with SSE2 after a run-time overlap check. Nothing reorders floating-point arithmetic:
+results are bit for bit those of the LLVM build. `parallel for` loops keep LLVM or the ordinary body. The
+converted 5-task benchmark (n-body, Mandelbrot, Jacobi, Van der Pol, Collatz) took 0.110 s with it and 0.096 s
+with LLVM (2-core VM); n-body, Mandelbrot and Van der Pol are within 10 % of LLVM, Jacobi is 0.006 s against
+0.004 s (LLVM uses 4-wide AVX). Tested: the native test programs and random integer and float programs (with
+calls between functions) give the same output as with clang and as `apsi run --python` (tests/test_x64.py); the
+Windows object links with MinGW but has not been run on Windows.
 
 ## Limits
 

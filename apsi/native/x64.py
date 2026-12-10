@@ -1190,7 +1190,9 @@ class FnGen:
             # reached only by falling through from the block before: what the registers held is still known
             only = npred.get(id(bb), set())
             keep = n > 0 and only == {id(lay[n - 1])}
-            if any(at.get(p, -1) >= n for p in only):        # a loop's head: 16-byte aligned, as compilers do
+            lj = getattr(a, "last_jmp", None)
+            falls = lj is not None and lj[1] == self.lab + "B" + bb.name and lj[0] + 5 == len(a.b)
+            if any(at.get(p, -1) >= n for p in only) and not falls:   # a loop's head: 16-byte aligned
                 a.align16()
             a.label(self.lab + "B" + bb.name, keep=keep)
             for i, ins in enumerate(bb.instructions):
