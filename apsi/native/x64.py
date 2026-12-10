@@ -935,7 +935,17 @@ class FnGen:
             w = sum(8.0 ** min(depth.get(blk_at.get(q), 0), 6) for q in use_at.get(k, []))
             w += 8.0 ** min(depth.get(blk_at.get(pos[k]), 0), 6)
             weight[k] = w / (hi[k] - lo[k] + 1)
+        # coalescing: a value whose only use is one phi's incoming, defined after the phi's last use, takes the
+        # phi's register (the copy on the loop's back edge disappears)
+        into_phi = {}
+        for bb in blocks:
+            for ins in bb.instructions:
+                if ins.opname == "phi" and id(ins) in cand:
+                    for v, _ in ins.incomings:
+                        if id(v) in cand and v is not ins:
+                            into_phi.setdefault(id(v), []).append(ins)
         cls_of = {}
+        shared = {}
         for k in sorted((k for k in cand if k in use_at), key=lambda k: lo[k]):
             dbl = _is_dbl(cand[k].type)
             if (k in across or k in bad) and dbl:
@@ -944,7 +954,18 @@ class FnGen:
                 if hi[e] < lo[k]:
                     active.remove(e)
                     r, _ = self.inreg[e]
-                    free[cls_of[e]].append(r)
+                    if not any(shared.get(x) == e and hi[x] >= lo[k] for x in shared):
+                        free[cls_of[e]].append(r)
+            ps = into_phi.get(k, [])
+            if len(ps) == 1 and len(use_at.get(k, [])) == 1 and id(ps[0]) in self.inreg and \
+                    id(ps[0]) in cls_of and (cls_of[id(ps[0])] == "x") == dbl and \
+                    not ((k in across or k in bad) and cls_of[id(ps[0])] != "c") and \
+                    self._phi_dead_after(ps[0], k, pos, blocks, live_in, live_out, use_at, start, end) and \
+                    not any(sh == id(ps[0]) for sh in shared.values()):
+                self.inreg[k] = self.inreg[id(ps[0])]
+                cls_of[k] = cls_of[id(ps[0])]
+                shared[k] = id(ps[0])
+                continue
             # live across a call, or a call's argument: a callee-saved register (rbx r12-r15)
             kind = "c" if (k in across or k in bad) else ("x" if dbl else "i")
             cls_of[k] = kind
@@ -961,6 +982,23 @@ class FnGen:
                     active.append(k)
         self.poolable = set(self.inreg)
         self.iv_lo, self.iv_hi, self.iv_pos = lo, hi, pos
+
+    def _phi_dead_after(self, p, k, pos, blocks, live_in, live_out, use_at, start, end):
+        """phi p holds no needed value anywhere k is alive (k: defined at pos[k], read only at p's back edge)"""
+        pk = id(p)
+        db = None
+        for bb in blocks:
+            if start[id(bb)] <= pos[k] <= end[id(bb)]:
+                db = bb
+                break
+        if db is None or pk in live_out[id(db)]:
+            return False
+        if any(pos[k] <= u <= end[id(db)] for u in use_at.get(pk, [])):
+            return False                               # read later in k's own block
+        for bb in blocks:
+            if k in live_in[id(bb)] and pk in live_in[id(bb)]:
+                return False
+        return True
 
     def release(self, i):
         pass
@@ -1401,7 +1439,8 @@ class FnGen:
                 a.alu_imm(op, RAX, im if w == 64 or op != "xor" else im)
             return self.put_int(ins, clean=op in ("and", "or", "xor") and (w == 64 or im < (1 << w)))
         self.int_into(RAX, ins.operands[0])
-        self.int_into(RCX, ins.operands[1])
+        if not (op in ("shl", "lshr", "ashr") and self.const_of(ins.operands[1]) is not None):
+            self.int_into(RCX, ins.operands[1])
         if op in ("add", "sub", "and", "or", "xor"):
             a.alu(op, RAX, RCX)
             if op in ("and", "or", "xor"):
