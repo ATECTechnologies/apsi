@@ -315,6 +315,25 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     return out
 
 
+def _publish(tmp, final):
+    """Put a finished file in place. On Windows a file another build is reading cannot be replaced: when it is
+    already there (the same content, made by that build) the new copy is dropped; otherwise try again briefly."""
+    import time as _time
+    for k in range(20):
+        try:
+            os.replace(tmp, final)
+            return
+        except PermissionError:
+            if os.path.isfile(final):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                return
+            _time.sleep(0.05 * (k + 1))
+    os.replace(tmp, final)
+
+
 def _keep(path, cached):
     try:
         os.makedirs(os.path.dirname(cached), exist_ok=True)
@@ -363,7 +382,7 @@ def _build_units(cmd, cfile, units, cc, work):
         tmp = o + f".{os.getpid()}.{os.path.basename(src)}.tmp"
         r = subprocess.run([cc] + flags + ["-c", src, "-o", tmp], capture_output=True, text=True)
         if r.returncode == 0:
-            os.replace(tmp, o)
+            _publish(tmp, o)
         return r
 
     t0 = _t.perf_counter()

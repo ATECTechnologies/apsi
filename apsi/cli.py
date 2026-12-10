@@ -268,7 +268,8 @@ def _run_aot(args):
                 print(f"apsi run: this program needs the Python host ({str(e).splitlines()[0][:200]})",
                       file=sys.stderr)
                 return None
-            os.replace(quick, exe)
+            from .aot.build import _publish
+            _publish(quick, exe)
             try:                                                   # the full build, for the runs after this one
                 _spawn(["_aot_full", entry, exe, str(perms)])
             except OSError:
@@ -427,7 +428,8 @@ def _aot_build(argv):
             with open(os.path.join(out_dir, "host"), "w", encoding="utf-8") as fh:
                 fh.write(str(e)[:4000])
             return 2
-        os.replace(quick, exe)
+        from .aot.build import _publish
+        _publish(quick, exe)
         return _aot_full([entry, exe, str(perms)])
     finally:
         for f in (lock, quick):
