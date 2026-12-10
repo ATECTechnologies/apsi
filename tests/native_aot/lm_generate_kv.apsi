@@ -1,0 +1,18 @@
+# generate() with a KV cache writes the same tokens as recomputing the whole text for every new token
+use layers
+let lm = transformer_lm(50, d=32, heads=4, layers=2, context=40, kv_heads=2, rope=true, qk_norm=true, norm="rms", ffn="swiglu")
+let p = lm.init(seed=3)
+fn slow(ids0, n):
+    var ids = list(ids0)
+    for k in 0..n:
+        ids.append(int(argmax(predict(lm, p, tensor([ids]))[0, len(ids) - 1])))
+    return ids
+let a = slow([1, 2, 3], 20)
+let b = generate(lm, p, [1, 2, 3], 20)
+print(a == b, b)
+let lm2 = transformer_lm(50, d=32, heads=4, layers=2, context=40)
+let p2 = lm2.init(seed=4)
+var ids = [5, 6]
+for k in 0..15:
+    ids.append(int(argmax(predict(lm2, p2, tensor([ids]))[0, len(ids) - 1])))
+print(ids == generate(lm2, p2, [5, 6], 15))

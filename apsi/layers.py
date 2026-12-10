@@ -302,9 +302,12 @@ class PositionalEncoding(Layer):
 
     def apply(self, p, x, train=False, **ctx):
         T = np.shape(ops.raw(x))[-2]
+        o = _DECODE[0]["pos"] if _DECODE[0] is not None else 0
         if self.learned:
-            return x + p.P[0:T]
-        pos = np.arange(T)[:, None]
+            if o + T > self.max_len:
+                raise ShapeError(f"positional_encoding: position {o + T - 1} is past the context of {self.max_len}")
+            return x + p.P[o:o + T]
+        pos = np.arange(o, o + T)[:, None]
         i = np.arange(self.d)[None, :]
         ang = pos / np.power(10000.0, (2 * (i // 2)) / self.d)
         pe = np.where(i % 2 == 0, np.sin(ang), np.cos(ang))
@@ -514,6 +517,8 @@ class MultiHeadAttention(Layer):
             extra = ((keep - 1.0) * 1e9).reshape(B, 1, 1, S)
             mask = extra if mask is None else mask + extra
         hd, h, kvh = self.hd, self.h, self.kvh
+        dec = _DECODE[0] if not isinstance(x, (list, tuple)) else None    # generate(): keys and values kept
+        pos = dec["pos"] if dec is not None else 0
 
         def split(t, L, n):
             return ops.transpose(ops.reshape(t, B, L, n, hd), (0, 2, 1, 3))
@@ -522,7 +527,14 @@ class MultiHeadAttention(Layer):
             q = q / ops.sqrt(ops.mean(q * q, axis=-1, keepdims=True) + self.eps) * p.q_norm
             k = k / ops.sqrt(ops.mean(k * k, axis=-1, keepdims=True) + self.eps) * p.k_norm
         if self.rope:
-            q, k = apply_rope(q, self.rope_base), apply_rope(k, self.rope_base)
+            q, k = apply_rope(q, self.rope_base, pos), apply_rope(k, self.rope_base, pos)
+        if dec is not None:                      # the new positions' keys and values after the earlier ones
+            old = dec["kv"].get(id(self))
+            if old is not None:
+                k = np.concatenate([old[0], np.asarray(ops.raw(k))], axis=2)
+                v = np.concatenate([old[1], np.asarray(ops.raw(v))], axis=2)
+            dec["kv"][id(self)] = (np.asarray(ops.raw(k)), np.asarray(ops.raw(v)))
+            S = np.shape(ops.raw(k))[2]
         if kvh != h:                                                       # each key / value head serves h / kvh
             g = h // kvh
             one = np.ones((1, 1, g, 1, 1))
@@ -530,7 +542,7 @@ class MultiHeadAttention(Layer):
             v = ops.reshape(ops.reshape(v, B, kvh, 1, S, hd) * one, B, h, S, hd)
         s = (q @ ops.transpose(k, (0, 1, 3, 2))) / math.sqrt(hd)
         if self.causal:
-            s = s + np.triu(np.full((T, S), -1e9), k=1)
+            s = s + np.triu(np.full((T, S), -1e9), k=1 + (S - T if dec is not None else 0))  # row r: position pos + r
         if mask is not None:
             s = s + mask
         o = ops.softmax(s, axis=-1) @ v
@@ -2487,6 +2499,33 @@ def predict(model, params, X, backend="numpy", device="auto", precision="auto", 
     return model(params, X, train=False, **ctx)
 
 
+_DECODE = [None]          # generate(): {"pos": tokens already seen, "kv": {attention layer: (keys, values)}}
+
+
+def generate(model, params, ids, n, stop=None):
+    """A language model writes: ids (a list of token ids) and n new tokens, each the likeliest next one (greedy).
+    The keys and values of every attention layer are kept (a KV cache), so each new token costs one position of
+    work instead of the whole text again. Returns the ids, the prompt's first; stops early at token `stop`."""
+    out = [int(t) for t in ids]
+    if not out:
+        raise ShapeError("generate: the prompt has no tokens")
+    old = _DECODE[0]
+    _DECODE[0] = {"pos": 0, "kv": {}}
+    try:
+        feed = out
+        for _ in range(int(n)):
+            logits = np.asarray(ops.raw(model(params, np.array([feed]), train=False)))
+            _DECODE[0]["pos"] += len(feed)
+            nxt = int(np.argmax(logits[0, -1]))
+            out.append(nxt)
+            if stop is not None and nxt == int(stop):
+                break
+            feed = [nxt]
+    finally:
+        _DECODE[0] = old
+    return out
+
+
 def torch_module(model, params, device="cpu", precision="fp32"):
     """The model with its parameters as a torch.nn.Module: module(x) / module(x, graph=g)."""
     from . import torch_backend
@@ -2610,7 +2649,7 @@ def module(interp=None):
         transformer_classifier=transformer_classifier, autoencoder=autoencoder, vae=vae, vae_loss=vae_loss,
         gcn_net=gcn_net, gat_net=gat_net, gin_net=gin_net, siamese=siamese,
         # training
-        fit=fit_, predict=predict_, summary=summary, count_params=count_params,
+        fit=fit_, predict=predict_, generate=generate, summary=summary, count_params=count_params,
         # backends
         torch_module=guarded(torch_module, "torch_module()"), params_from_torch=guarded(params_from_torch, "params_from_torch()"),
         devices=devices_, check_torch=guarded(check_torch, "check_torch()"),

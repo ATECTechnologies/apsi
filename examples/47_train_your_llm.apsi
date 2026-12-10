@@ -24,13 +24,9 @@ let r = fit_batches(lm, lm.init(seed=0), batches, loss="cross_entropy", opt=adam
                     epochs=40, clip=1.0, backend="numpy", verbose=false)
 print(f"loss {r.history[0]:.2f} -> {r.history[-1]:.2f}")
 
-# 5. the model writes: the likeliest next token, again and again
-fn write(prompt, n):
-    var ids = tok.encode(prompt)
-    for k in 0..n:
-        let logits = predict(lm, r.params, tensor([ids]))
-        ids.append(int(argmax(logits[0, len(ids) - 1])))
-    return tok.decode(ids)
+# 5. the model writes: the likeliest next token, again and again. generate() keeps every layer's keys and values
+#    (a KV cache), so each new token costs one position of work, not the whole text again
+fn write(prompt, n) = tok.decode(generate(lm, r.params, tok.encode(prompt), n))
 
 print(write("The planet", 14))
 

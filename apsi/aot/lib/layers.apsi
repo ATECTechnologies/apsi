@@ -145,9 +145,12 @@ class PositionalEncoding(Layer):
     fn apply(self, p, x, train=false):
         let s = shape(x)
         let T = s[len(s) - 2]
+        let o = _DECODE[0]["pos"] if _DECODE[0] != none else 0
         if self.learned:
-            return x + p.P[0:T]
-        let pos = reshape(arange(T) * 1.0, T, 1)
+            if o + T > self.max_len:
+                raise ShapeError(f"positional_encoding: position {o + T - 1} is past the context of {self.max_len}")
+            return x + p.P[o:o + T]
+        let pos = reshape(arange(o, o + T) * 1.0, T, 1)
         let i = reshape(arange(self.d), 1, self.d)
         let ang = pos / (10000.0 ** ((2 * (i // 2)) * 1.0 / self.d))
         return x + where(i % 2 == 0, sin(ang), cos(ang))
@@ -305,10 +308,12 @@ class MultiHeadAttention(Layer):
         let B = s[0]
         let T = s[1]
         let D = s[2]
-        let S = shape(mem)[1]
         let hd = self.hd
         let h = self.h
         let kvh = self.kvh
+        let dec = _DECODE[0] if not cross else none      # generate(): keys and values kept
+        let pos = dec["pos"] if dec != none else 0
+        var S = shape(mem)[1]
         var q = permute(reshape(src @ p.Wq, B, T, h, hd), 0, 2, 1, 3)
         var k = permute(reshape(mem @ p.Wk, B, S, kvh, hd), 0, 2, 1, 3)
         var v = permute(reshape(mem @ p.Wv, B, S, kvh, hd), 0, 2, 1, 3)
@@ -316,8 +321,18 @@ class MultiHeadAttention(Layer):
             q = q / sqrt(mean(q * q, axis=-1, keepdims=true) + self.eps) * p.q_norm
             k = k / sqrt(mean(k * k, axis=-1, keepdims=true) + self.eps) * p.k_norm
         if self.rope:
-            q = apply_rope(q, self.rope_base)
-            k = apply_rope(k, self.rope_base)
+            q = apply_rope(q, self.rope_base, pos)
+            k = apply_rope(k, self.rope_base, pos)
+        var shift = 0
+        if dec != none:                                   # the new positions' keys and values after the earlier ones
+            let key = id(self)
+            if key in dec["kv"]:
+                let old = dec["kv"][key]
+                k = concat([old[0], k], axis=2)
+                v = concat([old[1], v], axis=2)
+            dec["kv"][key] = [k, v]
+            S = shape(k)[2]
+            shift = S - T
         if kvh != h:
             let g = h // kvh
             let one = ones(1, 1, g, 1, 1)
@@ -327,7 +342,7 @@ class MultiHeadAttention(Layer):
         if self.causal:
             let r = reshape(arange(T), T, 1)
             let c = reshape(arange(S), 1, S)
-            sc = sc + where(c > r, zeros(T, S) - 1e9, zeros(T, S))
+            sc = sc + where(c > r + shift, zeros(T, S) - 1e9, zeros(T, S))
         let o = reshape(permute(softmax(sc, axis=-1) @ v, 0, 2, 1, 3), B, T, D)
         let y = o @ p.Wo
         return y + p.bo if self.bias else y
@@ -797,6 +812,30 @@ fn _pinn_fit(model, params, points, loss, epochs=2000, opt=none, backend="auto",
     if card:                                       # the trained weights come back as ordinary tensors
         p = tree_map(fn(t) => to_host(t) if str(type(t)).startswith("Tensor") else t, p)
     return record(params=p, history=history, backend="gpu" if card else "numpy", seconds=round(__time() - t0, 3))
+
+var _DECODE = [none]          # generate(): {"pos": tokens already seen, "kv": {attention layer: [keys, values]}}
+
+# A language model writes: ids and n new tokens, each the likeliest next one (greedy), with the keys and values of
+# every attention layer kept (a KV cache): each new token costs one position of work, not the whole text again.
+fn generate(model, params, ids, n, stop=none):
+    var out = [int(t) for t in ids]
+    if len(out) == 0:
+        raise ShapeError("generate: the prompt has no tokens")
+    let old = _DECODE[0]
+    _DECODE[0] = {"pos": 0, "kv": {}}
+    try:
+        var feed = out
+        for _ in range(int(n)):
+            let logits = model(params, tensor([feed]), false)
+            _DECODE[0]["pos"] = _DECODE[0]["pos"] + len(feed)
+            let nxt = int(argmax(logits[0, shape(logits)[1] - 1]))
+            out.append(nxt)
+            if stop != none and nxt == int(stop):
+                break
+            feed = [nxt]
+    finally:
+        _DECODE[0] = old
+    return out
 
 fn predict(model, params, X, backend="numpy", graph=none, **ctx) = model(params, X, false, graph=graph) if graph != none else model(params, X, false)
 

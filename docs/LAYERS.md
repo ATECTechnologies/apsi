@@ -279,6 +279,12 @@ for step in 0..1000:
 
 `predict(model, params, X, graph=…, backend="numpy")` applies the model with `train=false`.
 
+`generate(model, params, ids, n, stop=none)` lets a language model (`transformer_lm`) write: the prompt's token
+ids, then `n` new ones, each the likeliest next token. Every attention layer keeps its keys and values (a KV
+cache), so a new token costs the work of one position instead of the whole text again: 300 tokens from a
+4-layer, d=128 model took 0.29 s instead of 6.80 s for the same tokens by calling `predict` on the whole text each
+time (own runtime, 2-core VM). `stop` ends early at that token id.
+
 ### Before a long run: `diagnose`
 
 ```apsi

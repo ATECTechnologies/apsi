@@ -3,6 +3,10 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- `generate(model, params, ids, n)` in `use layers`: greedy writing with a KV cache (keys and values of every
+  attention layer kept; rotary and learned positions continue from the cache). The same tokens as recomputing the
+  whole text per token; 300 tokens: 6.80 s -> 0.29 s (own runtime), 6.47 s -> 0.41 s (`--python`). The LLM examples
+  (47, cookbook 6) use it.
 - **Functions without types become machine code** in programs built with the own runtime: parameter types are read
   from the body (`range(n)`, `n % 2`, `x * 1.5`) and checked at each call; float lists made inside the function
   (`[i / 10.0 for i in range(n)]`, `[0.0] * n`) are arrays of machine numbers; any other argument, an Int past

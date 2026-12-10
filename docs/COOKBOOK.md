@@ -179,11 +179,7 @@ let r = fit_batches(lm, lm.init(seed=0), batches, loss="cross_entropy",
                     opt=adamw(lr=3e-3), epochs=40, clip=1.0)
 print(f"loss {r.history[0]:.2f} -> {r.history[-1]:.2f}")
 
-fn write(prompt, n):
-    var ids = tok.encode(prompt)
-    for k in 0..n:
-        ids.append(int(argmax(predict(lm, r.params, tensor([ids]))[0, len(ids) - 1])))
-    return tok.decode(ids)
+fn write(prompt, n) = tok.decode(generate(lm, r.params, tok.encode(prompt), n))   # with a KV cache
 print(write("The planet", 10))
 ```
 
