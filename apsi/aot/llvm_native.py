@@ -230,6 +230,8 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
     opts = {} if auto else native_options(fd)
     if opts is None:
         return None
+    if auto and os.environ.get("APSI_NATIVE_FAST", "0") not in ("", "0"):
+        opts = {"fastfp": True}           # apsi run --fast: float sums may be reordered (SIMD), the last bits change
     kinds = _kinds(fd, guess)
     if kinds is None:
         return None

@@ -172,7 +172,7 @@ def _aot_wanted(args):
 def _aot_key(args, entry, perms):
     import hashlib
     from . import __version__
-    h = hashlib.sha256(f"{__version__}|{perms}|{entry}|{os.environ.get('APSI_FRONTEND', 'python')}".encode())
+    h = hashlib.sha256(f"{__version__}|{perms}|{entry}|{os.environ.get('APSI_FRONTEND', 'python')}|{os.environ.get('APSI_NATIVE_FAST', '0')}".encode())
     pkg = os.path.dirname(os.path.abspath(__file__))
     for root, dirs, files in [w for d in ("aot", "selfhost", "native") for w in os.walk(os.path.join(pkg, d))]:
         # a changed runtime or compiler (the Python one or the self-hosted one): rebuild
@@ -471,6 +471,8 @@ def _aot_build(argv):
 
 
 def cmd_run(args):
+    if getattr(args, "fast", False):
+        os.environ["APSI_NATIVE_FAST"] = "1"
     if not args.file:
         from .project import project_main
         root, main = project_main()
@@ -1193,6 +1195,9 @@ def _parser(light=False):
                         "compiled to machine code once (cached) and runs with no Python; a first build longer than "
                         "APSI_BUILD_WAIT seconds (3) goes on in the background while this run uses the host")
     p.add_argument("--threads", type=int, metavar="N", help="CPU threads for parallel for (default: all cores)")
+    p.add_argument("--fast", action="store_true",
+                   help="machine code of functions without @native may reorder float sums (several sums at once, "
+                        "SIMD): several times faster loops, the last bits of a sum can change (APSI_NATIVE_FAST=1)")
     p.add_argument("--fp-check", action="store_true",
                    help="stop at the first floating-point overflow, division by zero or NaN in tensor maths "
                         "(instead of carrying inf/nan along) and show the line")

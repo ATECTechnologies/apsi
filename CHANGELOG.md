@@ -3,6 +3,9 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- `apsi run --fast` / `APSI_NATIVE_FAST=1` / `@native("fastfp")`: float sums in machine code may be reordered (SIMD,
+  several accumulators, FMA) while Int overflow checks, NaN and infinity stay exact; a compute-bound float loop:
+  22.7 ms -> 4.1 ms.
 - `generate(model, params, ids, n)` in `use layers`: greedy writing with a KV cache (keys and values of every
   attention layer kept; rotary and learned positions continue from the cache). The same tokens as recomputing the
   whole text per token; 300 tokens: 6.80 s -> 0.29 s (own runtime), 6.47 s -> 0.41 s (`--python`). The LLM examples

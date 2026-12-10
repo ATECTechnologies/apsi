@@ -29,7 +29,7 @@ from . import engine as _eng
 from .types import type_of_value as _type_of_value
 
 _compile_lock = threading.RLock()
-OPTION_NAMES = {"fast", "strict", "quiet", "auto", "fma"}
+OPTION_NAMES = {"fastfp", "fast", "strict", "quiet", "auto", "fma"}
 STATS = {"compiled": 0, "fallbacks": 0, "calls": 0}
 _REPORTS = []          # (function name, message) for `apsi native explain`
 REGISTRY = []          # every NativeFunction made in this process (for explain/ir)

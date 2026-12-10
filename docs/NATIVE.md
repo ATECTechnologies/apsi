@@ -229,7 +229,14 @@ same. Lists of floats made inside it (`[i / 10.0 for i in range(n)]`, `[0.0] * n
 Each call checks the arguments: when they have the guessed types the machine code runs, otherwise (or when an Int
 outgrows 64 bits, an index is out of range, a list would get a value of another type) the ordinary compiled body
 runs, so the results are always those of `apsi run --python`. Code converted from Python (`apsi convert`) gets this
-without any change. `APSI_NATIVE_GUESS=0` turns it off. Recursive functions keep the ordinary body (it checks the
+without any change. `APSI_NATIVE_GUESS=0` turns it off.
+
+`apsi run --fast` (or `APSI_NATIVE_FAST=1`, `@native("fastfp")` on one function) lets that machine code reorder
+float additions and multiplications: a sum is kept in several parts at once with SIMD and fused multiply-adds,
+so the last bits of a long sum can differ from the plain order (usually by a few units in the last place). Int
+arithmetic keeps its overflow checks and NaN and infinity behave as without it. A loop adding 40 million
+products took 22.7 ms without it and 4.1 ms with it (2-core VM). A loop over a list of a million floats does not
+gain: it is limited by reading the list's memory, not by the additions. Recursive functions keep the ordinary body (it checks the
 recursion depth; machine code would not).
 
 ## `@native` functions

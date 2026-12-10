@@ -139,6 +139,9 @@ class Spec:
         self.ret_np = None        # (must, may): are returned scalars NumPy scalars on every / some path
         self.fast = resolver.options.get("fast", False)
         self.fma = resolver.options.get("fma", False)       # contract a * b + c into fused multiply-adds only
+        # "fastfp": floats may be reassociated and fused (sums with several accumulators, SIMD), the last bits can
+        # change; Int checks, NaN and infinity stay exactly as without it
+        self.fastfp = resolver.options.get("fastfp", False)
 
 
 # ============================================================================= module context
@@ -563,6 +566,7 @@ class FnEmitter:
         self.r = spec.resolver
         self.fast = spec.fast
         self.fma = spec.fma
+        self.fastfp = getattr(spec, "fastfp", False)
         self.erased = bool(spec.resolver.options.get("erased"))   # called from unit-erased code: no units
         self.scopes = []
         self.proven = set()
@@ -1398,9 +1402,13 @@ class FnEmitter:
         splat_mask = ir.Constant(ir.VectorType(ir.IntType(32), L), [0] * L)
         fast, fma = self.fast, self.fma
 
+        fastfp = self.fastfp
+
         def flag(r):
             if fast:
                 r.flags.append("fast")
+            elif fastfp:
+                r.flags.extend(["reassoc", "contract", "nsz"])
             elif fma:
                 r.flags.append("contract")
             return r
@@ -2667,6 +2675,8 @@ class FnEmitter:
         r = f(a.v, b.v)
         if self.fast:
             r.flags.append("fast")
+        elif self.fastfp and op != "/":
+            r.flags.extend(["reassoc", "contract", "nsz"])
         elif self.fma and op != "/":
             r.flags.append("contract")
         return Val(t, r, d)
@@ -2829,6 +2839,8 @@ class FnEmitter:
         r = self.f.b.fmul(a, b)
         if self.fast:
             r.flags.append("fast")
+        elif self.fastfp:
+            r.flags.extend(["reassoc", "contract", "nsz"])
         elif self.fma:
             r.flags.append("contract")
         return r
@@ -3771,6 +3783,8 @@ class FnEmitter:
                 r = b.fadd(x, y) if fl else b.add(x, y)
                 if fl and fast:
                     r.flags.append("fast")
+                elif fl and self.fastfp:
+                    r.flags.extend(["reassoc", "contract", "nsz"])
                 elif fl and self.fma:
                     r.flags.append("contract")
                 return r
