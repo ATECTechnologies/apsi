@@ -22,7 +22,9 @@
   `apsi convert` (a 5-task benchmark: n-body, Mandelbrot, Jacobi, Van der Pol, Collatz) went from 2.14 s to 0.10 s
   on the Linux test machine, with the same printed results as CPython. A parameter that is only read as a list
   (`for x in xs`, `xs[i]`, `len(xs)`) is read in place when every item is a Float: the sum-of-squares loop of
-  docs/BEST-PERFORMANCE.md went from 17.5 ms to 1.4 ms, bit for bit the same sum.
+  docs/BEST-PERFORMANCE.md went from 17.5 ms to 1.4 ms, bit for bit the same sum. A list of Ints is read the
+  same way (a second compiled variant); items keep Python's rules (an Int product past 64 bits goes to the ordinary
+  body and becomes a big Int, `x // 0.0` raises).
 - `x ** 0.5` in machine code is a square root (one rounding, as exact as `pow` or more; `(-0.0) ** 0.5` and
   `(-inf) ** 0.5` as Python gives them); `Float.hex()` and `Float.is_integer()` in the own runtime.
 - `tests/native_aot/threads_bit_exact.apsi`: sums, dot products, means and matrix products bit for bit equal with

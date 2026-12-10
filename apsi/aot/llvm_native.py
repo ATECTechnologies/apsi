@@ -232,6 +232,8 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
         return None
     if auto and os.environ.get("APSI_NATIVE_FAST", "0") not in ("", "0"):
         opts = {"fastfp": True}           # apsi run --fast: float sums may be reordered (SIMD), the last bits change
+    if guess:
+        opts = dict(opts, pyelems=True)   # its lists are Python lists: Python's rules for their items
     kinds = _kinds(fd, guess)
     if kinds is None:
         return None
@@ -249,8 +251,9 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
         mc = C.ModuleCtx(dict(opts))
         # "L": a list of floats, read in place: (address of the first item's number, length); the runtime's values
         # are 16 bytes (tag, number), so the numbers are 2 doubles apart
-        farr = C.ARR(C.SCALAR_ELEM[C.F64], 1, False)
-        targs = [C.TV(farr if k == "L" else {"i": C.I64, "f": C.F64, "b": C.BOOL}[k], DIMLESS) for k in kinds]
+        # ("K": a list of Ints, the same way)
+        larr = {"L": C.ARR(C.SCALAR_ELEM[C.F64], 1, False), "K": C.ARR(C.SCALAR_ELEM[C.I64], 1, False)}
+        targs = [C.TV(larr[k] if k in larr else {"i": C.I64, "f": C.F64, "b": C.BOOL}[k], DIMLESS) for k in kinds]
         root = mc.spec(low, targs, C.Resolver(_TopFn(fd, table or {}), {}, dict(opts)))
         rt = root.ret.t if root.ret is not None else C.NONE
         if isinstance(fd.ret, A.TName) and fd.ret.name == "Int" and rt not in (C.I64, C.BOOL):
@@ -265,6 +268,7 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
         params = []
         for k in kinds:
             params += [ir.DoubleType().as_pointer(), C.i64t()] if k == "L" else \
+                [C.i64t().as_pointer(), C.i64t()] if k == "K" else \
                 [C.i64t() if k in "ib" else ir.DoubleType()]
         ret_ll = {C.I64: C.i64t(), C.BOOL: C.i64t(), C.F64: ir.DoubleType(), C.F32: ir.DoubleType(),
                   C.NONE: ir.VoidType()}[rt]
@@ -273,8 +277,8 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
         vals, ai = [], 0
         for k in kinds:
             a = fn.args[ai]
-            if k == "L":
-                st = ir.Constant(C.arr_ll(farr[1], 1), ir.Undefined)
+            if k in larr:
+                st = ir.Constant(C.arr_ll(larr[k][1], 1), ir.Undefined)
                 st = b.insert_value(st, a, 0)
                 st = b.insert_value(st, ir.Constant(C.i8p(), None), 1)
                 st = b.insert_value(st, fn.args[ai + 1], [2, 0])

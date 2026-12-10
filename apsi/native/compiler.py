@@ -145,6 +145,8 @@ class Spec:
         # "fastfp": floats may be reassociated and fused (sums with several accumulators, SIMD), the last bits can
         # change; Int checks, NaN and infinity stay exactly as without it
         self.fastfp = resolver.options.get("fastfp", False)
+        # "pyelems": the arrays are Python lists (functions without types): their items follow Python's rules
+        self.pyelems = resolver.options.get("pyelems", False)
 
 
 # ============================================================================= module context
@@ -570,6 +572,7 @@ class FnEmitter:
         self.fast = spec.fast
         self.fma = spec.fma
         self.fastfp = getattr(spec, "fastfp", False)
+        self.pyelems = getattr(spec, "pyelems", False)
         self.erased = bool(spec.resolver.options.get("erased"))   # called from unit-erased code: no units
         self.scopes = []
         self.proven = set()
@@ -2318,7 +2321,7 @@ class FnEmitter:
                         raise Unsupported(f"an index of type {tname(v.t)}", node)
                 out_nd -= 1
             if out_nd == 0:
-                return Val(ELEM_SCALAR[elem], None, base.d, npv=True), 0
+                return Val(ELEM_SCALAR[elem], None, base.d, npv=not (self.pyelems and elem in ("f8", "i8"))), 0
             return Val(ARR(elem, out_nd, contig), None, base.d), out_nd
         bd = self.f.b
         st = base.v
@@ -2412,6 +2415,8 @@ class FnEmitter:
             return Val(F32, bf16_to_f32(bd, raw), d, npv=True)
         if elem in FP8:
             return Val(F32, fp8_to_f32(bd, raw, elem), d, npv=True)
+        if elem in ("f8", "i8") and self.pyelems:     # items of a Python list: Python's rules (overflow -> Int)
+            return Val(ELEM_SCALAR[elem], raw, d, npv=False)
         if elem in ("f8", "f4", "i8"):
             return Val(ELEM_SCALAR[elem], raw, d, npv=True)
         if elem in ("i4", "i2", "i1"):

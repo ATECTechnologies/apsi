@@ -1814,27 +1814,38 @@ if {done}:
             lines.append("    }")
             lines.append("    a_error(\"RuntimeError\", \"native runtime error %lld in %s()\", (long long)code, fn);")
             lines.append("}")
-        lines.append(f"extern {ret} {nat['sym']}({args});")
-        tests = " && ".join(f"(a_is(a[{i}], O_LIST) || a_is(a[{i}], O_TUPLE))" if x == "L" else
-                            f"a[{i}].t == {'T_INT' if x == 'i' else 'T_FLOAT' if x == 'f' else 'T_BOOL'}"
-                            for i, x in enumerate(nat["kinds"]))
-        call = f"{nat['sym']}(" + ", ".join(f"L{i}, ((AList *)a[{i}].o)->len" if x == "L" else
-                                            f"a[{i}].{'f' if x == 'f' else 'i'}"
-                                            for i, x in enumerate(nat["kinds"])) + ")"
-        lists = [i for i, x in enumerate(nat["kinds"]) if x == "L"]
-        box = {"i": "a_int(r)", "b": "a_bool((int)r)", "f": "a_float(r)", "n": "A_NONE"}[nat["ret"]]
         lines.append(f"static A_CC AV natw_{k}(int n, AV *a, ADict *kw, AV self) {{")
-        lines.append(f"    if (n == {len(nat['kinds'])} && !kw{' && ' + tests if tests else ''}) {{")
-        for i in lists:                      # a list of floats, read in place (any other item: the body)
-            lines.append(f"        AList *l{i} = (AList *)a[{i}].o; double *L{i} = l{i}->len ? &l{i}->v[0].f : NULL;")
-            lines.append(f"        for (int64_t j = 0; j < l{i}->len; j++) if (l{i}->v[j].t != T_FLOAT) return a_call(self, n, a, kw);")
-        lines.append("        apsi_err[0] = 0;")
-        lines.append(f"        {'' if ret == 'void' else ret + ' r = '}{call};")
-        if nat.get("auto"):
-            lines.append("        if (apsi_err[0]) { apsi_err[0] = 0; return a_call(self, n, a, kw); }")
-        else:
-            lines.append(f"        if (apsi_err[0]) a_native_fail({cstr(s.name)});")
-        lines.append(f"        return {box};")
+        lines.append(f"    if (n == {len(nat['kinds'])} && !kw) {{")
+        for var in [nat] + list(nat.get("alts") or []):     # each compiled variant, in order: the first that fits
+            kinds = var["kinds"]
+            vret = {"i": "int64_t", "b": "int64_t", "f": "double", "n": "void"}[var["ret"]]
+            vargs = ", ".join("double *, int64_t" if x == "L" else "int64_t *, int64_t" if x == "K" else cty[x]
+                              for x in kinds) or "void"
+            self.thunks.append(f"extern {vret} {var['sym']}({vargs});")
+            tests = " && ".join(f"(a_is(a[{i}], O_LIST) || a_is(a[{i}], O_TUPLE))" if x in "LK" else
+                                f"a[{i}].t == {'T_INT' if x == 'i' else 'T_FLOAT' if x == 'f' else 'T_BOOL'}"
+                                for i, x in enumerate(kinds))
+            call = f"{var['sym']}(" + ", ".join(f"L{i}, ((AList *)a[{i}].o)->len" if x in "LK" else
+                                                f"a[{i}].{'f' if x == 'f' else 'i'}"
+                                                for i, x in enumerate(kinds)) + ")"
+            box = {"i": "a_int(r)", "b": "a_bool((int)r)", "f": "a_float(r)", "n": "A_NONE"}[var["ret"]]
+            lines.append(f"        if ({tests or '1'}) {{")
+            lines.append("            int ok = 1;")
+            for i, x in enumerate(kinds):     # a list read in place: every item of the type (else the next way)
+                if x in "LK":
+                    ct, tag, fld = ("double", "T_FLOAT", "f") if x == "L" else ("int64_t", "T_INT", "i")
+                    lines.append(f"            AList *l{i} = (AList *)a[{i}].o; {ct} *L{i} = l{i}->len ? &l{i}->v[0].{fld} : NULL;")
+                    lines.append(f"            for (int64_t j = 0; ok && j < l{i}->len; j++) if (l{i}->v[j].t != {tag}) ok = 0;")
+            lines.append("            if (ok) {")
+            lines.append("                apsi_err[0] = 0;")
+            lines.append(f"                {'' if vret == 'void' else vret + ' r = '}{call};")
+            if nat.get("auto"):
+                lines.append("                if (apsi_err[0]) { apsi_err[0] = 0; return a_call(self, n, a, kw); }")
+            else:
+                lines.append(f"                if (apsi_err[0]) a_native_fail({cstr(s.name)});")
+            lines.append(f"                return {box};")
+            lines.append("            }")
+            lines.append("        }")
         lines.append("    }")
         lines.append("    return a_call(self, n, a, kw);")
         lines.append("}")
@@ -2807,6 +2818,12 @@ def compile_c(src, filename="<program>", sources_out=None):
                 # without @native the machine code is only a faster way to the same result: any error in it
                 # (an Int past 64 bits, an index) runs the ordinary body instead, which behaves as apsi run
                 nat = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=not explicit, table=table, guess=guess)
+                if nat is not None and guess is not None and "L" in nat["kinds"]:
+                    alt = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=True,
+                                           table=table, guess=["K" if x == "L" else x for x in guess])
+                    if alt is not None:       # the same lists holding Ints
+                        nat["alts"] = [alt]
+                        sources_out.append(alt["obj"])
                 if nat is not None:
                     nat["auto"] = not explicit
                     g.llvm_natives[id(st)] = nat

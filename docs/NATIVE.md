@@ -231,7 +231,9 @@ An error caught with `except IndexError as e` holds Python's text (`list index o
 In a program built with Apsi's own runtime (`apsi run`, `apsi build --native`), a top-level function whose
 parameters have no types becomes machine code too when its body shows what they are: `range(n)`, `xs[n]`, `n % 2`
 make `n` an Int, `x * 1.5` or `x ** 0.5` make `x` a Float, and a direct call with numbers (`f(60, 1000)`) says the
-same. Lists of floats made inside it (`[i / 10.0 for i in range(n)]`, `[0.0] * n`) become arrays of machine numbers.
+same. Lists of floats made inside it (`[i / 10.0 for i in range(n)]`, `[0.0] * n`) become arrays of machine numbers,
+and a list parameter that is only read (`for x in xs`, `xs[i]`, `len(xs)`) is read in place when all its items are
+Floats, or all are Ints.
 Each call checks the arguments: when they have the guessed types the machine code runs, otherwise (or when an Int
 outgrows 64 bits, an index is out of range, a list would get a value of another type) the ordinary compiled body
 runs, so the results are always those of `apsi run --python`. Code converted from Python (`apsi convert`) gets this

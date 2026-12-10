@@ -78,3 +78,5 @@ fn first_big(v, lim):
 let xs = [i * 0.001 for i in range(100001)]
 print(sumsq(xs).hex(), sumsq([1.5, 2.5]), sumsq([1, 2.5]), sumsq((0.5, 0.25)), sumsq([]))
 print(first_big(xs, 50.0), first_big([1.0, 2.0], 5.0), first_big([1, 9], 5))
+let ks = [i % 1000 for i in range(50000)]
+print(sumsq(ks), sumsq([3, 4]), sumsq([2 ** 40, 2 ** 40]), first_big(ks, 998), first_big([True, 2.0], 1.5))
