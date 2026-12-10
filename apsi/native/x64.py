@@ -123,6 +123,7 @@ class Asm:
                     self.labels[k] = j[0]
         self.last_jmp = None
         self.labels[name] = len(self.b)
+        self.nlabels = getattr(self, "nlabels", 0) + 1   # a register's value from before a label is not known
 
     def rel32_to(self, label):
         self.fix.append((len(self.b), label))
@@ -213,6 +214,15 @@ class Asm:
         ext = {"add": 0, "or": 1, "and": 4, "sub": 5, "xor": 6, "cmp": 7}[op]
         self._rr([0x81], ext, dst)
         self.b.extend(struct.pack("<i", v))
+
+    def movapd(self, dst, src):
+        self._rr([0x0F, 0x28], dst, src, w=False, pre=(0x66,))
+
+    def raw_rr(self, ops, reg, rm, w=True, pre=()):     # any other register-register form (flushes first)
+        self._rr(ops, reg, rm, w, pre)
+
+    def raw_rm(self, ops, reg, base, disp, w=True, pre=()):
+        self._rm(ops, reg, base, disp, w, pre)
 
     def cmov(self, cc, dst, src):
         self._rr([0x0F, 0x40 | cc], dst, src)
@@ -381,6 +391,8 @@ class FnGen:
             self.a.lea(r, RBP, ka)
             return
         c = self.cached(v, "i")
+        if c is None and id(v) in self.inreg:
+            c = self.inreg[id(v)][0]
         if c is not None:
             if c != r:
                 self.a.mov_rr(r, c)
@@ -413,9 +425,11 @@ class FnGen:
             return
         self._value(v)
         c = self.cached(v, "x")
+        if c is None and id(v) in self.inreg:
+            c = self.inreg[id(v)][0]
         if c is not None:
             if c != x:
-                self.a._rr([0x0F, 0x28], x, c, w=False, pre=(0x66,))   # movapd x, c
+                self.a.movapd(x, c)
             return
         self.a.movsd_load(x, RBP, self.slot(v))
 
@@ -428,18 +442,32 @@ class FnGen:
 
     def hold(self, ins, r, kind):
         """the result's store is held back: written before the next instruction unless that one takes the value
-        from r and is its only use"""
+        from r and is its only use. A value used only in its own block takes a free register of the pool instead
+        (no store at all)."""
         if self.a.pending is not None:
             self.a.flush()
+        if id(ins) in self.poolable:
+            free = self.free_i if kind == "i" else self.free_x
+            if free:
+                p = free.pop()
+                if p != r:
+                    if kind == "i":
+                        self.a.mov_rr(p, r)
+                    else:
+                        self.a.movapd(p, r)
+                self.inreg[id(ins)] = (p, kind)
+                self.last = (len(self.a.b), id(ins), r, kind, getattr(self.a, "nlabels", 0))
+                return
         self.a.pending = (self.slot(ins), r, kind)
-        self.last = (len(self.a.b), id(ins), r, kind)      # still in r for an instruction right after
+        self.last = (len(self.a.b), id(ins), r, kind, getattr(self.a, "nlabels", 0))      # still in r for an instruction right after
 
     def put_dbl(self, ins, x=0):
         self.hold(ins, x, "x")
 
     def cached(self, v, kind):
         last = getattr(self, "last", None)
-        if last and last[0] == len(self.a.b) and last[1] == id(v) and last[3] == kind:
+        if last and last[0] == len(self.a.b) and last[1] == id(v) and last[3] == kind and \
+                last[4] == getattr(self.a, "nlabels", 0):
             if self.uses.get(id(v), 0) == 1 and self.a.pending is not None and self.a.pending[0] == self.slot(v):
                 self.a.pending = None                     # its only use: no store
             return last[2]
@@ -565,6 +593,56 @@ class FnGen:
                         continue
                     break
 
+    def plan_pool(self):
+        """values used only in their own block (no phi), made by an instruction that goes through hold(): they
+        may live in rsi rdi r8-r11 / xmm2-xmm5 from their definition to their last use there"""
+        users = {}
+        for bb in self.fn.blocks:
+            term_i = len(bb.instructions) - 1
+            for i, ins in enumerate(bb.instructions):
+                ops = [v for v, _ in ins.incomings] if ins.opname == "phi" else list(ins.operands)
+                at = term_i if id(ins) in self.fused else i     # a fused comparison reads at the branch
+                for v in ops:
+                    users.setdefault(id(v), []).append((bb, at, ins.opname == "phi"))
+        self.poolable = set()
+        self.lastuse = {}
+        for bb in self.fn.blocks:
+            for i, ins in enumerate(bb.instructions):
+                t = ins.type
+                if not (_scalar_int(t) or _is_dbl(t)) or ins.opname in ("call", "phi", "alloca", "extractvalue"):
+                    continue
+                if id(ins) in self.k or id(ins) in self.addr or id(ins) in self.fused:
+                    continue
+                us = users.get(id(ins), [])
+                if not us or any(b is not bb or ph for b, _, ph in us):
+                    continue
+                self.poolable.add(id(ins))
+                self.lastuse[id(ins)] = max(at for _, at, _ in us)
+        self.inreg = {}
+        self.free_i = [11, 10, 9, 8, RDI, RSI]
+        self.free_x = [5, 4, 3, 2]
+
+    def release(self, i):
+        """after instruction i: registers of values whose last use it was come free"""
+        for k, (r, kind) in list(self.inreg.items()):
+            if self.lastuse.get(k, -1) <= i:
+                del self.inreg[k]
+                (self.free_i if kind == "i" else self.free_x).append(r)
+
+    def spill_all(self):
+        """before a call (it uses or clobbers the pool's registers): every pooled value back to its slot"""
+        if self.a.pending is not None:
+            self.a.flush()
+        for k, (r, kind) in list(self.inreg.items()):
+            off = self.slots[k]
+            if kind == "i":
+                self.a.store(RBP, off, r)
+            else:
+                self.a.movsd_store(RBP, off, r)
+            (self.free_i if kind == "i" else self.free_x).append(r)
+        self.inreg.clear()
+        self.last = None
+
     def const_of(self, v):
         if id(v) in self.k:
             return self.k[id(v)]
@@ -669,6 +747,7 @@ class FnGen:
                     s, al = size_align(ins.allocated_type)
                     self.slots[("mem", id(ins))] = self.alloc(max(s, 1), max(al, 8))
         self.analyse()
+        self.plan_pool()
         self.retp = self.alloc(8)
         self.xsave = {x: self.alloc(16, 16) for x in sorted(set(self.xreg.values()))}   # callee-saved (Windows)
         self.xcall = {x: self.alloc(8) for x in sorted(set(self.xreg.values()))}        # around C calls (System V)
@@ -690,18 +769,22 @@ class FnGen:
         a.e(0x55)
         a.mov_rr(RBP, RSP)
         a.e(0x56, 0x57, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57)   # rsi rdi rbx r12 r13 r14 r15
-        a._rr([0x81], 5, RSP)
+        a.raw_rr([0x81], 5, RSP)
         a.b.extend(struct.pack("<i", frame - 56))
         for x, off in self.xsave.items():
-            a._rm([0x0F, 0x11], x, RBP, off, w=False, pre=(0x66,))        # movupd [rbp+off], x
+            a.raw_rm([0x0F, 0x11], x, RBP, off, w=False, pre=(0x66,))     # movupd [rbp+off], x
         self.take_args()
         for bb in fn.blocks:
             a.label(self.lab + "B" + bb.name)
-            for ins in bb.instructions:
+            for i, ins in enumerate(bb.instructions):
                 self.ins(ins, bb)
+                self.release(i)
+            self.inreg.clear()                                # (nothing pooled lives past its block)
+            self.free_i = [11, 10, 9, 8, RDI, RSI]
+            self.free_x = [5, 4, 3, 2]
         a.label(self.lab + "@exit")
         for x, off in self.xsave.items():
-            a._rm([0x0F, 0x10], x, RBP, off, w=False, pre=(0x66,))        # movupd x, [rbp+off]
+            a.raw_rm([0x0F, 0x10], x, RBP, off, w=False, pre=(0x66,))     # movupd x, [rbp+off]
         a.lea(RSP, RBP, -56)
         a.e(0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B)  # pop r15 r14 r13 r12 rbx
         a.e(0x5F, 0x5E, 0x5D)                               # pop rdi; pop rsi; pop rbp
@@ -1022,7 +1105,7 @@ class FnGen:
             if not (_scalar_int(t) and s == 8):
                 raise Unsupported("atomic store size")
             self.int_into(RCX, val)
-            a._rm([0x87], RCX, base, disp)                  # xchg [mem], rcx: a sequentially consistent store
+            a.raw_rm([0x87], RCX, base, disp)               # xchg [mem], rcx: a sequentially consistent store
             return
         self.copy_value_to(val, base, disp, s)
 
@@ -1180,6 +1263,10 @@ class FnGen:
     def op_call(self, ins, bb):
         a = self.a
         f = ins.callee
+        n = ins.callee.name if _tn(f) == "Function" else ""
+        if not (n.startswith("llvm.") and n.split(".")[1] in ("sadd", "ssub", "smul", "uadd", "usub", "umul",
+                                                              "sqrt", "fabs", "lifetime", "assume")):
+            self.spill_all()
         if _tn(f) != "Function":
             raise Unsupported("indirect call")
         name = f.name
@@ -1256,7 +1343,7 @@ class FnGen:
             a.movsd_store(RBP, self.slot(ins), 0)
         elif _scalar_int(t):
             if _is_int(t) and t.width == 32:
-                a._rr([0x63], RAX, RAX)                       # movsxd rax, eax
+                a.raw_rr([0x63], RAX, RAX)                    # movsxd rax, eax
             self.put_int(ins)
         elif _tn(t) != "VoidType":
             raise Unsupported("a C call returning a struct")

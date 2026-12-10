@@ -30,13 +30,13 @@ def _expr(rng, depth, names, fl):
     return f"({a} {op} {b})"
 
 
-def _program(seed, n=24):
+def _program(seed, n=24, depth=3):
     rng = random.Random(seed)
     out = ["use pycompat"]
     calls = []
     for k in range(n):
         fl = k % 2 == 1
-        e1, e2 = _expr(rng, 3, ["a", "b", "s"], fl), _expr(rng, 2, ["a", "b", "i"], fl)
+        e1, e2 = _expr(rng, depth, ["a", "b", "s"], fl), _expr(rng, depth - 1, ["a", "b", "i"], fl)
         cmp = rng.choice(["<", "<=", ">", ">=", "==", "!="])
         z = "0.0" if fl else "0"
         out += [f"fn f{k}(a, b):",
@@ -67,9 +67,9 @@ def _build_run(src, tmp, obj):
     return subprocess.run([str(exe)], capture_output=True, text=True, timeout=120).stdout
 
 
-@pytest.mark.parametrize("seed", [1, 2, 3, 4])
-def test_x64_matches_clang_and_python(tmp_path, seed):
-    src = _program(seed)
+@pytest.mark.parametrize("seed,depth", [(1, 3), (2, 3), (3, 3), (4, 3), (5, 6), (6, 6)])
+def test_x64_matches_clang_and_python(tmp_path, seed, depth):
+    src = _program(seed, depth=depth)
     mine = _build_run(src, tmp_path, "apsi")
     theirs = _build_run(src, tmp_path, "clang")
     assert mine == theirs
@@ -147,3 +147,18 @@ def test_x64_division_by_powers_of_two(tmp_path):
     host = subprocess.run([sys.executable, "-m", "apsi", "run", "--python", str(p)], capture_output=True, text=True,
                           env=dict(os.environ, PYTHONPATH=ROOT)).stdout
     assert mine == host and mine.strip()
+
+
+def test_x64_floats_across_calls(tmp_path):
+    """Float values computed between two calls of a function returning a tuple (Runge-Kutta style)"""
+    src = ("fn vdp(x, v):\n    return (v, 1.0 * (1.0 - x * x) * v - x)\n\n"
+           "fn rk(steps):\n    var x = 2.0\n    var v = 0.0\n    let dt = 0.001\n    for _ in range(steps):\n"
+           "        var k1x, k1v = vdp(x, v)\n        var k2x, k2v = vdp(x + 0.5 * dt * k1x, v + 0.5 * dt * k1v)\n"
+           "        var k3x, k3v = vdp(x + 0.5 * dt * k2x, v + 0.5 * dt * k2v)\n"
+           "        var k4x, k4v = vdp(x + dt * k3x, v + dt * k3v)\n"
+           "        x += dt * (k1x + 2.0 * k2x + 2.0 * k3x + k4x) / 6.0\n"
+           "        v += dt * (k1v + 2.0 * k2v + 2.0 * k3v + k4v) / 6.0\n    return x + v\n"
+           "print(rk(1))\nprint(rk(1000))\nprint(rk(20000))\n")
+    mine = _build_run(src, tmp_path, "apsi")
+    theirs = _build_run(src, tmp_path, "clang")
+    assert mine == theirs and mine.strip()
