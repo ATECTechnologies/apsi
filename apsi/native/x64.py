@@ -446,18 +446,15 @@ class FnGen:
         (no store at all)."""
         if self.a.pending is not None:
             self.a.flush()
-        if id(ins) in self.poolable:
-            free = self.free_i if kind == "i" else self.free_x
-            if free:
-                p = free.pop()
-                if p != r:
-                    if kind == "i":
-                        self.a.mov_rr(p, r)
-                    else:
-                        self.a.movapd(p, r)
-                self.inreg[id(ins)] = (p, kind)
-                self.last = (len(self.a.b), id(ins), r, kind, getattr(self.a, "nlabels", 0))
-                return
+        if id(ins) in self.inreg:
+            p = self.inreg[id(ins)][0]
+            if p != r:
+                if kind == "i":
+                    self.a.mov_rr(p, r)
+                else:
+                    self.a.movapd(p, r)
+            self.last = (len(self.a.b), id(ins), r, kind, getattr(self.a, "nlabels", 0))
+            return
         self.a.pending = (self.slot(ins), r, kind)
         self.last = (len(self.a.b), id(ins), r, kind, getattr(self.a, "nlabels", 0))      # still in r for an instruction right after
 
@@ -594,53 +591,114 @@ class FnGen:
                     break
 
     def plan_pool(self):
-        """values used only in their own block (no phi), made by an instruction that goes through hold(): they
-        may live in rsi rdi r8-r11 / xmm2-xmm5 from their definition to their last use there"""
-        users = {}
-        for bb in self.fn.blocks:
-            term_i = len(bb.instructions) - 1
-            for i, ins in enumerate(bb.instructions):
-                ops = [v for v, _ in ins.incomings] if ins.opname == "phi" else list(ins.operands)
-                at = term_i if id(ins) in self.fused else i     # a fused comparison reads at the branch
-                for v in ops:
-                    users.setdefault(id(v), []).append((bb, at, ins.opname == "phi"))
-        self.poolable = set()
-        self.lastuse = {}
-        for bb in self.fn.blocks:
-            for i, ins in enumerate(bb.instructions):
+        """Linear-scan register allocation over the whole function: a scalar value made through hold() gets one
+        of rsi rdi r8-r11 (Int, pointer) or xmm2-xmm5 (Float) for its whole live range when no call happens
+        inside that range and no call takes it as an argument; the others keep their stack slot. Live ranges come
+        from liveness over the control-flow graph (a value live into a block is live over all of it), without
+        holes, so two values with a register never overlap."""
+        blocks = self.fn.blocks
+        pos, start, end = {}, {}, {}
+        n = 0
+        for bb in blocks:
+            start[id(bb)] = n
+            for ins in bb.instructions:
+                pos[id(ins)] = n
+                n += 1
+            end[id(bb)] = n - 1
+        calls = [pos[id(i)] for bb in blocks for i in bb.instructions if i.opname == "call" and not (
+            _tn(i.callee) == "Function" and i.callee.name.split(".")[0] == "llvm" and len(i.callee.name.split(".")) > 1
+            and i.callee.name.split(".")[1] in ("sadd", "ssub", "smul", "uadd", "usub", "umul", "sqrt", "fabs",
+                                                "lifetime", "assume"))]
+        cand = {}
+        for bb in blocks:
+            for ins in bb.instructions:
                 t = ins.type
                 if not (_scalar_int(t) or _is_dbl(t)) or ins.opname in ("call", "phi", "alloca", "extractvalue"):
                     continue
                 if id(ins) in self.k or id(ins) in self.addr or id(ins) in self.fused:
                     continue
-                us = users.get(id(ins), [])
-                if not us or any(b is not bb or ph for b, _, ph in us):
+                cand[id(ins)] = ins
+        succ = {}
+        for bb in blocks:
+            term = bb.instructions[-1] if bb.instructions else None
+            succ[id(bb)] = [x for x in (term.operands if term is not None and term.opname == "br" else [])
+                            if _tn(x) == "Block"]
+        use_at = {}                                   # value -> [positions]
+        gen = {id(bb): set() for bb in blocks}        # used in the block before / without a definition there
+        phi_out = {id(bb): set() for bb in blocks}    # values a successor's phi takes from this block
+        bad = set()
+        for bb in blocks:
+            term_i = end[id(bb)]
+            defined = set()
+            for ins in bb.instructions:
+                if ins.opname == "phi":
+                    for v, blk in ins.incomings:
+                        if id(v) in cand:
+                            phi_out[id(blk)].add(id(v))
+                            use_at.setdefault(id(v), []).append(end[id(blk)])
+                    defined.add(id(ins))
                     continue
-                self.poolable.add(id(ins))
-                self.lastuse[id(ins)] = max(at for _, at, _ in us)
+                at = term_i if id(ins) in self.fused else pos[id(ins)]
+                for v in ins.operands:
+                    if id(v) in cand:
+                        use_at.setdefault(id(v), []).append(at)
+                        if id(v) not in defined:
+                            gen[id(bb)].add(id(v))
+                        if ins.opname == "call":
+                            bad.add(id(v))
+                defined.add(id(ins))
+        live_in = {id(bb): set() for bb in blocks}
+        live_out = {id(bb): set() for bb in blocks}
+        defs = {id(bb): {id(i) for i in bb.instructions} for bb in blocks}
+        changed = True
+        while changed:
+            changed = False
+            for bb in reversed(blocks):
+                k = id(bb)
+                out = set(phi_out[k])
+                for sb in succ[k]:
+                    out |= live_in[id(sb)]
+                inn = gen[k] | (out - defs[k])
+                if out != live_out[k] or inn != live_in[k]:
+                    live_out[k], live_in[k] = out, inn
+                    changed = True
+        lo = {k: pos[k] for k in cand}
+        hi = {k: max(use_at.get(k, [pos[k]])) for k in cand}
+        for bb in blocks:
+            for k in live_in[id(bb)]:
+                lo[k] = min(lo[k], start[id(bb)])
+            for k in live_out[id(bb)]:
+                hi[k] = max(hi[k], end[id(bb)])
         self.inreg = {}
-        self.free_i = [11, 10, 9, 8, RDI, RSI]
-        self.free_x = [5, 4, 3, 2]
+        free = {"i": [11, 10, 9, 8, RDI, RSI], "x": [5, 4, 3, 2]}
+        active = []
+        for k in sorted((k for k in cand if k in use_at and k not in bad), key=lambda k: lo[k]):
+            if any(lo[k] <= c <= hi[k] for c in calls):
+                continue                               # a call inside its range would clobber the register
+            for e in list(active):
+                if hi[e] < lo[k]:
+                    active.remove(e)
+                    r, kind = self.inreg[e]
+                    free[kind].append(r)
+            kind = "x" if _is_dbl(cand[k].type) else "i"
+            if free[kind]:
+                self.inreg[k] = (free[kind].pop(), kind)
+                active.append(k)
+            else:                                      # none free: the range that ends last gives its register
+                same = [e for e in active if self.inreg[e][1] == kind]
+                far = max(same, key=lambda e: hi[e]) if same else None
+                if far is not None and hi[far] > hi[k]:
+                    self.inreg[k] = self.inreg.pop(far)
+                    active.remove(far)
+                    active.append(k)
+        self.poolable = set(self.inreg)
 
     def release(self, i):
-        """after instruction i: registers of values whose last use it was come free"""
-        for k, (r, kind) in list(self.inreg.items()):
-            if self.lastuse.get(k, -1) <= i:
-                del self.inreg[k]
-                (self.free_i if kind == "i" else self.free_x).append(r)
+        pass
 
     def spill_all(self):
-        """before a call (it uses or clobbers the pool's registers): every pooled value back to its slot"""
         if self.a.pending is not None:
             self.a.flush()
-        for k, (r, kind) in list(self.inreg.items()):
-            off = self.slots[k]
-            if kind == "i":
-                self.a.store(RBP, off, r)
-            else:
-                self.a.movsd_store(RBP, off, r)
-            (self.free_i if kind == "i" else self.free_x).append(r)
-        self.inreg.clear()
         self.last = None
 
     def const_of(self, v):
@@ -779,9 +837,6 @@ class FnGen:
             for i, ins in enumerate(bb.instructions):
                 self.ins(ins, bb)
                 self.release(i)
-            self.inreg.clear()                                # (nothing pooled lives past its block)
-            self.free_i = [11, 10, 9, 8, RDI, RSI]
-            self.free_x = [5, 4, 3, 2]
         a.label(self.lab + "@exit")
         for x, off in self.xsave.items():
             a.raw_rm([0x0F, 0x10], x, RBP, off, w=False, pre=(0x66,))     # movupd x, [rbp+off]
@@ -944,16 +999,15 @@ class FnGen:
             return self.put_int(ins)
         if op in ("bitcast", "freeze") and _is_dbl(st) and _is_dbl(dt):
             self.dbl_into(0, src)
-            a.movsd_store(RBP, self.slot(ins), 0)
-            return
+            return self.put_dbl(ins)
         if op == "bitcast" and _is_dbl(st) and _is_int(dt) and dt.width == 64:
             self.dbl_into(0, src)
             a.movq_r_x(RAX, 0)
             return self.put_int(ins)
         if op == "bitcast" and _is_int(st) and st.width == 64 and _is_dbl(dt):
             self.int_into(RAX, src)
-            a.store(RBP, self.slot(ins), RAX)
-            return
+            a.movq_x_r(0, RAX)
+            return self.put_dbl(ins)
         raise Unsupported(f"{op} {st} to {dt}")
 
     def op_icmp(self, ins, bb):
@@ -1031,6 +1085,16 @@ class FnGen:
             a.alu("test", RDX, RDX)
             a.cmov(CC["e"], RAX, RCX)
             return self.put_int(ins, clean=True)
+        if _is_dbl(ins.type):
+            l1 = self.newlab()
+            self.int_into(RDX, cond)
+            self.dbl_into(0, y)
+            self.dbl_into(1, x)
+            a.alu("test", RDX, RDX)
+            a.jcc(CC["e"], l1)
+            a.movapd(0, 1)
+            a.label(l1)
+            return self.put_dbl(ins)
         n = _slot(ins.type)
         d = self.slot(ins)
         l1, l2 = self.newlab(), self.newlab()
@@ -1146,7 +1210,7 @@ class FnGen:
                     a.mov_imm(RDX, step)
                     a.imul(RCX, RDX)
                 a.alu("add", RAX, RCX)
-        a.store(RBP, self.slot(ins), RAX)
+        self.put_int(ins)
 
     def _path(self, t, indices):
         off = 0
@@ -1380,8 +1444,8 @@ class FnGen:
             a.movq_r_x(RAX, 0)
             a.mov_imm(RCX, (1 << 63) - 1)
             a.alu("and", RAX, RCX)
-            a.store(RBP, self.slot(ins), RAX)
-            return
+            a.movq_x_r(0, RAX)
+            return self.put_dbl(ins)
         if base in ("lifetime", "assume", "dbg", "experimental"):
             return
         if base in ("memcpy", "memmove", "memset"):
