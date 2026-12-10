@@ -273,6 +273,27 @@ class Asm:
     def raw_rm(self, ops, reg, base, disp, w=True, pre=()):
         self._rm(ops, reg, base, disp, w, pre)
 
+    def align16(self):
+        """multi-byte NOPs up to the next 16-byte boundary"""
+        nops = {1: b"\x90", 2: b"\x66\x90", 3: b"\x0f\x1f\x00", 4: b"\x0f\x1f\x40\x00",
+                5: b"\x0f\x1f\x44\x00\x00", 6: b"\x66\x0f\x1f\x44\x00\x00",
+                7: b"\x0f\x1f\x80\x00\x00\x00\x00", 8: b"\x0f\x1f\x84\x00\x00\x00\x00\x00"}
+        n = (-len(self.b)) % 16
+        while n:
+            k = min(n, 8)
+            self.b.extend(nops[k])
+            n -= k
+
+    def movupd_load(self, x, base, disp):
+        self._rm([0x0F, 0x10], x, base, disp, w=False, pre=(0x66,))
+
+    def movupd_store(self, base, disp, x):
+        self._rm([0x0F, 0x11], x, base, disp, w=False, pre=(0x66,))
+
+    def packed(self, op, dst, src):                 # addpd subpd mulpd divpd sqrtpd unpcklpd
+        code = {"add": 0x58, "mul": 0x59, "sub": 0x5C, "div": 0x5E, "sqrt": 0x51, "unpcklo": 0x14}[op]
+        self._rr([0x0F, code], dst, src, w=False, pre=(0x66,))
+
     def cmov(self, cc, dst, src):
         self._rr([0x0F, 0x40 | cc], dst, src)
 
@@ -939,6 +960,7 @@ class FnGen:
                     active.remove(low)
                     active.append(k)
         self.poolable = set(self.inreg)
+        self.iv_lo, self.iv_hi, self.iv_pos = lo, hi, pos
 
     def release(self, i):
         pass
@@ -1086,6 +1108,7 @@ class FnGen:
         self.plan_overflow()
         self.plan_lazy()
         self.plan_pool()
+        self.plan_vector()
         self.retp = self.alloc(8)
         # callee-saved: xmm6 - xmm15 on Windows; xmm8 - xmm15 between Apsi's own functions on System V (callers
         # keep promoted variables there)
@@ -1123,11 +1146,14 @@ class FnGen:
             for o in (t.operands if t is not None and t.opname == "br" else []):
                 if _tn(o) == "Block":
                     npred.setdefault(id(o), set()).add(id(bb))
+        at = {id(bb): n for n, bb in enumerate(lay)}
         for n, bb in enumerate(lay):
             self.next_block = lay[n + 1] if n + 1 < len(lay) else None
             # reached only by falling through from the block before: what the registers held is still known
             only = npred.get(id(bb), set())
             keep = n > 0 and only == {id(lay[n - 1])}
+            if any(at.get(p, -1) >= n for p in only):        # a loop's head: 16-byte aligned, as compilers do
+                a.align16()
             a.label(self.lab + "B" + bb.name, keep=keep)
             for i, ins in enumerate(bb.instructions):
                 self.ins(ins, bb)
@@ -1789,7 +1815,7 @@ class FnGen:
     def edge(self, src_bb, dst_bb):
         phis = [i for i in dst_bb.instructions if i.opname == "phi"]
         if not phis:
-            return
+            return self.put_phi_done(src_bb, dst_bb)
         moves = []
         for p in phis:
             v = next((val for val, blk in p.incomings if blk is src_bb), None)
@@ -1798,7 +1824,7 @@ class FnGen:
             if v is not p:
                 moves.append((p, v))
         if not moves:
-            return
+            return self.put_phi_done(src_bb, dst_bb)
         self.last = None
 
         def loc(x):
@@ -1831,7 +1857,12 @@ class FnGen:
                         _scalar_int(q.type) or _is_dbl(q.type)) else 8)
                     diverted[id(q)] = ("tmp", q)
                     src_loc[id(q)] = ("m", ("tmp", id(q)))
-        return
+        return self.put_phi_done(src_bb, dst_bb)
+
+    def put_phi_done(self, src_bb, dst_bb):
+        plan = self.vec.get((id(src_bb), id(dst_bb)))
+        if plan is not None:                                  # a map loop: two elements at a time first
+            self.emit_vector(plan)
 
     def put_phi(self, p, v):
         if isinstance(v, tuple) and v[0] == "tmp":             # from its temporary slot
@@ -1854,6 +1885,189 @@ class FnGen:
             return
         self.copy_value_to(v, RBP, self.slot(p), _slot(p.type) if not (_scalar_int(p.type) or _is_dbl(p.type))
                            else 8)
+
+    # ------------------------------------------------------------------------------- SIMD for map loops
+    def plan_vector(self):
+        """Counting loops that set each element of a list of floats from elements at the same index (plus fixed
+        offsets) of others, `for j in range(a, b): d[j] = f(s1[j - 1], s2[j], c ...)` with + - * / and sqrt: two
+        elements at a time in SSE2 registers (addpd, mulpd ...), exactly the same operations per element, so the
+        results are the same bits; a check at run time keeps the plain loop when the store could overlap a
+        load at another element."""
+        self.vec = {}
+        preds = {}
+        for bb in self.fn.blocks:
+            t = bb.instructions[-1] if bb.instructions else None
+            for o in (t.operands if t is not None and t.opname == "br" else []):
+                if _tn(o) == "Block":
+                    preds.setdefault(id(o), []).append(bb)
+        for h in self.fn.blocks:
+            try:
+                plan = self._vec_loop(h, preds)
+            except Unsupported:
+                plan = None
+            if plan is not None:
+                self.vec[(id(plan["pre_br"].parent), id(plan["h"]))] = plan
+
+    def _vec_loop(self, h, preds):
+        ins = h.instructions
+        if len(ins) != 3 or ins[0].opname != "phi" or ins[1].opname != "icmp" or ins[2].opname != "br":
+            return None
+        j, cmp, br = ins
+        if cmp.op != "slt" or cmp.operands[0] is not j or len(br.operands) != 3 or br.operands[0] is not cmp:
+            return None
+        body, exitb = br.operands[1], br.operands[2]
+        ps = preds.get(id(h), [])
+        if len(ps) != 2 or body not in ps or len(preds.get(id(body), [])) != 1:
+            return None
+        pre = ps[0] if ps[1] is body else ps[1]
+        pt = pre.instructions[-1]
+        if pt.opname != "br":
+            return None
+        bt = body.instructions[-1]
+        if bt.opname != "br" or bt.operands != [h]:
+            return None
+        inc = [v for v, blk in j.incomings if blk is body]
+        if len(inc) != 1 or getattr(inc[0], "opname", None) != "add" or inc[0].operands[0] is not j or \
+                self.const_of(inc[0].operands[1]) != 1:
+            return None
+        if id(j) not in self.inreg or self.inreg[id(j)][1] != "i":
+            return None
+        limit = cmp.operands[1]
+        inside = {id(i) for i in body.instructions} | {id(i) for i in ins}
+        stores, nodes = [], {}
+        for i in body.instructions[:-1]:
+            op = i.opname
+            if i is inc[0] or id(i) in self.agep or id(i) in self.addfold:
+                continue
+            if op == "store":
+                v, p = i.operands
+                if id(p) not in self.agep or not _is_dbl(v.type):
+                    return None
+                stores.append(i)
+                continue
+            if op == "load":
+                p = i.operands[0]
+                if id(p) not in self.agep or not _is_dbl(i.type):
+                    return None
+                continue
+            if op in ("fadd", "fsub", "fmul", "fdiv") and _is_dbl(i.type):
+                continue
+            if op == "call" and getattr(i.callee, "name", "") == "llvm.sqrt.f64":
+                continue
+            return None
+        if not stores or len(stores) > 1:
+            return None
+        bases = []
+        mem = {}                                        # load / store -> (base, byte offset from base + 8*j)
+        for i in body.instructions:
+            if i.opname in ("load", "store"):
+                p = i.operands[0] if i.opname == "load" else i.operands[1]
+                base, var, scale, disp, _ = self.agep[id(p)]
+                if var is inc[0]:
+                    var, disp = j, (disp + 8 if scale == 8 else None)
+                if var is not j or scale != 8 or id(base) in inside or disp is None:
+                    return None
+                mem[id(i)] = (base, disp)
+                if base not in bases:
+                    bases.append(base)
+        # every other value the body reads comes from outside the loop (loop-invariant)
+        for i in body.instructions[:-1]:
+            for v in i.operands:
+                if hasattr(v, "opname") and id(v) not in inside and not _is_dbl(v.type) and \
+                        not any(v is b for b in bases) and v is not j:
+                    if i.opname in ("load", "store"):
+                        continue
+                    return None
+        if hasattr(limit, "opname") and id(limit) in inside:
+            return None
+        # registers free where the loop starts (not holding a value alive there)
+        at = self.iv_pos.get(id(pt))
+        busy_i = {r for k, (r, kind) in self.inreg.items() if kind == "i" and self.iv_lo[k] <= at <= self.iv_hi[k]}
+        busy_i |= set(self.preg.values())
+        iscratch = [RCX, RDX] + [r for r in (RSI, RDI, 8, 9, 10, 11, RBX, 12, 13, 14, 15) if r not in busy_i]
+        need_scratch = sum(1 for b in bases if not (id(b) in self.inreg and self.inreg[id(b)][1] == "i"))
+        if need_scratch > len(iscratch):
+            return None
+        busy = {r for k, (r, kind) in self.inreg.items() if kind == "x" and self.iv_lo[k] <= at <= self.iv_hi[k]}
+        busy |= set(self.xreg.values())
+        xfree = [x for x in range(6 if self.win else 8) if x not in busy]   # (caller-saved ones only)
+
+        def depth(v):
+            if getattr(v, "opname", None) in ("fadd", "fsub", "fmul", "fdiv"):
+                return max(depth(v.operands[0]), depth(v.operands[1]) + 1)
+            if getattr(v, "opname", None) == "call":
+                return depth(v.operands[0])
+            return 1
+        if depth(stores[0].operands[0]) > len(xfree):
+            return None
+        loads = [i for i in body.instructions if i.opname == "load"]
+        return {"pre_br": pt, "h": h, "j": j, "limit": limit, "store": stores[0], "bases": bases,
+                "loads": loads, "xfree": xfree, "limslot": self.alloc(8), "mem": mem, "iscratch": iscratch}
+
+    def emit_vector(self, plan):
+        """the two-at-a-time loop, before the plain one; leaves j at the first element it did not do"""
+        a = self.a
+        rj = self.inreg[id(plan["j"])][0]
+        store = plan["store"]
+        done, again = self.newlab(), self.newlab()
+        self.last = None
+        breg = {}
+        scratch = list(plan["iscratch"])
+        for b in plan["bases"]:                               # base pointers: their register, or rcx / rdx
+            w = self.where(b, "i") if (hasattr(b, "opname") or _tn(b) == "Argument") else None
+            if w is not None and w[0] == "reg":
+                breg[id(b)] = w[1]
+            else:
+                r = scratch.pop(0)
+                self.int_into(r, b)
+                breg[id(b)] = r
+        # limit - 1 (j < limit - 1: two elements left), in its slot
+        self.int_into(RAX, plan["limit"])
+        a.alu_imm("sub", RAX, 1)
+        a.jcc(CC["o"], done)
+        a.store(RBP, plan["limslot"], RAX)
+        # a load one element after the store's element (lane 0 would feed lane 1): the plain loop
+        mem = plan["mem"]
+        sb, sd = mem[id(store)]
+        for ld in plan["loads"]:
+            lb, ldd = mem[id(ld)]
+            if sd - ldd - 8 == 0 and lb is sb:
+                return a.label(done)                          # statically the same stream: never
+            a.mov_rr(RAX, breg[id(lb)])
+            a.alu("sub", RAX, breg[id(sb)])
+            a.alu_imm("cmp", RAX, sd - ldd - 8)
+            a.jcc(CC["e"], done)
+        free = list(plan["xfree"])
+        a.label(again)
+        a.alu_m("cmp", rj, RBP, plan["limslot"])
+        a.jcc(CC["ge"], done)
+
+        def ev(v, regs):
+            """v into regs[0] (two lanes); regs[1:] free for subexpressions"""
+            x = regs[0]
+            if getattr(v, "opname", None) == "load":
+                b, disp = mem[id(v)]
+                a.movupd_load(x, (breg[id(b)], rj, 8), disp)
+                return
+            if getattr(v, "opname", None) in ("fadd", "fsub", "fmul", "fdiv"):
+                if len(regs) < 2:
+                    raise Unsupported("vector registers")
+                ev(v.operands[0], regs)
+                ev(v.operands[1], regs[1:])
+                a.packed(v.opname[1:], x, regs[1])
+                return
+            if getattr(v, "opname", None) == "call":
+                ev(v.operands[0], regs)
+                a.packed("sqrt", x, x)
+                return
+            self.dbl_into(x, v)                               # a constant or a value from outside: both lanes
+            a.packed("unpcklo", x, x)
+        ev(store.operands[0], free)
+        a.movupd_store((breg[id(sb)], rj, 8), sd, free[0])
+        a.alu_imm("add", rj, 2)
+        a.jmp(again)
+        a.label(done)
+        self.last = None
 
     def op_br(self, ins, bb):
         a = self.a

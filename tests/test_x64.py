@@ -186,3 +186,15 @@ def test_x64_lists(tmp_path):
     mine = _build_run(src, tmp_path, "apsi")
     theirs = _build_run(src, tmp_path, "clang")
     assert mine == theirs and len(mine.split()) == 3
+
+
+def test_x64_vector_loops_and_overlap(tmp_path):
+    """map loops done two elements at a time (SSE2) give the plain loop's bits; a loop whose element j reads
+    the element j - 1 it just wrote keeps the plain order"""
+    src = ("fn shift(n):\n    var a = [i * 0.5 for i in range(n)]\n    for j in range(1, n):\n"
+           "        a[j] = a[j - 1] + 1.0\n    var b = [i * 0.25 for i in range(n)]\n    for j in range(0, n - 1):\n"
+           "        b[j] = b[j + 1] * 2.0\n    var c = [i * 1.5 for i in range(n)]\n    for j in range(0, n):\n"
+           "        c[j] = c[j] * c[j] - 0.5\n    var s = 0.0\n    for j in range(n):\n"
+           "        s += a[j] * 3.0 + b[j] * 5.0 + c[j]\n    return s\nprint(shift(11))\nprint(shift(1000))\n")
+    mine = _build_run(src, tmp_path, "apsi")
+    assert mine == "1175.75\n751623373.75\n"
