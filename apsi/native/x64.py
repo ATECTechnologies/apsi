@@ -209,6 +209,14 @@ class Asm:
         code = {"add": 0x01, "or": 0x09, "and": 0x21, "sub": 0x29, "xor": 0x31, "cmp": 0x39, "test": 0x85}[op]
         self._rr([code], src, dst)
 
+    def alu_imm(self, op, dst, v):                  # dst op= simm32
+        ext = {"add": 0, "or": 1, "and": 4, "sub": 5, "xor": 6, "cmp": 7}[op]
+        self._rr([0x81], ext, dst)
+        self.b.extend(struct.pack("<i", v))
+
+    def cmov(self, cc, dst, src):
+        self._rr([0x0F, 0x40 | cc], dst, src)
+
     def imul(self, dst, src):
         self._rr([0x0F, 0xAF], dst, src)
 
@@ -411,9 +419,10 @@ class FnGen:
             return
         self.a.movsd_load(x, RBP, self.slot(v))
 
-    def put_int(self, ins, r=RAX):
+    def put_int(self, ins, r=RAX, clean=False):
+        """clean: r already holds the value zero-extended to its width (setcc, and / or / xor of clean values)"""
         w = ins.type.width if _is_int(ins.type) else 64
-        if w < 64:
+        if w < 64 and not clean:
             self.mask(r, w)
         self.hold(ins, r, "i")
 
@@ -512,7 +521,7 @@ class FnGen:
             for ins in bb.instructions:
                 if ins.opname == "alloca":
                     t = ins.allocated_type
-                    if not ins.operands and ((_is_int(t) and t.width == 64) or _is_ptr(t)):
+                    if not ins.operands and ((_is_int(t) and t.width == 64) or _is_ptr(t) or _is_dbl(t)):
                         cand.setdefault(id(ins), [ins, 0])
                     continue
                 ops = [v for v, _ in ins.incomings] if ins.opname == "phi" else list(ins.operands)
@@ -520,7 +529,7 @@ class FnGen:
                     if getattr(v, "opname", None) != "alloca":
                         continue
                     t = v.allocated_type
-                    if not ((_is_int(t) and t.width == 64) or _is_ptr(t)) or v.operands:
+                    if not ((_is_int(t) and t.width == 64) or _is_ptr(t) or _is_dbl(t)) or v.operands:
                         continue
                     if ins.opname in ("load", "load atomic") and k == 0:
                         cand.setdefault(id(v), [v, 0])[1] += 1
@@ -528,8 +537,11 @@ class FnGen:
                         cand.setdefault(id(v), [v, 0])[1] += 1
                     else:
                         bad.add(id(v))                        # its address escapes: stays in memory
-        best = sorted((c for k, c in cand.items() if k not in bad and c[1] > 0), key=lambda c: -c[1])[:5]
-        self.preg = {id(c[0]): r for c, r in zip(best, [RBX, 12, 13, 14, 15])}
+        ok = sorted((c for k, c in cand.items() if k not in bad and c[1] > 0), key=lambda c: -c[1])
+        ints = [c for c in ok if not _is_dbl(c[0].allocated_type)][:5]
+        dbls = [c for c in ok if _is_dbl(c[0].allocated_type)][:8]
+        self.preg = {id(c[0]): r for c, r in zip(ints, [RBX, 12, 13, 14, 15])}
+        self.xreg = {id(c[0]): x for c, x in zip(dbls, range(8, 16))}     # Float variables in xmm8 - xmm15
         self.k = {}                     # id(value) -> int constant (zero-extended to its width)
         self.addr = {}                  # id(value) -> rbp offset of the memory it points to
         self.fused = set()              # comparisons emitted by their branch
@@ -614,7 +626,7 @@ class FnGen:
             self.k[id(ins)] = r & mask
 
     def known_addr(self, v):
-        if id(v) in getattr(self, "preg", {}):
+        if id(v) in getattr(self, "preg", {}) or id(v) in getattr(self, "xreg", {}):
             return None
         if _tn(v) != "Constant" and getattr(v, "opname", None) == "alloca" and ("mem", id(v)) in self.slots:
             return self.slots[("mem", id(v))]
@@ -658,6 +670,8 @@ class FnGen:
                     self.slots[("mem", id(ins))] = self.alloc(max(s, 1), max(al, 8))
         self.analyse()
         self.retp = self.alloc(8)
+        self.xsave = {x: self.alloc(16, 16) for x in sorted(set(self.xreg.values()))}   # callee-saved (Windows)
+        self.xcall = {x: self.alloc(8) for x in sorted(set(self.xreg.values()))}        # around C calls (System V)
         self.phitmp = {}
         for bb in fn.blocks:
             for ins in bb.instructions:
@@ -678,12 +692,16 @@ class FnGen:
         a.e(0x56, 0x57, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57)   # rsi rdi rbx r12 r13 r14 r15
         a._rr([0x81], 5, RSP)
         a.b.extend(struct.pack("<i", frame - 56))
+        for x, off in self.xsave.items():
+            a._rm([0x0F, 0x11], x, RBP, off, w=False, pre=(0x66,))        # movupd [rbp+off], x
         self.take_args()
         for bb in fn.blocks:
             a.label(self.lab + "B" + bb.name)
             for ins in bb.instructions:
                 self.ins(ins, bb)
         a.label(self.lab + "@exit")
+        for x, off in self.xsave.items():
+            a._rm([0x0F, 0x10], x, RBP, off, w=False, pre=(0x66,))        # movupd x, [rbp+off]
         a.lea(RSP, RBP, -56)
         a.e(0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B)  # pop r15 r14 r13 r12 rbx
         a.e(0x5F, 0x5E, 0x5D)                               # pop rdi; pop rsi; pop rbp
@@ -756,6 +774,16 @@ class FnGen:
             return self.cast(ins)
         raise Unsupported(f"instruction {op}")
 
+    def imm32(self, v):
+        """the signed 32-bit immediate of a constant operand, or None"""
+        c = self.const_of(v)
+        if c is None:
+            return None
+        w = v.type.width if _is_int(v.type) else 64
+        if c >> (w - 1) & 1:
+            c -= 1 << w
+        return c if -(1 << 31) <= c < (1 << 31) else None
+
     def int_binop(self, ins):
         a, op = self.a, ins.opname
         t = ins.type
@@ -778,10 +806,18 @@ class FnGen:
                 a.alu("and", RCX, RDX)
                 a.alu("sub", RAX, RCX)
             return self.put_int(ins)
+        im = self.imm32(ins.operands[1]) if op in ("add", "sub", "and", "or", "xor") else None
+        if im is not None and (w == 64 or op in ("and", "or", "xor") and 0 <= im):
+            self.int_into(RAX, ins.operands[0])
+            if not (im == 0 and op in ("add", "sub", "or", "xor")):
+                a.alu_imm(op, RAX, im if w == 64 or op != "xor" else im)
+            return self.put_int(ins, clean=op in ("and", "or", "xor") and (w == 64 or im < (1 << w)))
         self.int_into(RAX, ins.operands[0])
         self.int_into(RCX, ins.operands[1])
         if op in ("add", "sub", "and", "or", "xor"):
             a.alu(op, RAX, RCX)
+            if op in ("and", "or", "xor"):
+                return self.put_int(ins, clean=True)
         elif op == "mul":
             a.imul(RAX, RCX)
         elif op in ("shl", "lshr", "ashr"):
@@ -840,19 +876,32 @@ class FnGen:
     def op_icmp(self, ins, bb):
         a = self.a
         lhs, rhs = ins.operands
-        self.int_into(RAX, lhs)
-        self.int_into(RCX, rhs)
+        self.compare(lhs, rhs, ins.op)
+        a.setcc(CC[ICC[ins.op]])
+        self.put_int(ins, clean=True)
+
+    def compare(self, lhs, rhs, op):
+        """flags of lhs ? rhs (an icmp's operands)"""
+        a = self.a
         w = lhs.type.width if _is_int(lhs.type) else 64
-        if ins.op.startswith("s") and w < 64:
+        im = self.imm32(rhs)
+        self.int_into(RAX, lhs)
+        if op.startswith("s") and w < 64:
             self.sext(RAX, w)
+        if im is not None and (w == 64 or not op.startswith("s") and im >= 0 or op.startswith("s")):
+            if im == 0:
+                a.alu("test", RAX, RAX)
+            else:
+                a.alu_imm("cmp", RAX, im)
+            return
+        self.int_into(RCX, rhs)
+        if op.startswith("s") and w < 64:
             self.sext(RCX, w)
         a.alu("cmp", RAX, RCX)
-        a.setcc(CC[ICC[ins.op]])
-        self.put_int(ins)
 
     def op_fcmp(self, ins, bb):
         self.fcmp_value(ins)
-        self.put_int(ins)
+        self.put_int(ins, clean=True)
 
     def fcmp_value(self, ins):
         a = self.a
@@ -892,6 +941,13 @@ class FnGen:
     def op_select(self, ins, bb):
         a = self.a
         cond, x, y = ins.operands
+        if _scalar_int(ins.type):
+            self.int_into(RCX, y)
+            self.int_into(RAX, x)
+            self.int_into(RDX, cond)
+            a.alu("test", RDX, RDX)
+            a.cmov(CC["e"], RAX, RCX)
+            return self.put_int(ins, clean=True)
         n = _slot(ins.type)
         d = self.slot(ins)
         l1, l2 = self.newlab(), self.newlab()
@@ -909,7 +965,7 @@ class FnGen:
         return f"{self.lab}@L{self._n}"
 
     def op_alloca(self, ins, bb):
-        if id(ins) in self.preg:
+        if id(ins) in self.preg or id(ins) in self.xreg:
             return
         self.a.lea(RAX, RBP, self.slots[("mem", id(ins))])
         self.a.store(RBP, self.slot(ins), RAX)
@@ -927,6 +983,10 @@ class FnGen:
         r = self.preg.get(id(ins.operands[0]))
         if r is not None:                                     # a variable in a register
             self.hold(ins, r, "i")
+            return
+        x = self.xreg.get(id(ins.operands[0]))
+        if x is not None:
+            self.hold(ins, x, "x")
             return
         base, disp = self.ptr_base(ins.operands[0])
         t = ins.type
@@ -952,6 +1012,10 @@ class FnGen:
         r = self.preg.get(id(ptr))
         if r is not None:
             self.int_into(r, val)
+            return
+        x = self.xreg.get(id(ptr))
+        if x is not None:
+            self.dbl_into(x, val)
             return
         base, disp = self.ptr_base(ptr)
         if atomic:
@@ -1082,13 +1146,7 @@ class FnGen:
                 return self.branch_false(cond.operands[0], label, not negate)
             if cond.opname == "icmp":
                 lhs, rhs = cond.operands
-                self.int_into(RAX, lhs)
-                self.int_into(RCX, rhs)
-                w = lhs.type.width if _is_int(lhs.type) else 64
-                if cond.op.startswith("s") and w < 64:
-                    self.sext(RAX, w)
-                    self.sext(RCX, w)
-                a.alu("cmp", RAX, RCX)
+                self.compare(lhs, rhs, cond.op)
                 cc = CC[ICC[cond.op]]
                 a.jcc(cc if negate else cc ^ 1, label)       # x86: cc ^ 1 is the opposite condition
                 return
@@ -1186,8 +1244,13 @@ class FnGen:
                 else:
                     self.int_into(r, x)
         if not self.win:
+            for x, off in self.xcall.items():                 # xmm8-15 are not kept by System V C functions
+                a.movsd_store(RBP, off, x)
             a.mov_imm(RAX, nf)                                # al: vector registers used (varargs rule)
         a.call_sym(name)
+        if not self.win:
+            for x, off in self.xcall.items():
+                a.movsd_load(x, RBP, off)
         t = ins.type
         if _is_dbl(t):
             a.movsd_store(RBP, self.slot(ins), 0)
