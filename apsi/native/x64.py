@@ -685,9 +685,28 @@ class FnGen:
         self.inreg = {}
         free = {"i": [11, 10, 9, 8, RDI, RSI], "x": [5, 4, 3, 2]}
         active = []
+        # values live across a call (precisely: live after the call in the call's block) keep their slot
+        across = set()
+        blk_of = {}
+        for bb in blocks:
+            for ins in bb.instructions:
+                blk_of[pos[id(ins)]] = bb
+        uses_in = {}                                   # (block, value) -> positions of uses there
+        for k, ps in use_at.items():
+            for q in ps:
+                uses_in.setdefault((id(blk_of[q]), k), []).append(q)
+        for c in calls:
+            bb = blk_of[c]
+            b = id(bb)
+            for k in cand:
+                alive_before = k in live_in[b] or (lo[k] < c and pos[k] >= start[b])
+                if not alive_before:
+                    continue
+                if k in live_out[b] or any(q > c for q in uses_in.get((b, k), [])):
+                    across.add(k)
         for k in sorted((k for k in cand if k in use_at and k not in bad), key=lambda k: lo[k]):
-            if any(lo[k] <= c <= hi[k] for c in calls):
-                continue                               # a call inside its range would clobber the register
+            if k in across:
+                continue                               # a call while it is alive would clobber the register
             for e in list(active):
                 if hi[e] < lo[k]:
                     active.remove(e)
@@ -1294,9 +1313,9 @@ class FnGen:
         s, _ = size_align(t)
         if _scalar_int(t):
             a.load(RAX, base, disp, s)
-            if _is_int(t) and t.width < 8 * s:
+            if _is_int(t) and 1 < t.width < 8 * s:
                 self.mask(RAX, t.width)
-            self.put_int(ins)
+            self.put_int(ins, clean=True)
         elif _is_dbl(t):
             a.movsd_load(0, base, disp)
             self.put_dbl(ins)
@@ -1386,7 +1405,7 @@ class FnGen:
             base, disp = RBP, self.slot(agg) + off
         if _scalar_int(t):
             self.a.load(RAX, base, disp, s)
-            if _is_int(t) and t.width < 8 * s:
+            if _is_int(t) and 1 < t.width < 8 * s:              # (an i1 in memory is always 0 or 1)
                 self.mask(RAX, t.width)
             return self.put_int(ins, clean=True)
         if _is_dbl(t):
@@ -1436,6 +1455,17 @@ class FnGen:
             dst = tb if c else fb
             self.edge(bb, dst)
             a.jmp(self.lab + "B" + dst.name)
+            return
+        has_phi = lambda blk: any(i.opname == "phi" for i in blk.instructions)
+        if not has_phi(fb):                                   # straight to the false block
+            self.branch_false(cond, self.lab + "B" + fb.name)
+            self.edge(bb, tb)
+            a.jmp(self.lab + "B" + tb.name)
+            return
+        if not has_phi(tb):                                   # straight to the true block
+            self.branch_false(cond, self.lab + "B" + tb.name, negate=True)
+            self.edge(bb, fb)
+            a.jmp(self.lab + "B" + fb.name)
             return
         lf = self.newlab()
         self.branch_false(cond, lf)
