@@ -307,26 +307,7 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
             elif line.startswith("@") and " external " in line and not line.startswith('@"apsi_err"') \
                     and not line.startswith("@apsi_err"):
                 return None
-        eng = E.engine()
-        llvm = eng.llvm
-        triple = "x86_64-w64-windows-gnu" if os.name == "nt" and eng.triple.startswith("x86_64") else eng.triple
-        key = hashlib.sha256((text + triple + eng.cpu + eng.features + eng.llvm_version).encode()).hexdigest()[:24]
-        os.makedirs(cache_dir, exist_ok=True)
-        obj = os.path.join(cache_dir, f"native-{key}.o")
-        if not os.path.exists(obj):
-            mod = llvm.parse_assembly(text)
-            mod.triple = triple
-            target = llvm.Target.from_triple(triple)
-            tm = target.create_target_machine(cpu=eng.cpu, features=eng.features, opt=3,
-                                              reloc="pic", codemodel="default")
-            mod.data_layout = str(tm.target_data)
-            mod.verify()
-            eng.optimize(mod)
-            data = tm.emit_object(mod)
-            tmp = obj + f".{os.getpid()}.tmp"
-            with open(tmp, "wb") as fh:
-                fh.write(data)
-            os.replace(tmp, obj)
+        obj = emit_object(text, cache_dir, "native")
         return {"sym": sym, "kinds": kinds, "ret": {C.I64: "i", C.BOOL: "b", C.F64: "f", C.F32: "f",
                                                      C.NONE: "n"}[rt], "obj": obj, "names": list(mc.fn_names)}
     except Exception:                            # noqa: BLE001 - Unsupported, no llvmlite, an LLVM error: the body
@@ -349,3 +330,84 @@ def error_codes():
             C.E_NEGSIZE: "negative tensor size %lld",
             C.E_EMPTY: "min/max/argmin/argmax of an empty tensor",
             C.E_CONVERT: "cannot convert NaN or infinity (or a too large number) to Int"}
+
+
+def _clang():
+    """The C compiler apsi build uses, when it is clang (it reads LLVM IR): the object maker without llvmlite."""
+    from .build import find_cc
+    import subprocess
+    try:
+        cc = find_cc()
+    except Exception:                            # noqa: BLE001
+        return None
+    if cc.lower().endswith("cl.exe"):
+        return None
+    try:
+        v = subprocess.run([cc, "--version"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (cc, v.splitlines()[0] if v else "") if "clang" in v.lower() else None
+
+
+def target_id():
+    """What an object's code depends on besides its IR: the LLVM that makes it and the processor."""
+    if os.environ.get("APSI_NATIVE_OBJ", "") != "clang":
+        try:
+            from ..native import engine as E
+            eng = E.engine()
+            triple = "x86_64-w64-windows-gnu" if os.name == "nt" and eng.triple.startswith("x86_64") else eng.triple
+            return ("llvmlite", triple, eng)
+        except Exception:                        # noqa: BLE001 - no llvmlite binary: clang reads the IR
+            pass
+    c = _clang()
+    if c is None:
+        raise RuntimeError("no llvmlite and no clang to make machine code")
+    return ("clang", c, None)
+
+
+def emit_object(text, cache_dir, prefix):
+    """The object file of LLVM IR text (cached): with llvmlite's LLVM when installed, otherwise with the clang that
+    builds the program (llvm-mingw on Windows, the system clang elsewhere), so llvmlite is not needed for builds."""
+    how, info, eng = target_id()
+    if how == "llvmlite":
+        ident = info + eng.cpu + eng.features + eng.llvm_version
+    else:
+        ident = info[0] + info[1] + ("" if os.environ.get("APSI_PORTABLE") else "native")
+    key = hashlib.sha256((text + how + ident).encode()).hexdigest()[:24]
+    os.makedirs(cache_dir, exist_ok=True)
+    obj = os.path.join(cache_dir, f"{prefix}-{key}.o")
+    if os.path.exists(obj):
+        return obj
+    tmp = obj + f".{os.getpid()}.tmp"
+    if how == "llvmlite":
+        llvm = eng.llvm
+        mod = llvm.parse_assembly(text)
+        mod.triple = info
+        tm = llvm.Target.from_triple(info).create_target_machine(cpu=eng.cpu, features=eng.features, opt=3,
+                                                                 reloc="pic", codemodel="default")
+        mod.data_layout = str(tm.target_data)
+        mod.verify()
+        eng.optimize(mod)
+        with open(tmp, "wb") as fh:
+            fh.write(tm.emit_object(mod))
+    else:
+        import subprocess
+        ll = tmp + ".ll"
+        text = "\n".join(l for l in text.splitlines()
+                         if not l.startswith(("target triple", "target datalayout")))
+        with open(ll, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        cmd = [info[0], "-O3", "-w", "-fPIC", "-c", "-x", "ir", ll, "-o", tmp]
+        if not os.environ.get("APSI_PORTABLE"):
+            cmd[1:1] = ["-march=native"]
+        if os.name == "nt":
+            cmd.remove("-fPIC")
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            os.remove(ll)
+        except OSError:
+            pass
+        if r.returncode != 0:
+            raise RuntimeError("clang could not compile the IR: " + r.stderr[-500:])
+    os.replace(tmp, obj)
+    return obj

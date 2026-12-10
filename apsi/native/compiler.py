@@ -32,8 +32,11 @@ from .engine import NCHUNKS
 
 try:
     import llvmlite.ir as ir
-except ImportError:                                    # pragma: no cover
-    ir = None
+except ImportError:                                    # pragma: no cover - the copy in apsi/_vendor (pure Python):
+    try:                                               # builds then make objects with clang (aot/llvm_native.py)
+        from .._vendor import llvmlite_ir as ir
+    except ImportError:
+        ir = None
 
 
 class Unsupported(Exception):

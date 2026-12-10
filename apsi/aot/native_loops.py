@@ -126,9 +126,9 @@ def compile_loop(loop, table, cache_dir):
         body.append(A.Return(A.Name(red, line=L, col=Col) if red else A.Num(0, "0", None, line=L, col=Col),
                              line=L, col=Col))
         fd = A.FnDef(f"__ploop_{L}", [], params, None, body, False, [], False, line=L, col=Col)
-        eng = E.engine()
-        llvm = eng.llvm
-        triple = "x86_64-w64-windows-gnu" if os.name == "nt" and eng.triple.startswith("x86_64") else eng.triple
+        from .llvm_native import emit_object, target_id
+        tid = target_id()
+        triple = tid[1] if tid[0] == "llvmlite" else tid[1][1]
         variants = []
         objs = []
         elems = ("f8", "f4") if any(k == "a" for k, _ in kinds) else ("f8",)
@@ -173,22 +173,7 @@ def compile_loop(loop, table, cache_dir):
             tag = hashlib.sha256((text + triple).encode()).hexdigest()[:20]
             sym = f"apsi_ploop_{tag}"
             text = text.replace("apsi_ploop_HASH", sym)
-            key_h = hashlib.sha256((text + triple + eng.cpu + eng.features + eng.llvm_version).encode()).hexdigest()[:24]
-            os.makedirs(cache_dir, exist_ok=True)
-            obj = os.path.join(cache_dir, f"ploop-{key_h}.o")
-            if not os.path.exists(obj):
-                mod = llvm.parse_assembly(text)
-                mod.triple = triple
-                tm = llvm.Target.from_triple(triple).create_target_machine(cpu=eng.cpu, features=eng.features, opt=3,
-                                                                           reloc="pic", codemodel="default")
-                mod.data_layout = str(tm.target_data)
-                mod.verify()
-                eng.optimize(mod)
-                data = tm.emit_object(mod)
-                tmp = obj + f".{os.getpid()}.tmp"
-                with open(tmp, "wb") as fh:
-                    fh.write(data)
-                os.replace(tmp, obj)
+            obj = emit_object(text, cache_dir, "ploop")
             code = "".join(({"f8": "D", "f4": "S"}[el] + str(nd)) if k == "a" else ("F" if nm == red else k)
                            for (k, nd), nm in zip(kinds, order))   # F: the total must already be a Float
             variants.append((sym, code))

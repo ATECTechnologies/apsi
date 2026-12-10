@@ -626,6 +626,12 @@ would add AMD, Intel and Apple GPUs) are planned; until then those GPUs are used
 The native compiler needs `llvmlite` (installed with Apsi; it contains LLVM, nothing else to install). Without it,
 `@native` functions run on the bytecode engine and `apsi native info` says why.
 
+Programs built with Apsi's own runtime (`apsi run`, `apsi build --native`) do not need `llvmlite`: without it the
+machine code of `@native` functions, functions with typed or guessed parameters and `parallel for` loops is made
+by the clang that compiles the program (Apsi's LLVM IR builder is pure Python, bundled in `apsi/_vendor`).
+`APSI_NATIVE_OBJ=clang` chooses that way even when `llvmlite` is installed. Tested with llvmlite blocked: the
+converted 5-task benchmark ran in 0.110 s (0.100 s with llvmlite's LLVM), same results.
+
 ## Limits
 
 - Native `Int` is 64-bit; bigger integers stay on the bytecode engine.

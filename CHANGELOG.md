@@ -3,6 +3,9 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- Own-runtime builds no longer need llvmlite: the IR builder (llvmlite.ir, pure Python, BSD) is bundled and the
+  object files are made by the clang that builds the program when llvmlite is missing (`APSI_NATIVE_OBJ=clang`
+  forces it). test_native_aot passes both ways.
 - `apsi export app.apsi --to c -o DIR`: the program as a standalone C project (program.c, the runtime, build.sh,
   build.bat) for any C11 compiler; tested: built with cc, same output as `apsi run --python`.
 - `apsi run --fast` / `APSI_NATIVE_FAST=1` / `@native("fastfp")`: float sums in machine code may be reordered (SIMD,
