@@ -747,7 +747,8 @@ class FnGen:
                     use_at.setdefault(id(ins), []).append(pos[id(ins)])
         self.inreg = {}
         callee = [r for r in (15, 14, 13, 12, RBX) if r not in set(self.preg.values())]
-        free = {"i": [11, 10, 9, 8, RDI, RSI], "x": [5, 4, 3, 2], "c": callee}
+        xfree = [x for x in range(15, 1, -1) if x not in set(self.xreg.values())]   # xmm2 - xmm15
+        free = {"i": [11, 10, 9, 8, RDI, RSI], "x": xfree, "c": callee}
         active = []
         # values live across a call (precisely: live after the call in the call's block) keep their slot
         across = set()
@@ -940,7 +941,11 @@ class FnGen:
         self.plan_lazy()
         self.plan_pool()
         self.retp = self.alloc(8)
-        self.xsave = {x: self.alloc(16, 16) for x in sorted(set(self.xreg.values()))}   # callee-saved (Windows)
+        # callee-saved: xmm6 - xmm15 on Windows; xmm8 - xmm15 between Apsi's own functions on System V (callers
+        # keep promoted variables there)
+        used_x = set(self.xreg.values()) | {r for r, kind in self.inreg.values() if kind == "x"}
+        keep = range(6, 16) if self.win else range(8, 16)
+        self.xsave = {x: self.alloc(16, 16) for x in sorted(used_x) if x in keep}
         self.xcall = {x: self.alloc(8) for x in sorted(set(self.xreg.values()))}        # around C calls (System V)
         self.phitmp = {}
         for bb in fn.blocks:

@@ -16,6 +16,8 @@ reads it the same way. Every pass keeps the program's meaning exactly: nothing h
 or reorders floating-point arithmetic.
 """
 
+import os
+
 PURE = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "icmp", "fcmp", "fadd", "fsub", "fmul",
         "fdiv", "select", "zext", "sext", "trunc", "bitcast", "ptrtoint", "inttoptr", "sitofp", "fptosi", "uitofp",
         "fptoui", "extractvalue", "insertvalue", "getelementptr", "phi", "freeze", "fneg", "sdiv", "srem", "udiv",
@@ -966,6 +968,74 @@ def _clone_into(f, callee, args, tag):
     return nb, nb[0], rets
 
 
+def iv_checks(f):
+    """overflow checks a counting loop cannot fail: for a loop variable p = phi [start, p + 1] that enters the
+    body only while p < limit (signed), p + 1 cannot overflow there (p <= limit - 1 <= max - 1), and p - c cannot
+    when start - c does not (p only grows). Those checks become plain adds and subtractions."""
+    idom, rpo = dominators(f)
+
+    def dominates(a, b):
+        while b is not None:
+            if b is a:
+                return True
+            b = idom[id(b)]
+        return False
+    preds = preds_map(f)
+    users = users_map(f)
+    changed = False
+    MIN = -(1 << 63)
+    for h in rpo:
+        t = h.instructions[-1] if h.instructions else None
+        if t is None or t.opname != "br" or len(t.operands) != 3:
+            continue
+        cmp, body = t.operands[0], t.operands[1]
+        if not (isinstance(cmp, Instr) and cmp.opname == "icmp" and cmp.op == "slt"):
+            continue
+        p = cmp.operands[0]
+        if not (isinstance(p, Instr) and p.opname == "phi" and p.parent is h and len(p.incomings) == 2):
+            continue
+        if len(preds[id(body)]) != 1 or body is h:
+            continue
+        start = step = None
+        for v, blk in p.incomings:
+            if isinstance(v, Instr) and v.opname == "add" and v.operands[0] is p and const_int(v.operands[1]) == 1 \
+                    and dominates(h, blk):
+                step = v
+            else:
+                start = v
+        if step is None or start is None:
+            continue
+        k0 = const_int(start)
+        k0 = sx(k0, 64) if k0 is not None else None
+        for u in list(users.get(id(p), [])):
+            if u.opname != "call" or not dominates(body, u.parent):
+                continue
+            nm = getattr(u.callee, "name", "").split(".")
+            if len(nm) < 3 or nm[0] != "llvm" or nm[2] != "with" or u.operands[0] is not p:
+                continue
+            c = const_int(u.operands[1])
+            if c is None:
+                continue
+            c = sx(c, 64)
+            safe = (nm[1] == "sadd" and c in (0, 1)) or (nm[1] == "ssub" and 0 <= c and k0 is not None and
+                                                         k0 - c >= MIN)
+            if not safe:
+                continue
+            t64 = p.type
+            plain = Instr("add" if nm[1] == "sadd" else "sub", [p, mk_int(t64, c)], t64)
+            plain.parent = u.parent
+            u.parent.instructions.insert(u.parent.instructions.index(u), plain)
+            for e in list(users.get(id(u), [])):
+                if e.opname != "extractvalue":
+                    continue
+                r = plain if list(e.idx) == [0] else Constant(e.type, 0)
+                replace_all(f, e, r, users)
+                if e in e.parent.instructions:
+                    e.parent.instructions.remove(e)
+            changed = True
+    return changed
+
+
 _INL = [0]
 
 
@@ -1027,7 +1097,7 @@ def inline(f, bodies, limit=400):
 
 def optimize(f, bodies=None):
     """the passes, in order; returns f (changed in place)"""
-    if bodies:
+    if bodies is not None:
         while inline(f, bodies):
             pass
     simplify(f)
@@ -1036,7 +1106,8 @@ def optimize(f, bodies=None):
         a = simplify(f)
         b = gvn(f)
         c = licm(f)
-        if not (a or b or c):
+        d = iv_checks(f) if not os.environ.get("NOIV") else False
+        if not (a or b or c or d):
             break
     simplify(f)
     for b in f.blocks:
