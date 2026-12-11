@@ -210,7 +210,7 @@ class Gen:
             v = m.id()
             m.ins(m.types, "Variable", p, v, SC["StorageBuffer"])
             m.ins(m.decos, "Decorate", v, DEC["DescriptorSet"], 0)
-            m.ins(m.decos, "Decorate", v, DEC["Binding"], binding)
+            m.ins(m.decos, "Decorate", v, DEC["Binding"], st.binding(name, binding))
             m.ins(m.names, "Name", v, *_str_words(name))
             self.bufvars[name] = (v, s, et, elem)
             binding += 1
@@ -228,7 +228,7 @@ class Gen:
             v = m.id()
             m.ins(m.types, "Variable", p, v, SC["Uniform"])
             m.ins(m.decos, "Decorate", v, DEC["DescriptorSet"], 0)
-            m.ins(m.decos, "Decorate", v, DEC["Binding"], binding)
+            m.ins(m.decos, "Decorate", v, DEC["Binding"], st.binding(name, binding))
             m.ins(m.names, "Name", v, *_str_words(name))
             self.unifvars[name] = (v, st_t)
             binding += 1
@@ -237,7 +237,7 @@ class Gen:
             v = m.id()
             m.ins(m.types, "Variable", p, v, SC["UniformConstant"])
             m.ins(m.decos, "Decorate", v, DEC["DescriptorSet"], 0)
-            m.ins(m.decos, "Decorate", v, DEC["Binding"], binding)
+            m.ins(m.decos, "Decorate", v, DEC["Binding"], st.binding(name, binding))
             m.ins(m.names, "Name", v, *_str_words(name))
             self.texvars[name] = v
             binding += 1

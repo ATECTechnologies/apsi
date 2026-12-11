@@ -108,7 +108,7 @@ class Checker:
             while s_ is not None:
                 known.update(s_.names)
                 s_ = s_.parent
-            lit = {"True": "true", "False": "false", "None": "none", "null": "none", "nil": "none", "NULL": "none",
+            lit = {"True": "true", "False": "false", "None": "none", "null": "none", "nil": "none", "NULL": "none", "nul": "none", "Null": "none", "nullptr": "none",
                    "undefined": "none", "this": "self"}.get(name)
             if lit:
                 hint = f" (Apsi writes '{lit}')"

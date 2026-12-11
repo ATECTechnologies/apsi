@@ -471,6 +471,7 @@ class Interpreter:
         self.globals.vars["einsum"] = sci.einsum
         self.modules["crypto"] = crypto.module()
         self.modules.lazy("pqc", lambda: __import__("apsi.pqc", fromlist=["module"]).module())
+        self.modules.lazy("gfx", lambda: __import__("apsi.gfx", fromlist=["module"]).module())
         from . import hp as _hp
         self.modules["hp"] = _hp.module()
         self.modules.lazy("rt", lambda: __import__("apsi.rt", fromlist=["module"]).module(self))
@@ -542,6 +543,10 @@ class Interpreter:
 
     def run(self, source, filename="<main>", check=True, env=None, engine=None):
         prog = parse(source, cache=not filename.startswith("<"))
+        if getattr(self, "_program", None) is None:
+            self._program = prog                         # (GPU stages are compiled from it: apsi/gfx.py)
+            global MAIN_PROGRAM
+            MAIN_PROGRAM = prog
         if not filename.startswith("<"):
             self._ran.add(os.path.abspath(filename))
         if getattr(self, "_main_dir", None) is None:
@@ -2399,6 +2404,9 @@ def _cast(v, prec):
 
 def run_source(source, filename="<main>", check=True):
     return Interpreter().run(source, filename, check)
+
+
+MAIN_PROGRAM = None                                     # the program being run (gfx compiles its GPU stages)
 
 
 def run_file(path, check=True):

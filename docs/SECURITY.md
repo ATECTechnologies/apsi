@@ -360,6 +360,46 @@ drop_permissions("read", "env")       # "read", "write", "net", "env", "python",
 print(permissions())                  # what is left
 ```
 
+### Lifting restrictions: `apsi security`
+
+The owner of the computer can lift any of Apsi's restrictions for every run, one at a time, several, or all, for a
+while or until they are locked again. Only this command does it: a program, a project's apsi.toml or an environment
+variable cannot.
+
+```
+apsi security list                      # every restriction, whether it is lifted, and what lifting it risks
+apsi security unlock secrets            # one (asks first; --yes for scripts)
+apsi security unlock net env --for 2h   # several, for two hours
+apsi security unlock all                # everything
+apsi security status                    # what is lifted now, and for how long
+apsi security lock net                  # put one back
+apsi security lock all                  # back to normal
+apsi security log                       # the last changes, and what ran while something was lifted
+```
+
+| name | what lifting it does |
+|---|---|
+| read, write, net, env | programs read / write files, reach hosts, read variables anywhere |
+| python | programs import any Python module |
+| ffi | native libraries load without a pinned hash |
+| secrets | a blanket read grant also covers ~/.ssh, ~/.aws, browser profiles and other credentials |
+| protected | system folders, shell start-up files and the runtime become writable |
+| net-guard | cloud metadata and link-local addresses become reachable through a wildcard net grant |
+| private-net | a wildcard net grant reaches private and loopback addresses, also under strict |
+| overwrite-guard | the ransomware / wiper monitor no longer stops a program |
+| scan | the threat scan before a run reports but no longer blocks |
+
+What stays the same whatever is lifted: `--sandbox` runs stay sandboxed; `~/.apsi` (Apsi's settings, this state
+and its log) stays closed to programs, so a program cannot unlock itself; every run that has something lifted says so
+in one line on stderr; every change is appended to `~/.apsi/security.log` with the time, user and process. The state
+is kept in `~/.apsi/unlock.json`; lifts with `--for` end by themselves. Both engines (the interpreter and compiled
+programs) follow it. Every refusal names the `apsi security unlock` name that would lift it. While anything is lifted, refusals and
+every run are recorded in `~/.apsi/audit.log` (otherwise only when `APSI_AUDIT_LOG` or `audit_log` asks for it).
+
+Uncaught errors of the common kinds (missing file, refused connection, division by zero, endless recursion, full
+disk, too many open files ...) end with a `hint:` line saying what usually causes them; both engines print the
+same words.
+
 ## 2. Guarded locations
 
 - **Never writable, under any profile:** `~/.apsi` (so a program cannot raise its own

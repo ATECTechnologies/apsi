@@ -737,6 +737,12 @@ def _implies(a, c):
     """a true makes c true: x <s y with x >= 0 gives x <u y (an index test after the loop's own test)"""
     if not (isinstance(a, Instr) and isinstance(c, Instr) and a.opname == "icmp" and c.opname == "icmp"):
         return False
+    if a.operands[0] is c.operands[0] and a.operands[1] is not c.operands[1] and c.op == "ult" and \
+            a.op in ("slt", "sle"):
+        # x <s y (or x <=s y) with x >= 0 gives x <u y + k for an exact y + k, k >= 0 (>= 1 for <=): the loop
+        # `while j <= n` and the index test of a list of n + 1 items
+        k = _plus_const(c.operands[1], a.operands[1])
+        return k is not None and k >= (1 if a.op == "sle" else 0) and _int_nonneg(a.operands[0])
     if a.operands[0] is not c.operands[0] or a.operands[1] is not c.operands[1]:
         return False
     if a.op == "slt" and c.op == "ult":
@@ -744,6 +750,21 @@ def _implies(a, c):
     if a.op == "slt" and c.op == "sle" or a.op == "ult" and c.op == "ule":
         return True
     return False
+
+
+def _plus_const(z, y):
+    """k when z is exactly y + k (an overflow-tested sum, or the same value): else None"""
+    if z is y:
+        return 0
+    if isinstance(z, Instr) and z.opname == "extractvalue" and list(z.__dict__.get("idx") or []) == [0]:
+        c = z.operands[0]
+        if isinstance(c, Instr) and getattr(getattr(c, "callee", None), "name", "") == "llvm.sadd.with.overflow.i64":
+            a, b = c.operands[0], c.operands[1]
+            for u, v in ((a, b), (b, a)):
+                k = const_int(v)
+                if u is y and k is not None:
+                    return sx(k, v.type.width)
+    return None
 
 
 def _dominates_via(idom, a, b):

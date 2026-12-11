@@ -1,0 +1,23 @@
+use gfx
+
+struct Tint:
+    color: Vec3
+    gain: Float
+
+@vertex
+fn vs(pos: Vec2, rgb: Vec3):
+    return (vec4(pos, 0.5, 1.0), rgb)
+
+@fragment
+fn fs(rgb: Vec3, tint: Uniform[Tint]) -> Vec4:
+    return vec4(rgb * tint.color * tint.gain, 1.0)
+
+let verts = [[-0.8, -0.8, 1.0, 0.0, 0.0],
+             [ 0.8, -0.8, 0.0, 1.0, 0.0],
+             [ 0.0,  0.8, 0.0, 0.0, 1.0]]
+let img = gfx.draw(vs, fs, verts, {"tint": {"color": [1.0, 1.0, 1.0], "gain": 2.0}}, 64, 48, clear=[0.1, 0.2, 0.3, 1.0])
+print(img.shape)
+print(img[0, 0])
+print(img[40, 32])
+print(img[4, 32])
+print(len(gfx.device()) > 0)

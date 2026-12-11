@@ -318,6 +318,9 @@ class Parser:
             prev = self.t[self.i - 1] if self.i > 0 else None
             if v == ":" and tok.type == OP and tok.value == "=":
                 self.error(f"expected ':'{ctx}, found '=' (to compare two values write ==)")
+            if v == ":" and ctx == " to start a block" and tok.type == OP and tok.value == "{":
+                self.error("expected ':' to start a block, found '{' (Apsi blocks are a ':' and an indented body, "
+                           "as in Python, not braces)")
             if v in ")]}" and prev is not None and tok.line > prev.line:
                 # the bracket was left open at the end of a line: point there, not at the next line
                 opener = {")": "(", "]": "[", "}": "{"}[v]

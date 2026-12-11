@@ -94,7 +94,36 @@ SPIR-V from Apsi passes Khronos' validator (`spirv-val --target-env vulkan1.1`),
 equal to the processor's (`tests/test_shader.py`, `tests/native_aot/gpu_kernel.apsi`). Not yet run on a physical
 AMD / NVIDIA / Intel card.
 
+## Drawing: `use gfx`
+
+```
+use gfx
+
+let verts = [[-0.8, -0.8, 1.0, 0.0, 0.0], [0.8, -0.8, 0.0, 1.0, 0.0], [0.0, 0.8, 0.0, 0.0, 1.0]]
+let img = gfx.draw(vs, fs, verts, {"tint": {"color": [1.0, 1.0, 1.0], "gain": 2.0}}, 640, 480)
+let shadow = gfx.draw_depth(shadow_vs, verts, {"scene": scene}, 2048, 2048)       # a shadow map
+let lit = gfx.draw(vs, fs, verts, {"scene": scene, "shadow_map": shadow}, 1280, 720)
+```
+
+- `gfx.draw(vs, fs, vertices, resources, width, height, clear=[r, g, b, a], cull=false)` gives the picture as a
+  tensor (height, width, 4) of floats: HDR values above 1 are kept (tone-map in the shader or afterwards).
+  `gfx.draw_depth(vs, vertices, resources, width, height)` gives the depth (height, width), 0 near .. 1 far.
+- `vertices`: one row per vertex, the vertex stage's inputs side by side (`pos: Vec2, rgb: Vec3` is 5 numbers);
+  every 3 rows are a triangle; counter-clockwise triangles face the camera (`cull=true` drops the others).
+- `resources`: by parameter name. A `Uniform[S]` is a struct value or a dict of its fields (packed with std140,
+  matrices column by column); a `Texture` is an image tensor (height, width, 1..4 channels) or a depth result.
+- The two stages share one numbering of their resources (the same name is the same resource), and what the vertex
+  stage returns after the position must be what the fragment stage takes; a mismatch is reported with both types.
+- Conventions: clip-space y points up, depth runs 0..1 (Vulkan's), row 0 of a result is the top of the picture,
+  texture v points up (v = 0 is an image's bottom row), so a shadow map from `draw_depth` is read with
+  `light_pos.xy * 0.5 + 0.5`. `gfx.perspective(fov_y, aspect, near, far)`, `gfx.ortho(l, r, b, t, near, far)` and
+  `gfx.look_at(eye, target, up)` make matrices for these conventions.
+- Through Vulkan on any vendor's card, or Mesa's lavapipe on the processor; `gfx.device()` names the device.
+  Offscreen only for now, in `apsi run` (the Python host); `tests/test_gfx.py` draws a lit scene with a shadow
+  map on lavapipe.
+
 ## Not yet
 
-Graphics pipelines (drawing with `@vertex` / `@fragment`, render targets, windows), textures from Apsi images,
-buffers of vectors / structs from Apsi, shared (workgroup) memory and atomics.
+Windows and swap chains, drawing from `apsi build` programs, keeping textures and shadow maps on the card between
+draws (each draw now uploads and reads back), buffers of vectors / structs from Apsi, shared (workgroup) memory and
+atomics.

@@ -244,6 +244,21 @@ class Asm:
         else:
             raise Unsupported("store size")
 
+    def store_imm(self, base, disp, v, size=8):
+        """mov [mem], imm (8 bytes: a sign-extended imm32)"""
+        if size == 1:
+            self._rm([0xC6], 0, base, disp, w=False)
+            self.b.append(v & 0xFF)
+        elif size == 2:
+            self._rm([0xC7], 0, base, disp, w=False, pre=(0x66,))
+            self.b.extend(struct.pack("<H", v & 0xFFFF))
+        elif size == 4:
+            self._rm([0xC7], 0, base, disp, w=False)
+            self.b.extend(struct.pack("<I", v & 0xFFFFFFFF))
+        else:
+            self._rm([0xC7], 0, base, disp)
+            self.b.extend(struct.pack("<i", v))
+
     def lea(self, r, base, disp):
         self._rm([0x8D], r, base, disp)
 
@@ -2078,6 +2093,14 @@ class FnGen:
                 base, disp = self.ptr_base(ptr, scalar=True)
                 a.movsd_store(base, disp, src)                # (straight from the value's register)
             else:
+                c = self.const_of(val)
+                if isinstance(c, int) and s in (1, 2, 4, 8):
+                    cv = c & ((1 << (8 * s)) - 1)
+                    cv = cv - (1 << (8 * s)) if cv >> (8 * s - 1) else cv
+                    if s < 8 or -(1 << 31) <= cv < (1 << 31):
+                        base, disp = self.ptr_base(ptr, scalar=True)
+                        a.store_imm(base, disp, cv, s)           # (no register: the constant in the instruction)
+                        return
                 self.int_into(RAX, val)
                 base, disp = self.ptr_base(ptr, scalar=True)
                 a.store(base, disp, RAX, s)
@@ -2581,7 +2604,19 @@ class FnGen:
             self.edge(bb, dst)
             a.jmp(self.lab + "B" + dst.name)
             return
-        has_phi = lambda blk: any(i.opname == "phi" for i in blk.instructions)
+        def has_phi(blk):                                    # (moves on this edge: a phi already in its place has none)
+            if (id(bb), id(blk)) in self.vec:
+                return True
+            for p in blk.instructions:
+                if p.opname != "phi":
+                    continue
+                v = next((val for val, blk2 in p.incomings if blk2 is bb), None)
+                if v is p:
+                    continue
+                if v is None or id(p) not in self.inreg or id(v) not in self.inreg or \
+                        self.inreg[id(p)] != self.inreg[id(v)]:
+                    return True
+            return False
         if getattr(self, "next_block", None) is fb and not has_phi(tb):   # the false block falls through
             self.branch_false(cond, self.lab + "B" + tb.name, negate=True)
             self.edge(bb, fb)
@@ -2628,9 +2663,10 @@ class FnGen:
             if cond.opname == "fcmp" and cond.op not in ("false", "true"):
                 return self.fcmp_branch(cond, label, negate)
             self.fcmp_value(cond)
+            r = RAX
         else:
-            self.int_into(RAX, cond)
-        a.alu("test", RAX, RAX)
+            r = self.reg_of(cond, RAX)                        # (a value already in a register is tested there)
+        a.alu("test", r, r)
         a.jcc(CC["ne"] if negate else CC["e"], label)
 
     def op_ret(self, ins, bb):

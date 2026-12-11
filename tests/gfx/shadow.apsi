@@ -1,0 +1,56 @@
+use gfx
+
+struct Scene:
+    view_proj: Mat4
+    light_view_proj: Mat4
+    light_dir: Vec3
+    light_color: Vec3
+    camera: Vec3
+    albedo: Vec3
+    metallic: Float
+    roughness: Float
+    exposure_ev: Float
+
+@vertex
+fn shadow_vs(pos: Vec3, normal: Vec3, scene: Uniform[Scene]):
+    return (scene.light_view_proj * vec4(pos, 1.0))
+
+@vertex
+fn vs(pos: Vec3, normal: Vec3, scene: Uniform[Scene]):
+    let world = vec4(pos, 1.0)
+    let lp = scene.light_view_proj * world
+    return (scene.view_proj * world, normal, pos, lp.xyz / lp.w)
+
+@fragment
+fn fs(normal: Vec3, world: Vec3, light_pos: Vec3, scene: Uniform[Scene], shadow_map: Texture) -> Vec4:
+    let v = normalize(scene.camera - world)
+    let coord = vec3(light_pos.xy * 0.5 + vec2(0.5), light_pos.z)
+    let lit = shadow_pcf(shadow_map, coord, 0.005, 1.0 / 512.0)
+    var c = pbr(normalize(normal), v, -scene.light_dir, scene.light_color, scene.albedo, scene.metallic, scene.roughness) * lit
+    c += ambient_ibl(normalize(normal), v, scene.albedo, scene.metallic, scene.roughness, vec3(0.03), 1.0)
+    return vec4(c, 1.0)
+
+fn quad(y: Float, s: Float) -> List:
+    # two triangles facing up (+y), counter-clockwise seen from above
+    let a = [-s, y, -s, 0.0, 1.0, 0.0]
+    let b = [-s, y, s, 0.0, 1.0, 0.0]
+    let c = [s, y, s, 0.0, 1.0, 0.0]
+    let d = [s, y, -s, 0.0, 1.0, 0.0]
+    return [a, b, c, a, c, d]
+
+let verts = quad(0.0, 2.0) + quad(1.0, 0.5)
+let light_proj = gfx.ortho(-3.0, 3.0, -3.0, 3.0, 0.1, 10.0)
+let light_view = gfx.look_at([0.0, 5.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, -1.0])
+let cam_proj = gfx.perspective(60.0, 1.0, 0.1, 20.0)
+let cam_view = gfx.look_at([0.0, 4.0, 4.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+let scene = {"view_proj": cam_proj @ cam_view, "light_view_proj": light_proj @ light_view,
+             "light_dir": [0.0, -1.0, 0.0], "light_color": [3.0, 3.0, 3.0], "camera": [0.0, 4.0, 4.0],
+             "albedo": [0.8, 0.8, 0.8], "metallic": 0.0, "roughness": 0.6, "exposure_ev": 0.0}
+let depth = gfx.draw_depth(shadow_vs, verts, {"scene": scene}, 512, 512)
+print("depth center", depth[256, 256], "corner", depth[10, 10])
+let img = gfx.draw(vs, fs, verts, {"scene": scene, "shadow_map": depth}, 128, 128)
+# ground in front of the occluder's shadow vs ground far from it
+print("shadow on the ground", img[64, 64, 0] < 0.1)
+print("occluder lit", img[50, 64, 0] > 0.5)
+print("ground lit", img[100, 64, 0] > 0.5)
+print("background", img[2, 2])

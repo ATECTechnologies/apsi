@@ -78,18 +78,18 @@ class GL:
         for name, elem, written in st.buffers:
             ro = "" if written else "readonly "
             set_ = "set = 0, " if vk else ""
-            h.append(f"layout({set_}binding = {binding}, std430) {ro}buffer B_{name} {{ {tname(elem)} data[]; }} b_{name};")
+            h.append(f"layout({set_}binding = {st.binding(name, binding)}, std430) {ro}buffer B_{name} {{ {tname(elem)} data[]; }} b_{name};")
             binding += 1
         for name, s in st.uniforms:
             set_ = "set = 0, " if vk else ""
-            h.append(f"layout({set_}binding = {binding}, std140) uniform U_{name} {{")
+            h.append(f"layout({set_}binding = {st.binding(name, binding)}, std140) uniform U_{name} {{")
             for fname, ft in s.fields:
                 h.append(f"    {tname(ft)} {fname};")
             h.append(f"}} u_{name};")
             binding += 1
         for name in st.textures:
             set_ = "set = 0, " if vk else ""
-            h.append(f"layout({set_}binding = {binding}) uniform sampler2D t_{name};")
+            h.append(f"layout({set_}binding = {st.binding(name, binding)}) uniform sampler2D t_{name};")
             binding += 1
         if st.kind == "kernel":
             ls = st.local_size

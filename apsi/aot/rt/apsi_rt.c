@@ -654,6 +654,24 @@ static const char *friendly_text(const char *cls, const char *m, char *buf, size
         return "maximum recursion depth exceeded";
     return NULL;
 }
+static const char *const err_hints[][2] = {   /* as errors.ERROR_HINTS */
+    {"No such file or directory", "the file or folder does not exist; a relative path starts from the program's folder, and exists(path) checks first"},
+    {"IsADirectoryError", "the path names a folder where a file is expected"},
+    {"NotADirectoryError", "a part of the path is a file, not a folder"},
+    {"FileExistsError", "something with that name is already there"},
+    {"Connection refused", "nothing is listening at that address and port: is the server running, and is the port right?"},
+    {"Connection reset", "the other side closed the connection; retry, or check its log"},
+    {"timed out", "the other side did not answer in time; check the address and the network, or allow more time"},
+    {"Name or service not known", "the host name could not be found; check its spelling and the network"},
+    {"No space left on device", "the disk is full; free some space and run again"},
+    {"Too many open files", "the program keeps files or sockets open; close them (or use `with`) when done"},
+    {"division by zero", "the divisor was 0; test it first (if d != 0) or catch the error with try / except"},
+    {"maximum recursion depth exceeded", "a function keeps calling itself without reaching its stop case; check the condition that ends it, or write it as a loop"},
+};
+static const char *err_hint(const char *text) {
+    for (size_t i = 0; i < sizeof err_hints / sizeof err_hints[0]; i++) if (strstr(text, err_hints[i][0])) return err_hints[i][1];
+    return NULL;
+}
 static int focus_col(const char *src, int line, int col, const char *focus) {   /* as RuntimeErr.format: one place only */
     const char *p = src; int l = 1;
     while (*p && l < line) { if (*p == '\n') l++; p++; }
@@ -728,6 +746,10 @@ _Noreturn void a_raise(AV exc) {
         else fprintf(stderr, "%s:%d:%d: RuntimeError: %s: %s\n", file, line, col, s ? s->cls->name->s : "Exception", STR(msg)->s);
         print_line_of(src, line, col);
         print_trace(at);
+        if (s && !a_pymode && !shown_kind_only && !exc_reports_kind(s)) {
+            char ht[1400]; snprintf(ht, sizeof ht, "%s: %s", s->cls->name->s, shown ? shown : STR(msg)->s);
+            const char *h = err_hint(ht); if (h) fprintf(stderr, "  hint: %s\n", h);
+        }
         exit(1);
     }
     AHandler *h = a_handler;
@@ -4406,7 +4428,7 @@ static int perm_flag(const char *f) {
 void a_need(int bit, const char *what) {
     if (a_perm & bit) return;
     const char *name = "fs"; for (int i = 0; i < 5; i++) if (bit == (1 << i)) name = perm_names[i];
-    a_error("PermissionError", "%s needs permission '%s'; run with --allow-%s or --allow-all", what, name, name);
+    a_error("PermissionError", "%s needs permission '%s'; run with --allow-%s or --allow-all; or lift it for every run: apsi security unlock %s", what, name, name, name);
 }
 int a_policy_python(void);
 AV a_permissions(void) {                                     /* sorted, as apsi run gives them */
@@ -4729,7 +4751,7 @@ general:;
 #endif
 typedef struct { int all, n; char **v; } AScope;           /* all: anywhere; n == 0 and !all: denied */
 static struct {
-    int on, guard, priv, ffi, python, gl; double gw; char base[4096]; AScope read, write, net, env; char **prot, **secret, **own, **nowr, **nord, **ndeny; int nprot, nsecret, nown, nnowr, nnord, nndeny;
+    int on, guard, priv, netopen, ffi, python, gl; double gw; char base[4096]; AScope read, write, net, env; char **prot, **secret, **own, **nowr, **nord, **ndeny; int nprot, nsecret, nown, nnowr, nnord, nndeny;
     char audit[4096];
 } pol;
 static void scope_add(AScope *s, const char *x) {
@@ -4756,6 +4778,7 @@ void a_policy_init(void) {
         else if (!strcmp(ln, "secret")) list_add(&pol.secret, &pol.nsecret, arg);
         else if (!strcmp(ln, "guard")) { pol.guard = 1; pol.gl = atoi(arg); const char *w = strchr(arg, ' '); pol.gw = w ? atof(w + 1) : 20; }
         else if (!strcmp(ln, "private")) pol.priv = 1;
+        else if (!strcmp(ln, "netopen")) pol.netopen = 1;
         else if (!strcmp(ln, "ffi")) pol.ffi = 1;
         else if (!strcmp(ln, "own")) list_add(&pol.own, &pol.nown, arg);
         else if (!strcmp(ln, "python")) pol.python = !strcmp(arg, "all") ? 2 : 1;
@@ -4910,8 +4933,8 @@ const char *a_fs_path(const char *path, int mode, const char *what) {
     for (int i = 0; i < ns; i++) {
         if (!sc[i]->all && !sc[i]->n) {
             const char *flag = mode == 3 ? "--allow-read and --allow-write" : sc[i] == &pol.read ? "--allow-read" : "--allow-write";
-            a_error("PermissionError", "%s ('%s') needs %s permission; run with %s (or a profile that allows it)", what, path,
-                    mode == 1 ? "read" : mode == 2 ? "write" : "rw", flag);
+            a_error("PermissionError", "%s ('%s') needs %s permission; run with %s (or a profile that allows it; or lift it for every run: apsi security unlock %s)", what, path,
+                    mode == 1 ? "read" : mode == 2 ? "write" : "rw", flag, mode == 1 ? "read" : mode == 2 ? "write" : "read write");
         }
         if (!sc[i]->all) {
             int ok = 0; for (int j = 0; j < sc[i]->n && !ok; j++) ok = within(full, sc[i]->v[j]);
@@ -4931,12 +4954,12 @@ const char *a_fs_path(const char *path, int mode, const char *what) {
     if ((mode & 2) && pol.guard) destructive(full, what);
     if (mode & 2) for (int i = 0; i < pol.nprot; i++) if (within(full, pol.prot[i])) {
         pol_record("denied-write", full);
-        a_error("PermissionError", "%s: '%s' is a protected location (Apsi settings, the runtime, system folders, shell start-up files); programs can never write there", what, path);
+        a_error("PermissionError", "%s: '%s' is a protected location (Apsi settings, the runtime, system folders, shell start-up files); programs can never write there unless you run apsi security unlock protected (Apsi's own settings stay closed even then)", what, path);
     }
     if ((mode & 1) && pol.read.all) for (int i = 0; i < pol.nsecret; i++) if (within(full, pol.secret[i])) {
         pol_record("denied-read", full);
         char dir[8192]; snprintf(dir, sizeof dir, "%s", full); char *cut = strrchr(dir, A_SEP); if (cut && cut != dir) *cut = 0;
-        a_error("PermissionError", "%s: '%s' holds credentials or browser data; allow it explicitly with --allow-read=%s", what, path, dir);
+        a_error("PermissionError", "%s: '%s' holds credentials or browser data; allow it explicitly with --allow-read=%s; or lift it for every run: apsi security unlock secrets", what, path, dir);
     }
     return full;
 }
@@ -4944,7 +4967,7 @@ const char *a_fs_path(const char *path, int mode, const char *what) {
 void a_net_check(const char *host, int64_t port, const char *what) {
     if (!pol.on) { a_need(A_PERM_NET, what ? what : "network access"); return; }
     if (!what) what = "network access";
-    if (!pol.net.all && !pol.net.n) a_error("PermissionError", "%s needs permission 'net'; run with --allow-net or --allow-net=%s", what, host);
+    if (!pol.net.all && !pol.net.n) a_error("PermissionError", "%s needs permission 'net'; run with --allow-net or --allow-net=%s; or lift it for every run: apsi security unlock net", what, host);
     for (int i = 0; i < pol.nndeny; i++) {                        /* your policy: [protect] net */
         const char *tab = strchr(pol.ndeny[i], '\t'); if (!tab) continue;
         char pat[512]; snprintf(pat, sizeof pat, "%s", tab + 1); char *c = strchr(pat, ':'); if (c) *c = 0;
@@ -4983,13 +5006,13 @@ void a_net_ip_check(const char *host, const char *ip, int linklocal, int priv, c
     }
     if (!what) what = "network access";
     char d[600]; snprintf(d, sizeof d, "%s -> %s", host, ip);
-    if (linklocal && !explicit_) { pol_record("denied-net", d); a_error("PermissionError", "%s: '%s' resolves to %s (link-local/metadata); this address is blocked unless the host is listed exactly in --allow-net", what, host, ip); }
-    if (priv && !explicit_ && pol.net.all && pol.priv) { pol_record("denied-net", d); a_error("PermissionError", "%s: '%s' resolves to private address %s; list it in --allow-net to reach internal services", what, host, ip); }
+    if (linklocal && !explicit_ && !pol.netopen) { pol_record("denied-net", d); a_error("PermissionError", "%s: '%s' resolves to %s (link-local/metadata); this address is blocked unless the host is listed exactly in --allow-net; or lift it for every run: apsi security unlock net-guard", what, host, ip); }
+    if (priv && !explicit_ && pol.net.all && pol.priv) { pol_record("denied-net", d); a_error("PermissionError", "%s: '%s' resolves to private address %s; list it in --allow-net to reach internal services; or lift it for every run: apsi security unlock private-net", what, host, ip); }
 }
 /* security.check_env */
 void a_env_check(const char *name) {
-    if (!pol.on) { if (!(a_perm & A_PERM_ENV)) a_error("PermissionError", "reading environment variable '%s' needs --allow-env", name); return; }
-    if (!pol.env.all && !pol.env.n) a_error("PermissionError", "reading environment variable '%s' needs --allow-env", name);
+    if (!pol.on) { if (!(a_perm & A_PERM_ENV)) a_error("PermissionError", "reading environment variable '%s' needs --allow-env; or lift it for every run: apsi security unlock env", name); return; }
+    if (!pol.env.all && !pol.env.n) a_error("PermissionError", "reading environment variable '%s' needs --allow-env; or lift it for every run: apsi security unlock env", name);
     if (pol.env.all) return;
     for (int i = 0; i < pol.env.n; i++) if (!strcmp(pol.env.v[i], name)) return;
     char t[2048]; scope_text(&pol.env, t, sizeof t);

@@ -928,6 +928,76 @@ def cmd_policy(args):
     return 0
 
 
+def cmd_security(args):
+    """apsi security [status] | list | unlock NAME... [--for TIME] [--yes] | lock NAME... : lift Apsi's restrictions on
+    programs one by one (or all), for a while or until locked again; every change goes to ~/.apsi/security.log."""
+    import time
+    from .security import UNLOCKS, unlocked, set_unlocked, parse_seconds, PermissionErr
+    act = args.action
+    if act == "list":
+        cur = unlocked()
+        for k, (what, risk) in UNLOCKS.items():
+            print(f"  {'LIFTED ' if k in cur else 'locked '}{k:16} {what}\n  {'':7}{'':16} risk: {risk}")
+        print(f"  {'':7}all              every one of these")
+        return 0
+    if act == "log":
+        from .security import config_dir
+        n = int(args.names[0]) if args.names and args.names[0].isdigit() else 30
+        for name, title in (("security.log", "changes (apsi security)"), ("audit.log", "events (refusals, and every "
+                                                                          "run while something is lifted)")):
+            path = os.path.join(config_dir(), name)
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    lines = fh.readlines()[-n:]
+            except OSError:
+                lines = []
+            print(f"{title}: {path}" + ("" if lines else " (empty)"))
+            for ln in lines:
+                print("  " + ln.rstrip())
+        return 0
+    if act == "status":
+        cur = unlocked()
+        if not cur:
+            print("every restriction is in place (apsi security list shows what can be lifted)")
+            return 0
+        for k, until in sorted(cur.items()):
+            left = "until locked again" if until is None else f"for {max(0, int(until - time.time()))} s more"
+            print(f"  lifted  {k:16} {left}: {UNLOCKS[k][0]}")
+        print("  apsi security lock all  restores them")
+        return 0
+    if not args.names:
+        print(f"apsi security {act}: name what to {act} (apsi security list), or all", file=sys.stderr)
+        return 2
+    try:
+        if act == "lock":
+            set_unlocked(args.names, False)
+            print("restored: " + ", ".join(UNLOCKS if "all" in args.names else args.names))
+            return 0
+        names = list(UNLOCKS) if "all" in args.names else args.names
+        bad = [n for n in names if n not in UNLOCKS]
+        if bad:
+            raise PermissionErr(f"unknown restriction {', '.join(bad)}; the names are: {', '.join(UNLOCKS)}, all")
+        seconds = parse_seconds(args.duration) if args.duration else None
+        print("lifting:")
+        for n in names:
+            print(f"  {n:16} {UNLOCKS[n][0]}\n  {'':16} risk: {UNLOCKS[n][1]}")
+        print("  for " + (f"{int(seconds)} s" if seconds else "every run until `apsi security lock`") +
+              "; --sandbox runs stay sandboxed; ~/.apsi stays closed to programs")
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print("apsi security unlock: confirm with --yes (no terminal to ask)", file=sys.stderr)
+                return 2
+            if input("type yes to lift these: ").strip().lower() != "yes":
+                print("nothing changed")
+                return 1
+        set_unlocked(names, True, seconds)
+        print("lifted (logged in ~/.apsi/security.log)")
+        return 0
+    except (PermissionErr, ValueError) as e:
+        print(_red(f"apsi security: {getattr(e, 'msg', e)}"), file=sys.stderr)
+        return 2
+
+
 def cmd_audit(args):
     """What each program uses and the exact flags it needs to run (beyond the standard profile, which already
     allows reading and writing files); values only known when the program runs are named with their line."""
@@ -1266,6 +1336,14 @@ def _parser(light=False):
     p.add_argument("--allow-ffi", nargs="?", const=True)
     p.add_argument("--allow-all", action="store_true")
     p.set_defaults(fn=cmd_policy)
+
+    p = sub.add_parser("security", help="lift Apsi's restrictions on programs (one, several or all), for a while or "
+                                        "until locked again: apsi security list | status | unlock NAME... | lock NAME... | log [N]")
+    p.add_argument("action", nargs="?", choices=["status", "list", "unlock", "lock", "log"], default="status")
+    p.add_argument("names", nargs="*", help="restrictions (apsi security list), or all")
+    p.add_argument("--for", dest="duration", help="lift them only for this long, e.g. 30m, 2h")
+    p.add_argument("--yes", action="store_true", help="do not ask (scripts)")
+    p.set_defaults(fn=cmd_security)
 
     p = sub.add_parser("scan", help="scan programs, folders and companion files for malware patterns")
     p.add_argument("paths", nargs="+")

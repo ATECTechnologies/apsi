@@ -2,7 +2,7 @@
 and GLSL (OpenGL). See docs/SHADERS.md."""
 import os
 
-from .lang import Front, ShaderError, Stage, parse_program
+from .lang import Front, ShaderError, Stage, parse_program, link_stages
 from .spirv import compile_stage
 
 LIB = os.path.join(os.path.dirname(__file__), "lib")
@@ -34,3 +34,25 @@ def compile_glsl(src, name, with_library=True, flavor="vulkan"):
     from .glsl import emit
     st = front(src, with_library).stage(name)
     return emit(st, flavor), st
+
+
+def front_of_program(prog, with_library=True):
+    """the shader front end over an already parsed program (the program's own functions win over the library's)"""
+    from .. import ast as A
+    body = list(prog.body)
+    if with_library:
+        body += parse_program(library_source()).body
+    return Front(A.Program(body, line=1, col=1))
+
+
+def compile_pipeline(fr, vs_name, fs_name=None):
+    """SPIR-V of a vertex stage and its fragment stage (None: depth only) with one resource numbering:
+    (vs bytes, fs bytes or None, vs Stage, fs Stage or None, [(resource name, kind)] in binding order)"""
+    vs = fr.stage(vs_name)
+    fs = fr.stage(fs_name) if fs_name else None
+    if vs.kind != "vertex":
+        raise ShaderError(f"{vs_name} is a @{vs.kind} function, not @vertex")
+    if fs is not None and fs.kind != "fragment":
+        raise ShaderError(f"{fs_name} is a @{fs.kind} function, not @fragment")
+    order = link_stages(vs, fs)
+    return compile_stage(vs), (compile_stage(fs) if fs is not None else None), vs, fs, order

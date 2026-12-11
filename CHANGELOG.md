@@ -3,6 +3,16 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- `use gfx` (docs/SHADERS.md, "Drawing"): `@vertex` / `@fragment` stages drawn through Vulkan offscreen into float
+  (HDR) pictures and depth maps; a shadow-map pass then a lit PBR pass works on lavapipe (tests/test_gfx.py). The two
+  stages share one resource numbering and their interface is checked. apsi_vkdefs.h grew the graphics part of the
+  API; every struct's layout is checked against vulkan_core.h (tests/test_vulkan_defs.py).
+- `apsi security` (docs/SECURITY.md 1): lift any of Apsi's restrictions on programs one by one, several or all,
+  for a while (`--for 2h`) or until `apsi security lock`; logged in ~/.apsi/security.log, announced on every run,
+  never under `--sandbox`, and ~/.apsi stays closed to programs. Every permission error names what would lift it;
+  `apsi security log` shows the changes and what ran while something was lifted.
+- A `hint:` line under common uncaught errors (missing file, refused connection, division by zero, endless recursion,
+  full disk ...), the same on both engines; `{` after `fn f(x)` and `nul` / `nullptr` get their own explanation.
 - `use pqc` (docs/SECURITY.md 0b): ML-KEM (FIPS 203) and ML-DSA (FIPS 204) at levels 1 / 3 / 5, and layered
   seal / open (X25519 + ML-KEM key exchange; Ascon-AEAD128 inside ChaCha20-Poly1305), in Apsi's own C, checked against
   NIST's ACVP vectors (720 ML-KEM / ML-DSA cases), RFC 7748 and the Ascon KAT.

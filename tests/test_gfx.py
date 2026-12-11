@@ -1,0 +1,87 @@
+"""Drawing with @vertex / @fragment stages through Vulkan (apsi/gfx.py, apsi_vkgfx.c): run when a Vulkan device is
+present (Mesa's lavapipe draws on the processor)."""
+import os
+import subprocess
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.join(ROOT, "tests", "gfx")
+
+
+def run(src_or_file, tmp_path=None):
+    path = src_or_file
+    if tmp_path is not None:
+        path = tmp_path / "p.apsi"
+        path.write_text(src_or_file)
+    return subprocess.run([sys.executable, "-m", "apsi", "run", "--python", str(path)], cwd=ROOT,
+                          capture_output=True, text=True, timeout=600)
+
+
+def _vulkan():
+    try:
+        sys.path.insert(0, ROOT)
+        from apsi import gfx
+        return bool(gfx.device())
+    except Exception:                                       # noqa: BLE001 - no compiler / loader / device
+        return False
+
+
+pytestmark = pytest.mark.skipif(not _vulkan(), reason="no Vulkan device (install Mesa's lavapipe)")
+
+
+def test_triangle_colors_and_orientation():
+    r = run(os.path.join(HERE, "triangle.apsi"))
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.splitlines()
+    assert lines[0] == "(48, 64, 4)"
+    assert lines[1].replace(" ", "") == "[0.1,0.2,0.3,1.]"           # clear color outside
+    near_bottom = [float(x) for x in lines[2].strip("[]").split(",")]
+    assert near_bottom[0] > 0.7 and near_bottom[1] > 0.7 and near_bottom[2] < 0.3   # red + green corners, y up
+    assert lines[3].replace(" ", "") == "[0.1,0.2,0.3,1.]"           # above the apex
+    assert lines[4] == "true"
+
+
+def test_shadow_map_pass_then_lit_pass():
+    r = run(os.path.join(HERE, "shadow.apsi"))
+    assert r.returncode == 0, r.stderr
+    out = r.stdout
+    assert "depth center 0.3939" in out and "corner 1.0" in out
+    assert "shadow on the ground true" in out and "occluder lit true" in out and "ground lit true" in out
+
+
+def test_errors_explain(tmp_path):
+    src = '''use gfx
+@vertex
+fn vs(pos: Vec2):
+    return (vec4(pos, 0.0, 1.0))
+@fragment
+fn fs(t: Uniform[T]) -> Vec4:
+    return vec4(t.c, 1.0)
+struct T:
+    c: Vec3
+'''
+    r = run(src + 'gfx.draw(vs, fs, [[0.0, 0.0, 1.0]], {"t": {"c": [1.0, 1.0, 1.0]}}, 8, 8)\n', tmp_path)
+    assert "vs takes 2 floats per vertex (pos: Vec2), the vertices have shape (1, 3)" in r.stderr
+    r = run(src + 'gfx.draw(vs, fs, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], {}, 8, 8)\n', tmp_path)
+    assert "no value for t" in r.stderr
+    r = run(src + 'gfx.draw(vs, fs, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], {"t": {"c": [1.0, 1.0]}}, 8, 8)\n',
+            tmp_path)
+    assert "field c is Vec3: give 3 numbers, not 2" in r.stderr
+    r = run(src + 'gfx.draw(vs, fs, [[0.0, 0.0], [1.0, 0.0]], {"t": {"c": [1.0, 1.0, 1.0]}}, 8, 8)\n', tmp_path)
+    assert "multiple of 3 vertices" in r.stderr
+
+
+def test_stage_interfaces_must_match(tmp_path):
+    src = '''use gfx
+@vertex
+fn vs(pos: Vec2):
+    return (vec4(pos, 0.0, 1.0), pos)
+@fragment
+fn fs(c: Vec3) -> Vec4:
+    return vec4(c, 1.0)
+gfx.draw(vs, fs, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], {}, 8, 8)
+'''
+    r = run(src, tmp_path)
+    assert "value 1 from vs is Vec2 but fs takes c: Vec3" in r.stderr

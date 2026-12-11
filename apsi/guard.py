@@ -514,6 +514,9 @@ def gate_program(prog, src, path, policy_name, trust=False, stream=sys.stderr, p
         return True
     w = worst(found)
     block = w >= SEVERITY["critical"] or (policy_name in ("sandbox", "strict") and w >= SEVERITY["high"])
+    from .security import unlocked
+    if block and "scan" in unlocked():
+        block = False                                  # lifted by the owner: report only (apsi security)
     head = "Apsi Guard blocked this program" if block else "Apsi Guard warning"
     print(f"\n⛨ {head}: {path}", file=stream)
     for f in sorted(found, key=lambda x: -SEVERITY[x.severity])[:12]:

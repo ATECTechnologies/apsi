@@ -141,6 +141,8 @@ def protected_write_roots():
     extra = os.environ.get("APSI_PROTECT")
     if extra:
         roots += _split(extra.replace(os.pathsep, ","))
+    if "protected" in unlocked():
+        roots = [config_dir()] + _split((extra or "").replace(os.pathsep, ","))    # ~/.apsi always stays closed
     return [r for r in roots if r]
 
 
@@ -165,6 +167,8 @@ def secret_read_roots():
     else:
         roots += ["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/root"]
     roots.append(os.path.join(config_dir(), "secrets"))
+    if "secrets" in unlocked():
+        return [os.path.join(config_dir(), "secrets")]
     return roots
 
 
@@ -203,7 +207,7 @@ def check_path(interp, path, mode, what="file access"):
             if mode == "rw":
                 flag = "--allow-read and --allow-write"
             raise PermissionErr(f"{what} ('{path}') needs {mode} permission; run with {flag} "
-                                f"(or a profile that allows it)")
+                                f"(or a profile that allows it; or lift it for every run: apsi security unlock {mode if mode != 'rw' else 'read write'})")
         if sc is not ALL and not _within(full, sc):
             raise PermissionErr(f"{what}: '{path}' is outside the allowed folders ({', '.join(sc)})")
     for root, src in (getattr(pol, "no_read", []) if mode in ("read", "rw") else []):
@@ -220,17 +224,28 @@ def check_path(interp, path, mode, what="file access"):
     if mode in ("write", "rw") and not getattr(pol, "unguarded", False) and _within(full, protected_write_roots()):
         _record(interp, "denied-write", full)
         raise PermissionErr(f"{what}: '{path}' is a protected location (Apsi settings, the runtime, "
-                            f"system folders, shell start-up files); programs can never write there")
+                            f"system folders, shell start-up files); programs can never write there unless you run "
+                            f"apsi security unlock protected (Apsi's own settings stay closed even then)")
     if mode in ("read", "rw") and pol.read is ALL and _within(full, secret_read_roots()):
         _record(interp, "denied-read", full)
         raise PermissionErr(f"{what}: '{path}' holds credentials or browser data; allow it explicitly "
-                            f"with --allow-read={os.path.dirname(os.path.realpath(full))}")
+                            f"with --allow-read={os.path.dirname(os.path.realpath(full))}{_hint('secrets')}")
     return os.path.realpath(full)
+
+
+def audit_on():
+    """security events go to ~/.apsi/audit.log when asked (APSI_AUDIT_LOG, config audit_log) and always while a
+    restriction is lifted, so what ran with less protection can be looked at later (apsi security log)"""
+    return bool(os.environ.get("APSI_AUDIT_LOG") or load_config().get("audit_log") or unlocked())
+
+
+def _hint(name):
+    return f"; or lift it for every run: apsi security unlock {name}"
 
 
 def _record(interp, kind, detail):
     """Append a security event to the audit log (~/.apsi/audit.log) when logging is enabled."""
-    if not (os.environ.get("APSI_AUDIT_LOG") or load_config().get("audit_log")):
+    if not audit_on():
         return
     try:
         import time
@@ -273,21 +288,21 @@ def resolve_checked(interp, host, port, what="network access"):
     ips = sorted({i[4][0] for i in infos})
     for ip in ips:
         why = _ip_blocked(ip.split("%")[0])
-        if why == "link-local/metadata" and not explicit:
+        if why == "link-local/metadata" and not explicit and not getattr(pol, "net_open", False):
             _record(interp, "denied-net", f"{host} -> {ip}")
             raise PermissionErr(f"{what}: '{host}' resolves to {ip} ({why}); this address is blocked "
-                                f"unless the host is listed exactly in --allow-net")
+                                f"unless the host is listed exactly in --allow-net{_hint('net-guard')}")
         if why == "private" and not explicit and pol.net is ALL and getattr(pol, "block_private", False):
             _record(interp, "denied-net", f"{host} -> {ip}")
             raise PermissionErr(f"{what}: '{host}' resolves to private address {ip}; list it in --allow-net "
-                                f"to reach internal services")
+                                f"to reach internal services{_hint('private-net')}")
     return ips
 
 
 def check_net(interp, host, port=None, what="network access"):
     pol = _policy(interp)
     if pol.net == []:
-        raise PermissionErr(f"{what} needs permission 'net'; run with --allow-net or --allow-net={host}")
+        raise PermissionErr(f"{what} needs permission 'net'; run with --allow-net or --allow-net={host}{_hint('net')}")
     host = (host or "").lower()
     for pat, src in getattr(pol, "net_deny", []):
         if _host_matches(pat, host):
@@ -319,7 +334,7 @@ def _host_matches(pat, host):
 def check_env(interp, name):
     pol = _policy(interp)
     if pol.env == []:
-        raise PermissionErr(f"reading environment variable '{name}' needs --allow-env")
+        raise PermissionErr(f"reading environment variable '{name}' needs --allow-env{_hint('env')}")
     if pol.env is not ALL and name not in pol.env:
         raise PermissionErr(f"environment variable '{name}' is not in --allow-env ({', '.join(pol.env)})")
 
@@ -333,9 +348,9 @@ def need(interp, perm, what):
         if perm == "fs":
             raise PermissionErr(f"{what} is not allowed in sandbox mode")
         if perm == "python":
-            raise PermissionErr(f"{what} uses Python and needs --allow-python (or --allow-all)")
+            raise PermissionErr(f"{what} uses Python and needs --allow-python (or --allow-all){_hint('python')}")
         flag = {"net": "--allow-net", "env": "--allow-env", "ffi": "--allow-ffi"}[perm]
-        raise PermissionErr(f"{what} needs permission '{perm}'; run with {flag} or --allow-all")
+        raise PermissionErr(f"{what} needs permission '{perm}'; run with {flag} or --allow-all{_hint(perm)}")
 
 
 # ------------------------------------------------------------------ config & profiles
@@ -393,6 +408,118 @@ def _list(v, where):
     if isinstance(v, list) and all(isinstance(x, str) for x in v):
         return v
     raise PermissionErr(f"{where} must be a text or a list of texts")
+
+
+# ------------------------------------------------------------------ unlocking restrictions (apsi security)
+# Every restriction Apsi puts on programs can be lifted by the computer's owner, one by one or all at once, for a
+# while or until locked again, from the command line only (`apsi security unlock ...`): never by a program, a
+# project file or an environment variable. ~/.apsi stays closed in every case, so a program cannot unlock itself,
+# and every change is written to ~/.apsi/security.log.
+UNLOCKS = {
+    "read": ("programs read files anywhere", "a program can read your documents"),
+    "write": ("programs write files anywhere (still not the guarded locations)", "a program can change or delete your files"),
+    "net": ("programs reach any host", "a program can send your data anywhere"),
+    "env": ("programs read any environment variable", "API tokens in the environment are readable"),
+    "python": ("programs import any Python module (subprocess, os, ctypes, socket)", "full access through Python"),
+    "ffi": ("programs load native libraries without a pinned hash", "native code runs with your rights"),
+    "secrets": ("a blanket read grant also covers ~/.ssh, ~/.aws, browser profiles and other credentials",
+                "keys and passwords become readable"),
+    "protected": ("the guarded locations become writable (system folders, shell start-up files, the runtime); "
+                  "~/.apsi itself stays closed", "a program can plant code that runs at log-in or break the system"),
+    "net-guard": ("cloud metadata and link-local addresses are reachable through a wildcard net grant",
+                  "a program on a cloud machine can read its credentials (169.254.169.254)"),
+    "private-net": ("a wildcard net grant reaches private and loopback addresses (also under strict)",
+                    "a program can reach services inside your network"),
+    "overwrite-guard": ("the wiper / ransomware monitor no longer stops a program that changes many files",
+                        "a runaway or hostile program can damage many files before it is noticed"),
+    "scan": ("the static threat scan before a run no longer blocks (it still reports)",
+             "known-dangerous code runs"),
+}
+UNLOCK_FILE = "unlock.json"
+
+
+def unlock_path():
+    return os.path.join(config_dir(), UNLOCK_FILE)
+
+
+def unlocked():
+    """{id: until (epoch seconds) or None} of the restrictions lifted now (expired ones are dropped)"""
+    import json
+    import time
+    try:
+        with open(unlock_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    now = time.time()
+    out = {}
+    for k, until in (data.get("unlocked") or {}).items():
+        if k in UNLOCKS and (until is None or (isinstance(until, (int, float)) and until > now)):
+            out[k] = until
+    return out
+
+
+def _security_log(line):
+    import time
+    os.makedirs(config_dir(), exist_ok=True)
+    with open(os.path.join(config_dir(), "security.log"), "a", encoding="utf-8") as fh:
+        fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line + "\n")
+
+
+def set_unlocked(ids, on, seconds=None):
+    """lift (on) or restore the restrictions ids ("all" for every one); returns the new state"""
+    import json
+    import time
+    ids = list(UNLOCKS) if "all" in ids else ids
+    bad = [i for i in ids if i not in UNLOCKS]
+    if bad:
+        raise PermissionErr(f"unknown restriction {', '.join(bad)}; the names are: {', '.join(UNLOCKS)}, all")
+    cur = unlocked()
+    until = time.time() + seconds if seconds else None
+    for i in ids:
+        if on:
+            cur[i] = until
+        else:
+            cur.pop(i, None)
+    os.makedirs(config_dir(), exist_ok=True)
+    tmp = unlock_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"unlocked": cur}, fh, indent=1)
+    os.replace(tmp, unlock_path())
+    _security_log(("unlock " if on else "lock ") + ",".join(ids) +
+                  (f" for {int(seconds)} s" if on and seconds else "") + f" (user {_who()}, pid {os.getpid()})")
+
+
+def _who():
+    try:
+        import getpass
+        return getpass.getuser()
+    except Exception:
+        return "?"
+    return cur
+
+
+def apply_unlocks(pol, sandboxed=False):
+    """the lifted restrictions on a run's policy (not under --sandbox: a sandbox stays a sandbox)"""
+    u = unlocked()
+    pol.unlocked = sorted(u)
+    if sandboxed or not u:
+        return pol
+    for name in ("read", "write", "net", "env"):
+        if name in u:
+            setattr(pol, name, ALL)
+    if "python" in u:
+        pol.python = "all"
+    if "ffi" in u:
+        pol.ffi = True
+        pol.ffi_pins = {}
+    if "private-net" in u:
+        pol.block_private = False
+    if "net-guard" in u:
+        pol.net_open = True
+    if "overwrite-guard" in u:
+        pol.guard_limit = 10 ** 9
+    return pol
 
 
 def apply_policy_files(pol, program_path=None, sandboxed=False):
@@ -480,7 +607,7 @@ def policy_from_args(args, program_path=None):
         name = "sandbox"
     pol = Policy.profile(name, base)
     if getattr(args, "allow_all", False):
-        return apply_policy_files(Policy.profile("developer"), program_path)
+        return _announce(apply_unlocks(apply_policy_files(Policy.profile("developer"), program_path)))
 
     def apply(attr, value):
         if value is None:
@@ -507,7 +634,21 @@ def policy_from_args(args, program_path=None):
                 name, _, h = item.partition("@")
                 if h:
                     pol.ffi_pins[name] = h.lower()
-    return apply_policy_files(pol, program_path, sandboxed=name == "sandbox")
+    return _announce(apply_unlocks(apply_policy_files(pol, program_path, sandboxed=name == "sandbox"),
+                                   sandboxed=name == "sandbox"))
+
+
+_ANNOUNCED = []
+
+
+def _announce(pol):
+    """one line on stderr when restrictions are lifted, so it is never a silent state"""
+    if getattr(pol, "unlocked", None) and not _ANNOUNCED and not os.environ.get("APSI_QUIET_UNLOCK"):
+        _ANNOUNCED.append(1)
+        print(f"apsi: security restrictions lifted: {', '.join(pol.unlocked)} (apsi security lock all to restore)",
+              file=sys.stderr)
+        _record(None, "run-with-lifted", f"{' '.join(sys.argv[1:])[:300]} [lifted: {', '.join(pol.unlocked)}]")
+    return pol
 
 
 def policy_env(args, program_path):
@@ -537,11 +678,13 @@ def policy_env(args, program_path):
         out.append(f"guard {m.limit} {m.window:g}")
     if getattr(pol, "block_private", False):
         out.append("private")
+    if getattr(pol, "net_open", False):
+        out.append("netopen")
     if pol.ffi:
         out.append("ffi")
     if pol.python:
         out.append(f"python {'all' if pol.python == 'all' else 'safe'}")
-    if os.environ.get("APSI_AUDIT_LOG") or load_config().get("audit_log"):
+    if audit_on():
         out.append(f"audit {os.path.join(config_dir(), 'audit.log')}")
     return "\n".join(x for x in out if "\n" not in x)
 

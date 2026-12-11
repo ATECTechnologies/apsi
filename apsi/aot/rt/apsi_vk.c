@@ -74,6 +74,8 @@ static VkPhysicalDevice vk_phys;
 static VkDevice vk_dev;
 static VkQueue vk_queue;
 static uint32_t vk_qfam;
+static int vk_gfam = -1;                              /* the graphics family (-1: the device cannot draw) */
+static VkQueue vk_gqueue;
 static VkPhysicalDeviceProperties vk_props;
 static VkPhysicalDeviceMemoryProperties vk_memp;
 static VkCommandPool vk_cpool;
@@ -168,14 +170,20 @@ int apsi_vk_init(void) {
         if ((qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) { fam = (int)i; break; }
     if (fam < 0)
         for (uint32_t i = 0; i < nq; i++) if (qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { fam = (int)i; break; }
+    int gfam = -1;                                  /* drawing: a family with graphics (it also computes) */
+    for (uint32_t i = 0; i < nq; i++) if (qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { gfam = (int)i; break; }
     free(qs);
     if (fam < 0) { snprintf(vk_err, sizeof vk_err, "Vulkan: no compute vk_queue"); return 0; }
     vk_qfam = (uint32_t)fam;
+    vk_gfam = gfam;
     float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, vk_qfam, 1, &prio};
-    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 0, NULL, NULL};
+    VkDeviceQueueCreateInfo qci[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, vk_qfam, 1, &prio},
+                                      {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, (uint32_t)gfam, 1, &prio}};
+    uint32_t nqci = gfam >= 0 && (uint32_t)gfam != vk_qfam ? 2 : 1;
+    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, nqci, qci, 0, NULL, 0, NULL, NULL};
     if (vkCreateDevice(vk_phys, &dci, NULL, &vk_dev) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: no device"); return 0; }
     vkGetDeviceQueue(vk_dev, vk_qfam, 0, &vk_queue);
+    if (gfam >= 0) vkGetDeviceQueue(vk_dev, (uint32_t)gfam, 0, &vk_gqueue);
     VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL,
                                    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, vk_qfam};
     vkCreateCommandPool(vk_dev, &pci, NULL, &vk_cpool);
@@ -225,7 +233,8 @@ static int vbuf_get(VkDeviceSize size, int kind, VBuf **out) {   /* kind 0: dire
     memset(b, 0, sizeof *b);
     VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size,
                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL};
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL};
     if (vkCreateBuffer(vk_dev, &bci, NULL, &b->buf) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: buffer"); return 0; }
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(vk_dev, b->buf, &mr);

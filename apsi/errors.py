@@ -33,10 +33,49 @@ class ApsiError(Exception):
                         out = f"{filename}:{self.line}:{col}: {self.kind}: {self.msg}"
                 out += f"\n    {src}\n    " + " " * max(col - 1, 0) + "^"
         out += _format_trace(self.trace)
+        hint = error_hint(f"{self.kind}: {self.msg}") if self.kind in ("RuntimeError", "RecursionError") else ""
+        if hint:
+            out += f"\n  hint: {hint}"
         return out
 
     def __str__(self):
         return self.format()
+
+
+ERROR_HINTS = (
+    ('No such file or directory',
+     "the file or folder does not exist; a relative path starts from the program's folder, and exists(path) checks first"),
+    ('IsADirectoryError',
+     'the path names a folder where a file is expected'),
+    ('NotADirectoryError',
+     'a part of the path is a file, not a folder'),
+    ('FileExistsError',
+     'something with that name is already there'),
+    ('Connection refused',
+     'nothing is listening at that address and port: is the server running, and is the port right?'),
+    ('Connection reset',
+     'the other side closed the connection; retry, or check its log'),
+    ('timed out',
+     'the other side did not answer in time; check the address and the network, or allow more time'),
+    ('Name or service not known',
+     'the host name could not be found; check its spelling and the network'),
+    ('No space left on device',
+     'the disk is full; free some space and run again'),
+    ('Too many open files',
+     'the program keeps files or sockets open; close them (or use `with`) when done'),
+    ('division by zero',
+     'the divisor was 0; test it first (if d != 0) or catch the error with try / except'),
+    ('maximum recursion depth exceeded',
+     'a function keeps calling itself without reaching its stop case; check the condition that ends it, or write it as a loop'),
+)
+
+
+def error_hint(text):
+    """one line that explains a common error, shown under it (both engines use this table: apsi_rt.c err_hint)"""
+    for key, hint in ERROR_HINTS:
+        if key in text:
+            return hint
+    return ""
 
 
 def did_you_mean(name, candidates, n=1):

@@ -67,6 +67,47 @@ class Stage:
         self.outputs = []               # (type) by location (vertex: after the position)
         self.ret = VOID
         self.uses_f64 = False
+        self.bindings = None            # name -> binding shared by a pipeline's stages (link_stages), else in order
+
+    def binding(self, name, default):
+        return self.bindings.get(name, default) if self.bindings else default
+
+
+def link_stages(vs, fs):
+    """one descriptor numbering for a vertex and a fragment stage (the same name is the same resource): buffers,
+    then uniforms, then textures, the vertex stage's first; checks that what vs gives is what fs takes"""
+    order = []
+    for kind in ("buffers", "uniforms", "textures"):
+        for st in (vs, fs):
+            if st is None:
+                continue
+            for item in getattr(st, kind):
+                name = item if isinstance(item, str) else item[0]
+                if name not in [n for n, _ in order]:
+                    order.append((name, kind))
+    for st in (vs, fs):
+        if st is None:
+            continue
+        for item in st.uniforms:
+            for other in (vs, fs):
+                if other is not None and other is not st:
+                    for o in other.uniforms:
+                        if o[0] == item[0] and o[1].name != item[1].name:
+                            raise ShaderError(f"uniform {item[0]} is {item[1].name} in {st.name} but "
+                                              f"{o[1].name} in {other.name}")
+    m = {n: k for k, (n, _) in enumerate(order)}
+    for st in (vs, fs):
+        if st is not None:
+            st.bindings = m
+    if vs is not None and fs is not None:
+        outs, ins = list(vs.outputs), [t for _, t in fs.inputs]
+        if len(outs) < len(ins):
+            raise ShaderError(f"{fs.name} takes {len(ins)} values from the vertex stage but {vs.name} gives "
+                              f"{len(outs)} (after the position)")
+        for k, (a, b) in enumerate(zip(outs, ins)):
+            if str(a) != str(b):
+                raise ShaderError(f"value {k + 1} from {vs.name} is {a} but {fs.name} takes {fs.inputs[k][0]}: {b}")
+    return [(n, kind) for n, kind in order]
 
 
 class Front:
