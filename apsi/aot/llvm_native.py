@@ -295,6 +295,8 @@ def program_table(prog_body):
                 and not st.shape_params and not st.is_async:
             table[st.name] = _TopFn(st, table)
     table.update(_constants(prog_body, table))
+    from ..native.records import structs_of
+    table["\0structs"] = structs_of(prog_body)  # (not a name: read by compile_function for struct values)
     return table
 
 
@@ -372,6 +374,15 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
         if C.ir is None:
             return None
         ir = C.ir
+        structs = (table or {}).get("\0structs")
+        if structs:                              # struct values made and used inside: their fields as locals
+            from ..native.records import scalarize
+            fd2, extra = scalarize(fd, structs)
+            if fd2 is not fd:
+                table = dict(table)
+                for k, f in extra.items():
+                    table[k] = _TopFn(f, table)
+                fd = fd2
         low = lower(fd)
         if getattr(low, "shape_params", None):
             return None

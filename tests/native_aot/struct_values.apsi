@@ -1,0 +1,40 @@
+# Struct values made and used inside a function (fields read and set, plain methods called) become local
+# variables in machine code; a struct that leaves the function keeps the ordinary body.
+struct P:
+    x: Float
+    y: Float = 2.0
+    fn norm2(self) = self.x * self.x + self.y * self.y
+    fn dot(self, a, b):
+        return self.x * a + self.y * b
+
+struct Counter:
+    n: Int
+    step: Int = 1
+
+fn objs(n):
+    var s = 0.0
+    for i in range(n):
+        let p = P(i * 0.5, i * 0.25)
+        s += p.norm2()
+    return s
+
+fn mixed(n):
+    var t = 0.0
+    for i in range(n):
+        let p = P(y=1.5, x=i)
+        p.x = p.x + 1
+        t += p.dot(2.0, 3) + p.y
+    return t
+
+fn count(n):
+    let c = Counter(0, step=3)
+    for i in range(n):
+        c.n += c.step
+    return c.n
+
+fn leaks(n):
+    let p = P(n)
+    print(p)
+    return p.x
+
+print(objs(1000), objs(0), mixed(10), count(7), leaks(4))

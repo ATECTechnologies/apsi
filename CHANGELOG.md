@@ -3,6 +3,32 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- More code becomes machine code in own-runtime builds:
+  - tensor parameters (read and written);
+  - lists the function sets in place;
+  - lists built by append loops, and Int comprehensions;
+  - `xs.sort()`;
+  - struct values made and used inside the function, with their fields as locals;
+  - `raise`, `assert` with a message, and `try` without `finally`, which run the ordinary body again when they fire;
+  - top-level number constants;
+  - parameters with no sign of their type (a Float version and an Int version).
+
+  Measured on the same 2-core machine:
+
+  | Case | Before | After | CPython |
+  |---|---|---|---|
+  | 1M appends plus filter | 30.5 ms | 2.5 ms | 67 ms |
+  | 300k structs with a method | 40 ms | 0.2 ms | 56 ms |
+  | Tensor matmul loop 200³ | 4.7 s | 1.6 ms | — |
+- Apsi's x86-64 back end:
+  - AVX vector loops, 4 lanes and unrolled to 8, when the processor has AVX;
+  - tail duplication;
+  - better phi coalescing.
+
+  On the converted benchmark it now runs as fast as LLVM: 0.099–0.104 s, against 0.097–0.103 s for LLVM and
+  0.099–0.101 s for clang (collatz 0.064 s → 0.055 s).
+- Runtime: string `+`, `str(int)`, `",".join(list)` and `split` with one allocation per string; `str(x)` and `len(x)`
+  call the common kinds directly. The `str`/`join`/`split` test: 28.2M → 19.2M instructions.
 - Apsi's own x86-64 back end (`apsi/native/x64.py`, `x64opt.py`): LLVM IR to ELF / COFF object files in Python,
   with an optimizer (inlining, mem2reg, folding, DCE, jump threading, GVN, LICM, loop-counter check removal) and a
   code generator with linear-scan registers, phi coalescing, addressing modes, `jo` checks and SSE2 map loops; used

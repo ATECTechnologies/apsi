@@ -239,6 +239,24 @@ outgrows 64 bits, an index is out of range, a list would get a value of another 
 runs, so the results are always those of `apsi run --python`. Code converted from Python (`apsi convert`) gets this
 without any change. `APSI_NATIVE_GUESS=0` turns it off.
 
+More shapes of code get machine code the same way:
+
+- **Parameters with no sign of their type** get two versions, one for Floats and one for Ints; each call takes the
+  one that fits its arguments.
+- **Tensor parameters**: a parameter indexed as `x[i, j]` or read through `x.shape` is a Float64 tensor, read and
+  set in place (`c[i, j] += a[i, k] * b[k, j]`: 4.7 s with the ordinary body, 1.4 ms as machine code).
+- **Lists the function sets** (`xs[i] = v`): items are set in place when every item is a Float. If the machine code
+  stops part-way, the items are put back first.
+- **Lists built in the function**: `var xs = []` followed by a `range()` loop that appends to it (inside `if`s too)
+  becomes a tensor filled from the front. Comprehensions of Ints become Int tensors. `xs.sort()` sorts in place,
+  stable as Python's sort. A list the function gives back keeps the ordinary body.
+- **Struct values made inside** (`let p = P(x, y)`): when the function only reads and sets their fields and calls
+  their plain methods (methods that only read `self.field`), each field becomes a local number.
+- **`raise`, `assert` and `try`** (without `finally`): when one fires, the call runs again in the ordinary body,
+  which raises the real exception or runs the handler.
+- **Top-level number constants** (`let G = 9.81`, `let H = G / 2`, bound once before the program starts its work)
+  are constants in the machine code.
+
 `apsi run --fast` (or `APSI_NATIVE_FAST=1`, `@native("fastfp")` on one function) lets that machine code reorder
 float additions and multiplications: a sum is kept in several parts at once with SIMD and fused multiply-adds,
 so the last bits of a long sum can differ from the plain order (usually by a few units in the last place). Int

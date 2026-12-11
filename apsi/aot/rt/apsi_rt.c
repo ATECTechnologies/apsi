@@ -251,6 +251,11 @@ AV a_strn(const char *s, int64_t n) {
     return a_obj(o);
 }
 AV a_str(const char *s) { return a_strn(s, (int64_t)strlen(s)); }
+static AV str_ascii(const char *s, int64_t n) {           /* a piece of ASCII text: no counting */
+    AStr *o = (AStr *)a_alloc(sizeof(AStr) + (size_t)n + 1, O_STR);
+    memcpy(o->s, s, (size_t)n); o->s[n] = 0; o->len = n; o->nchars = n; o->ascii = 1;
+    return a_obj(o);
+}
 AV a_bytes(const char *s, int64_t n) {
     AStr *o = (AStr *)a_alloc(sizeof(AStr) + (size_t)n + 1, O_BYTES);
     if (n) memcpy(o->s, s, (size_t)n);
@@ -1148,7 +1153,12 @@ static void repr_into(SB *b, AV v, int repr) {
 }
 AV a_to_str(AV v) {
     if (a_is(v, O_STR)) return v;
-    if (v.t == T_INT) { char t[24]; int n = fmt_i64(t, v.i); return a_strn(t, n); }     /* the common case, no builder */
+    if (v.t == T_INT) {                                     /* the common case, no builder (digits: ASCII) */
+        char t[24]; int n = fmt_i64(t, v.i);
+        AStr *o = (AStr *)a_alloc(sizeof(AStr) + (size_t)n + 1, O_STR);
+        memcpy(o->s, t, (size_t)n + 1); o->len = n; o->nchars = n; o->ascii = 1;
+        return a_obj(o);
+    }
     SB b = {0}; repr_into(&b, v, 0); return sb_done(&b);
 }
 AV a_repr(AV v) { SB b = {0}; repr_into(&b, v, 1); return sb_done(&b); }
@@ -1640,8 +1650,13 @@ AV a_binop(int op, AV a, AV b) {
         a_ntmp = sp; return r;
     }
     if (op == OP_ADD && a.t == T_OBJ && b.t == T_OBJ && a.o->kind == b.o->kind) {
-        if (a.o->kind == O_STR) {
-            SB s = {0}; sb_put(&s, STR(a)->s, STR(a)->len); sb_put(&s, STR(b)->s, STR(b)->len); return sb_done(&s);
+        if (a.o->kind == O_STR) {                 /* one allocation; the parts' character counts add up */
+            int sp = a_ntmp; A_PUSH(a); A_PUSH(b);
+            int64_t na = STR(a)->len, nb = STR(b)->len;
+            AStr *o = (AStr *)a_alloc(sizeof(AStr) + (size_t)(na + nb) + 1, O_STR);
+            memcpy(o->s, STR(a)->s, (size_t)na); memcpy(o->s + na, STR(b)->s, (size_t)nb); o->s[na + nb] = 0;
+            o->len = na + nb; o->nchars = STR(a)->nchars + STR(b)->nchars; o->ascii = STR(a)->ascii && STR(b)->ascii;
+            a_ntmp = sp; return a_obj(o);
         }
         if (a.o->kind == O_BYTES) {
             SB s = {0}; sb_put(&s, STR(a)->s, STR(a)->len); sb_put(&s, STR(b)->s, STR(b)->len);
@@ -2977,16 +2992,40 @@ static A_CC AV m_str_split(int n, AV *a, ADict *kw, AV s) {
     }
     AStr *sep = STR(a[0]);
     if (sep->len == 0) a_error("ValueError", "empty separator");
-    int64_t i = 0, start = 0;
-    while (i + sep->len <= len) {
-        if ((maxs < 0 || r->len < maxs) && !memcmp(p + i, sep->s, (size_t)sep->len)) { a_list_append(r, a_strn(p + start, i - start)); i += sep->len; start = i; }
-        else i++;
+    int64_t i = 0, start = 0, sl = sep->len;
+    int asc = STR(s)->ascii;
+    while (i + sl <= len) {
+        if (maxs >= 0 && r->len >= maxs) break;
+        const char *q = (const char *)memchr(p + i, sep->s[0], (size_t)(len - sl + 1 - i));   /* the next first byte */
+        if (!q) break;
+        i = q - p;
+        if (sl == 1 || !memcmp(p + i, sep->s, (size_t)sl)) {
+            a_list_append(r, asc ? str_ascii(p + start, i - start) : a_strn(p + start, i - start));
+            i += sl; start = i;
+        } else i++;
     }
-    a_list_append(r, a_strn(p + start, len - start));
+    a_list_append(r, asc ? str_ascii(p + start, len - start) : a_strn(p + start, len - start));
     return a_obj(r);
 }
 static A_CC AV m_str_join(int n, AV *a, ADict *kw, AV s) {
     (void)n; (void)kw;
+    if (a_is(a[0], O_LIST) || a_is(a[0], O_TUPLE)) {      /* a list of strings: sizes first, one allocation */
+        AList *l = (AList *)a[0].o; int64_t tot = 0, nch = 0; int asc = l->len > 1 ? STR(s)->ascii : 1;
+        for (int64_t i = 0; i < l->len; i++) {
+            AV x = l->v[i];
+            if (!a_is(x, O_STR)) a_error("TypeError", "join() needs strings, found %s", tname(x));
+            tot += STR(x)->len; nch += STR(x)->nchars; asc &= STR(x)->ascii;
+        }
+        if (l->len > 1) { tot += STR(s)->len * (l->len - 1); nch += STR(s)->nchars * (l->len - 1); }
+        AStr *o = (AStr *)a_alloc(sizeof(AStr) + (size_t)tot + 1, O_STR);
+        char *q = o->s;
+        for (int64_t i = 0; i < l->len; i++) {
+            if (i) { memcpy(q, STR(s)->s, (size_t)STR(s)->len); q += STR(s)->len; }
+            AStr *x = STR(l->v[i]); memcpy(q, x->s, (size_t)x->len); q += x->len;
+        }
+        *q = 0; o->len = tot; o->nchars = nch; o->ascii = asc;
+        return a_obj(o);
+    }
     SB b = {0}; int sp = a_ntmp; AV it = a_iter(a[0]), x; A_PUSH(it); int first = 1;
     while (a_next(it, &x)) {
         if (!a_is(x, O_STR)) a_error("TypeError", "join() needs strings, found %s", tname(x));
@@ -3439,6 +3478,17 @@ static A_CC AV b_print(int n, AV *a, ADict *kw, AV self) {
     if (a_is(end, O_STR)) fwrite(STR(end)->s, 1, (size_t)STR(end)->len, stdout); else fputc('\n', stdout);
     if (a_truthy(kwarg(kw, "flush", A_NONE))) fflush(stdout);
     return A_NONE;
+}
+/* str(x) / len(x) where the names are the built-ins: the common kinds directly, the rest through the built-in */
+AV a_str1(AV v, AV f) {
+    if (a_is(v, O_STR)) return v;
+    if (v.t == T_INT) return a_to_str(v);
+    return a_call(f, 1, &v, NULL);
+}
+AV a_len1(AV v, AV f) {
+    if (v.t == T_OBJ && (v.o->kind == O_STR || v.o->kind == O_LIST || v.o->kind == O_TUPLE || v.o->kind == O_DICT ||
+                         v.o->kind == O_SET)) return a_int(a_len(v));
+    return a_call(f, 1, &v, NULL);
 }
 static A_CC AV b_len(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_int(a_len(a[0])); }
 static A_CC AV b_range(int n, AV *a, ADict *kw, AV self) {

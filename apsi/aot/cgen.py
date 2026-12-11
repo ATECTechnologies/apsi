@@ -2656,6 +2656,11 @@ finally:
 
     def _e_call(self, e):
         f = e.func
+        if isinstance(f, A.Name) and f.id in ("str", "len") and len(e.args) == 1 and not e.kwargs and \
+                not isinstance(e.args[0], A.Spread) and \
+                self.where(f.id)[0] == "builtin":    # the built-in itself: common kinds without the call
+            x = self.hold(self.expr(e.args[0]))
+            return self.hold(f"a_{f.id}1({x}, {self.k_builtin(f.id)})")
         # pyimport("asyncio") / pyimport("math") / pyfrom("collections", "Counter"): the native stand-ins (lib/_py)
         if isinstance(f, A.Name) and f.id in ("pyimport", "pyfrom", "pystar") and f.id not in self.mod_scope.bound \
                 and len(e.args) >= 1 and isinstance(e.args[0], A.Str) and e.args[0].value in PY_NATIVE \

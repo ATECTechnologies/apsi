@@ -189,6 +189,8 @@ A_CC AV a_call(AV f, int n, AV *args, ADict *kw);
 A_CC AV a_iter(AV o);
 A_CC int a_next(AV it, AV *out);
 A_CC int64_t a_len(AV o);
+A_CC AV a_str1(AV v, AV f);
+A_CC AV a_len1(AV v, AV f);
 A_CC AV a_to_str(AV v);                         /* str(v) */
 A_CC AV a_repr(AV v);
 AV a_format(AV v, const char *spec);       /* f"{v:spec}" */
