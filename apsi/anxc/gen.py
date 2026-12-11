@@ -1,0 +1,1112 @@
+"""ANX C: typed C (apsi/anxc/parse.py) to IR for ANX (apsi/native/x64.py, a64.py).
+
+Conventions of the IR made here:
+- every pointer is i8*; a load or store bitcasts it to the element's pointer type;
+- scalar locals whose address is never taken are allocas of their own type (ANX's mem2reg makes them registers);
+  everything else (aggregates, address-taken scalars) lives in byte arrays;
+- a struct / union / array value is the address of its bytes; copies are loads and stores of 8 / 4 / 2 / 1 bytes;
+- calls follow the C ABI of the function's convention (System V x86-64: structs up to 16 bytes in one or two
+  eightbytes, larger ones through a hidden pointer; Windows x64: 1, 2, 4, 8-byte structs in a register, others by
+  reference), so code from ANX C links with code from any C compiler.
+"""
+import llvmlite.ir as ir
+
+from .lex import CError
+from .parse import N, Obj, Init
+
+I8, I16, I32, I64, I1 = ir.IntType(8), ir.IntType(16), ir.IntType(32), ir.IntType(64), ir.IntType(1)
+F32, F64, VOID = ir.FloatType(), ir.DoubleType(), ir.VoidType()
+P8 = I8.as_pointer()
+
+
+def ity(ty):
+    """the IR type of a scalar C type"""
+    k = ty.kind
+    if k == "ptr":
+        return P8
+    if k == "float":
+        return F32
+    if k in ("double", "ldouble"):
+        return F64
+    if k == "void":
+        return VOID
+    return ir.IntType(8 * ty.size)
+
+
+class Gen:
+    def __init__(self, tgt, module_name="anxc"):
+        self.tgt = tgt
+        self.m = ir.Module(name=module_name)
+        self.gvars = {}                                       # Obj -> ir.GlobalVariable / ir.Function
+        self.fn = None
+        self.b = None
+        self.locals = {}
+        self.brk = {}
+        self.cont = {}
+        self.labels = {}
+        self.ret_slot = None
+        self.sret = None
+        self.cur = None
+        self.counter = 0
+
+    # ---- ABI
+    def classify(self, ty, abi):
+        """how a value of type ty is passed: ("direct", [ir types]) / ("indirect",) / ("ignore",)"""
+        if ty.kind == "void":
+            return ("ignore",)
+        if ty.kind not in ("struct", "union", "array"):
+            return ("direct", [ity(ty)])
+        if abi == "ms":
+            if ty.size in (1, 2, 4, 8):
+                return ("direct", [ir.IntType(8 * ty.size)])
+            return ("indirect",)
+        if ty.size > 16 or ty.size == 0:
+            return ("indirect",)
+        classes = ["none", "none"]
+
+        def walk(t, off):
+            if t.kind in ("struct", "union"):
+                for (_, ft, fo, _, _) in t.fields:
+                    walk(ft, off + fo)
+            elif t.kind == "array":
+                for k in range(t.length or 0):
+                    walk(t.base, off + k * t.base.size)
+            else:
+                i = off // 8
+                c = "sse" if t.is_flt() else "int"
+                if classes[i] == "none" or (classes[i] == "sse" and c == "int"):
+                    classes[i] = c
+        walk(ty, 0)
+        parts = []
+        for i in range((ty.size + 7) // 8):
+            sz = min(8, ty.size - 8 * i)
+            if classes[i] == "sse":
+                parts.append(F64 if sz == 8 else F32)
+            else:
+                parts.append(ir.IntType(8 * sz))
+        return ("direct", parts)
+
+    def abi_of(self, ft):
+        if ft.abi == "ms_abi":
+            return "ms"
+        if ft.abi == "sysv_abi":
+            return "sysv"
+        return "ms" if self.tgt.win else "sysv"
+
+    def fn_type(self, ft):
+        abi = self.abi_of(ft)
+        rc = self.classify(ft.ret, abi)
+        params = []
+        sret = False
+        if rc[0] == "indirect":
+            params.append(P8)
+            ret = VOID
+            sret = True
+        elif rc[0] == "ignore":
+            ret = VOID
+        elif len(rc[1]) == 1:
+            ret = rc[1][0]
+        else:
+            ret = ir.LiteralStructType(rc[1])
+        for p in ft.params:
+            c = self.classify(p, abi)
+            if c[0] == "indirect":
+                if abi == "sysv":
+                    raise CError(f"passing a {p.size}-byte struct by value (System V memory class) is not supported "
+                                 "by ANX C yet")
+                params.append(P8)
+            else:
+                params.extend(c[1])
+        return ir.FunctionType(ret, params, var_arg=ft.variadic), sret
+
+    # ---- module
+    def program(self, objs):
+        for o in objs:                                       # (static ones only when used)
+            if o.ty.kind != "func" and (not o.static or o.used or o.str_data is None and not o.static):
+                self.global_var(o)
+        for o in objs:
+            if o.ty.kind == "func" and o.is_def and (not o.static or o.used):
+                self.function(o)
+        for f in list(self.m.functions):                      # a static one referenced but never defined
+            if f.linkage == "internal" and not f.blocks:
+                raise CError(f"static function {f.name} is used but not defined")
+        return self.m
+
+    def declare_fn(self, o):
+        if o in self.gvars:
+            return self.gvars[o]
+        ft, sret = self.fn_type(o.ty)
+        name = o.name
+        existing = self.m.globals.get(name)
+        if existing is not None:
+            self.gvars[o] = existing
+            return existing
+        f = ir.Function(self.m, ft, name=name)
+        f._anx_sret = sret
+        f._anx_ctype = o.ty
+        if o.static:
+            f.linkage = "internal"
+        if o.returns_twice:
+            f.attributes.add("returns_twice")
+        if o.noreturn:
+            f.attributes.add("noreturn")
+        if o.ty.abi == "sysv_abi" and self.tgt.win:
+            f.calling_convention = "x86_64_sysvcc"
+        if o.ty.abi == "ms_abi" and not self.tgt.win:
+            f.calling_convention = "win64cc"
+        self.gvars[o] = f
+        return f
+
+    def global_var(self, o):
+        if o in self.gvars:
+            return self.gvars[o]
+        size = max(o.ty.size, 1) if o.ty.complete else 1
+        existing = self.m.globals.get(o.name)
+        if existing is not None and not isinstance(existing, ir.Function):
+            self.gvars[o] = existing
+            return existing
+        if o.extern and not o.is_def:
+            g = ir.GlobalVariable(self.m, ir.ArrayType(I8, size), name=o.name)
+            g.linkage = "external"
+            g.align = max(o.align, 1)
+            self.gvars[o] = g
+            return g
+        data = bytearray(size)
+        relocs = []                                           # (offset, constant address)
+        if o.str_data is not None:
+            data[:len(o.str_data)] = o.str_data
+        elif o.init is not None:
+            self.gvars[o] = None                              # (a reference to itself while initialising)
+            self.const_init(o.init, o.ty, data, 0, relocs)
+        if relocs:                                            # { [k x i8], i8*, ... }: bytes and addresses
+            parts, vals, pos = [], [], 0
+            for off, ptr in sorted(relocs, key=lambda r: r[0]):
+                if off > pos:
+                    parts.append(ir.ArrayType(I8, off - pos))
+                    vals.append(ir.Constant(ir.ArrayType(I8, off - pos), bytearray(data[pos:off])))
+                parts.append(P8)
+                vals.append(ptr)
+                pos = off + 8
+            if pos < size:
+                parts.append(ir.ArrayType(I8, size - pos))
+                vals.append(ir.Constant(ir.ArrayType(I8, size - pos), bytearray(data[pos:])))
+            st = ir.LiteralStructType(parts, packed=True)
+            g = ir.GlobalVariable(self.m, st, name=o.name)
+            g.initializer = ir.Constant(st, vals)
+        else:
+            g = ir.GlobalVariable(self.m, ir.ArrayType(I8, size), name=o.name)
+            g.initializer = ir.Constant(ir.ArrayType(I8, size), bytearray(data) if any(data) else None)
+        g.align = max(o.align, 1)
+        if o.static:
+            g.linkage = "internal"
+        if o.str_data is not None:
+            g.global_constant = True
+        self.gvars[o] = g
+        return g
+
+    def const_init(self, init, ty, data, off, relocs):
+        if init is None:
+            return
+        if init.expr is not None:
+            e = init.expr
+            if ty.kind in ("struct", "union") and e.op == "var":
+                raise CError("a static struct initialised from a variable")
+            self.const_scalar(e, ty, data, off, relocs)
+            return
+        if ty.kind == "array":
+            for k, kid in enumerate(init.kids or []):
+                self.const_init(kid, ty.base, data, off + k * ty.base.size, relocs)
+            return
+        for name, kid in (init.kids or {}).items():
+            f = next(f for f in ty.fields if f[0] == name)
+            if f[4] is not None:                              # a bit-field
+                v = self.const_value(kid.expr) & ((1 << f[4]) - 1)
+                cur = int.from_bytes(data[off + f[2]:off + f[2] + f[1].size], "little")
+                cur |= v << f[3]
+                data[off + f[2]:off + f[2] + f[1].size] = cur.to_bytes(f[1].size, "little")
+                continue
+            self.const_init(kid, f[1], data, off + f[2], relocs)
+
+    def const_value(self, e):
+        from .parse import Parser
+        if not hasattr(self, "_ev"):
+            self._ev = Parser([], self.tgt)
+        try:
+            return self._ev.eval(e)
+        except CError:
+            raise CError(f"not a constant initializer ({e.op})") from None
+
+    def const_scalar(self, e, ty, data, off, relocs):
+        if ty.kind == "ptr" or (ty.is_int() and ty.size == 8 and e.op != "num"):
+            p = self.const_ptr(e)
+            if p is not None:
+                relocs.append((off, p))
+                return
+        v = self.const_value(e)
+        if ty.is_flt():
+            import struct
+            data[off:off + ty.size] = struct.pack("<f" if ty.kind == "float" else "<d", float(v))
+        else:
+            data[off:off + ty.size] = (int(v) & ((1 << (8 * ty.size)) - 1)).to_bytes(ty.size, "little")
+
+    def const_ptr(self, e):
+        """an address constant: &global, global array, function, string, + offset; or None for an integer"""
+        add = 0
+        while True:
+            if e.op == "cast":
+                e = e.a
+            elif e.op in ("ptradd", "ptrsub") and e.b.op in ("num", "cast"):
+                k = self.const_value(e.b) * e.val
+                add += k if e.op == "ptradd" else -k
+                e = e.a
+            else:
+                break
+        if e.op == "num":
+            return None                                       # an integer (0: a null pointer)
+        base = None
+        if e.op == "addr":
+            x = e.a
+            if x.op == "var":
+                base = x.val
+            elif x.op == "member" and x.a.op == "var":
+                add += x.mem[2]
+                base = x.a.val
+            elif x.op == "deref" and x.a.op == "ptradd" and x.a.a.op == "addr" and x.a.a.a.op == "var":
+                add += self.const_value(x.a.b) * x.a.val
+                base = x.a.a.a.val
+            else:
+                raise CError(f"not an address constant ({x.op})")
+        elif e.op == "var":
+            base = e.val
+        if base is None:
+            raise CError(f"not a constant initializer ({e.op})")
+        g = self.declare_fn(base) if base.ty.kind == "func" else self.global_var(base)
+        if g is None:
+            raise CError(f"{base.name} refers to itself while it is initialised")
+        p = g.bitcast(P8)
+        if add:
+            p = p.gep([ir.Constant(I64, add)])
+        return p
+
+    # ---- functions
+    def function(self, o):
+        f = self.declare_fn(o)
+        self.fn = f
+        self.cobj = o
+        entry = f.append_basic_block("entry")            # (allocas only; the code starts in "start")
+        self.ab = ir.IRBuilder(entry)
+        self.b = ir.IRBuilder(f.append_basic_block("start"))
+        self.locals = {}
+        self.labels = {}
+        self.brk, self.cont = {}, {}
+        abi = self.abi_of(o.ty)
+        rc = self.classify(o.ty.ret, abi)
+        args = list(f.args)
+        self.sret = None
+        if rc[0] == "indirect":
+            self.sret = args.pop(0)
+        # locals: scalars that are never addressed get their own alloca (registers after mem2reg)
+        addressed = set()
+        self._find_addressed(o.body, addressed)
+        for p in o.params + [x for x in (o.locals or [])]:
+            self.make_local(p, p in addressed)
+        for p in o.params:
+            c = self.classify(p.ty, abi)
+            if c[0] == "indirect":
+                src = args.pop(0)
+                self.copy(self.addr_of_local(p), src, p.ty.size)
+            elif p.ty.kind in ("struct", "union"):
+                dst = self.addr_of_local(p)
+                off = 0
+                for part in c[1]:
+                    v = args.pop(0)
+                    self.store_raw(v, self.ptr_add(dst, off), part)
+                    off += 8
+            else:
+                self.store_scalar(args.pop(0), p)
+        self.ret_ty = o.ty.ret
+        self.ret_class = rc
+        self.stmt(o.body)
+        if not self.b.block.is_terminated:
+            if o.ty.ret.kind == "void" or self.sret is not None:
+                self.b.ret_void()
+            elif o.name == "main":
+                self.b.ret(ir.Constant(f.function_type.return_type, 0))
+            else:
+                self.b.unreachable() if o.noreturn else self.b.ret(ir.Constant(f.function_type.return_type, None))
+        self.ab.branch(f.blocks[1])
+        # labels never placed / blocks without terminator
+        for bb in f.blocks:
+            if not bb.is_terminated:
+                ir.IRBuilder(bb).unreachable()
+
+    def _find_addressed(self, n, out):
+        if n is None:
+            return
+        if isinstance(n, list):
+            for x in n:
+                self._find_addressed(x, out)
+            return
+        if isinstance(n, Init):
+            self._find_addressed(n.expr, out)
+            if isinstance(n.kids, dict):
+                for x in n.kids.values():
+                    self._find_addressed(x, out)
+            elif n.kids:
+                for x in n.kids:
+                    self._find_addressed(x, out)
+            return
+        if not isinstance(n, N):
+            return
+        if n.op == "addr" and n.a is not None and n.a.op == "var" and isinstance(n.a.val, Obj):
+            out.add(n.a.val)
+        for x in (n.a, n.b, n.c, n.d, n.body, n.args, n.init):
+            self._find_addressed(x, out)
+        if n.op == "stmtexpr":
+            self._find_addressed(n.body, out)
+
+    def make_local(self, o, addressed):
+        b = self.ab
+        if o.ty.is_scalar() and not addressed:
+            slot = b.alloca(ity(o.ty), name=_safe(o.name))
+            self.locals[o] = ("scalar", slot)
+        else:
+            size = max(o.ty.size, 1)
+            slot = b.alloca(ir.ArrayType(I8, size), name=_safe(o.name))
+            slot.align = max(o.align, o.ty.align, 8 if size >= 8 else 1)
+            self.locals[o] = ("mem", slot)
+
+    def addr_of_local(self, o):
+        kind, slot = self.locals[o]
+        if kind == "scalar":
+            raise CError(f"internal: address of a register local {o.name}")
+        return self.b.bitcast(slot, P8)
+
+    def store_scalar(self, v, o):
+        kind, slot = self.locals[o]
+        if kind == "scalar":
+            self.b.store(v, slot)
+        else:
+            self.store_raw(v, self.b.bitcast(slot, P8), v.type)
+
+    # ---- memory helpers
+    def ptr_add(self, p, off):
+        if isinstance(off, int):
+            if off == 0:
+                return p
+            off = ir.Constant(I64, off)
+        return self.b.gep(p, [off])
+
+    def load_raw(self, p, t):
+        return self.b.load(self.b.bitcast(p, t.as_pointer()))
+
+    def store_raw(self, v, p, t):
+        self.b.store(v, self.b.bitcast(p, t.as_pointer()))
+
+    def copy(self, dst, src, size):
+        off = 0
+        for w in (8, 4, 2, 1):
+            t = ir.IntType(8 * w)
+            while size - off >= w:
+                v = self.load_raw(self.ptr_add(src, off), t)
+                self.store_raw(v, self.ptr_add(dst, off), t)
+                off += w
+
+    def zero(self, dst, size):
+        off = 0
+        for w in (8, 4, 2, 1):
+            t = ir.IntType(8 * w)
+            while size - off >= w:
+                self.store_raw(ir.Constant(t, 0), self.ptr_add(dst, off), t)
+                off += w
+
+    def tmp_mem(self, ty):
+        slot = self.ab.alloca(ir.ArrayType(I8, max(ty.size, 1)))
+        slot.align = max(ty.align, 8)
+        return self.b.bitcast(slot, P8)
+
+    # ---- statements
+    def new_block(self, name="b"):
+        self.counter += 1
+        return self.fn.append_basic_block(f"{name}{self.counter}")
+
+    def branch(self, bb):
+        if not self.b.block.is_terminated:
+            self.b.branch(bb)
+
+    def stmt(self, n):
+        if n is None:
+            return
+        op = n.op
+        if self.b.block.is_terminated and op not in ("label",):
+            if op == "block" and not n.body:
+                return
+            self.b.position_at_end(self.new_block("dead"))
+        if op == "block":
+            for s in n.body or []:
+                self.stmt(s)
+        elif op == "expr":
+            self.expr(n.a)
+        elif op == "init":
+            self.init_local(n.obj, n.init)
+        elif op == "if":
+            then, els, end = self.new_block("then"), self.new_block("else") if n.c else None, self.new_block("endif")
+            self.cond_branch(n.a, then, els or end)
+            self.b.position_at_end(then)
+            self.stmt(n.b)
+            self.branch(end)
+            if n.c:
+                self.b.position_at_end(els)
+                self.stmt(n.c)
+                self.branch(end)
+            self.b.position_at_end(end)
+        elif op == "for":
+            if n.a is not None:
+                self.stmt(n.a)
+            head, body, step, end = (self.new_block("for"), self.new_block("body"), self.new_block("step"),
+                                     self.new_block("endfor"))
+            self.branch(head)
+            self.b.position_at_end(head)
+            if n.b is not None:
+                self.cond_branch(n.b, body, end)
+            else:
+                self.b.branch(body)
+            self.b.position_at_end(body)
+            self.brk[id(n)], self.cont[id(n)] = end, step
+            self.stmt(n.body)
+            self.branch(step)
+            self.b.position_at_end(step)
+            if n.c is not None:
+                self.expr(n.c)
+            self.branch(head)
+            self.b.position_at_end(end)
+        elif op == "do":
+            body, cond, end = self.new_block("do"), self.new_block("docond"), self.new_block("enddo")
+            self.branch(body)
+            self.b.position_at_end(body)
+            self.brk[id(n)], self.cont[id(n)] = end, cond
+            self.stmt(n.body)
+            self.branch(cond)
+            self.b.position_at_end(cond)
+            self.cond_branch(n.b, body, end)
+            self.b.position_at_end(end)
+        elif op == "switch":
+            v = self.expr(n.a)
+            end = self.new_block("endsw")
+            self.brk[id(n)] = end
+            blocks = {}
+            for (lo, hi, lbl) in n.cases:
+                blocks[id(lbl)] = self.new_block("case")
+            dflt = self.new_block("default") if n.d is not None else end
+            if n.d is not None:
+                blocks[id(n.d)] = dflt
+            self.labels_sw = getattr(self, "labels_sw", {})
+            self.labels_sw.update(blocks)
+            # a chain of compares (ANX has no switch instruction: small switches are fine this way)
+            for (lo, hi, lbl) in n.cases:
+                nxt = self.new_block("sw")
+                t = v.type
+                if lo == hi:
+                    c = self.b.icmp_unsigned("==", v, ir.Constant(t, lo))
+                else:
+                    d = self.b.sub(v, ir.Constant(t, lo))
+                    c = self.b.icmp_unsigned("<=", d, ir.Constant(t, hi - lo))
+                self.b.cbranch(c, blocks[id(lbl)], nxt)
+                self.b.position_at_end(nxt)
+            self.b.branch(dflt)
+            self.b.position_at_end(self.new_block("swbody"))
+            self.stmt(n.body)
+            self.branch(end)
+            self.b.position_at_end(end)
+        elif op == "label":
+            if n.lbl is not None:
+                bb = self.labels_sw[id(n.lbl)]
+            else:
+                bb = self.labels.get(n.name)
+                if bb is None:
+                    bb = self.labels[n.name] = self.new_block("L_" + n.name)
+            self.branch(bb)
+            self.b.position_at_end(bb)
+            self.stmt(n.a)
+        elif op == "goto":
+            bb = self.labels.get(n.name)
+            if bb is None:
+                bb = self.labels[n.name] = self.new_block("L_" + n.name)
+            self.b.branch(bb)
+        elif op == "break":
+            self.b.branch(self.brk[id(n.val)])
+        elif op == "continue":
+            self.b.branch(self.cont[id(n.val)])
+        elif op == "return":
+            self.do_return(n.a)
+        else:
+            raise CError(f"internal: statement {op}")
+
+    def do_return(self, e):
+        if e is None:
+            if self.fn.function_type.return_type == VOID:
+                self.b.ret_void()
+            else:
+                self.b.ret(ir.Constant(self.fn.function_type.return_type, None))
+            return
+        rt = self.ret_ty
+        if rt.kind in ("struct", "union"):
+            src = self.expr(e)
+            if self.sret is not None:
+                self.copy(self.sret, src, rt.size)
+                self.b.ret_void()
+                return
+            parts = self.ret_class[1]
+            if len(parts) == 1:
+                self.b.ret(self.load_raw(src, parts[0]))
+                return
+            st = ir.Constant(self.fn.function_type.return_type, None)
+            off = 0
+            for k, part in enumerate(parts):
+                st = self.b.insert_value(st, self.load_raw(self.ptr_add(src, off), part), k)
+                off += 8
+            self.b.ret(st)
+            return
+        v = self.expr(e)
+        if rt.kind == "void":
+            self.b.ret_void()
+        else:
+            self.b.ret(v)
+
+    def init_local(self, o, init):
+        p = self.addr_of_local(o) if self.locals[o][0] == "mem" else None
+        if p is None:                                         # a register scalar
+            self.store_scalar(self.expr(init.expr), o)
+            return
+        if init.expr is None or o.ty.kind == "array":
+            self.zero(p, o.ty.size)
+        self.init_mem(init, o.ty, p)
+
+    def init_mem(self, init, ty, p):
+        if init is None:
+            return
+        if init.expr is not None:
+            if ty.kind in ("struct", "union"):
+                self.copy(p, self.expr(init.expr), ty.size)
+            else:
+                self.store_raw(self.expr(init.expr), p, ity(ty))
+            return
+        if ty.kind == "array":
+            for k, kid in enumerate(init.kids or []):
+                if kid is not None:
+                    self.init_mem(kid, ty.base, self.ptr_add(p, k * ty.base.size))
+            return
+        for name, kid in (init.kids or {}).items():
+            f = next(f for f in ty.fields if f[0] == name)
+            if f[4] is not None:
+                self.store_bitfield(self.ptr_add(p, f[2]), f, self.expr(kid.expr))
+            else:
+                self.init_mem(kid, f[1], self.ptr_add(p, f[2]))
+
+    def cond_branch(self, e, t, f):
+        if e.op == "logand":
+            mid = self.new_block("and")
+            self.cond_branch(e.a, mid, f)
+            self.b.position_at_end(mid)
+            self.cond_branch(e.b, t, f)
+            return
+        if e.op == "logor":
+            mid = self.new_block("or")
+            self.cond_branch(e.a, t, mid)
+            self.b.position_at_end(mid)
+            self.cond_branch(e.b, t, f)
+            return
+        if e.op == "not":
+            self.cond_branch(e.a, f, t)
+            return
+        self.b.cbranch(self.truth(e), t, f)
+
+    def truth(self, e):
+        if e.op in ("eq", "ne", "lt", "le", "gt", "ge"):
+            return self.compare(e)
+        v = self.expr(e)
+        if isinstance(v.type, ir.IntType):
+            return self.b.icmp_unsigned("!=", v, ir.Constant(v.type, 0))
+        if isinstance(v.type, (ir.DoubleType, ir.FloatType)):
+            return self.b.fcmp_unordered("!=", v, ir.Constant(v.type, 0.0))
+        return self.b.icmp_unsigned("!=", self.b.ptrtoint(v, I64), ir.Constant(I64, 0))
+
+    # ---- expressions: scalars are IR values, aggregates are addresses
+    def lval(self, e):
+        """the address (i8*) of an lvalue"""
+        op = e.op
+        if op == "var":
+            o = e.val
+            if o.local:
+                return self.addr_of_local(o)
+            g = self.declare_fn(o) if o.ty.kind == "func" else self.global_var(o)
+            return self.b.bitcast(g, P8)
+        if op == "deref":
+            return self.expr(e.a)
+        if op == "member":
+            return self.ptr_add(self.lval(e.a) if e.a.op != "call" and e.a.op != "stmtexpr" and
+                                e.a.op != "cond" and e.a.op != "assign" and e.a.op != "compound"
+                                else self.expr(e.a), e.mem[2])
+        if op == "compound":
+            p = self.addr_of_local(e.obj)
+            self.zero(p, e.ty.size)
+            self.init_mem(e.init, e.ty, p)
+            return p
+        if op == "tmpref":
+            return self.tmpref_addr
+        if op in ("call", "stmtexpr", "cond", "assign", "comma") and e.ty.kind in ("struct", "union"):
+            return self.expr(e)
+        raise CError(f"internal: lvalue {op}")
+
+    def is_register_var(self, e):
+        return e.op == "var" and e.val.local and self.locals[e.val][0] == "scalar"
+
+    def load(self, e):
+        """the value of an lvalue expression"""
+        if e.ty.kind in ("struct", "union", "array"):
+            return self.lval(e)
+        if self.is_register_var(e):
+            return self.b.load(self.locals[e.val][1])
+        if e.op == "member" and e.mem[4] is not None:
+            return self.load_bitfield(self.lval(e), e.mem)
+        return self.load_raw(self.lval(e), ity(e.ty))
+
+    def store(self, e, v):
+        if e.ty.kind in ("struct", "union"):
+            self.copy(self.lval(e), v, e.ty.size)
+            return
+        if self.is_register_var(e):
+            self.b.store(v, self.locals[e.val][1])
+            return
+        if e.op == "member" and e.mem[4] is not None:
+            self.store_bitfield(self.lval(e), e.mem, v)
+            return
+        self.store_raw(v, self.lval(e), ity(e.ty))
+
+    def load_bitfield(self, p, f):
+        t = ir.IntType(8 * f[1].size)
+        w = self.load_raw(p, t)
+        bits, off = f[4], f[3]
+        if f[1].unsigned:
+            w = self.b.lshr(w, ir.Constant(t, off))
+            return self.b.and_(w, ir.Constant(t, (1 << bits) - 1))
+        w = self.b.shl(w, ir.Constant(t, f[1].size * 8 - off - bits))
+        return self.b.ashr(w, ir.Constant(t, f[1].size * 8 - bits))
+
+    def store_bitfield(self, p, f, v):
+        t = ir.IntType(8 * f[1].size)
+        w = self.load_raw(p, t)
+        mask = ((1 << f[4]) - 1) << f[3]
+        v = self.b.and_(self.b.shl(self.int_cast(v, t, False), ir.Constant(t, f[3])), ir.Constant(t, mask))
+        w = self.b.or_(self.b.and_(w, ir.Constant(t, ~mask & ((1 << (8 * f[1].size)) - 1))), v)
+        self.store_raw(w, p, t)
+
+    def int_cast(self, v, t, signed):
+        if v.type == t:
+            return v
+        if isinstance(v.type, ir.PointerType):
+            return self.b.ptrtoint(v, t)
+        if v.type.width > t.width:
+            return self.b.trunc(v, t)
+        return self.b.sext(v, t) if signed else self.b.zext(v, t)
+
+    def expr(self, e):
+        m = getattr(self, "e_" + e.op, None)
+        if m is None:
+            raise CError(f"internal: expression {e.op}")
+        return m(e)
+
+    def e_num(self, e):
+        t = ity(e.ty)
+        if isinstance(t, (ir.DoubleType, ir.FloatType)):
+            return ir.Constant(t, float(e.val))
+        if isinstance(t, ir.PointerType):
+            return self.b.inttoptr(ir.Constant(I64, int(e.val)), P8) if e.val else ir.Constant(P8, None)
+        return ir.Constant(t, int(e.val) & ((1 << t.width) - 1))
+
+    def e_var(self, e):
+        return self.load(e)
+
+    def e_deref(self, e):
+        return self.load(e)
+
+    def e_member(self, e):
+        return self.load(e)
+
+    def e_tmpref(self, e):
+        return self.tmpref_value
+
+    def e_compound(self, e):
+        p = self.lval(e)
+        if e.ty.kind in ("struct", "union", "array"):
+            return p
+        return self.load_raw(p, ity(e.ty))
+
+    def e_addr(self, e):
+        x = e.a
+        if x.op == "var" and x.ty.kind == "func":
+            return self.b.bitcast(self.declare_fn(x.val), P8)
+        return self.lval(x)
+
+    def e_assign(self, e):
+        if e.ty.kind in ("struct", "union"):
+            src = self.expr(e.b)
+            dst = self.lval(e.a)
+            self.copy(dst, src, e.ty.size)
+            return dst
+        v = self.expr(e.b)
+        self.store(e.a, v)
+        return v
+
+    def e_opassign(self, e):
+        if self.is_register_var(e.a):
+            self.tmpref_value = self.b.load(self.locals[e.a.val][1])
+            r = self.expr(e.c)
+            r = self.convert(r, e.c.ty, e.ty)
+            self.b.store(r, self.locals[e.a.val][1])
+            return r
+        p = self.lval(e.a)
+        bf = e.a.op == "member" and e.a.mem[4] is not None
+        self.tmpref_value = self.load_bitfield(p, e.a.mem) if bf else self.load_raw(p, ity(e.ty))
+        r = self.convert(self.expr(e.c), e.c.ty, e.ty)
+        if bf:
+            self.store_bitfield(p, e.a.mem, r)
+        else:
+            self.store_raw(r, p, ity(e.ty))
+        return r
+
+    def e_incdec(self, e):
+        d, pre = e.val
+        reg = self.is_register_var(e.a)
+        p = None if reg else self.lval(e.a)
+        bf = not reg and e.a.op == "member" and e.a.mem[4] is not None
+        old = self.b.load(self.locals[e.a.val][1]) if reg else (self.load_bitfield(p, e.a.mem) if bf else
+                                                                self.load_raw(p, ity(e.ty)))
+        if e.ty.kind == "ptr":
+            new = self.b.gep(old, [ir.Constant(I64, d * max(1, e.ty.base.size if e.ty.base.kind != "void" else 1))])
+        elif e.ty.is_flt():
+            new = self.b.fadd(old, ir.Constant(old.type, float(d)))
+        else:
+            new = self.b.add(old, ir.Constant(old.type, d & ((1 << old.type.width) - 1)))
+        if reg:
+            self.b.store(new, self.locals[e.a.val][1])
+        elif bf:
+            self.store_bitfield(p, e.a.mem, new)
+        else:
+            self.store_raw(new, p, ity(e.ty))
+        return new if pre else old
+
+    def e_comma(self, e):
+        self.expr(e.a)
+        return self.expr(e.b)
+
+    def e_cast(self, e):
+        if e.ty.kind == "void":
+            self.expr(e.a)
+            return ir.Constant(I32, 0)
+        return self.convert(self.expr(e.a), e.a.ty, e.ty)
+
+    def convert(self, v, src, dst):
+        if dst.kind in ("struct", "union", "array"):
+            return v
+        t = ity(dst)
+        if dst.kind == "bool":
+            if isinstance(v.type, ir.PointerType):
+                c = self.b.icmp_unsigned("!=", self.b.ptrtoint(v, I64), ir.Constant(I64, 0))
+            elif isinstance(v.type, ir.IntType):
+                c = self.b.icmp_unsigned("!=", v, ir.Constant(v.type, 0))
+            else:
+                c = self.b.fcmp_unordered("!=", v, ir.Constant(v.type, 0.0))
+            return self.b.zext(c, I8)
+        if v.type == t:
+            return v
+        if isinstance(t, ir.PointerType):
+            if isinstance(v.type, ir.PointerType):
+                return v
+            return self.b.inttoptr(self.int_cast(v, I64, not src.unsigned), P8)
+        if isinstance(t, ir.IntType):
+            if isinstance(v.type, ir.PointerType):
+                return self.int_cast(self.b.ptrtoint(v, I64), t, False)
+            if isinstance(v.type, ir.IntType):
+                return self.int_cast(v, t, not src.unsigned and src.kind != "bool")
+            return self.b.fptoui(v, t) if dst.unsigned else self.b.fptosi(v, t)
+        # to a float type
+        if isinstance(v.type, ir.IntType):
+            return self.b.uitofp(v, t) if (src.unsigned or src.kind == "bool") else self.b.sitofp(v, t)
+        if isinstance(v.type, ir.FloatType) and isinstance(t, ir.DoubleType):
+            return self.b.fpext(v, t)
+        return self.b.fptrunc(v, t)
+
+    def e_neg(self, e):
+        v = self.expr(e.a)
+        if e.ty.is_flt():
+            return self.b.fneg(v)
+        return self.b.sub(ir.Constant(v.type, 0), v)
+
+    def e_bitnot(self, e):
+        v = self.expr(e.a)
+        return self.b.xor(v, ir.Constant(v.type, (1 << v.type.width) - 1))
+
+    def e_not(self, e):
+        return self.b.zext(self.b.not_(self.truth(e.a)), I32)
+
+    def arith(self, op, a, b, ty):
+        f = ty.is_flt()
+        if op == "add":
+            return self.b.fadd(a, b) if f else self.b.add(a, b)
+        if op == "sub":
+            return self.b.fsub(a, b) if f else self.b.sub(a, b)
+        if op == "mul":
+            return self.b.fmul(a, b) if f else self.b.mul(a, b)
+        if op == "div":
+            return self.b.fdiv(a, b) if f else (self.b.udiv(a, b) if ty.unsigned else self.b.sdiv(a, b))
+        if op == "mod":
+            return self.b.frem(a, b) if f else (self.b.urem(a, b) if ty.unsigned else self.b.srem(a, b))
+        if op == "band":
+            return self.b.and_(a, b)
+        if op == "bor":
+            return self.b.or_(a, b)
+        if op == "bxor":
+            return self.b.xor(a, b)
+        if op == "shl":
+            return self.b.shl(a, b)
+        if op == "shr":
+            return self.b.lshr(a, b) if ty.unsigned else self.b.ashr(a, b)
+        raise CError(f"internal: {op}")
+
+    def _bin(self, e):
+        return self.arith(e.op, self.expr(e.a), self.expr(e.b), e.ty)
+
+    e_add = e_sub = e_mul = e_div = e_mod = e_band = e_bor = e_bxor = e_shl = e_shr = _bin
+
+    def e_ptradd(self, e):
+        p, i = self.expr(e.a), self.expr(e.b)
+        if e.val != 1:
+            i = self.b.mul(i, ir.Constant(I64, e.val))
+        return self.b.gep(p, [i])
+
+    def e_ptrsub(self, e):
+        p, i = self.expr(e.a), self.expr(e.b)
+        if e.val != 1:
+            i = self.b.mul(i, ir.Constant(I64, e.val))
+        return self.b.gep(p, [self.b.sub(ir.Constant(I64, 0), i)])
+
+    def e_ptrdiff(self, e):
+        a = self.b.ptrtoint(self.expr(e.a), I64)
+        b = self.b.ptrtoint(self.expr(e.b), I64)
+        d = self.b.sub(a, b)
+        return self.b.sdiv(d, ir.Constant(I64, e.val)) if e.val != 1 else d
+
+    def compare(self, e):
+        a, b = self.expr(e.a), self.expr(e.b)
+        op = {"eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}[e.op]
+        if isinstance(a.type, (ir.DoubleType, ir.FloatType)):
+            return self.b.fcmp_ordered(op, a, b) if op != "!=" else self.b.fcmp_unordered(op, a, b)
+        if isinstance(a.type, ir.PointerType):
+            a, b = self.b.ptrtoint(a, I64), self.b.ptrtoint(b, I64)
+            return self.b.icmp_unsigned(op, a, b)
+        if e.a.ty.unsigned:
+            return self.b.icmp_unsigned(op, a, b)
+        return self.b.icmp_signed(op, a, b)
+
+    def _cmp(self, e):
+        return self.b.zext(self.compare(e), I32)
+
+    e_eq = e_ne = e_lt = e_le = e_gt = e_ge = _cmp
+
+    def _logic(self, e):
+        t, f, end = self.new_block("lt"), self.new_block("lf"), self.new_block("lend")
+        self.cond_branch(e, t, f)
+        self.b.position_at_end(t)
+        self.b.branch(end)
+        self.b.position_at_end(f)
+        self.b.branch(end)
+        self.b.position_at_end(end)
+        phi = self.b.phi(I32)
+        phi.add_incoming(ir.Constant(I32, 1), t)
+        phi.add_incoming(ir.Constant(I32, 0), f)
+        return phi
+
+    e_logand = e_logor = _logic
+
+    def e_cond(self, e):
+        t, f, end = self.new_block("ct"), self.new_block("cf"), self.new_block("cend")
+        self.cond_branch(e.a, t, f)
+        self.b.position_at_end(t)
+        a = self.expr(e.b) if e.ty.kind != "void" or True else None
+        ta = self.b.block
+        self.branch(end)
+        self.b.position_at_end(f)
+        b = self.expr(e.c)
+        fb = self.b.block
+        self.branch(end)
+        self.b.position_at_end(end)
+        if e.ty.kind == "void" or a is None or b is None or a.type != b.type:
+            return ir.Constant(I32, 0)
+        phi = self.b.phi(a.type)
+        phi.add_incoming(a, ta)
+        phi.add_incoming(b, fb)
+        return phi
+
+    def e_elvis(self, e):
+        v = self.expr(e.a)
+        t, f, end = self.new_block("et"), self.new_block("ef"), self.new_block("eend")
+        cur = self.b.block
+        nz = self.b.icmp_unsigned("!=", self.int_cast(v, I64, False) if not isinstance(v.type, ir.IntType)
+                                  else v, ir.Constant(v.type if isinstance(v.type, ir.IntType) else I64, 0))
+        self.b.cbranch(nz, end, f)
+        self.b.position_at_end(f)
+        b = self.expr(e.b)
+        fb = self.b.block
+        self.b.branch(end)
+        self.b.position_at_end(end)
+        phi = self.b.phi(v.type)
+        phi.add_incoming(v, cur)
+        phi.add_incoming(b, fb)
+        del t
+        return phi
+
+    def e_stmtexpr(self, e):
+        items = e.body.body
+        for s in items[:-1]:
+            self.stmt(s)
+        if items and items[-1].op == "expr":
+            return self.expr(items[-1].a)
+        if items:
+            self.stmt(items[-1])
+        return ir.Constant(I32, 0)
+
+    # ---- calls
+    def e_call(self, e):
+        ft = e.val
+        abi = self.abi_of(ft)
+        fe = e.a
+        direct = None
+        if fe.op == "addr" and fe.a.op == "var" and fe.a.ty.kind == "func":
+            direct = self.declare_fn(fe.a.val)
+        elif fe.op == "var" and fe.ty.kind == "func":
+            direct = self.declare_fn(fe.val)
+        args = []
+        rc = self.classify(ft.ret, abi)
+        sret_mem = None
+        if rc[0] == "indirect":
+            sret_mem = self.tmp_mem(ft.ret)
+            args.append(sret_mem)
+        for k, a in enumerate(e.args):
+            pt = ft.params[k] if k < len(ft.params) else a.ty
+            v = self.expr(a)
+            if pt.kind in ("struct", "union"):
+                c = self.classify(pt, abi)
+                if c[0] == "indirect":
+                    cp = self.tmp_mem(pt)
+                    self.copy(cp, v, pt.size)
+                    args.append(cp)
+                else:
+                    off = 0
+                    for part in c[1]:
+                        args.append(self.load_raw(self.ptr_add(v, off), part))
+                        off += 8
+            else:
+                args.append(v)
+        if direct is not None:
+            callee = direct
+        else:
+            fty, _ = self.fn_type(ft)
+            callee = self.b.bitcast(self.expr(fe), fty.as_pointer())
+        r = self.b.call(callee, args)
+        if direct is None and ft.abi == "sysv_abi" and self.tgt.win:
+            r.calling_convention = "x86_64_sysvcc"
+        if ft.ret.kind == "void":
+            return ir.Constant(I32, 0)
+        if sret_mem is not None:
+            return sret_mem
+        if ft.ret.kind in ("struct", "union"):
+            mem = self.tmp_mem(ft.ret)
+            parts = rc[1]
+            if len(parts) == 1:
+                self.store_raw(r, mem, parts[0])
+            else:
+                off = 0
+                for k, part in enumerate(parts):
+                    self.store_raw(self.b.extract_value(r, k), self.ptr_add(mem, off), part)
+                    off += 8
+            return mem
+        return r
+
+    def e_builtin(self, e):
+        name = e.val
+        a = e.args
+        intr = lambda nm, ret, ats: self.m.globals.get(nm) or ir.Function(self.m, ir.FunctionType(ret, ats), name=nm)
+        if name in ("__builtin_unreachable", "__builtin_trap", "__builtin_abort"):
+            if name != "__builtin_unreachable":
+                f = self.m.globals.get("abort") or ir.Function(self.m, ir.FunctionType(VOID, []), name="abort")
+                self.b.call(f, [])
+            self.b.unreachable()
+            self.b.position_at_end(self.new_block("after"))
+            return ir.Constant(I32, 0)
+        if name in ("__builtin_memcpy", "__builtin_memmove", "__builtin_memset"):
+            cname = name[10:]
+            sz = self.int_cast(self.expr(a[2]), I64, False)
+            if cname == "memset":
+                f = self.m.globals.get("memset") or ir.Function(self.m, ir.FunctionType(P8, [P8, I32, I64]),
+                                                                  name="memset")
+                return self.b.call(f, [self.expr(a[0]), self.int_cast(self.expr(a[1]), I32, True), sz])
+            f = self.m.globals.get(cname) or ir.Function(self.m, ir.FunctionType(P8, [P8, P8, I64]), name=cname)
+            return self.b.call(f, [self.expr(a[0]), self.expr(a[1]), sz])
+        if name in ("__builtin_clz", "__builtin_clzl", "__builtin_clzll", "__builtin_ctz", "__builtin_ctzl",
+                    "__builtin_ctzll", "__builtin_popcount", "__builtin_popcountl", "__builtin_popcountll"):
+            v = self.expr(a[0])
+            w = v.type.width
+            base = "ctlz" if "clz" in name else "cttz" if "ctz" in name else "ctpop"
+            f = intr(f"llvm.{base}.i{w}", v.type, [v.type] + ([I1] if base != "ctpop" else []))
+            r = self.b.call(f, [v] + ([ir.Constant(I1, 0)] if base != "ctpop" else []))
+            return self.int_cast(r, I32, False)
+        if name in ("__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64"):
+            v = self.expr(a[0])
+            f = intr(f"llvm.bswap.i{v.type.width}", v.type, [v.type])
+            return self.b.call(f, [v])
+        if name in ("__builtin_add_overflow", "__builtin_sub_overflow", "__builtin_mul_overflow"):
+            x, y = self.expr(a[0]), self.expr(a[1])
+            rt = a[2].ty.base
+            t = ity(rt)
+            x = self.convert(x, a[0].ty, rt)
+            y = self.convert(y, a[1].ty, rt)
+            op = name[10:13]
+            s = "u" if rt.unsigned else "s"
+            f = intr(f"llvm.{s}{op}.with.overflow.i{t.width}", ir.LiteralStructType([t, I1]), [t, t])
+            r = self.b.call(f, [x, y])
+            self.store_raw(self.b.extract_value(r, 0), self.expr(a[2]), t)
+            return self.b.zext(self.b.extract_value(r, 1), I8)
+        if name in ("__builtin_isnan", "__builtin_isinf", "__builtin_isfinite"):
+            v = self.expr(a[0])
+            if name == "__builtin_isnan":
+                return self.b.zext(self.b.fcmp_unordered("uno", v, v), I32)
+            f = intr(f"llvm.fabs.f{64 if isinstance(v.type, ir.DoubleType) else 32}", v.type, [v.type])
+            av = self.b.call(f, [v])
+            inf = ir.Constant(v.type, float("inf"))
+            if name == "__builtin_isinf":
+                return self.b.zext(self.b.fcmp_ordered("==", av, inf), I32)
+            return self.b.zext(self.b.fcmp_ordered("<", av, inf), I32)
+        if name in ("__builtin_huge_val", "__builtin_inf", "__builtin_infinity"):
+            return ir.Constant(F64, float("inf"))
+        if name == "__builtin_nan":
+            return ir.Constant(F64, float("nan"))
+        if name in ("__builtin_fabs", "__builtin_sqrt"):
+            v = self.convert(self.expr(a[0]), a[0].ty, e.ty)
+            f = intr(f"llvm.{name[10:]}.f64", F64, [F64])
+            return self.b.call(f, [v])
+        if name == "__builtin_va_start":
+            raise CError("variadic function definitions are not supported by ANX C yet (va_start)")
+        if name == "__builtin_va_end":
+            return ir.Constant(I32, 0)
+        if name == "__builtin_frame_address":
+            f = intr("llvm.frameaddress.p0i8", P8, [I32])
+            return self.b.call(f, [ir.Constant(I32, 0)])
+        if name == "__builtin_alloca":
+            sz = self.int_cast(self.expr(a[0]), I64, False)
+            return self.b.alloca(I8, sz)
+        raise CError(f"{name} is not supported by ANX C yet")
+
+
+def _safe(name):
+    return "".join(c if c.isalnum() or c == "_" else "_" for c in name)

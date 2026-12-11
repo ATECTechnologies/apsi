@@ -1,0 +1,35 @@
+"""ANX C: Apsi's own C compiler. C source -> IR (apsi/anxc/gen.py) -> machine code by ANX. No other C compiler:
+the headers of the C library come from apsi/anxc/include (declarations only; the library itself is the system's).
+
+    module = compile_file("program.c", target=Target("linux", "x86_64"), include_dirs=[...])
+"""
+import os
+
+from .ctype import Target
+from .lex import CError, Preprocessor
+from .parse import Parser
+from .gen import Gen
+
+INCLUDE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "include")
+
+
+def predefined(tgt):
+    d = {"__ANXC__": 1, "__STDC__": 1, "__STDC_VERSION__": "201112L", "__x86_64__": 1 if tgt.arch == "x86_64" else None,
+         "__aarch64__": 1 if tgt.arch == "aarch64" else None, "__LP64__": None if tgt.win else 1,
+         "_WIN32": 1 if tgt.win else None, "_WIN64": 1 if tgt.win else None,
+         "__linux__": 1 if tgt.os == "linux" else None, "__APPLE__": 1 if tgt.os == "macos" else None,
+         "__CHAR_BIT__": 8, "__SIZEOF_POINTER__": 8, "__SIZEOF_LONG__": tgt.long_size,
+         "__BYTE_ORDER__": 1234, "__ORDER_LITTLE_ENDIAN__": 1234, "__ORDER_BIG_ENDIAN__": 4321,
+         "__clang__": 1 if tgt.win else None}
+    return {k: v for k, v in d.items() if v is not None}
+
+
+def compile_file(path, target=None, include_dirs=(), defines=None):
+    tgt = target or Target()
+    d = predefined(tgt)
+    d.update(defines or {})
+    pp = Preprocessor([INCLUDE] + list(include_dirs), d)
+    toks = pp.run(path)
+    p = Parser(toks, tgt)
+    objs = p.program()
+    return Gen(tgt).program(objs)
