@@ -30,7 +30,7 @@ def _load():
         return _lib
     from .compile_cache import cache_dir
     import pkgutil
-    names = ("apsi_gfxlib.c", "apsi_vk.c", "apsi_vkgfx.c", "apsi_vkdefs.h")
+    names = ("apsi_gfxlib.c", "apsi_vk.c", "apsi_vkgfx.c", "apsi_vkwin.c", "apsi_vkdefs.h")
     srcs = {n: pkgutil.get_data("apsi", "aot/rt/" + n) for n in names}     # (also from inside a built app)
     h = hashlib.sha256()
     for n in names:
@@ -71,6 +71,19 @@ def _load():
     L.apsi_vk_texture_free.restype = None
     L.apsi_vk_draw.restype = ctypes.c_int
     L.apsi_vk_error.restype = ctypes.c_char_p
+    i32, dbl = ctypes.c_int, ctypes.c_double
+    L.apsi_win_open.argtypes = [ctypes.c_char_p, i32, i32, i32]
+    L.apsi_win_open.restype = i32
+    L.apsi_win_poll.argtypes = [i32]
+    L.apsi_win_poll.restype = i32
+    L.apsi_win_key.argtypes = [i32, ctypes.c_char_p, i32]
+    L.apsi_win_key.restype = i32
+    L.apsi_win_mouse.argtypes = [i32, P, P, P, P, P]
+    L.apsi_win_size.argtypes = [i32, P, P]
+    L.apsi_win_title.argtypes = [i32, ctypes.c_char_p]
+    L.apsi_win_close.argtypes = [i32]
+    L.apsi_win_present.argtypes = [i32, P, sz, P, sz, P, u32, u32, i32, P, P, P, P, P, P, i32]
+    L.apsi_win_present.restype = i32
     L.apsi_sdf.argtypes = [P, ctypes.c_int64, ctypes.c_int64, P]
     L.apsi_sdf.restype = ctypes.c_int
     L.apsi_vk_draw_device.restype = ctypes.c_char_p
@@ -230,7 +243,7 @@ def _flags(cull, reverse_z, blend, depth):
     raise RuntimeErr(f'gfx: blend is "alpha", "add" or none, not {blend!r}')
 
 
-def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color, keep=False):
+def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color, keep=False, window=0):
     v_spv, f_spv, vst, fst, order = pipeline(vs, fs)
     verts = _arr(vertices, "the vertices")
     floats = sum(t.n if t.kind == "vec" else 1 for _, t in vst.inputs)
@@ -269,6 +282,17 @@ def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color, k
             tw.append(w), th.append(h), alive.append(t)
     n = len(kinds)
     L = _load()
+    if window:
+        cl = np.asarray(list(clear) if clear is not None else [0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+        vsb, fsb = ctypes.create_string_buffer(v_spv, len(v_spv)), ctypes.create_string_buffer(f_spv, len(f_spv))
+        rc = L.apsi_win_present(
+            window, vsb, len(v_spv), fsb, len(f_spv), verts.ctypes.data_as(ctypes.c_void_p), verts.shape[0], floats, n,
+            (ctypes.c_int * max(n, 1))(*kinds), (ctypes.c_void_p * max(n, 1))(*datas),
+            (ctypes.c_size_t * max(n, 1))(*sizes), (ctypes.c_uint32 * max(n, 1))(*tw),
+            (ctypes.c_uint32 * max(n, 1))(*th), cl.ctypes.data_as(ctypes.c_void_p), int(cull))
+        if rc != 0:
+            raise RuntimeErr("gfx: " + (L.apsi_vk_error() or b"").decode(errors="replace"))
+        return None
     w, h = int(width), int(height)
     color = np.empty((h, w, 4), dtype=np.float32) if want_color and not keep else None
     depth = np.empty((h, w), dtype=np.float32) if not want_color and not keep else None
@@ -441,6 +465,92 @@ def look_at_relative(eye, target, up):
     return look_at([0.0, 0.0, 0.0], _arr(target, "look_at_relative").reshape(3) - e, up)
 
 
+# ---------------------------------------------------------------- windows
+class Window:
+    """a window drawn with Vulkan: `while win.open():` ... `win.present(vs, fs, vertices, resources)`"""
+
+    def __init__(self, title="Apsi", width=1280, height=720, vsync=True):
+        L = _load()
+        self.id = L.apsi_win_open(str(title).encode(), int(width), int(height), 1 if vsync else 0)
+        if self.id <= 0:
+            msg = (L.apsi_vk_error() or b"").decode(errors="replace")
+            raise RuntimeErr(f"gfx.window: {msg}")
+        self._frames = 0
+
+    def open(self):
+        """handles the window's events; false once it was closed"""
+        return self.id > 0 and bool(_lib.apsi_win_poll(self.id))
+
+    def key(self, name):
+        """held down: "a".."z", "0".."9", "space", "enter", "escape", "left", "right", "up", "down", "shift", ..."""
+        return self._key(name, 0)
+
+    def pressed(self, name):
+        """went down this frame"""
+        return self._key(name, 1)
+
+    def released(self, name):
+        return self._key(name, 2)
+
+    def _key(self, name, mode):
+        r = _lib.apsi_win_key(self.id, str(name).lower().encode(), mode)
+        if r < 0:
+            raise RuntimeErr(f'gfx: no key named "{name}" (letters, digits, space, enter, escape, tab, backspace, '
+                             'left, right, up, down, shift, ctrl, alt, f1..f12, delete, home, end, pageup, pagedown)')
+        return bool(r)
+
+    def mouse(self):
+        """(x, y) in pixels from the top-left corner"""
+        x, y, b, p, wh = ctypes.c_double(), ctypes.c_double(), ctypes.c_int(), ctypes.c_int(), ctypes.c_double()
+        _lib.apsi_win_mouse(self.id, ctypes.byref(x), ctypes.byref(y), ctypes.byref(b), ctypes.byref(p),
+                            ctypes.byref(wh))
+        self._b, self._p, self._wheel = b.value, p.value, wh.value
+        return (x.value, y.value)
+
+    def button(self, n=1):
+        """mouse button n (1 left, 2 right, 3 middle) held down"""
+        self.mouse()
+        return bool(self._b & (1 << (n - 1)))
+
+    def clicked(self, n=1):
+        self.mouse()
+        return bool(self._p & (1 << (n - 1)))
+
+    def wheel(self):
+        self.mouse()
+        return self._wheel
+
+    def size(self):
+        w, h = ctypes.c_int(), ctypes.c_int()
+        _lib.apsi_win_size(self.id, ctypes.byref(w), ctypes.byref(h))
+        return (w.value, h.value)
+
+    def title(self, text):
+        _lib.apsi_win_title(self.id, str(text).encode())
+
+    def present(self, vs, fs, vertices, resources=None, clear=None, cull=False, reverse_z=False, blend=None,
+                depth=True):
+        """draw a frame at the window's size and show it"""
+        _draw(vs, fs, vertices, resources or {}, 0, 0, clear, _flags(cull, reverse_z, blend, depth), True,
+              window=self.id)
+        self._frames += 1
+
+    def close(self):
+        if self.id > 0 and _lib is not None:
+            _lib.apsi_win_close(self.id)
+        self.id = 0
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:                                   # noqa: BLE001
+            pass
+
+
+def window(title="Apsi", width=1280, height=720, vsync=True):
+    return Window(title, width, height, vsync)
+
+
 # ---------------------------------------------------------------- 2D
 def ortho2d(width, height):
     """pixel coordinates for 2D: (0, 0) the top-left corner, (width, height) the bottom-right, y down"""
@@ -480,4 +590,4 @@ def module():
             "translate": translate, "scale": scale, "rotate": rotate, "quat": quat, "quat_mul": quat_mul,
             "quat_normalize": quat_normalize, "quat_rotate": quat_rotate, "quat_matrix": quat_matrix,
             "slerp": slerp, "relative": relative, "look_at_relative": look_at_relative, "ortho2d": ortho2d,
-            "sprite": sprite, "sdf": sdf}
+            "sprite": sprite, "sdf": sdf, "window": window}

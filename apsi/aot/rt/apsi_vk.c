@@ -88,6 +88,14 @@ const char *apsi_vk_error(void) { return vk_err; }
 
 static void *vk_lib;
 static PFN_vkGetInstanceProcAddr vk_gipa;
+static int vk_wsi;                                    /* the instance and device can present to windows */
+#if defined(_WIN32)
+#define VK_PLATFORM_SURFACE "VK_KHR_win32_surface"
+#elif defined(__APPLE__)
+#define VK_PLATFORM_SURFACE "VK_EXT_metal_surface"
+#else
+#define VK_PLATFORM_SURFACE "VK_KHR_xlib_surface"
+#endif
 
 static int load_loader(void) {
 #ifdef _WIN32
@@ -138,7 +146,25 @@ int apsi_vk_init(void) {
     vkCreateInstance = (PFN_vkCreateInstance)vk_gipa(NULL, "vkCreateInstance");
     if (!vkCreateInstance) { snprintf(vk_err, sizeof vk_err, "Vulkan: no vkCreateInstance"); return 0; }
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "apsi", 1, "apsi", 1, VK_API_VERSION_1_1};
-    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 0, NULL};
+    /* windows (gfx.window): the surface extensions, when the driver has them (offscreen and compute need none) */
+    const char *iext[2];
+    uint32_t niext = 0;
+    PFN_vkEnumerateInstanceExtensionProperties enum_iext =
+        (PFN_vkEnumerateInstanceExtensionProperties)vk_gipa(NULL, "vkEnumerateInstanceExtensionProperties");
+    if (enum_iext && !getenv("APSI_VK_NO_WINDOW")) {
+        uint32_t ne = 0;
+        enum_iext(NULL, &ne, NULL);
+        VkExtensionProperties *ep = (VkExtensionProperties *)calloc(ne ? ne : 1, sizeof *ep);
+        enum_iext(NULL, &ne, ep);
+        int has_surface = 0, has_platform = 0;
+        for (uint32_t i = 0; i < ne; i++) {
+            if (!strcmp(ep[i].extensionName, "VK_KHR_surface")) has_surface = 1;
+            if (!strcmp(ep[i].extensionName, VK_PLATFORM_SURFACE)) has_platform = 1;
+        }
+        free(ep);
+        if (has_surface && has_platform) { iext[0] = "VK_KHR_surface"; iext[1] = VK_PLATFORM_SURFACE; niext = 2; vk_wsi = 1; }
+    }
+    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, niext, iext};
     if (vkCreateInstance(&ici, NULL, &vk_inst) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: no instance"); return 0; }
     if (!load_instance_fns()) return 0;
     uint32_t n = 0;
@@ -180,7 +206,20 @@ int apsi_vk_init(void) {
     VkDeviceQueueCreateInfo qci[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, vk_qfam, 1, &prio},
                                       {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, (uint32_t)gfam, 1, &prio}};
     uint32_t nqci = gfam >= 0 && (uint32_t)gfam != vk_qfam ? 2 : 1;
-    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, nqci, qci, 0, NULL, 0, NULL, NULL};
+    const char *dext[1];
+    uint32_t ndext = 0;
+    if (vk_wsi) {                                     /* presenting to a window: VK_KHR_swapchain */
+        PFN_vkEnumerateDeviceExtensionProperties enum_dext =
+            (PFN_vkEnumerateDeviceExtensionProperties)vk_gipa(vk_inst, "vkEnumerateDeviceExtensionProperties");
+        uint32_t ne = 0;
+        if (enum_dext) enum_dext(vk_phys, NULL, &ne, NULL);
+        VkExtensionProperties *ep = (VkExtensionProperties *)calloc(ne ? ne : 1, sizeof *ep);
+        if (enum_dext) enum_dext(vk_phys, NULL, &ne, ep);
+        for (uint32_t i = 0; i < ne; i++) if (!strcmp(ep[i].extensionName, "VK_KHR_swapchain")) { dext[0] = "VK_KHR_swapchain"; ndext = 1; }
+        free(ep);
+        if (!ndext) vk_wsi = 0;
+    }
+    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, nqci, qci, 0, NULL, ndext, dext, NULL};
     if (vkCreateDevice(vk_phys, &dci, NULL, &vk_dev) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: no device"); return 0; }
     vkGetDeviceQueue(vk_dev, vk_qfam, 0, &vk_queue);
     if (gfam >= 0) vkGetDeviceQueue(vk_dev, (uint32_t)gfam, 0, &vk_gqueue);

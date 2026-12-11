@@ -387,6 +387,8 @@ int apsi_vk_texture_size(int k, uint32_t *w, uint32_t *h) {
     return 0;
 }
 
+#include "apsi_vkwin.c"
+
 /* Draw nverts vertices (triangles) with a vertex stage and a fragment stage (fs NULL: depth only).
    verts: vfloats floats per vertex. Resources in binding order: kind 0 a uniform block (res_data, res_size bytes,
    std140), kind 1 a texture (res_data float RGBA, tex_w x tex_h). Results: color_out w*h*4 floats (may be NULL),
@@ -499,6 +501,10 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
         }
         if (nw) vkUpdateDescriptorSets(vk_dev, nw, ws, 0, NULL);
     }
+    if (gfx_present_to && (!g->color || !gwin_acquire(gfx_present_to))) {
+        if (!g->color) snprintf(vk_err, sizeof vk_err, "window: present needs a @fragment stage");
+        goto done;
+    }
     gfx_begin();
     for (int i = 0; i < nres; i++) if (kinds[i] == 1)        /* textures from the processor: rows bottom-up */
         gtex_fill(gfx_cbuf, tb[i]->buf, tex[i].img, tex_w[i], tex_h[i], 16, VK_IMAGE_LAYOUT_UNDEFINED);
@@ -518,6 +524,7 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     if (vb) { VkDeviceSize zero = 0; vkCmdBindVertexBuffers(gfx_cbuf, 0, 1, &vb->buf, &zero); }
     if (nverts) vkCmdDraw(gfx_cbuf, nverts, 1, 0, 0);
     vkCmdEndRenderPass(gfx_cbuf);
+    if (gfx_present_to) gwin_record_blit(gfx_present_to, color.img, w, h);
     VkBufferImageCopy c;
     memset(&c, 0, sizeof c);
     c.imageSubresource.layerCount = 1; c.imageExtent.width = w; c.imageExtent.height = h; c.imageExtent.depth = 1;
@@ -534,10 +541,14 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(gfx_cbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     vkEndCommandBuffer(gfx_cbuf);
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &gfx_cbuf, 0, NULL};
+    VkFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, gfx_present_to ? 1u : 0u,
+                       gfx_present_to ? &gfx_present_to->acquired : NULL, gfx_present_to ? &wait_stage : NULL, 1,
+                       &gfx_cbuf, 0, NULL};
     vkResetFences(vk_dev, 1, &gfx_fence);
     if (vkQueueSubmit(vk_gqueue, 1, &si, gfx_fence) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: submit"); goto done; }
     if (vkWaitForFences(vk_dev, 1, &gfx_fence, 1, ~0ULL) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: the device was lost while drawing"); goto done; }
+    if (gfx_present_to && !gwin_present(gfx_present_to)) goto done;
     if (cb) memcpy(color_out, cb->map, (size_t)w * h * 16);
     if (db) {
         if (gfx_depth_fmt == VK_FORMAT_D16_UNORM) {
@@ -624,4 +635,19 @@ int apsi_sdf(const float *mask, int64_t w, int64_t h, float *out) {
             out[i] = mask[i] > 0.5f ? -(float)(sqrt(in[i]) - 0.5) : (float)(sqrt(outside[i]) - 0.5);
     free(in); free(outside);
     return ok ? 0 : -1;
+}
+
+/* draw a frame into window id at its size (same arguments as apsi_vk_draw, without the size and the outputs) */
+int apsi_win_present(int id, const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn, const float *verts,
+                     uint32_t nverts, uint32_t vfloats, int nres, const int *kinds, const void *const *res_data,
+                     const size_t *res_size, const uint32_t *tex_w, const uint32_t *tex_h, const float *clear, int flags) {
+    GWin *g = gwin_get(id);
+    if (!g) { snprintf(vk_err, sizeof vk_err, "window: closed"); return -1; }
+    if (!fs) { snprintf(vk_err, sizeof vk_err, "window: present needs a @fragment stage"); return -1; }
+    if (!gwin_swapchain(g)) return g->w && g->h ? -1 : 0;   /* (minimised: skip the frame) */
+    gfx_present_to = g;
+    int rc = apsi_vk_draw(vs, vsn, fs, fsn, verts, nverts, vfloats, nres, kinds, res_data, res_size, tex_w, tex_h,
+                          g->sw, g->sh, clear, flags, NULL, NULL, NULL, NULL);
+    gfx_present_to = NULL;
+    return rc;
 }

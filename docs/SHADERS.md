@@ -125,6 +125,30 @@ let lit = gfx.draw(vs, fs, verts, {"scene": scene, "shadow_map": shadow}, 1280, 
   note Apsi writes into the SPIR-V); `tests/test_gfx.py` draws a lit scene with a shadow map on lavapipe and
   compares the three. In compiled programs all drawing stages share one resource numbering.
 
+### Windows
+
+```
+let win = gfx.window("My game", 1280, 720, vsync=true)
+while win.open():
+    if win.pressed("escape"):
+        break
+    let (mx, my) = win.mouse()
+    win.present(vs, fs, vertices, {"scene": scene}, clear=[0.0, 0.0, 0.0, 1.0])
+win.close()
+```
+
+- `win.open()` handles the window's events and is false once it is closed; `win.key(name)` (held),
+  `win.pressed(name)` / `win.released(name)` (this frame), `win.mouse()`, `win.button(n)`, `win.clicked(n)`,
+  `win.wheel()`, `win.size()`, `win.title(text)`. Keys: letters, digits, space, enter, escape, tab, backspace,
+  arrows (left, right, up, down), shift, ctrl, alt, f1..f12, delete, home, end, pageup, pagedown.
+- `win.present(...)` takes what `gfx.draw` takes and draws at the window's size into a Vulkan swap chain (made
+  again when the window is resized). The picture is drawn in float (HDR) and copied to an sRGB window image, which
+  converts linear colours to sRGB: tone-map HDR in the shader first. `vsync=false` asks for the lowest latency the
+  driver offers (mailbox, else immediate).
+- X11 on Linux (libX11 is opened only when a window is), Win32 on Windows. Measured here under Xvfb with lavapipe
+  (Vulkan on the processor): a 320 x 240 triangle at 1.4 ms a frame, both engines (tests/test_gfx_window.py checks a
+  screenshot). The Windows window code compiles with MinGW but has not run on Windows yet; macOS has no window yet.
+
 ### Steady 3D
 
 - `reverse_z=true` with `gfx.perspective_reverse_z(fov_y, aspect, near)`: depth 1 at near and 0 at infinity (no far
@@ -147,5 +171,5 @@ let lit = gfx.draw(vs, fs, verts, {"scene": scene, "shadow_map": shadow}, 1280, 
 
 ## Not yet
 
-Windows and swap chains, buffers of vectors / structs from Apsi, shared (workgroup) memory and
+Windows on macOS, several frames in flight (each present now waits for its frame), buffers of vectors / structs from Apsi, shared (workgroup) memory and
 atomics.

@@ -18,6 +18,8 @@ def structs():
     out = []
     for m in re.finditer(r"typedef (struct|union) (\w+) \{(.*?)\}\s*(\w+);", src, re.S):
         name, body = m.group(2), m.group(3)
+        if "Win32" in name:                                 # (needs windows.h: checked by its Windows build)
+            continue
         fields = []
         for decl in body.split(";"):
             decl = re.sub(r"\[[^\]]*\]", "", decl).strip()
@@ -31,7 +33,10 @@ def structs():
 
 
 def program(header, items):
-    lines = ["#include <stdio.h>", "#include <stddef.h>", f'#include "{header}"', "int main(void) {"]
+    lines = ["#include <stdio.h>", "#include <stddef.h>", f'#include "{header}"']
+    if header == REAL:                                     # (the X11 surface struct lives in its own header)
+        lines += ["#include <X11/Xlib.h>", "#include <vulkan/vulkan_xlib.h>"]
+    lines.append("int main(void) {")
     for name, fields in items:
         lines.append(f'    printf("{name} %zu\\n", sizeof({name}));')
         if name in SKIP:
@@ -42,7 +47,8 @@ def program(header, items):
     return "\n".join(lines)
 
 
-@pytest.mark.skipif(not (os.path.exists(REAL) and shutil.which("cc")), reason="needs vulkan_core.h and cc")
+@pytest.mark.skipif(not (os.path.exists(REAL) and os.path.exists("/usr/include/X11/Xlib.h") and shutil.which("cc")),
+                    reason="needs vulkan_core.h, Xlib.h and cc")
 def test_layouts_match_the_real_header(tmp_path):
     items = structs()
     assert len(items) > 40

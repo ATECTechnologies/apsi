@@ -234,3 +234,37 @@ fn sprite(x, y, w, h, u0=0.0, v0=0.0, u1=1.0, v1=1.0, *extra):
 
 
 fn sdf(mask) = __gfx_sdf(mask)
+
+
+# ---------------------------------------------------------------- windows (as apsi/gfx.py)
+class Window:
+    fn __init__(self, title="Apsi", width=1280, height=720, vsync=true):
+        self.id = __gfx_win_open(str(title), int(width), int(height), vsync)
+
+    fn open(self) = self.id > 0 and __gfx_win_poll(self.id)
+    fn key(self, name) = __gfx_win_key(self.id, str(name).lower(), 0)
+    fn pressed(self, name) = __gfx_win_key(self.id, str(name).lower(), 1)
+    fn released(self, name) = __gfx_win_key(self.id, str(name).lower(), 2)
+
+    fn mouse(self):
+        let m = __gfx_win_mouse(self.id)
+        return (m[0], m[1])
+
+    fn button(self, n=1) = (__gfx_win_mouse(self.id)[2] >> (n - 1)) % 2 == 1
+    fn clicked(self, n=1) = (__gfx_win_mouse(self.id)[3] >> (n - 1)) % 2 == 1
+    fn wheel(self) = __gfx_win_mouse(self.id)[4]
+    fn size(self) = __gfx_win_size(self.id)
+    fn title(self, text) = __gfx_win_title(self.id, str(text))
+
+    fn present(self, vs, fs, vertices, resources=none, clear=none, cull=false, reverse_z=false, blend=none,
+               depth=true):
+        __gfx_draw(vs, fs, vertices, resources if resources != none else {}, 0, 0, clear,
+                   _flags(cull, reverse_z, blend, depth), false, self.id)
+
+    fn close(self):
+        if self.id > 0:
+            __gfx_win_close(self.id)
+        self.id = 0
+
+
+fn window(title="Apsi", width=1280, height=720, vsync=true) = Window(title, width, height, vsync)

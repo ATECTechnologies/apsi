@@ -132,8 +132,9 @@ BI(lb_gfx_draw) {
     int nres = 0;
     gfx_note(vs, res, 32, &nres);
     if (fs) gfx_note(fs, res, 32, &nres);
+    int win = n > 9 && a[9].t == T_INT ? (int)a[9].i : 0;      /* a window to present to (gfx.window) */
     int64_t w = a[4].t == T_INT ? a[4].i : 0, h = a[5].t == T_INT ? a[5].i : 0;
-    if (w < 1 || h < 1 || w > 16384 || h > 16384) a_error("ValueError", "gfx.draw: width and height are 1..16384");
+    if (!win && (w < 1 || h < 1 || w > 16384 || h > 16384)) a_error("ValueError", "gfx.draw: width and height are 1..16384");
     /* vertices */
     uint32_t comps[16] = {0};
     int nin = spv_vertex_inputs((const uint32_t *)vs->s, (size_t)vs->len / 4, comps, 16);
@@ -195,6 +196,15 @@ BI(lb_gfx_draw) {
     float clear[4] = {0, 0, 0, 1};
     if (a[6].t != T_NONE && gfx_floats(a[6], clear, 4) != 4) a_error("ValueError", "gfx.draw: clear is 4 numbers (red, green, blue, alpha)");
     int cull = a[7].t == T_INT ? (int)a[7].i : a_truthy(a[7]) ? 1 : 0, keep = a_truthy(a[8]);   /* draw flags */
+    if (win) {
+        int rc = apsi_win_present(win, (const uint32_t *)vs->s, (size_t)vs->len, fs ? (const uint32_t *)fs->s : NULL,
+                                  fs ? (size_t)fs->len : 0, verts, (uint32_t)nverts, vfloats, nres, kinds, datas, sizes,
+                                  tw, th, clear, cull);
+        free(verts);
+        for (int i = 0; i < nres; i++) free(owned[i]);
+        if (rc != 0) a_error("RuntimeError", "gfx: %s", apsi_vk_error());
+        return A_NONE;
+    }
     float *color = NULL, *depth = NULL;
     if (!keep) {
         if (depth_only) depth = (float *)malloc((size_t)(w * h * 4));
@@ -264,8 +274,43 @@ BI(lb_gfx_sdf) {
     return r;
 }
 
+/* windows: __gfx_win_open(title, w, h, vsync) -> id; __gfx_win_poll(id) -> bool; __gfx_win_key(id, name, mode);
+   __gfx_win_mouse(id) -> (x, y, buttons, pressed, wheel); __gfx_win_size(id) -> (w, h); __gfx_win_title; __gfx_win_close */
+BI(lb_gfx_win_open) {
+    (void)self; (void)kw; (void)n;
+    int id = apsi_win_open(STR(a[0])->s, (int)a[1].i, (int)a[2].i, a_truthy(a[3]));
+    if (id <= 0) a_error("RuntimeError", "gfx.window: %s", apsi_vk_error());
+    return a_int(id);
+}
+BI(lb_gfx_win_poll) { (void)self; (void)kw; (void)n; return a_bool(apsi_win_poll((int)a[0].i)); }
+BI(lb_gfx_win_key) {
+    (void)self; (void)kw; (void)n;
+    int r = apsi_win_key((int)a[0].i, STR(a[1])->s, (int)a[2].i);
+    if (r < 0) a_error("KeyError", "gfx: no key named \"%s\" (letters, digits, space, enter, escape, tab, backspace, left, right, up, down, shift, ctrl, alt, f1..f12, delete, home, end, pageup, pagedown)", STR(a[1])->s);
+    return a_bool(r);
+}
+BI(lb_gfx_win_mouse) {
+    (void)self; (void)kw; (void)n;
+    double x, y, wh; int b, p;
+    apsi_win_mouse((int)a[0].i, &x, &y, &b, &p, &wh);
+    AV items[5] = {a_float(x), a_float(y), a_int(b), a_int(p), a_float(wh)};
+    return a_tuple(5, items);
+}
+BI(lb_gfx_win_size) {
+    (void)self; (void)kw; (void)n;
+    int w, h;
+    apsi_win_size((int)a[0].i, &w, &h);
+    AV items[2] = {a_int(w), a_int(h)};
+    return a_tuple(2, items);
+}
+BI(lb_gfx_win_title) { (void)self; (void)kw; (void)n; apsi_win_title((int)a[0].i, STR(a[1])->s); return A_NONE; }
+BI(lb_gfx_win_close) { (void)self; (void)kw; (void)n; apsi_win_close((int)a[0].i); return A_NONE; }
+
 BI(lb_gfx_device) { (void)self; (void)kw; (void)n; (void)a; return a_str(apsi_vk_draw_device()); }
 
 static const TEnt gfx_builtins[] = {
     {"__gfx_draw", lb_gfx_draw}, {"__gfx_texture", lb_gfx_texture}, {"__gfx_texture_free", lb_gfx_texture_free},
-    {"__gfx_device", lb_gfx_device}, {"__gfx_sdf", lb_gfx_sdf}, {NULL, NULL}};
+    {"__gfx_device", lb_gfx_device}, {"__gfx_sdf", lb_gfx_sdf}, {"__gfx_win_open", lb_gfx_win_open},
+    {"__gfx_win_poll", lb_gfx_win_poll}, {"__gfx_win_key", lb_gfx_win_key}, {"__gfx_win_mouse", lb_gfx_win_mouse},
+    {"__gfx_win_size", lb_gfx_win_size}, {"__gfx_win_title", lb_gfx_win_title}, {"__gfx_win_close", lb_gfx_win_close},
+    {NULL, NULL}};

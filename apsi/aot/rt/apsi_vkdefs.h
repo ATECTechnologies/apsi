@@ -71,6 +71,7 @@ typedef uint64_t VkBuffer, VkDeviceMemory, VkShaderModule, VkPipeline, VkPipelin
 #define VK_PIPELINE_STAGE_TRANSFER_BIT 0x1000
 #define VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT 0x800
 #define VK_PIPELINE_STAGE_HOST_BIT 0x4000
+#define VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT 0x2000
 #define VK_ACCESS_SHADER_READ_BIT 0x20
 #define VK_ACCESS_SHADER_WRITE_BIT 0x40
 #define VK_ACCESS_TRANSFER_READ_BIT 0x800
@@ -402,6 +403,57 @@ typedef struct VkDescriptorImageInfo { VkSampler sampler; VkImageView imageView;
 typedef struct VkFormatProperties { VkFlags linearTilingFeatures, optimalTilingFeatures, bufferFeatures; }
     VkFormatProperties;
 
+/* ---- windows: surfaces, swap chains (VK_KHR_surface, VK_KHR_swapchain, the platform's surface) */
+typedef struct VkExtensionProperties { char extensionName[256]; uint32_t specVersion; } VkExtensionProperties;
+typedef uint64_t VkSurfaceKHR, VkSwapchainKHR;
+#define VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO 9
+#define VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR 1000001000
+#define VK_STRUCTURE_TYPE_PRESENT_INFO_KHR 1000001001
+#define VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR 1000004000
+#define VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR 1000009000
+#define VK_IMAGE_LAYOUT_PRESENT_SRC_KHR 1000001002
+#define VK_SUBOPTIMAL_KHR 1000001003
+#define VK_ERROR_OUT_OF_DATE_KHR (-1000001004)
+#define VK_PRESENT_MODE_IMMEDIATE_KHR 0
+#define VK_PRESENT_MODE_MAILBOX_KHR 1
+#define VK_PRESENT_MODE_FIFO_KHR 2
+#define VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR 0x1
+#define VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR 0x8
+#define VK_FORMAT_B8G8R8A8_UNORM 44
+#define VK_FORMAT_B8G8R8A8_SRGB 50
+#define VK_FORMAT_R8G8B8A8_UNORM 37
+#define VK_FORMAT_R8G8B8A8_SRGB 43
+#define VK_FILTER_NEAREST 0
+typedef struct VkSemaphoreCreateInfo { VkStructureType sType; const void *pNext; VkFlags flags; } VkSemaphoreCreateInfo;
+typedef struct VkSurfaceCapabilitiesKHR {
+    uint32_t minImageCount, maxImageCount; VkExtent2D currentExtent, minImageExtent, maxImageExtent;
+    uint32_t maxImageArrayLayers; VkFlags supportedTransforms; VkFlags currentTransform; VkFlags supportedCompositeAlpha;
+    VkFlags supportedUsageFlags;
+} VkSurfaceCapabilitiesKHR;
+typedef struct VkSurfaceFormatKHR { int32_t format; int32_t colorSpace; } VkSurfaceFormatKHR;
+typedef struct VkSwapchainCreateInfoKHR {
+    VkStructureType sType; const void *pNext; VkFlags flags; VkSurfaceKHR surface; uint32_t minImageCount;
+    int32_t imageFormat; int32_t imageColorSpace; VkExtent2D imageExtent; uint32_t imageArrayLayers; VkFlags imageUsage;
+    int32_t imageSharingMode; uint32_t queueFamilyIndexCount; const uint32_t *pQueueFamilyIndices;
+    VkFlags preTransform; VkFlags compositeAlpha; int32_t presentMode; VkBool32 clipped; VkSwapchainKHR oldSwapchain;
+} VkSwapchainCreateInfoKHR;
+typedef struct VkPresentInfoKHR {
+    VkStructureType sType; const void *pNext; uint32_t waitSemaphoreCount; const VkSemaphore *pWaitSemaphores;
+    uint32_t swapchainCount; const VkSwapchainKHR *pSwapchains; const uint32_t *pImageIndices; VkResult *pResults;
+} VkPresentInfoKHR;
+typedef struct VkXlibSurfaceCreateInfoKHR {
+    VkStructureType sType; const void *pNext; VkFlags flags; void *dpy; unsigned long window;
+} VkXlibSurfaceCreateInfoKHR;
+typedef struct VkWin32SurfaceCreateInfoKHR {
+    VkStructureType sType; const void *pNext; VkFlags flags; void *hinstance; void *hwnd;
+} VkWin32SurfaceCreateInfoKHR;
+typedef struct VkImageBlit {
+    VkImageSubresourceLayers srcSubresource; VkOffset3D srcOffsets[2]; VkImageSubresourceLayers dstSubresource;
+    VkOffset3D dstOffsets[2];
+} VkImageBlit;
+
 typedef void (VKAPI_PTR *PFN_vkVoidFunction)(void);
 typedef PFN_vkVoidFunction (VKAPI_PTR *PFN_vkGetInstanceProcAddr)(VkInstance, const char *);
+typedef VkResult (VKAPI_PTR *PFN_vkEnumerateInstanceExtensionProperties)(const char *, uint32_t *, VkExtensionProperties *);
+typedef VkResult (VKAPI_PTR *PFN_vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *);
 #endif

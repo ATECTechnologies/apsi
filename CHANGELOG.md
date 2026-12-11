@@ -3,6 +3,9 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- `gfx.window`: native windows (X11, Win32) with keyboard and mouse input, presented through a Vulkan swap chain
+  (resizes, vsync or lowest-latency modes, sRGB); both engines, checked by screenshots under Xvfb
+  (tests/test_gfx_window.py). Not run on Windows yet; no macOS window yet.
 - gfx: reverse-Z (`perspective_reverse_z`, `reverse_z=true`), camera-relative vertices for big worlds, quaternions
   and transforms; 2D: `ortho2d`, `sprite`, alpha / additive blending, `depth=false`, 2D lights and soft shadows
   traced through an exact distance field (`gfx.sdf`, `shadow_2d`). Both engines, tests/test_gfx.py.

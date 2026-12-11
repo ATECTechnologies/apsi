@@ -112,7 +112,7 @@ def collect(entry, libraries=None):
     return files, notes
 
 
-_RT_IN_APP = ("apsi_gfxlib.c", "apsi_vk.c", "apsi_vkgfx.c", "apsi_vkdefs.h", "apsi_pqc.c")
+_RT_IN_APP = ("apsi_gfxlib.c", "apsi_vk.c", "apsi_vkgfx.c", "apsi_vkwin.c", "apsi_vkdefs.h", "apsi_pqc.c")
 
 
 def _pycs(zf):
