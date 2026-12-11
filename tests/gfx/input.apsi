@@ -1,0 +1,28 @@
+use gfx
+
+@vertex
+fn vs(pos: Vec2):
+    return (vec4(pos, 0.0, 1.0))
+
+@fragment
+fn fs() -> Vec4:
+    return vec4(0.2, 0.4, 0.6, 1.0)
+
+let tri = [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]]
+let win = gfx.window("Apsi input test", 320, 240)
+var seen = []
+var frames = 0
+while win.open() and frames < 20000:
+    frames += 1
+    if win.pressed("a"):
+        seen.append("a pressed")
+    if win.released("a"):
+        seen.append("a released")
+    if win.clicked(1):
+        let (x, y) = win.mouse()
+        seen.append(f"click at {int(x)},{int(y)}")
+    if win.key("escape"):
+        seen.append("escape")
+        break
+    win.present(vs, fs, tri, {})
+print(seen)

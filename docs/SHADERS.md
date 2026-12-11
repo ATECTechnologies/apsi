@@ -147,7 +147,9 @@ win.close()
   driver offers (mailbox, else immediate).
 - X11 on Linux (libX11 is opened only when a window is), Win32 on Windows. Measured here under Xvfb with lavapipe
   (Vulkan on the processor): a 320 x 240 triangle at 1.4 ms a frame, both engines (tests/test_gfx_window.py checks a
-  screenshot). The Windows window code compiles with MinGW but has not run on Windows yet; macOS has no window yet.
+  screenshot; keys and mouse clicks are sent through XTest and read back, both engines). Two frames in flight: a
+  frame is shown without waiting for it to finish. The Windows window code compiles with MinGW but has not run on
+  Windows yet; macOS has no window yet.
 
 ### Steady 3D
 

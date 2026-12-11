@@ -123,3 +123,24 @@ def test_window_shows_the_frames(tmp_path, xserver, engine):
     finally:
         p.kill()
         p.communicate()
+
+
+@pytest.mark.parametrize("engine", ["python", "native"])
+def test_keyboard_and_mouse(tmp_path, xserver, engine):
+    """keys and the mouse through the X server (XTest, as a person typing and clicking)"""
+    pytest.importorskip("Xlib")
+    prog = os.path.join(ROOT, "tests", "gfx", "input.apsi")
+    env = dict(os.environ, DISPLAY=xserver)
+    if engine == "python":
+        cmd = [sys.executable, "-m", "apsi", "run", "--python", prog]
+    else:
+        out = tmp_path / "out"
+        b = subprocess.run([sys.executable, "-m", "apsi", "build", "--native", prog, "-o", str(out)], cwd=ROOT,
+                           capture_output=True, text=True, timeout=900)
+        assert b.returncode == 0, b.stderr[-2000:]
+        cmd = [str(out / "input")]
+    p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    subprocess.run([sys.executable, os.path.join(ROOT, "tests", "gfx", "xinput.py"), xserver], timeout=120, check=True)
+    out, err = p.communicate(timeout=120)
+    assert p.returncode == 0, err
+    assert out.strip() == '["a pressed", "a released", "click at 100,50", "escape"]'
