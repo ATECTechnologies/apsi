@@ -3,6 +3,12 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- GPU code in Apsi (docs/SHADERS.md): `@kernel`, `@vertex` and `@fragment` functions compiled by Apsi itself to
+  SPIR-V (Vulkan, every vendor) and GLSL 4.50 (OpenGL), with a lighting library written in the same language (PBR,
+  PCF / PCSS soft shadows, ACES / Reinhard HDR tone mapping, sRGB, normal maps, fog). Kernels run through Vulkan
+  from compiled programs (`saxpy(n, 2.0, xs, ys)`), on the processor without a device.
+- ANX for AArch64 (ARM 64-bit): `apsi build --native --target aarch64-linux-gnu` makes ARM machine code with no
+  LLVM (the native test programs pass under qemu-aarch64).
 - ANX (Apsi Native eXecution): the name of Apsi's own back end and runtime. `[build] backend = "anx"` (or
   `"apsi"`) picks it; it is the default on x86-64. New in it: memory-aware load motion and merging, range-based
   removal of overflow and index tests, number arguments in registers, one-level opening of small recursive

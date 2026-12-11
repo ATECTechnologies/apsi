@@ -21,7 +21,19 @@ DTYPE_NAMES = {"f16", "f32", "f64", "i32", "i64", "bool", "bf16", "fp8_e4m3", "f
 _PY_ANNOTATIONS = {"set", "frozenset", "bytes", "bytearray", "object", "complex", "Set", "Callable", "Optional", "Union",
                    "Iterable", "Iterator", "Sequence", "Mapping", "type", "Type"}
 PLAIN_TYPES = {"Bool", "Str", "List", "Tuple", "Dict", "Any", "Fn", "Record", "None", "Range", "Module", "Exact",
-               "Uncertain", "Traced", "Set", "Bytes"}
+               "Uncertain", "Traced", "Set", "Bytes",
+               # GPU code (apsi/shader): checked by the shader compiler
+               "Buffer", "Uniform", "Texture", "Vec2", "Vec3", "Vec4", "IVec2", "IVec3", "IVec4", "Mat2", "Mat3",
+               "Mat4", "UInt", "Float64", "Float32", "Int32"}
+_SHADER_DECOS = ("kernel", "vertex", "fragment")
+
+
+def _is_shader(s):
+    for d in s.decorators or []:
+        n = d.func.id if isinstance(d, A.Call) and isinstance(d.func, A.Name) else d.id if isinstance(d, A.Name) else None
+        if n in _SHADER_DECOS:
+            return True
+    return False
 NUM_TYPES = {"Float", "Number", "Real", "Int", "f64", "f32", "f16", "bf16"}   # f32 …: a Float in that precision
 
 DIMLESS_FNS = {"exp", "log", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan",
@@ -251,6 +263,11 @@ class Checker:
         return sig
 
     def c_FnDef(self, s, sc, top):
+        if _is_shader(s):                                      # GPU code: the shader compiler checks it; called as
+            sig = Sig(s.name, [], None)                        # kernel(grid, args...)
+            sig.varargs = sig.varkw = True
+            self._decl(sc, s.name, Info(None, self.pyc, sig, "fn"), s)
+            return
         for d in s.decorators:
             self.infer(d, sc)
         sig = self._sig(s, sc)

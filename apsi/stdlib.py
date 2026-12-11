@@ -1632,6 +1632,36 @@ def _gpu(*args, **kwargs):
     return gpu(*args, **kwargs)
 
 
+class _CpuKernel:
+    """a @kernel function on the processor: kernel(n, args...) runs the body for every index (Apsi's compiled
+    programs use the GPU through Vulkan; this is the --python way, with the same results in 64-bit numbers)"""
+
+    def __init__(self, fn, size=None):
+        self.fn, self.size = fn, size
+        self.__name__ = getattr(fn, "name", getattr(fn, "__name__", "kernel"))
+
+    def __call__(self, grid, *args):
+        import itertools
+        g = (grid,) if isinstance(grid, int) else tuple(grid)
+        call = self.fn
+        for idx in itertools.product(*[range(int(x)) for x in reversed(g)]):
+            call(*reversed(idx), *args)
+
+
+def _kernel(*args, **kwargs):
+    """@kernel / @kernel(size): a GPU compute function (docs/SHADERS.md): kernel(n, args...) runs it for i in 0..n"""
+    if len(args) == 1 and callable(args[0]) and not kwargs:
+        return _CpuKernel(args[0])
+    return lambda fn: _CpuKernel(fn, args[0] if args else None)
+
+
+def _shader_stage(*args, **kwargs):
+    """@vertex / @fragment: a GPU shader stage; compiled programs hold its SPIR-V (graphics run in compiled code)"""
+    if len(args) == 1 and callable(args[0]) and not kwargs:
+        return args[0]
+    return lambda fn: fn
+
+
 def _gpu_tensor(x, device="cuda"):
     """x on the card with Apsi's own kernels (products, arithmetic, activations, softmax, norms, sums stay there;
     any other function sees an ordinary tensor). On the processor when there is no card."""
@@ -1716,6 +1746,7 @@ def core_builtins():
         "print": _print, "str": _str, "int": _int, "float": _float, "bool": bool,
         "len": _len, "range": _range, "type": _type_of, "error": _error,
         "native": _native, "native_threads": _native_threads, "native_info": _native_info,
+        "kernel": _kernel, "vertex": _shader_stage, "fragment": _shader_stage,
         "gpu": _gpu, "gpu_info": _gpu_info, "to_gpu": _to_gpu, "to_host": _to_host, "to_cpu": _to_host,
         "gpu_tensor": _gpu_tensor, "gpu_device": _gpu_device,
         "__backend": lambda: "apsi run",          # shared modules: which runtime they are in ("native" there)

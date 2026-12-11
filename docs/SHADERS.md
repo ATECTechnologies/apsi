@@ -1,0 +1,100 @@
+# GPU kernels and shaders in Apsi (Vulkan, OpenGL)
+
+GPU code is ordinary Apsi with a decorator. Apsi compiles it itself, with no SDK, no GLSL / HLSL compiler and no
+LLVM: to **SPIR-V** for Vulkan (every vendor: AMD, NVIDIA, Intel, Apple through MoltenVK, phones, and Mesa's
+lavapipe on the processor) and to **GLSL 4.50** for OpenGL.
+
+## Kernels (compute)
+
+```
+@kernel                       # one GPU thread per index: i = 0 .. n-1 (64 threads per group)
+fn saxpy(i: Int, a: Float, x: Buffer[Float], y: Buffer[Float]):
+    y[i] = a * x[i] + y[i]
+
+@kernel((8, 8))               # 2-D: the first two Int parameters are the indices, 8 x 8 threads per group
+fn shade(x: Int, y: Int, w: Int, out: Buffer[Float]):
+    out[y * w + x] = Float(x * y)
+
+saxpy(n, 2.0, xs, ys)         # the grid size first, then the other arguments
+shade((width, height), width, pixels)
+```
+
+- Lists and tensors passed for `Buffer[Float]` / `Buffer[Int]` go to the card as 32-bit numbers; the ones the
+  kernel writes come back into the same list or tensor.
+- With no Vulkan device (or `APSI_VK=0`) the body runs on the processor for every index, with the same results
+  (in 64-bit numbers). `apsi run --python` runs it on the processor too.
+- The device: the fastest one (discrete > integrated > others); `APSI_VK_DEVICE=k` picks the k-th. A compute-only
+  queue family is used when the device has one (AMD's asynchronous compute queues). Pipelines are cached by their
+  SPIR-V and buffers are reused, so a kernel called in a loop allocates nothing after its first call.
+
+## Shaders (graphics)
+
+```
+struct Scene:
+    view_proj: Mat4
+    light_view_proj: Mat4
+    light_dir: Vec3
+    light_color: Vec3
+    camera: Vec3
+    albedo: Vec3
+    metallic: Float
+    roughness: Float
+    exposure_ev: Float
+
+@vertex                       # parameters: the vertex's attributes (locations 0, 1, ...), uniforms, textures
+fn vs(pos: Vec3, normal: Vec3, scene: Uniform[Scene]):
+    let world = vec4(pos, 1.0)
+    let lp = scene.light_view_proj * world
+    return (scene.view_proj * world, normal, pos, lp.xyz / lp.w)   # the clip position, then what fs gets
+
+@fragment
+fn fs(normal: Vec3, world: Vec3, light_pos: Vec3, scene: Uniform[Scene], shadow_map: Texture) -> Vec4:
+    let v = scene.camera - world
+    let coord = vec3(light_pos.xy * 0.5 + vec2(0.5), light_pos.z)
+    let lit = shadow_pcss(shadow_map, coord, 0.002, 1.0 / 2048.0, 4.0)
+    var c = pbr(normal, v, -scene.light_dir, scene.light_color, scene.albedo, scene.metallic, scene.roughness) * lit
+    c += ambient_ibl(normal, v, scene.albedo, scene.metallic, scene.roughness, vec3(0.03), 1.0)
+    return vec4(linear_to_srgb(aces(exposure(c, scene.exposure_ev))), 1.0)
+```
+
+In a compiled program a `@vertex` / `@fragment` function's value is its SPIR-V (`Bytes`), for a pipeline.
+
+## The language
+
+- Types: `Float` (32-bit on the GPU), `Float64`, `Int` (32-bit), `UInt`, `Bool`, `Vec2`-`Vec4`, `IVec2`-`IVec4`,
+  `Mat2`-`Mat4`, `Buffer[T]`, `Uniform[Struct]`, `Texture`, and `struct`s.
+- Statements: `let`, `var`, `=`, `+=` …, `if` / `elif` / `else`, `for i in a..b` (and `range(...)`), `while`,
+  `break`, `continue`, `return`; `let (a, b) = ...` unpacks.
+- Arithmetic as in Apsi: `/` divides into a Float also for Ints, `//` and `%` round toward minus infinity (Python's
+  rules, also for negative numbers), `**` is a power. `v.xyz`, `v.x = ...`, `m * v`, `a @ b`.
+- Functions: `vec2`-`vec4`, `ivec2`-`ivec4`, `mat2`-`mat4`, `Float()`, `Int()`, `abs`, `min`, `max`, `clamp`,
+  `mix`, `step`, `smoothstep`, `floor`, `ceil`, `fract`, `round`, `trunc`, `sqrt`, `rsqrt`, `pow`, `exp`, `log`,
+  `exp2`, `log2`, trigonometry, `atan2`, `dot`, `cross`, `length`, `distance`, `normalize`, `reflect`,
+  `refract`, `fma`, `transpose`, `all`, `any`, `radians`, `degrees`, `sample(tex, uv)`, `sample_lod`, `barrier()`,
+  `len(buffer)`.
+- Your own helper functions (no decorator) are inlined where they are called.
+- Errors say what and where (`line 3: unknown GPU function frobnicate`) when the program is built.
+
+## The library (written in the shader language: `apsi/shader/lib/lighting.apsi`)
+
+| Area | Functions |
+|---|---|
+| Simple lighting | `lambert`, `blinn_phong`, `attenuation`, `spot`, `rim`, `fog` |
+| PBR (Cook-Torrance) | `pbr`, `distribution_ggx`, `geometry_smith`, `fresnel_schlick`, `fresnel_schlick_roughness`, `ambient_ibl` |
+| Shadows | `shadow_hard`, `shadow_pcf` (5 x 5 filtered, soft edges), `shadow_pcss` (penumbra by blocker distance) |
+| HDR and color | `exposure`, `reinhard`, `aces`, `linear_to_srgb`, `srgb_to_linear`, `luminance` |
+| Surfaces | `normal_from_map` |
+
+A function of the same name in your program replaces the library's.
+
+## Checked
+
+SPIR-V from Apsi passes Khronos' validator (`spirv-val --target-env vulkan1.1`), the GLSL passes
+`glslangValidator` for Vulkan and OpenGL, and kernels run through Vulkan (lavapipe in the tests) with results
+equal to the processor's (`tests/test_shader.py`, `tests/native_aot/gpu_kernel.apsi`). Not yet run on a physical
+AMD / NVIDIA / Intel card.
+
+## Not yet
+
+Graphics pipelines (drawing with `@vertex` / `@fragment`, render targets, windows), textures from Apsi images,
+buffers of vectors / structs from Apsi, shared (workgroup) memory and atomics.

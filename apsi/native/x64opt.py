@@ -1371,6 +1371,19 @@ def _bounds(v, at, idom, preds):
     return lo, hi
 
 
+def _multiple_of(x):
+    """m when x is the result of an overflow-checked x * m (m a constant > 1), else 1"""
+    if isinstance(x, Instr) and x.opname == "extractvalue" and list(x.__dict__.get("idx") or []) == [0]:
+        c = x.operands[0]
+        if isinstance(c, Instr) and c.opname == "call" and \
+                getattr(c.callee, "name", "") == "llvm.smul.with.overflow.i64":
+            for v in c.operands[:2]:
+                k = const_int(v)
+                if k is not None and 1 < sx(k, 64):
+                    return sx(k, 64)
+    return 1
+
+
 def no_overflow(f):
     """x + C / x - C with a range for x (from the branches above) that keeps the result in 64 bits: the overflow
     test is false"""
@@ -1401,6 +1414,11 @@ def no_overflow(f):
             lo, hi = _bounds(x, c.parent if getattr(c, "parent", None) is not None else b, idom, preds)
             if _int_nonneg(x):
                 lo = max(lo, 0)
+            m = _multiple_of(x)
+            if m > 1:                                 # a checked product x * m: a multiple of m (3x + 1 never
+                top = ((1 << 63) - 1) // m * m        # overflows: 2^63 - 1 is not a multiple of 3)
+                hi = min(hi, top)
+                lo = max(lo, -((1 << 63) // m) * m)
             if -(1 << 63) <= lo + k and hi + k <= (1 << 63) - 1:
                 replace_all(f, i, mk_int(i.type, 0))
                 safe.add(id(c))

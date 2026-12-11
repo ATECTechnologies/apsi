@@ -190,6 +190,8 @@ def build_report():
 def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     import time as _t
     LAST_REPORT.clear()
+    if target:
+        os.environ["APSI_TARGET"] = target       # the machine code of native functions: for the target's processor
     t0 = _t.perf_counter()
     src = open(path, encoding="utf-8").read()
     extra = []
@@ -222,6 +224,11 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     if keep_c:
         shutil.copy(cfile, os.path.splitext(out)[0] + ".c")
     cc = find_cc()
+    cross_gcc = None
+    if target and not os.environ.get("APSI_CC"):
+        cross_gcc = shutil.which(target + "-gcc")     # a GNU cross compiler (aarch64-linux-gnu-gcc ...)
+        if cross_gcc:
+            cc = cross_gcc
     rt_src = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c"]
     # -fno-optimize-sibling-calls: a call in tail position keeps its frame, so deep recursion is a RecursionError
     # (as apsi run) rather than a loop the C compiler made of it
@@ -229,9 +236,9 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     if os.environ.get("APSI_GPU_EMU_BUILD"):        # tests: the card emulated on host threads
         rt_src.append("kernels.c")
         cmd[1:1] = ["-DAPSI_GPU_EMU_BUILD", "-DAPSI_EMU", "-DAPSI_CHECK_DEV"]
-    if target:
+    if target and not cross_gcc and "gcc" not in os.path.basename(cc):
         cmd[1:1] = ["-target", target]
-    elif not os.environ.get("APSI_PORTABLE"):
+    elif not target and not os.environ.get("APSI_PORTABLE"):
         cmd[1:1] = ["-march=native", "-mprefer-vector-width=512"]   # built where it runs: every vector unit it has
     cmd[1:1] = ["-fno-math-errno"]
     from .toolchain import link_flags

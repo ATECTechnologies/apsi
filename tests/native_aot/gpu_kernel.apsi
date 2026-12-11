@@ -1,0 +1,17 @@
+# @kernel functions: the program's own SPIR-V on any Vulkan device, the body per index without one (same output)
+@kernel
+fn saxpy(i: Int, a: Float, x: Buffer[Float], y: Buffer[Float]):
+    y[i] = a * x[i] + y[i]
+
+@kernel((8, 8))
+fn grid(x: Int, y: Int, w: Int, out: Buffer[Int]):
+    out[y * w + x] = x * 100 + y
+
+let n = 1000
+let xs = [i * 0.5 for i in 0..n]
+var ys = [1.0] * n
+saxpy(n, 2.0, xs, ys)
+print(ys[0], ys[1], ys[999], sum(ys))
+var g = [0] * 12
+grid((4, 3), 4, g)
+print(g)

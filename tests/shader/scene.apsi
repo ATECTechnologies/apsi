@@ -1,0 +1,26 @@
+struct Scene:
+    view_proj: Mat4
+    light_view_proj: Mat4
+    light_dir: Vec3
+    light_color: Vec3
+    camera: Vec3
+    albedo: Vec3
+    metallic: Float
+    roughness: Float
+    exposure_ev: Float
+
+@vertex
+fn vs(pos: Vec3, normal: Vec3, scene: Uniform[Scene]):
+    let world = vec4(pos, 1.0)
+    let lp = scene.light_view_proj * world
+    return (scene.view_proj * world, normal, pos, lp.xyz / lp.w)
+
+@fragment
+fn fs(normal: Vec3, world: Vec3, light_pos: Vec3, scene: Uniform[Scene], shadow_map: Texture) -> Vec4:
+    let v = scene.camera - world
+    let coord = vec3(light_pos.xy * 0.5 + vec2(0.5), light_pos.z)
+    let lit = shadow_pcss(shadow_map, coord, 0.002, 1.0 / 2048.0, 4.0)
+    var c = pbr(normal, v, -scene.light_dir, scene.light_color, scene.albedo, scene.metallic, scene.roughness) * lit
+    c += ambient_ibl(normal, v, scene.albedo, scene.metallic, scene.roughness, vec3(0.03), 1.0)
+    c = linear_to_srgb(aces(exposure(c, scene.exposure_ev)))
+    return vec4(c, 1.0)

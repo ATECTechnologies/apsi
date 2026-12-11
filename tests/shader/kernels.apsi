@@ -1,0 +1,24 @@
+@kernel
+fn saxpy(i: Int, a: Float, x: Buffer[Float], y: Buffer[Float]):
+    y[i] = a * x[i] + y[i]
+
+fn poly(x: Float) -> Float:
+    if x < 0.0:
+        return -x
+    return x * x + 1.0
+
+@kernel(128)
+fn stuff(i: Int, n: Int, out: Buffer[Float], ints: Buffer[Int]):
+    var s = 0.0
+    for j in 0..n:
+        s += poly(Float(j) - 2.0) / (i + 1)
+    let v = vec3(s, 2.0, 3.0)
+    let w = normalize(v) * 2.0
+    out[i] = dot(w, v) + length(v.xy) + clamp(s, 0.0, 10.0)
+    ints[i] = (i * 7) // 3 - i % 4
+    var k = i
+    while k > 10:
+        k = k // 2
+        if k == 13:
+            break
+    ints[i] += k

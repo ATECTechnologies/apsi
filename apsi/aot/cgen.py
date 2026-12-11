@@ -1763,6 +1763,20 @@ if {done}:
 
     def s_FnDef(self, s):
         params = s.params
+        vk = getattr(self, "vk_shaders", {}).get(id(s))
+        if vk is not None and vk[1].kind != "kernel":    # @vertex / @fragment: its SPIR-V (bytes) for a pipeline
+            self.store(s.name, self.e_Bytes(A.Bytes(vk[0])))
+            return
+        if vk is not None:                    # @kernel: kernel(n, args...) on the GPU (Vulkan), the body per index otherwise
+            decos, s.decorators = s.decorators, []
+            try:
+                t = self.make_function(s, params, None if s.is_expr else s.body, s.body if s.is_expr else None, s.name)
+            finally:
+                s.decorators = decos
+            pair = self.tmp()
+            self.emit(f"{{ AV pr[1] = {{{t}}}; {pair} = a_tuple(1, pr); }}")
+            self.store(s.name, self.hold(f"a_builtin({cstr(s.name)}, {self.vk_wrapper(s, vk)}, {pair})"))
+            return
         t = self.make_function(s, params, None if s.is_expr else s.body, s.body if s.is_expr else None, s.name)
         gk = self.gpu_kernels.get(id(s))
         if gk is not None:                   # @gpu: the program's own PTX on the card (aot/gpu_kernels.py), this body otherwise
@@ -1783,6 +1797,43 @@ if {done}:
             self.emit(f"{t2} = a_call({dv}, 1, &{t}, NULL);")
             t = t2
         self.store(s.name, t)
+
+    def vk_wrapper(self, s, vk):
+        """the C function of a @kernel: its SPIR-V through Vulkan (a_vk_kernel), the body per index otherwise"""
+        code, st = vk
+        k = len(self.thunks)
+        words = [int.from_bytes(code[i:i + 4], "little") for i in range(0, len(code), 4)]
+        from ..shader.types import size_align_std430
+        kinds, offs = [], []
+        off = 12
+        bufs = {b[0]: b for b in st.buffers}
+        for p in s.params[len(st.ids):]:
+            if p.name in bufs:
+                e = bufs[p.name][1]
+                if e.kind not in ("f32", "i32"):
+                    raise CompileError(f"GPU kernel {s.name}: Buffer[{e!r}] is not passed from Apsi yet", s)
+                kinds.append("F" if e.kind == "f32" else "I")
+                offs.append(0)
+                continue
+            t = dict(st.scalars).get(p.name)
+            if t is None or t.kind not in ("f32", "i32"):
+                raise CompileError(f"GPU kernel {s.name}: parameter {p.name} cannot be passed from Apsi yet", s)
+            sz, al = size_align_std430(t)
+            off = (off + al - 1) // al * al
+            kinds.append("f" if t.kind == "f32" else "i")
+            offs.append(off)
+            off += sz
+        written = "".join("1" if b[2] else "0" for b in st.buffers)
+        lines = [f"static const uint32_t vkc_{k}[] = {{" + ", ".join(f"0x{w:08x}u" for w in words) + "};",
+                 f"static const uint32_t vko_{k}[] = {{" + ", ".join(str(o) for o in offs or [0]) + "};",
+                 f"static const AVkMeta vkm_{k} = {{{cstr(s.name)}, vkc_{k}, {len(code)}, {len(st.ids)}, "
+                 f"{{{', '.join(str(x) for x in st.local_size)}}}, {off}, {len(kinds)}, {cstr(''.join(kinds))}, "
+                 f"vko_{k}, {cstr(written)}}};",
+                 f"static A_CC AV vkw_{k}(int n, AV *a, ADict *kw, AV self) {{",
+                 f"    (void)kw; return a_vk_kernel(&vkm_{k}, n, a, a_getitem(self, a_int(0)));",
+                 "}"]
+        self.thunks.append("\n".join(lines))
+        return f"vkw_{k}"
 
     def gpu_wrapper(self, s, parts):
         """The C function that runs a @gpu function's kernels on the card (a_gpu_kernels_run: every part, in order,
@@ -2836,11 +2887,45 @@ def shape_syms(node):
     return out
 
 
+_SHADER_DECOS = ("kernel", "vertex", "fragment")
+
+
+def _shader_kind(fd):
+    for d in fd.decorators or []:
+        n = d.func.id if isinstance(d, A.Call) and isinstance(d.func, A.Name) else d.id if isinstance(d, A.Name) else None
+        if n in _SHADER_DECOS:
+            return n
+    return None
+
+
+def _gpu_shaders(prog):
+    """id(FnDef) -> (SPIR-V bytes, Stage) of the program's @kernel / @vertex / @fragment functions (apsi/shader)"""
+    fds = [st for st in prog.body if isinstance(st, A.FnDef) and _shader_kind(st)]
+    if not fds:
+        return {}
+    from ..shader import library_source, parse_program
+    from ..shader.lang import Front
+    from ..shader.spirv import compile_stage
+    lib = parse_program(library_source()).body if library_source().strip() else []
+    names = {st.name for st in prog.body if isinstance(st, A.FnDef)}
+    fr = Front(A.Program([st for st in prog.body if isinstance(st, (A.FnDef, A.StructDef))] +
+                         [x for x in lib if not (isinstance(x, A.FnDef) and x.name in names)]))
+    out = {}
+    for fd in fds:
+        try:
+            st = fr.stage(fd.name)
+            out[id(fd)] = (compile_stage(st), st)
+        except Exception as e:                       # noqa: BLE001 - the error, where the function is
+            raise CompileError(f"GPU function {fd.name}: {e}", fd)
+    return out
+
+
 def compile_c(src, filename="<program>", sources_out=None):
     _EV[0] = 0                               # evolve_deriv_1 … numbered per program: the same source, the same C
     prog = _own_parse(src)
     g = CGen(filename, src)
     g.py_needed = []
+    g.vk_shaders = _gpu_shaders(prog)
     if sources_out is not None and os.environ.get("APSI_NATIVE_LLVM", "1") != "0":
         from .llvm_native import compile_function, guess_kinds, native_options, program_table
         from ..compile_cache import cache_dir

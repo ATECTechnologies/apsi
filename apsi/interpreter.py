@@ -2314,6 +2314,9 @@ class Interpreter:
                                       "Optional", "Union", "Iterable", "Iterator", "Sequence", "Mapping",
                                       "type", "Type"):
             return v                                           # typing constructs: documentation only
+        if name in ("Buffer", "Uniform", "Texture", "Vec2", "Vec3", "Vec4", "IVec2", "IVec3", "IVec4", "Mat2",
+                    "Mat3", "Mat4", "UInt", "Float64", "Float32", "Int32"):
+            return v                                           # GPU code's types (apsi/shader), on the processor
         raise TypeCheckError(f"unknown type '{name}'")
 
     def _describe(self, v):

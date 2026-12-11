@@ -547,18 +547,32 @@ def backend_choice():
         except BaseException:                    # noqa: BLE001 - no project: the default
             w = ""
     if w in ("", "auto", "anx", "apsi", "own"):              # ANX (Apsi Native eXecution): Apsi's own back end
-        import platform
-        if platform.machine().lower() in ("x86_64", "amd64"):
+        if target_arch() in ANX_ARCHES:
             return "apsi"
         return "llvm"
     return "clang" if w == "clang" else "llvm"
+
+
+ANX_ARCHES = ("x86_64", "aarch64")
+
+
+def target_arch():
+    """the processor the machine code is for: APSI_TARGET's (a cross build: apsi build --native --target T), else
+    this machine's"""
+    t = os.environ.get("APSI_TARGET", "").strip().lower()
+    if t:
+        a = t.split("-")[0]
+    else:
+        import platform
+        a = platform.machine().lower()
+    return {"amd64": "x86_64", "x64": "x86_64", "arm64": "aarch64", "armv8": "aarch64"}.get(a, a)
 
 
 def target_id():
     """What an object's code depends on besides its IR: the back end that makes it and the processor."""
     choice = backend_choice()
     if choice == "apsi":
-        return ("apsi", ("apsi-x64", "1"), None)
+        return ("apsi", ("apsi-" + target_arch(), "1"), None)
     if choice != "clang":
         try:
             from ..native import engine as E
@@ -584,7 +598,7 @@ def _x64_version():
     if not _X64V:
         h = hashlib.sha256()
         d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "native")
-        for n in ("x64.py", "x64opt.py"):
+        for n in ("x64.py", "x64opt.py", "a64.py"):
             with open(os.path.join(d, n), "rb") as fh:
                 h.update(fh.read())
         _X64V.append("apsi-x64-" + h.hexdigest()[:16])
@@ -595,6 +609,30 @@ def emit_object(text, cache_dir, prefix, module=None, rename=None):
     """The object file of LLVM IR text (cached): with llvmlite's LLVM when installed, otherwise with the clang that
     builds the program (llvm-mingw on Windows, the system clang elsewhere), so llvmlite is not needed for builds."""
     how, info, eng = target_id()
+    if how == "apsi" and target_arch() == "aarch64":
+        if module is None:
+            raise RuntimeError("ANX needs the IR module")
+        from ..native import a64
+        knobs = "".join(f"{k}={v};" for k, v in sorted(os.environ.items()) if k.startswith("APSI_X64_"))
+        key = hashlib.sha256((text + _x64_version() + "aarch64-elf" + knobs).encode()).hexdigest()[:24]
+        os.makedirs(cache_dir, exist_ok=True)
+        obj = os.path.join(cache_dir, f"{prefix}-{key}.o")
+        if not os.path.exists(obj):
+            try:
+                data = a64.compile_module(module, rename or {})
+            except Exception as e:               # noqa: BLE001 - reported for tests, then the function's C body
+                if os.environ.get("APSI_ANX_TRACE"):
+                    import sys
+                    import traceback
+                    print(f"ANX aarch64: {prefix}: {type(e).__name__}: {e}", file=sys.stderr)
+                    if os.environ.get("APSI_ANX_TRACE") == "2":
+                        traceback.print_exc()
+                raise
+            tmp = obj + f".{os.getpid()}.tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, obj)
+        return obj
     if how == "apsi":
         if module is None:
             raise RuntimeError("Apsi's x86-64 back end needs the IR module")

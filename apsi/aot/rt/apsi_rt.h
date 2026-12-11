@@ -90,6 +90,11 @@ AV a_idiom_reduce(AV s, AV a, AV b, AV N);     /* None: the loop runs */
 typedef struct { const char *ptx; const char *kinds; } AGkVar;
 typedef struct { const char *name; int nparams, nvar; const AGkVar *vars; const char *written; int ret_red, nred; const char *red_types; } AGk;
 int a_gpu_kernel_run(const AGk *g, AV *a, AV ranger, AV *out);
+/* a @kernel function (the program's own SPIR-V, apsi/shader): kinds per argument after the grid: 'f' Float,
+   'i' Int (by value, push constants at pc_off), 'F' Buffer[Float], 'I' Buffer[Int] (lists or tensors) */
+typedef struct { const char *name; const uint32_t *code; size_t nbytes; int nids; uint32_t local[3]; uint32_t pc_size;
+                 int nargs; const char *kinds; const uint32_t *pc_off; const char *written; } AVkMeta;
+A_CC AV a_vk_kernel(const AVkMeta *m, int n, AV *a, AV body);
 /* parallel for of ordinary code as machine code (aot/native_loops.py): kinds as AGkVar (i f, D<n> / S<n>) */
 typedef struct { int64_t (*fn)(int64_t *); const char *kinds; } ANLoopVar;
 int a_native_loop(int nvar, const ANLoopVar *vars, int n, AV *a, AV *red);

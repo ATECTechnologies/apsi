@@ -1,0 +1,142 @@
+# Apsi's shader library: lighting, shadows and color, written in Apsi's shader language. Every @kernel, @vertex
+# and @fragment function can call these; they are inlined (no call cost on the GPU). Write your own the same way,
+# or replace any of them by defining a function of the same name in your program.
+
+# ---- simple lighting
+fn lambert(n: Vec3, l: Vec3) -> Float:
+    return max(dot(normalize(n), normalize(l)), 0.0)
+
+fn blinn_phong(n: Vec3, v: Vec3, l: Vec3, shininess: Float) -> Float:
+    let h = normalize(normalize(v) + normalize(l))
+    return pow(max(dot(normalize(n), h), 0.0), shininess)
+
+fn attenuation(dist: Float, radius: Float) -> Float:
+    # smooth inverse-square falloff that reaches 0 at radius (no hard edge)
+    let x = clamp(1.0 - pow(dist / radius, 4.0), 0.0, 1.0)
+    return x * x / (dist * dist + 1.0)
+
+fn spot(l: Vec3, dir: Vec3, inner_cos: Float, outer_cos: Float) -> Float:
+    return smoothstep(outer_cos, inner_cos, dot(normalize(-l), normalize(dir)))
+
+# ---- physically based rendering (Cook-Torrance: GGX distribution, Smith-Schlick geometry, Schlick Fresnel)
+fn distribution_ggx(n: Vec3, h: Vec3, roughness: Float) -> Float:
+    let a = roughness * roughness
+    let a2 = a * a
+    let ndh = max(dot(n, h), 0.0)
+    let d = ndh * ndh * (a2 - 1.0) + 1.0
+    return a2 / (pi * d * d + 0.0000001)
+
+fn geometry_schlick_ggx(ndv: Float, roughness: Float) -> Float:
+    let r = roughness + 1.0
+    let k = r * r / 8.0
+    return ndv / (ndv * (1.0 - k) + k)
+
+fn geometry_smith(n: Vec3, v: Vec3, l: Vec3, roughness: Float) -> Float:
+    return geometry_schlick_ggx(max(dot(n, v), 0.0), roughness) * geometry_schlick_ggx(max(dot(n, l), 0.0), roughness)
+
+fn fresnel_schlick(cos_theta: Float, f0: Vec3) -> Vec3:
+    return f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0)
+
+fn fresnel_schlick_roughness(cos_theta: Float, f0: Vec3, roughness: Float) -> Vec3:
+    return f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0)
+
+fn pbr(n: Vec3, v: Vec3, l: Vec3, radiance: Vec3, albedo: Vec3, metallic: Float, roughness: Float) -> Vec3:
+    # the light one source sends to the eye: diffuse + specular, energy-conserving
+    let nn = normalize(n)
+    let vv = normalize(v)
+    let ll = normalize(l)
+    let h = normalize(vv + ll)
+    let f0 = mix(vec3(0.04), albedo, metallic)
+    let ndf = distribution_ggx(nn, h, roughness)
+    let g = geometry_smith(nn, vv, ll, roughness)
+    let f = fresnel_schlick(max(dot(h, vv), 0.0), f0)
+    let ndl = max(dot(nn, ll), 0.0)
+    let specular = f * (ndf * g / (4.0 * max(dot(nn, vv), 0.0) * ndl + 0.0001))
+    let kd = (vec3(1.0) - f) * (1.0 - metallic)
+    return (kd * albedo / pi + specular) * radiance * ndl
+
+fn ambient_ibl(n: Vec3, v: Vec3, albedo: Vec3, metallic: Float, roughness: Float, irradiance: Vec3, ao: Float) -> Vec3:
+    # a constant (or sampled) sky irradiance as ambient light, with Fresnel by roughness
+    let f0 = mix(vec3(0.04), albedo, metallic)
+    let ks = fresnel_schlick_roughness(max(dot(normalize(n), normalize(v)), 0.0), f0, roughness)
+    let kd = (vec3(1.0) - ks) * (1.0 - metallic)
+    return kd * irradiance * albedo * ao
+
+# ---- shadows (a depth map rendered from the light; coord: the point in the light's [0, 1] texture space + depth)
+fn shadow_hard(shadow_map: Texture, coord: Vec3, bias: Float) -> Float:
+    let d = sample(shadow_map, coord.xy).x
+    return 1.0 if coord.z - bias <= d else 0.0
+
+fn shadow_pcf(shadow_map: Texture, coord: Vec3, bias: Float, texel: Float) -> Float:
+    # percentage-closer filtering over 5 x 5 texels: soft edges
+    var lit = 0.0
+    for y in -2..3:
+        for x in -2..3:
+            let d = sample_lod(shadow_map, coord.xy + vec2(x * texel, y * texel), 0.0).x
+            lit += 1.0 if coord.z - bias <= d else 0.0
+    return lit / 25.0
+
+fn shadow_pcss(shadow_map: Texture, coord: Vec3, bias: Float, texel: Float, light_size: Float) -> Float:
+    # percentage-closer soft shadows: the penumbra widens with the distance between occluder and receiver
+    var blockers = 0.0
+    var depth_sum = 0.0
+    for y in -3..4:
+        for x in -3..4:
+            let d = sample_lod(shadow_map, coord.xy + vec2(x * texel, y * texel) * light_size, 0.0).x
+            if d < coord.z - bias:
+                blockers += 1.0
+                depth_sum += d
+    if blockers < 1.0:
+        return 1.0
+    let avg = depth_sum / blockers
+    let penumbra = clamp((coord.z - avg) / avg * light_size, 1.0, 8.0)
+    var lit = 0.0
+    for y in -2..3:
+        for x in -2..3:
+            let d = sample_lod(shadow_map, coord.xy + vec2(x * texel, y * texel) * penumbra, 0.0).x
+            lit += 1.0 if coord.z - bias <= d else 0.0
+    return lit / 25.0
+
+# ---- HDR and color
+fn exposure(color: Vec3, ev: Float) -> Vec3:
+    return color * pow(2.0, ev)
+
+fn reinhard(color: Vec3) -> Vec3:
+    return color / (color + vec3(1.0))
+
+fn aces(color: Vec3) -> Vec3:
+    # the ACES filmic curve (Narkowicz's fit)
+    let a = 2.51
+    let b = 0.03
+    let c = 2.43
+    let d = 0.59
+    let e = 0.14
+    return clamp((color * (color * a + vec3(b))) / (color * (color * c + vec3(d)) + vec3(e)), vec3(0.0), vec3(1.0))
+
+fn linear_to_srgb(c: Vec3) -> Vec3:
+    let lo = c * 12.92
+    let hi = pow(c, vec3(1.0 / 2.4)) * 1.055 - vec3(0.055)
+    return mix(lo, hi, step(vec3(0.0031308), c))
+
+fn srgb_to_linear(c: Vec3) -> Vec3:
+    let lo = c / 12.92
+    let hi = pow((c + vec3(0.055)) / 1.055, vec3(2.4))
+    return mix(lo, hi, step(vec3(0.04045), c))
+
+fn luminance(c: Vec3) -> Float:
+    return dot(c, vec3(0.2126, 0.7152, 0.0722))
+
+# ---- surfaces
+fn normal_from_map(tangent_normal: Vec3, n: Vec3, t: Vec3) -> Vec3:
+    # a normal map's value (0..1 per channel) in world space, from the surface normal n and tangent t
+    let nn = normalize(n)
+    let tt = normalize(t - nn * dot(nn, t))
+    let b = cross(nn, tt)
+    let m = tangent_normal * 2.0 - vec3(1.0)
+    return normalize(tt * m.x + b * m.y + nn * m.z)
+
+fn fog(color: Vec3, fog_color: Vec3, dist: Float, density: Float) -> Vec3:
+    return mix(fog_color, color, exp(-density * dist))
+
+fn rim(n: Vec3, v: Vec3, power: Float) -> Float:
+    return pow(1.0 - max(dot(normalize(n), normalize(v)), 0.0), power)
