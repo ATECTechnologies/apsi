@@ -565,7 +565,8 @@ def emit_object(text, cache_dir, prefix, module=None, rename=None):
         from ..native import x64
         fmt = os.environ.get("APSI_X64_FORMAT") or ("coff" if os.name == "nt" else "elf")   # (tests: coff)
         avx = fmt == ("coff" if os.name == "nt" else "elf") and x64.has_avx()   # (made for this machine)
-        key = hashlib.sha256((text + _x64_version() + os.name + fmt + ("avx" if avx else "")).encode()
+        knobs = "".join(f"{k}={v};" for k, v in sorted(os.environ.items()) if k.startswith("APSI_X64_"))
+        key = hashlib.sha256((text + _x64_version() + os.name + fmt + ("avx" if avx else "") + knobs).encode()
                              ).hexdigest()[:24]
         os.makedirs(cache_dir, exist_ok=True)
         obj = os.path.join(cache_dir, f"{prefix}-{key}.o")

@@ -238,7 +238,11 @@ static int64_t utf8_count(const char *s, int64_t n, int *ascii) {
 }
 /* an integer in decimal: what printf("%lld") writes, without printf */
 static int fmt_i64(char *t, int64_t v) {
+    static const char d2[201] = "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+                                "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+                                "8081828384858687888990919293949596979899";
     char buf[24]; int k = 0; uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+    while (u >= 100) { unsigned r = (unsigned)(u % 100); u /= 100; buf[k++] = d2[2 * r + 1]; buf[k++] = d2[2 * r]; }
     do { buf[k++] = (char)('0' + u % 10); u /= 10; } while (u);
     int n = 0; if (v < 0) t[n++] = '-';
     while (k) t[n++] = buf[--k];
@@ -1590,7 +1594,20 @@ static AV py_percent(AV fmt, AV args) {
     if (is_seq && ai < na) a_error("TypeError", "not all arguments converted during string formatting");
     a_ntmp = sp; return sb_done(&out);
 }
+static AV str_concat(AV a, AV b) {                       /* one allocation; the parts' character counts add up */
+    int sp = a_ntmp; A_PUSH(a); A_PUSH(b);
+    int64_t na = STR(a)->len, nb = STR(b)->len;
+    AStr *o = (AStr *)a_alloc(sizeof(AStr) + (size_t)(na + nb) + 1, O_STR);
+    memcpy(o->s, STR(a)->s, (size_t)na); memcpy(o->s + na, STR(b)->s, (size_t)nb); o->s[na + nb] = 0;
+    o->len = na + nb; o->nchars = STR(a)->nchars + STR(b)->nchars; o->ascii = STR(a)->ascii && STR(b)->ascii;
+    a_ntmp = sp; return a_obj(o);
+}
 AV a_binop(int op, AV a, AV b) {
+    if (op == OP_ADD && a.t == T_OBJ && b.t == T_OBJ && a.o->kind == O_STR && b.o->kind == O_STR) return str_concat(a, b);
+    if (a.t != T_OBJ && b.t != T_OBJ) {                  /* numbers: straight to their cases */
+        if ((a.t == T_INT || a.t == T_BOOL) && (b.t == T_INT || b.t == T_BOOL)) goto ints;
+        if ((a.t == T_FLOAT || a.t == T_INT || a.t == T_BOOL) && (b.t == T_FLOAT || b.t == T_INT || b.t == T_BOOL)) goto nums;
+    }
     if ((a.t == T_OBJ && a.o->kind == O_DEC) || (b.t == T_OBJ && b.o->kind == O_DEC)) return a_dec_binop(op, a, b);
     if ((a.t == T_OBJ && a.o->kind == O_BIG) || (b.t == T_OBJ && b.o->kind == O_BIG)) {
         if (!((a_is(a, O_INST) || a_is(b, O_INST)) && op >= OP_ADD && op <= OP_SHR) && !a_is_tn(a) && !a_is_tn(b)) return a_big_binop(op, a, b);
@@ -1603,6 +1620,7 @@ AV a_binop(int op, AV a, AV b) {
     if (a_is(a, O_QTY) || a_is(b, O_QTY)) return qty_binop(op, a, b);
     if (a_is_tn(a) || a_is_tn(b)) return a_tensor_binop(op, a, b);
     if ((a.t == T_INT || a.t == T_BOOL) && (b.t == T_INT || b.t == T_BOOL)) {
+ints:;
         int64_t x = a.i, y = b.i, r;
         switch (op) {
         case OP_ADD: if (__builtin_add_overflow(x, y, &r)) return a_big_binop(op, a, b); return a_int(r);
@@ -1630,6 +1648,7 @@ AV a_binop(int op, AV a, AV b) {
         }
     }
     if (num(a) && num(b)) {
+nums:;
         double x = fval(a), y = fval(b);
         switch (op) {
         case OP_ADD: return a_float(x + y);
@@ -1650,14 +1669,7 @@ AV a_binop(int op, AV a, AV b) {
         a_ntmp = sp; return r;
     }
     if (op == OP_ADD && a.t == T_OBJ && b.t == T_OBJ && a.o->kind == b.o->kind) {
-        if (a.o->kind == O_STR) {                 /* one allocation; the parts' character counts add up */
-            int sp = a_ntmp; A_PUSH(a); A_PUSH(b);
-            int64_t na = STR(a)->len, nb = STR(b)->len;
-            AStr *o = (AStr *)a_alloc(sizeof(AStr) + (size_t)(na + nb) + 1, O_STR);
-            memcpy(o->s, STR(a)->s, (size_t)na); memcpy(o->s + na, STR(b)->s, (size_t)nb); o->s[na + nb] = 0;
-            o->len = na + nb; o->nchars = STR(a)->nchars + STR(b)->nchars; o->ascii = STR(a)->ascii && STR(b)->ascii;
-            a_ntmp = sp; return a_obj(o);
-        }
+        if (a.o->kind == O_STR) return str_concat(a, b);
         if (a.o->kind == O_BYTES) {
             SB s = {0}; sb_put(&s, STR(a)->s, STR(a)->len); sb_put(&s, STR(b)->s, STR(b)->len);
             AV r = a_bytes(s.p ? s.p : "", s.n); free(s.p); return r;
@@ -3479,6 +3491,28 @@ static A_CC AV b_print(int n, AV *a, ADict *kw, AV self) {
     if (a_truthy(kwarg(kw, "flush", A_NONE))) fflush(stdout);
     return A_NONE;
 }
+/* d[k] = d.get(k, dflt) + r: one look-up when d is a plain dict */
+void a_dict_bump(AV d, AV k, AV dflt, AV r, AV getname) {
+    if (a_is(d, O_DICT)) {
+        ADict *dd = (ADict *)d.o;
+        uint64_t h = hash_of(k);
+        int64_t i = dd->len ? dict_find(dd, k, h, NULL) : -1;
+        AV cur = i >= 0 ? dd->e[i].v : dflt, nv; int64_t x;
+        if (cur.t == T_INT && r.t == T_INT && !__builtin_add_overflow(cur.i, r.i, &x)) nv = a_int(x);
+        else { int sp = a_ntmp; A_PUSH(cur); nv = a_binop(OP_ADD, cur, r); a_ntmp = sp; }
+        if (i >= 0 && i < dd->nent && dd->e[i].used && dd->e[i].hash == h && dd->e[i].k.t == k.t && dd->e[i].k.i == k.i)
+            dd->e[i].v = nv;                                     /* (still the same entry) */
+        else a_dict_set(dd, k, nv);
+        return;
+    }
+    AV args[2] = {k, dflt};
+    int sp = a_ntmp;
+    AV cur = a_callattr(d, getname, 2, args, NULL); A_PUSH(cur);
+    AV nv = a_binop(OP_ADD, cur, r); A_PUSH(nv);
+    a_setitem(d, k, nv);
+    a_ntmp = sp;
+}
+
 /* str(x) / len(x) where the names are the built-ins: the common kinds directly, the rest through the built-in */
 AV a_str1(AV v, AV f) {
     if (a_is(v, O_STR)) return v;

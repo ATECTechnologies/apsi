@@ -17,6 +17,7 @@ or reorders floating-point arithmetic.
 """
 
 import os
+import struct
 
 PURE = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "icmp", "fcmp", "fadd", "fsub", "fmul",
         "fdiv", "select", "zext", "sext", "trunc", "bitcast", "ptrtoint", "inttoptr", "sitofp", "fptosi", "uitofp",
@@ -410,10 +411,58 @@ def mem2reg(f):
 
 
 # ---------------------------------------------------------------------------------------------- simplification
+def _nonneg(v, depth=0):
+    """v is +0.0, a positive double or NaN (never negative, never -0.0): a * a, sums of such, sqrt of such,
+    positive constants"""
+    if isinstance(v, Constant):
+        return isinstance(v.constant, float) and (v.constant > 0 or (v.constant == 0 and str(v.constant) == "0.0"))
+    if not isinstance(v, Instr) or depth > 8:
+        return False
+    if v.opname == "fmul" and v.operands[0] is v.operands[1]:
+        return True
+    if v.opname in ("fadd", "fmul", "fdiv"):
+        return _nonneg(v.operands[0], depth + 1) and _nonneg(v.operands[1], depth + 1)
+    if v.opname == "call" and getattr(v.callee, "name", "") in ("llvm.sqrt.f64", "llvm.fabs.f64"):
+        return v.callee.name == "llvm.fabs.f64" or _nonneg(v.operands[0], depth + 1)
+    return False
+
+
 def _fold(i):
     """a constant or an existing value equal to instruction i, or None"""
     op = i.opname
     t = i.type
+    if op == "fcmp" and i.op == "oeq" and isinstance(i.operands[1], Constant) and \
+            i.operands[1].constant == float("-inf") and _nonneg(i.operands[0]):
+        return mk_int(t, 0)                           # (a sum of squares is never -inf)
+    if op == "fadd" and isinstance(i.operands[1], Constant) and i.operands[1].constant == 0.0 and \
+            _nonneg(i.operands[0]):
+        return i.operands[0]                          # (+ 0.0 only turns -0.0 into 0.0; there is none)
+    if op in ("fmul", "fadd", "fsub", "fdiv"):        # identities exact for every double (-0.0, inf, NaN too)
+        a_, b_ = i.operands
+        cb = b_.constant if isinstance(b_, Constant) and isinstance(b_.constant, float) else None
+        ca = a_.constant if isinstance(a_, Constant) and isinstance(a_.constant, float) else None
+        import math as _m
+        if ca is not None and cb is not None and not (op == "fdiv" and cb == 0.0):
+            r = ca + cb if op == "fadd" else ca - cb if op == "fsub" else ca * cb if op == "fmul" else ca / cb
+            return Constant(t, r)                     # (Python's floats are IEEE doubles: the same result)
+        if op == "fmul" and cb == 1.0 or op == "fdiv" and cb == 1.0:
+            return a_
+        if op == "fmul" and ca == 1.0:
+            return b_
+        if op == "fadd" and cb == 0.0 and cb is not None and _m.copysign(1.0, cb) < 0:
+            return a_
+        if op == "fadd" and ca == 0.0 and ca is not None and _m.copysign(1.0, ca) < 0:
+            return b_
+        if op == "fsub" and cb == 0.0 and cb is not None and _m.copysign(1.0, cb) > 0:
+            return a_
+    if op == "fmul":                                  # x * 2.0 -> x + x (the same bits, NaN and inf too)
+        a_, b_ = i.operands
+        if isinstance(a_, Constant) and a_.constant == 2.0 and not isinstance(a_.constant, bool):
+            a_, b_ = b_, a_
+        if isinstance(b_, Constant) and b_.constant == 2.0 and not isinstance(b_.constant, bool):
+            i.opname = "fadd"
+            i.operands = [a_, a_]
+        return None
     if op == "phi":
         vals = [v for v, _ in i.incomings if v is not i]
         if vals and all(v is vals[0] for v in vals):
@@ -1007,6 +1056,11 @@ def iv_checks(f):
             if isinstance(v, Instr) and v.opname == "add" and v.operands[0] is p and const_int(v.operands[1]) == 1 \
                     and dominates(h, blk):
                 step = v
+            elif isinstance(v, Instr) and v.opname == "extractvalue" and list(v.idx) == [0] and \
+                    isinstance(v.operands[0], Instr) and v.operands[0].opname == "call" and \
+                    getattr(v.operands[0].callee, "name", "").startswith("llvm.sadd.with") and \
+                    v.operands[0].operands[0] is p and const_int(v.operands[0].operands[1]) == 1 and dominates(h, blk):
+                step = v                                  # (p + 1 still checked: `it += 1` in a while loop)
             else:
                 start = v
         if step is None or start is None:
@@ -1260,6 +1314,261 @@ def tail_dup(f, limit=10):
     return changed
 
 
+def split_logic(f):
+    """`br (select a, b, false), T, F` (a and b) -> `br a, B2, F; B2: br b, T, F`, and `select a, true, b` (a or b)
+    the same way: two jumps the processor predicts on their own, each one fused with its comparison, and a loop's
+    own bound (`it < n and ...`) visible to the loop-counter check removal"""
+    changed = False
+    users = None
+    for b in list(f.blocks):
+        t = b.instructions[-1] if b.instructions else None
+        if t is None or t.opname != "br" or len(t.operands) != 3:
+            continue
+        c, tb, fb = t.operands
+        if not (isinstance(c, Instr) and c.opname == "select" and c.parent is b):
+            continue
+        a_, x, y = c.operands
+        kx, ky = const_int(x), const_int(y)
+        if y is a_:
+            ky = 0                                    # (select a, x, a: a and x)
+        if x is a_:
+            kx = 1                                    # (select a, a, y: a or y)
+        if ky == 0 and kx is None:                    # a and x
+            first_t, second, first_f, is_and = None, x, fb, True
+        elif kx == 1 and ky is None:                  # a or y
+            first_t, second, first_f, is_and = tb, y, None, False
+        else:
+            continue
+        if users is None:
+            users = users_map(f)
+        if len(users.get(id(c), [])) != 1 or tb is fb:
+            continue
+        b2 = Block(f"{b.name}.and" if is_and else f"{b.name}.or")
+        t2 = Instr("br", [second, tb, fb], None)
+        t2.parent = b2
+        b2.instructions.append(t2)
+        t.operands = [a_, b2, fb] if is_and else [a_, tb, b2]
+        b.instructions.remove(c)
+        # the second condition's own computation, used nowhere else, moves into b2 (next to its jump)
+        if isinstance(second, Instr) and second.parent is b:
+            us = users_map(f)
+            sink, work = [], [second]
+            while work:
+                v = work.pop()
+                if not (isinstance(v, Instr) and v.parent is b and v.opname not in ("phi", "call", "load", "store")
+                        and v not in sink):
+                    continue
+                if any(u is not t2 and u not in sink for u in us.get(id(v), [])):
+                    continue
+                sink.append(v)
+                work.extend(v.operands)
+            for v in sorted(sink, key=b.instructions.index):
+                b.instructions.remove(v)
+                v.parent = b2
+                b2.instructions.insert(len(b2.instructions) - 1, v)
+        # the target b no longer reaches directly gets its edge from b2; the shared one gets b2 as well
+        moved, shared = (tb, fb) if is_and else (fb, tb)
+        for q in moved.instructions:
+            if q.opname != "phi":
+                break
+            q.incomings = [(v, b2 if blk is b else blk) for v, blk in q.incomings]
+        for q in shared.instructions:
+            if q.opname != "phi":
+                break
+            q.incomings = q.incomings + [(v, b2) for v, blk in q.incomings if blk is b]
+        f.blocks.insert(f.blocks.index(b) + 1, b2)
+        users = None
+        changed = True
+    return changed
+
+
+_SPEC_CALLS = {"sadd", "ssub", "smul", "uadd", "usub", "umul", "fabs"}
+
+
+def _cold(b):
+    return any(i.opname == "store atomic" for i in b.instructions)
+
+
+def _spec_ok(i):
+    """an instruction that may run on a path that does not need it: no memory, no trap, cheap"""
+    if i.opname in TRAPS or i.opname in ("phi", "load", "store", "alloca", "fdiv"):
+        return False
+    if i.opname == "call":
+        n = getattr(i.callee, "name", "").split(".")
+        return len(n) > 1 and n[0] == "llvm" and n[1] in _SPEC_CALLS
+    return i.opname in PURE
+
+
+def _side(f, h, start, preds):
+    """the blocks of one side of h's branch up to the join: [(block, check)] where check is None for the last
+    one (br J) or (fail block, NEXT is the true target); returns (chain, join) or None"""
+    chain, x = [], start
+    while True:
+        if len(preds[id(x)]) != 1 or any(not _spec_ok(i) for i in x.instructions[:-1]):
+            return None
+        t = x.instructions[-1]
+        if t.opname != "br":
+            return None
+        if len(t.operands) == 1:
+            chain.append((x, None))
+            return chain, t.operands[0]
+        c, a, b = t.operands
+        if _cold(b) and not _cold(a):
+            chain.append((x, (b, True)))
+            x = a
+        elif _cold(a) and not _cold(b):
+            chain.append((x, (a, False)))
+            x = b
+        else:
+            return None
+        if len(chain) > 4:
+            return None
+
+
+def if_convert(f, limit=6, checks_ok=False):
+    """a short if / else whose sides only compute values (Int checks allowed) becomes straight code: both sides
+    computed, the join's values chosen with select (cmov), each side's checks failing only when that side is the
+    one taken; a branch the processor cannot predict (collatz: x odd or even) no longer costs"""
+    changed = False
+    for h in list(f.blocks):
+        if h not in f.blocks or not h.instructions:
+            continue
+        t = h.instructions[-1]
+        if t.opname != "br" or len(t.operands) != 3:
+            continue
+        c, tb, eb = t.operands
+        if tb is eb or tb is h or eb is h:
+            continue
+        preds = preds_map(f)
+        sides = []
+        for st in (tb, eb):
+            r = _side(f, h, st, preds)
+            sides.append(r)
+        # a triangle: one side goes straight to the join
+        if sides[0] is None and sides[1] is not None and sides[1][1] is tb:
+            sides[0] = ([], tb)
+        if sides[1] is None and sides[0] is not None and sides[0][1] is eb:
+            sides[1] = ([], eb)
+        if sides[0] is None or sides[1] is None or sides[0][1] is not sides[1][1]:
+            continue
+        j = sides[0][1]
+        if j is h or any(x is j for s in sides for x, _ in s[0]):
+            continue
+        n = sum(len(x.instructions) - 1 for s in sides for x, _ in s[0])
+        if n == 0 or n > limit:
+            continue
+        if not checks_ok and any(ck for s in sides for _, ck in s[0]):
+            continue                                  # (combined checks cost more than the branch saves here)
+        ends = [s[0][-1][0] if s[0] else h for s in sides]
+        jphis = [i for i in j.instructions if i.opname == "phi"]
+        if any(len([1 for v, blk in p.incomings if blk is e]) != 1 for p in jphis for e in ends):
+            continue
+        if any(_cold(fb) and any(i.opname == "phi" for i in fb.instructions)
+               for s in sides for _, ck in s[0] if ck for fb in [ck[0]]):
+            continue
+        # move the sides' values into h, before its branch
+        moved = []
+        for s in sides:
+            for x, _ in s[0]:
+                for i in x.instructions[:-1]:
+                    i.parent = h
+                    moved.append(i)
+        h.instructions[-1:-1] = moved
+        i1 = c.type
+        notc = Instr("xor", [c, mk_int(i1, 1)], i1)
+        checks = []
+        for k, s in enumerate(sides):
+            taken = c if k == 0 else notc
+            for x, ck in s[0]:
+                if ck is None:
+                    continue
+                cond = x.instructions[-1].operands[0]
+                fail, next_true = ck
+                bad = Instr("xor", [cond, mk_int(i1, 1)], i1) if next_true else cond
+                checks.append((taken, bad, fail, bad is not cond))
+        h.instructions.pop()                          # the old branch
+        h.instructions.append(notc)
+        notc.parent = h
+        cur = h
+        for n_, (taken, bad, fail, new_bad) in enumerate(checks):
+            if new_bad:
+                bad.parent = cur
+                cur.instructions.append(bad)
+            both = Instr("and", [taken, bad], i1)
+            both.parent = cur
+            cur.instructions.append(both)
+            nxt = Block(f"{h.name}.ck{n_}")
+            br = Instr("br", [both, fail, nxt], None)
+            br.parent = cur
+            cur.instructions.append(br)
+            f.blocks.insert(f.blocks.index(cur) + 1, nxt)
+            cur = nxt
+        for p in jphis:
+            vt = next(v for v, blk in p.incomings if blk is ends[0])
+            ve = next(v for v, blk in p.incomings if blk is ends[1])
+            if vt is ve:
+                v = vt
+            else:
+                v = Instr("select", [c, vt, ve], p.type)
+                v.parent = cur
+                cur.instructions.append(v)
+            p.incomings = [(val, blk) for val, blk in p.incomings if blk is not ends[0] and blk is not ends[1]] + \
+                [(v, cur)]
+        br = Instr("br", [j], None)
+        br.parent = cur
+        cur.instructions.append(br)
+        for s in sides:
+            for x, _ in s[0]:
+                f.blocks.remove(x)
+        changed = True
+    return changed
+
+
+def hoist_consts(f):
+    """float constants a loop compares with, or subtracts / divides from (`4.0 >= s`, `1.0 - x`): one value made
+    in the entry block, so the register allocator can keep it in a register over the loop (instead of loading it
+    every round)"""
+    blocks = f.blocks
+    succ = {id(b): succs(b) for b in blocks}
+    inloop = set()
+    for b in blocks:
+        seen, work = set(), list(succ[id(b)])
+        while work:
+            x = work.pop()
+            if id(x) in seen:
+                continue
+            seen.add(id(x))
+            work.extend(succ[id(x)])
+        if id(b) in seen:
+            inloop.add(id(b))
+    if not inloop:
+        return False
+    entry = blocks[0]
+    made = {}
+    for b in blocks:
+        if id(b) not in inloop:
+            continue
+        for i in b.instructions:
+            if i.opname == "fcmp":
+                pos = (0, 1)
+            elif i.opname in ("fsub", "fdiv"):
+                pos = (0,)
+            else:
+                continue
+            for k in pos:
+                c = i.operands[k]
+                if not (isinstance(c, Constant) and isinstance(c.constant, float)):
+                    continue
+                key = struct.pack("<d", c.constant)
+                if key not in made:
+                    v = Instr("freeze", [c], c.type)
+                    v.parent = entry
+                    entry.instructions.insert(len(entry.instructions) - 1, v)
+                    made[key] = v
+                i.operands[k] = made[key]
+    return bool(made)
+
+
 def optimize(f, bodies=None):
     """the passes, in order; returns f (changed in place)"""
     if bodies is not None:
@@ -1268,6 +1577,8 @@ def optimize(f, bodies=None):
     simplify(f)
     mem2reg(f)
     simplify(f)
+    if split_logic(f):
+        simplify(f)
     split_gep(f)
     for _ in range(4):
         a = simplify(f)
@@ -1276,9 +1587,14 @@ def optimize(f, bodies=None):
         d = iv_checks(f) if not os.environ.get("NOIV") else False
         if not (a or b or c or d):
             break
+    if os.environ.get("APSI_X64_IFCONV", "1") != "0" and if_convert(f):
+        simplify(f)
+        gvn(f)
     if os.environ.get("APSI_X64_TAILDUP", "1") != "0" and tail_dup(f):
         simplify(f)
     simplify(f)
+    if os.environ.get("APSI_X64_HOISTC", "1") != "0":
+        hoist_consts(f)
     for b in f.blocks:
         for i in b.instructions:
             i.parent = b

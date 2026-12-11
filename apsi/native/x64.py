@@ -17,6 +17,7 @@ Calling conventions: functions the module exports follow the platform's C conven
 scalar and pointer arguments; the module's own functions call each other with rdi = the address of their arguments
 (laid out one after the other, 8-byte aligned) and rsi = the address where the result goes.
 """
+import os
 import struct
 
 INT_REGS_SYSV = [7, 6, 2, 1, 8, 9]          # rdi rsi rdx rcx r8 r9
@@ -314,7 +315,7 @@ class Asm:
     def movupd_store(self, base, disp, x):
         self._rm([0x0F, 0x11], x, base, disp, w=False, pre=(0x66,))
 
-    def vex(self, op, reg, vvvv, rm, L=1, mmmmm=1, mem=None, imm=None):
+    def vex(self, op, reg, vvvv, rm, L=1, mmmmm=1, mem=None, imm=None, pp=1):
         """a VEX-encoded instruction (66 prefix, W0): reg in modrm.reg, rm a register or mem=(base, index, scale,
         disp) / (base, disp)"""
         X = B = 0
@@ -329,7 +330,7 @@ class Asm:
         R = reg >> 3
         self.b.append(0xC4)
         self.b.append(((R ^ 1) << 7) | ((X ^ 1) << 6) | ((B ^ 1) << 5) | mmmmm)
-        self.b.append((((~vvvv) & 15) << 3) | (L << 2) | 1)
+        self.b.append((((~vvvv) & 15) << 3) | (L << 2) | pp)
         self.b.append(op)
         if mem is None:
             self.b.append(0xC0 | ((reg & 7) << 3) | (rm & 7))
@@ -345,6 +346,18 @@ class Asm:
             self.b.extend(struct.pack("<i", mem[1]))
         if imm is not None:
             self.b.append(imm & 255)
+
+    def vscalar(self, op, dst, a, b=None, mem=None):  # vaddsd dst, a, b / [mem] (3 operands: no copy first)
+        code = {"add": 0x58, "mul": 0x59, "sub": 0x5C, "div": 0x5E}[op]
+        self.vex(code, dst, a, b if b is not None else 0, L=0, pp=3, mem=mem)
+
+    def vscalar_const(self, op, dst, a, bits):       # vaddsd dst, a, [rip + constant]
+        code = {"add": 0x58, "mul": 0x59, "sub": 0x5C, "div": 0x5E}[op]
+        self.b.extend([0xC4, (((dst >> 3) ^ 1) << 7) | 0x60 | 1, (((~a) & 15) << 3) | 3, code,
+                       0x05 | ((dst & 7) << 3)])
+        self.cfix = getattr(self, "cfix", [])
+        self.cfix.append((len(self.b), bits))
+        self.b.extend(b"\0\0\0\0")
 
     def vpacked(self, op, dst, a, b):              # vaddpd ymm ... (dst = a op b); vsqrtpd dst, b
         code = {"add": 0x58, "mul": 0x59, "sub": 0x5C, "div": 0x5E, "sqrt": 0x51}[op]
@@ -858,6 +871,30 @@ class FnGen:
                     self.fused.add(id(cond))
                 if e0 is not None:
                     self.early[id(e0)] = c
+        # the others (checks combined with other conditions, after if-conversion): value and flag straight into
+        # the registers of their extractvalues, written at the arithmetic
+        self.split = {}
+        for bb in self.fn.blocks:
+            for c in bb.instructions:
+                if c.opname != "call" or id(c) in self.ovf or _tn(c.callee) != "Function":
+                    continue
+                nm = c.callee.name.split(".")
+                if len(nm) < 3 or nm[0] != "llvm" or nm[1] not in ("sadd", "ssub", "smul") or nm[2] != "with" \
+                        or c.operands[0].type.width != 64:
+                    continue
+                us = users.get(id(c), [])
+                if not us or any(u.opname != "extractvalue" or u.parent is not bb for u in us):
+                    continue
+                e0s = [u for u in us if list(u.indices) == [0]]
+                e1s = [u for u in us if list(u.indices) == [1]]
+                if len(e0s) > 1 or len(e1s) > 1:
+                    continue
+                e0 = e0s[0] if e0s else None
+                e1 = e1s[0] if e1s else None
+                self.split[id(c)] = (e0, e1)
+                for e in (e0, e1):
+                    if e is not None:
+                        self.early[id(e)] = c
 
     def plan_pool(self):
         """Linear-scan register allocation over the whole function: a scalar value made through hold() gets one
@@ -1325,7 +1362,27 @@ class FnGen:
             for x in reversed(ss):                            # the first successor next (falls through)
                 stack.append(x)
         rest = [b for b in blocks if id(b) not in seen and id(b) not in cold]
-        return order + rest + [b for b in blocks if id(b) in cold]
+        order = order + rest
+        # a loop's test after its body: the latch falls through into the header, whose jump back to the body is
+        # the only taken branch per round (the loop is entered by one jump to the test)
+        if os.environ.get("APSI_X64_ROTATE", "1") != "0":
+            for h in list(order):
+                ins = h.instructions
+                if not ins or ins[-1].opname != "br" or len(ins[-1].operands) != 3:
+                    continue
+                if sum(1 for i in ins if i.opname != "phi") > 4:
+                    continue
+                k = order.index(h)
+                if k == 0 or k + 1 >= len(order) or order[k + 1] is not ins[-1].operands[1]:
+                    continue
+                latches = [p for p in preds[id(h)] if id(p) not in cold and order.index(p) > k and
+                           p.instructions and p.instructions[-1].opname == "br" and
+                           len(p.instructions[-1].operands) == 1]
+                if len(latches) != 1:
+                    continue
+                order.remove(h)
+                order.insert(order.index(latches[0]) + 1, h)
+        return order + [b for b in blocks if id(b) in cold]
 
     def take_args(self):
         a = self.a
@@ -1404,6 +1461,31 @@ class FnGen:
             x, y = ins.operands
             wx, wy = self.where(x, "x"), self.where(y, "x")
             d = self.dest(ins, "x")
+            if self.avx:                                     # VEX: d = x op y, the operands stay
+                if op in ("fadd", "fmul") and _tn(x) == "Constant" and _tn(y) != "Constant":
+                    x, y, wx, wy = y, x, wy, wx              # (the constant second: read from memory)
+                if wx is not None and wx[0] == "reg":
+                    rx = wx[1]
+                else:
+                    rx = 0 if not (wy is not None and wy[0] == "reg" and wy[1] == 0) else 1
+                    if wx is not None and wx[0] == "mem":
+                        a.movsd_load(rx, RBP, wx[1])
+                    else:
+                        self.dbl_into(rx, x)
+                if wy is not None and wy[0] == "reg":
+                    a.vscalar(op[1:], d, rx, wy[1])
+                elif wy is not None and wy[0] == "mem":
+                    a.vscalar(op[1:], d, rx, mem=(RBP, wy[1]))
+                elif _tn(y) == "Constant":
+                    cy = y.constant
+                    cy = 0.0 if cy is None or not isinstance(cy, (int, float)) else float(cy)
+                    a.vscalar_const(op[1:], d, rx, struct.unpack("<Q", struct.pack("<d", cy))[0])
+                else:
+                    t = 1 if rx != 1 else 0
+                    self.dbl_into(t, y)
+                    a.vscalar(op[1:], d, rx, t)
+                self.put_dbl(ins, d)
+                return
             if op in ("fadd", "fmul") and wy is not None and wy[0] == "reg" and wy[1] == d and \
                     not (wx is not None and wx[0] == "reg" and wx[1] == d):
                 x, y, wx, wy = y, x, wy, wx                  # commutative: d already holds an operand
@@ -2549,6 +2631,10 @@ class FnGen:
             D = RAX
             if id(ins) in self.ovf and self.ovf[id(ins)][2] is not None:
                 D = self.dest(self.ovf[id(ins)][2], "i")      # straight into the result's register
+            elif id(ins) in self.split and self.split[id(ins)][0] is not None:
+                D = self.dest(self.split[id(ins)][0], "i")
+                if D == RCX:
+                    D = RAX
             wx = self.where(x, "i")
             if im is not None and base == "smul" and wx is not None and wx[0] == "reg":
                 a.raw_rr([0x69], D, wx[1])                    # imul d, x, imm32 (x stays)
@@ -2580,6 +2666,14 @@ class FnGen:
                     self.put_int(e0, r=D)
                 else:
                     a.store(RBP, self.slot(ins), D)
+                return
+            if id(ins) in self.split:
+                e0, e1 = self.split[id(ins)]
+                a.setcc(CC["o"], RCX)                         # (keeps the flags until it writes rcx)
+                if e0 is not None:
+                    self.put_int(e0, r=D)
+                if e1 is not None:
+                    self.put_int(e1, r=RCX, clean=True)
                 return
             a.setcc(CC["o"] if base[0] == "s" else CC["b"], RCX)   # (setcc keeps the flags until it writes rcx)
             d = self.slot(ins)

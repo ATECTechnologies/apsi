@@ -1418,6 +1418,20 @@ class CGen:
 
     def s_Assign(self, s):
         targets = [s.target] + list(s.more or [])
+        t, v = s.target, s.value
+        if not s.more and isinstance(t, A.Index) and isinstance(t.obj, A.Name) and isinstance(t.index, A.Name) and \
+                isinstance(v, A.Binary) and v.op == "+" and isinstance(v.left, A.Call) and \
+                isinstance(v.left.func, A.Attr) and v.left.func.name == "get" and \
+                isinstance(v.left.func.obj, A.Name) and v.left.func.obj.id == t.obj.id and len(v.left.args) == 2 and \
+                not v.left.kwargs and isinstance(v.left.args[0], A.Name) and v.left.args[0].id == t.index.id and \
+                isinstance(v.left.args[1], (A.Num, A.Str)) and isinstance(v.right, (A.Num, A.Name, A.Str)):
+            # d[k] = d.get(k, c) + r (counting): one look-up of k
+            d = self.hold(self.load(t.obj.id))
+            k = self.hold(self.load(t.index.id))
+            c = self.hold(self.expr(v.left.args[1]))
+            r = self.hold(self.expr(v.right))
+            self.emit(f"a_dict_bump({d}, {k}, {c}, {r}, {self.k_str('get')});")
+            return
         if len(targets) == 1 and isinstance(s.target, A.TupleLit) and isinstance(s.value, A.TupleLit) and \
                 len(s.target.items) == len(s.value.items) and \
                 not any(isinstance(x, A.Spread) for x in s.target.items + s.value.items):

@@ -28,7 +28,24 @@
   On the converted benchmark it now runs as fast as LLVM: 0.099–0.104 s, against 0.097–0.103 s for LLVM and
   0.099–0.101 s for clang (collatz 0.064 s → 0.055 s).
 - Runtime: string `+`, `str(int)`, `",".join(list)` and `split` with one allocation per string; `str(x)` and `len(x)`
-  call the common kinds directly. The `str`/`join`/`split` test: 28.2M → 19.2M instructions.
+  call the common kinds directly; `d[k] = d.get(k, c) + r` looks k up once; numbers skip the object checks of
+  `a_binop`. Measured on the same machine, minimum of 9 runs:
+
+  | Test | Before | After | CPython |
+  |---|---|---|---|
+  | dict word count | 29–31 ms | 21.4 ms | 31.4 ms |
+  | `str`/`join`/`split` | 45–48 ms | 36.3 ms | 34.1 ms |
+- x64 back end:
+  - loops laid out with the test at the bottom;
+  - `a and b` conditions split into two jumps;
+  - `it += 1` under `it < n` without the overflow check;
+  - VEX three-operand float arithmetic;
+  - constants folded (`x * 1.0`, `x * 2.0` → `x + x`, `0.5 * 0.001`);
+  - sums of squares known non-negative, so `** 0.5` drops its `-inf` test;
+  - loop constants kept in registers.
+
+  The 5-task benchmark, minimum of 25 interleaved runs: x64 87.4 ms, LLVM 86.6 ms (nbody 9.2 / 8.9, mandelbrot
+  7.2 / 6.9, jacobi 3.4 / 3.2, vanderpol 16.1 / 16.1, collatz 51.5 / 51.5).
 - Apsi's own x86-64 back end (`apsi/native/x64.py`, `x64opt.py`): LLVM IR to ELF / COFF object files in Python,
   with an optimizer (inlining, mem2reg, folding, DCE, jump threading, GVN, LICM, loop-counter check removal) and a
   code generator with linear-scan registers, phi coalescing, addressing modes, `jo` checks and SSE2 map loops; used
