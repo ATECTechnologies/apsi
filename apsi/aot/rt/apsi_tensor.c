@@ -3146,10 +3146,13 @@ static const TEnt tensor_overrides[] = {
 #include "apsi_re.c"
 #include "apsi_vk.c"
 #include "apsi_vkglue.c"
+#include "apsi_vkgfx.c"
+#include "apsi_gfxglue.c"
 ABuiltinFn a_tensor_builtin(const char *name, int override_only) {
     for (const TEnt *e = tensor_overrides; e->name; e++) if (!strcmp(e->name, name)) return e->fn;
     if (override_only) return NULL;
     if (name[0] == '_' && name[1] == '_') for (const TEnt *e = lib_builtins; e->name; e++) if (!strcmp(e->name, name)) return e->fn;
+    if (name[0] == '_' && name[1] == '_') for (const TEnt *e = gfx_builtins; e->name; e++) if (!strcmp(e->name, name)) return e->fn;
     for (const TEnt *e = lib_globals; e->name; e++) if (!strcmp(e->name, name)) return e->fn;
     for (const TEnt *e = tensor_builtins; e->name; e++) if (!strcmp(e->name, name)) return e->fn;
     return NULL;

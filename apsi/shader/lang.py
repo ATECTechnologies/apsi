@@ -73,6 +73,26 @@ class Stage:
         return self.bindings.get(name, default) if self.bindings else default
 
 
+def link_numbering(stages):
+    """one numbering of the resources of several drawing stages (buffers, uniforms, textures; first seen first);
+    the same name must be the same kind of resource everywhere"""
+    order, kinds = [], {}
+    for kind in ("buffers", "uniforms", "textures"):
+        for st in stages:
+            for item in getattr(st, kind):
+                name = item if isinstance(item, str) else item[0]
+                what = kind if kind != "uniforms" else "uniform " + item[1].name
+                if name in kinds and kinds[name] != what:
+                    raise ShaderError(f"{name} is a {kinds[name]} in one stage and a {what} in {st.name}")
+                if name not in kinds:
+                    kinds[name] = what
+                    order.append(name)
+    m = {n: k for k, n in enumerate(order)}
+    for st in stages:
+        st.bindings = m
+    return order
+
+
 def link_stages(vs, fs):
     """one descriptor numbering for a vertex and a fragment stage (the same name is the same resource): buffers,
     then uniforms, then textures, the vertex stage's first; checks that what vs gives is what fs takes"""

@@ -5,7 +5,8 @@
 ### Added
 - `use gfx` (docs/SHADERS.md, "Drawing"): `@vertex` / `@fragment` stages drawn through Vulkan offscreen into float
   (HDR) pictures and depth maps; a shadow-map pass then a lit PBR pass works on lavapipe (tests/test_gfx.py). The two
-  stages share one resource numbering and their interface is checked. apsi_vkdefs.h grew the graphics part of the
+  stages share one resource numbering and their interface is checked. Textures and shadow maps stay on the card
+  (`gfx.texture`, `keep=true`); the same drawing works in `apsi build` and `apsi build --native`. apsi_vkdefs.h grew the graphics part of the
   API; every struct's layout is checked against vulkan_core.h (tests/test_vulkan_defs.py).
 - `apsi security` (docs/SECURITY.md 1): lift any of Apsi's restrictions on programs one by one, several or all,
   for a while (`--for 2h`) or until `apsi security lock`; logged in ~/.apsi/security.log, announced on every run,

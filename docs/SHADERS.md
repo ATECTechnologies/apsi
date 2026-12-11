@@ -118,12 +118,14 @@ let lit = gfx.draw(vs, fs, verts, {"scene": scene, "shadow_map": shadow}, 1280, 
   texture v points up (v = 0 is an image's bottom row), so a shadow map from `draw_depth` is read with
   `light_pos.xy * 0.5 + 0.5`. `gfx.perspective(fov_y, aspect, near, far)`, `gfx.ortho(l, r, b, t, near, far)` and
   `gfx.look_at(eye, target, up)` make matrices for these conventions.
+- `gfx.texture(image)` keeps an image on the card; `draw(..., keep=true)` / `draw_depth(..., keep=true)` keep the
+  result there as a texture for the next pass (a shadow map never comes back to the processor).
 - Through Vulkan on any vendor's card, or Mesa's lavapipe on the processor; `gfx.device()` names the device.
-  Offscreen only for now, in `apsi run` (the Python host); `tests/test_gfx.py` draws a lit scene with a shadow
-  map on lavapipe.
+  The same in `apsi run`, `apsi build` and `apsi build --native` (the C runtime reads what each binding is from a
+  note Apsi writes into the SPIR-V); `tests/test_gfx.py` draws a lit scene with a shadow map on lavapipe and
+  compares the three. In compiled programs all drawing stages share one resource numbering.
 
 ## Not yet
 
-Windows and swap chains, drawing from `apsi build` programs, keeping textures and shadow maps on the card between
-draws (each draw now uploads and reads back), buffers of vectors / structs from Apsi, shared (workgroup) memory and
+Windows and swap chains, buffers of vectors / structs from Apsi, shared (workgroup) memory and
 atomics.

@@ -136,13 +136,16 @@ static GPipe *gfx_pipe(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_
         if (vkCreateShaderModule(vk_dev, &smi, NULL, &g->fm) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: fragment shader"); return NULL; }
     }
     VkDescriptorSetLayoutBinding bs[32];
+    uint32_t nb = 0;
     for (int i = 0; i < nres; i++) {
-        bs[i].binding = (uint32_t)i;
-        bs[i].descriptorType = kinds[i] ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        bs[i].descriptorCount = 1; bs[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-        bs[i].pImmutableSamplers = NULL;
+        if (kinds[i] < 0) continue;                    /* a number another pair of stages uses */
+        bs[nb].binding = (uint32_t)i;
+        bs[nb].descriptorType = kinds[i] ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        bs[nb].descriptorCount = 1; bs[nb].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        bs[nb].pImmutableSamplers = NULL;
+        nb++;
     }
-    VkDescriptorSetLayoutCreateInfo dli = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, (uint32_t)nres, bs};
+    VkDescriptorSetLayoutCreateInfo dli = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, nb, bs};
     vkCreateDescriptorSetLayout(vk_dev, &dli, NULL, &g->dsl);
     VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g->dsl, 0, NULL};
     vkCreatePipelineLayout(vk_dev, &pli, NULL, &g->pl);
@@ -281,6 +284,93 @@ static void gfx_layout(VkImage img, VkFlags aspect, int32_t from, int32_t to, Vk
     vkCmdPipelineBarrier(gfx_cbuf, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
+/* ---- textures kept on the card (handles): uploaded once, or a draw's color / depth kept without a trip to the
+   processor. Rows are stored bottom-up so that v points up (v = 0 is the bottom row), as clip-space y does. */
+typedef struct { GImg im; uint32_t w, h; int fmt; int used; } GTex;
+static GTex gfx_tex[256];
+
+static int gtex_slot(void) {
+    for (int i = 1; i < 256; i++) if (!gfx_tex[i].used) return i;
+    snprintf(vk_err, sizeof vk_err, "Vulkan: more than 255 textures kept on the card (free some)");
+    return -1;
+}
+
+/* buffer (row 0 = top, w x h texels of bpp bytes) -> image rows bottom-up; the image goes from `from` to
+   SHADER_READ_ONLY. cb: the command buffer being recorded. */
+static int gtex_fill(VkCommandBuffer cb, VkBuffer src, VkImage img, uint32_t w, uint32_t h, uint32_t bpp, int32_t from) {
+    (void)cb;
+    VkBufferImageCopy *rg = (VkBufferImageCopy *)calloc(h, sizeof *rg);
+    if (!rg) { snprintf(vk_err, sizeof vk_err, "out of memory"); return 0; }
+    for (uint32_t r = 0; r < h; r++) {
+        rg[r].bufferOffset = (VkDeviceSize)r * w * bpp;
+        rg[r].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; rg[r].imageSubresource.layerCount = 1;
+        rg[r].imageOffset.y = (int32_t)(h - 1 - r);
+        rg[r].imageExtent.width = w; rg[r].imageExtent.height = 1; rg[r].imageExtent.depth = 1;
+    }
+    gfx_layout(img, VK_IMAGE_ASPECT_COLOR_BIT, from, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vkCmdCopyBufferToImage(gfx_cbuf, src, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, h, rg);
+    free(rg);
+    gfx_layout(img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    return 1;
+}
+
+static int gfx_submit_wait(const char *what) {
+    vkEndCommandBuffer(gfx_cbuf);
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &gfx_cbuf, 0, NULL};
+    vkResetFences(vk_dev, 1, &gfx_fence);
+    if (vkQueueSubmit(vk_gqueue, 1, &si, gfx_fence) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: submit (%s)", what); return 0; }
+    if (vkWaitForFences(vk_dev, 1, &gfx_fence, 1, ~0ULL) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: the device was lost (%s)", what); return 0; }
+    return 1;
+}
+
+static void gfx_begin(void) {
+    vkResetCommandBuffer(gfx_cbuf, 0);
+    VkCommandBufferBeginInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL};
+    vkBeginCommandBuffer(gfx_cbuf, &cbi);
+}
+
+/* a texture on the card from float texels (channels 1 or 4 per texel, row 0 the top): its handle (> 0), or -1 */
+int apsi_vk_texture(const float *texels, uint32_t w, uint32_t h, int channels) {
+    if (!gfx_init()) return -1;
+    if (!w || !h || w > 16384 || h > 16384 || (channels != 1 && channels != 4)) {
+        snprintf(vk_err, sizeof vk_err, "texture: %ux%u with %d channels (1..16384 a side, 1 or 4 channels)", w, h, channels); return -1;
+    }
+    int k = gtex_slot();
+    if (k < 0) return -1;
+    GTex *t = &gfx_tex[k];
+    int32_t fmt = channels == 1 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT;
+    if (!gimg_new(w, h, fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &t->im)) { gimg_free(&t->im); return -1; }
+    size_t bytes = (size_t)w * h * 4 * (size_t)channels;
+    VBuf *sb;
+    if (!vbuf_get(bytes, 2, &sb)) { gimg_free(&t->im); return -1; }
+    memcpy(sb->map, texels, bytes);
+    gfx_begin();
+    gtex_fill(gfx_cbuf, sb->buf, t->im.img, w, h, 4u * (uint32_t)channels, VK_IMAGE_LAYOUT_UNDEFINED);
+    int ok = gfx_submit_wait("texture upload");
+    sb->busy = 0;
+    if (!ok) { gimg_free(&t->im); return -1; }
+    t->w = w; t->h = h; t->fmt = fmt; t->used = 1;
+    return k;
+}
+
+void apsi_vk_texture_free(int k) {
+    if (k > 0 && k < 256 && gfx_tex[k].used) {
+        if (vk_gqueue) vkWaitForFences(vk_dev, 1, &gfx_fence, 1, ~0ULL);
+        gimg_free(&gfx_tex[k].im);
+        memset(&gfx_tex[k], 0, sizeof gfx_tex[k]);
+    }
+}
+
+int apsi_vk_texture_size(int k, uint32_t *w, uint32_t *h) {
+    if (k <= 0 || k >= 256 || !gfx_tex[k].used) return -1;
+    *w = gfx_tex[k].w; *h = gfx_tex[k].h;
+    return 0;
+}
+
 /* Draw nverts vertices (triangles) with a vertex stage and a fragment stage (fs NULL: depth only).
    verts: vfloats floats per vertex. Resources in binding order: kind 0 a uniform block (res_data, res_size bytes,
    std140), kind 1 a texture (res_data float RGBA, tex_w x tex_h). Results: color_out w*h*4 floats (may be NULL),
@@ -288,9 +378,18 @@ static void gfx_layout(VkImage img, VkFlags aspect, int32_t from, int32_t to, Vk
 int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn, const float *verts, uint32_t nverts,
                  uint32_t vfloats, int nres, const int *kinds, const void *const *res_data, const size_t *res_size,
                  const uint32_t *tex_w, const uint32_t *tex_h, uint32_t w, uint32_t h, const float *clear, int cull,
-                 float *color_out, float *depth_out) {
+                 float *color_out, float *depth_out, int *color_keep, int *depth_keep) {
     if (!gfx_init()) return -1;
     if (nres > 32) { snprintf(vk_err, sizeof vk_err, "Vulkan: more than 32 uniforms and textures"); return -1; }
+    int pkinds[32];                                    /* (a texture handle is a texture to the pipeline) */
+    for (int i = 0; i < nres; i++) {
+        pkinds[i] = kinds[i] < 0 ? -1 : kinds[i] ? 1 : 0;
+        if (kinds[i] == 2 && (res_size[i] <= 0 || res_size[i] >= 256 || !gfx_tex[res_size[i]].used)) {
+            snprintf(vk_err, sizeof vk_err, "draw: resource %d is a texture that was freed", i); return -1;
+        }
+    }
+    if (color_keep) *color_keep = 0;
+    if (depth_keep) *depth_keep = 0;
     if (!w || !h || w > 16384 || h > 16384) { snprintf(vk_err, sizeof vk_err, "draw: the size %ux%u is not 1..16384 on each side", w, h); return -1; }
     uint32_t comps[16] = {0};
     int nin = spv_vertex_inputs(vs, vsn / 4, comps, 16);
@@ -304,21 +403,22 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
         snprintf(vk_err, sizeof vk_err, "draw: the vertex stage takes %u floats per vertex but the vertices have %u", need, vfloats);
         return -1;
     }
-    GPipe *g = gfx_pipe(vs, vsn, fs, fsn, vfloats, comps, nin, nres, kinds, cull);
+    GPipe *g = gfx_pipe(vs, vsn, fs, fsn, vfloats, comps, nin, nres, pkinds, cull);
     if (!g) return -1;
     VBuf *vb = NULL, *ub[32] = {0}, *tb[32] = {0}, *cb = NULL, *db = NULL;
     GImg tex[32], color, depth;
     memset(tex, 0, sizeof tex); memset(&color, 0, sizeof color); memset(&depth, 0, sizeof depth);
     VkFramebuffer fb = 0;
     VkDescriptorSet set = 0;
-    int ok = 0;
+    int ok = 0, ckslot = -1, dkslot = -1;
+    VBuf *ck = NULL, *dk = NULL;
     size_t vbytes = (size_t)nverts * vfloats * 4;
     if (vbytes) { if (!vbuf_get(vbytes, 2, &vb)) goto done; memcpy(vb->map, verts, vbytes); }
     for (int i = 0; i < nres; i++) {
         if (kinds[i] == 0) {
             if (!vbuf_get(res_size[i], 2, &ub[i])) goto done;
             memcpy(ub[i]->map, res_data[i], res_size[i]);
-        } else {
+        } else if (kinds[i] == 1) {
             size_t tbytes = (size_t)tex_w[i] * tex_h[i] * 16;
             if (!tbytes) { snprintf(vk_err, sizeof vk_err, "draw: texture %d is empty", i); goto done; }
             if (!vbuf_get(tbytes, 2, &tb[i])) goto done;
@@ -340,41 +440,52 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     size_t dsize = (size_t)w * h * (gfx_depth_fmt == VK_FORMAT_D16_UNORM ? 2 : 4);
     if (color_out && !vbuf_get((size_t)w * h * 16, 2, &cb)) goto done;
     if (depth_out && !vbuf_get(dsize, 2, &db)) goto done;
+    int kind_keep = mem_device >= 0 ? 1 : 2;
+    if (color_keep) {
+        if (!g->color) { snprintf(vk_err, sizeof vk_err, "draw: a depth-only draw has no color to keep"); goto done; }
+        if ((ckslot = gtex_slot()) < 0) goto done;
+        gfx_tex[ckslot].used = 1;
+        if (!gimg_new(w, h, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                      VK_IMAGE_ASPECT_COLOR_BIT, &gfx_tex[ckslot].im)) goto done;
+        gfx_tex[ckslot].w = w; gfx_tex[ckslot].h = h; gfx_tex[ckslot].fmt = VK_FORMAT_R32G32B32A32_SFLOAT;
+        if (cb) ck = cb; else if (!vbuf_get((size_t)w * h * 16, kind_keep, &ck)) goto done;
+    }
+    if (depth_keep) {
+        int32_t tf = gfx_depth_fmt == VK_FORMAT_D16_UNORM ? 70 /* R16_UNORM */ : VK_FORMAT_R32_SFLOAT;
+        if ((dkslot = gtex_slot()) < 0) goto done;
+        gfx_tex[dkslot].used = 1;
+        if (!gimg_new(w, h, tf, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                      &gfx_tex[dkslot].im)) goto done;
+        gfx_tex[dkslot].w = w; gfx_tex[dkslot].h = h; gfx_tex[dkslot].fmt = tf;
+        if (db) dk = db; else if (!vbuf_get(dsize, kind_keep, &dk)) goto done;
+    }
     if (nres) {
         VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g->dpool, 1, &g->dsl};
         if (vkAllocateDescriptorSets(vk_dev, &dai, &set) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: descriptors"); goto done; }
         VkDescriptorBufferInfo bi[32];
         VkDescriptorImageInfo ii[32];
         VkWriteDescriptorSet ws[32];
+        uint32_t nw = 0;
         for (int i = 0; i < nres; i++) {
-            memset(&ws[i], 0, sizeof ws[i]);
-            ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; ws[i].dstSet = set; ws[i].dstBinding = (uint32_t)i;
-            ws[i].descriptorCount = 1;
+            if (kinds[i] < 0) continue;
+            VkWriteDescriptorSet *x = &ws[nw++];
+            memset(x, 0, sizeof *x);
+            x->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; x->dstSet = set; x->dstBinding = (uint32_t)i;
+            x->descriptorCount = 1;
             if (kinds[i] == 0) {
                 bi[i].buffer = ub[i]->buf; bi[i].offset = 0; bi[i].range = res_size[i];
-                ws[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; ws[i].pBufferInfo = &bi[i];
+                x->descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; x->pBufferInfo = &bi[i];
             } else {
-                ii[i].sampler = gfx_sampler; ii[i].imageView = tex[i].view; ii[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                ws[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ws[i].pImageInfo = &ii[i];
+                ii[i].sampler = gfx_sampler; ii[i].imageView = kinds[i] == 2 ? gfx_tex[res_size[i]].im.view : tex[i].view;
+                ii[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                x->descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; x->pImageInfo = &ii[i];
             }
         }
-        vkUpdateDescriptorSets(vk_dev, (uint32_t)nres, ws, 0, NULL);
+        if (nw) vkUpdateDescriptorSets(vk_dev, nw, ws, 0, NULL);
     }
-    vkResetCommandBuffer(gfx_cbuf, 0);
-    VkCommandBufferBeginInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL};
-    vkBeginCommandBuffer(gfx_cbuf, &cbi);
-    for (int i = 0; i < nres; i++) if (kinds[i] == 1) {        /* textures: staging buffer -> image, then sampled */
-        gfx_layout(tex[i].img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                   0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferImageCopy c;
-        memset(&c, 0, sizeof c);
-        c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; c.imageSubresource.layerCount = 1;
-        c.imageExtent.width = tex_w[i]; c.imageExtent.height = tex_h[i]; c.imageExtent.depth = 1;
-        vkCmdCopyBufferToImage(gfx_cbuf, tb[i]->buf, tex[i].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-        gfx_layout(tex[i].img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                   VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    }
+    gfx_begin();
+    for (int i = 0; i < nres; i++) if (kinds[i] == 1)        /* textures from the processor: rows bottom-up */
+        gtex_fill(gfx_cbuf, tb[i]->buf, tex[i].img, tex_w[i], tex_h[i], 16, VK_IMAGE_LAYOUT_UNDEFINED);
     VkClearValue cv[2];
     memset(cv, 0, sizeof cv);
     uint32_t ncv = 0;
@@ -396,6 +507,14 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     c.imageSubresource.layerCount = 1; c.imageExtent.width = w; c.imageExtent.height = h; c.imageExtent.depth = 1;
     if (cb) { c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; vkCmdCopyImageToBuffer(gfx_cbuf, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cb->buf, 1, &c); }
     if (db) { c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT; vkCmdCopyImageToBuffer(gfx_cbuf, depth.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, db->buf, 1, &c); }
+    if (ck || dk) {                                   /* kept on the card: image -> buffer -> a texture (rows bottom-up) */
+        if (ck && ck != cb) { c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; vkCmdCopyImageToBuffer(gfx_cbuf, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ck->buf, 1, &c); }
+        if (dk && dk != db) { c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT; vkCmdCopyImageToBuffer(gfx_cbuf, depth.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dk->buf, 1, &c); }
+        VkMemoryBarrier tb2 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+        vkCmdPipelineBarrier(gfx_cbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &tb2, 0, NULL, 0, NULL);
+        if (ck) gtex_fill(gfx_cbuf, ck->buf, gfx_tex[ckslot].im.img, w, h, 16, VK_IMAGE_LAYOUT_UNDEFINED);
+        if (dk) gtex_fill(gfx_cbuf, dk->buf, gfx_tex[dkslot].im.img, w, h, gfx_depth_fmt == VK_FORMAT_D16_UNORM ? 2 : 4, VK_IMAGE_LAYOUT_UNDEFINED);
+    }
     VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(gfx_cbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     vkEndCommandBuffer(gfx_cbuf);
@@ -411,7 +530,15 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
         } else memcpy(depth_out, db->map, (size_t)w * h * 4);
     }
     ok = 1;
+    if (color_keep) *color_keep = ckslot;
+    if (depth_keep) *depth_keep = dkslot;
 done:
+    if (!ok) {                                        /* nothing half-made stays behind */
+        if (ckslot > 0) { gimg_free(&gfx_tex[ckslot].im); memset(&gfx_tex[ckslot], 0, sizeof gfx_tex[ckslot]); }
+        if (dkslot > 0) { gimg_free(&gfx_tex[dkslot].im); memset(&gfx_tex[dkslot], 0, sizeof gfx_tex[dkslot]); }
+    }
+    if (ck && ck != cb) ck->busy = 0;
+    if (dk && dk != db) dk->busy = 0;
     if (set) vkFreeDescriptorSets(vk_dev, g->dpool, 1, &set);
     if (fb) vkDestroyFramebuffer(vk_dev, fb, NULL);
     gimg_free(&color); gimg_free(&depth);

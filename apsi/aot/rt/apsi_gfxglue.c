@@ -1,0 +1,252 @@
+/* use gfx in compiled programs: the builtins behind aot/lib/gfx.apsi. The stages are SPIR-V (a @vertex /
+   @fragment function's value); what each binding is (a uniform block with its std140 fields, a texture) is read
+   from the "apsi-resources" note Apsi's SPIR-V writer puts in every drawing stage (apsi/shader/spirv.py). */
+
+typedef struct { char kind; char name[64]; int binding; int size; char fields[2048]; } GRes;
+
+static int gfx_note(const AStr *spv, GRes *res, int nmax, int *nres) {
+    const uint32_t *w = (const uint32_t *)spv->s;
+    size_t nw = (size_t)spv->len / 4;
+    if (nw < 5 || w[0] != 0x07230203u) return 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xFFFF, wc = w[i] >> 16;
+        if (!wc || i + wc > nw) break;
+        if (op == 4) {
+            const char *s = (const char *)(w + i + 1);
+            size_t cap = (wc - 1) * 4;
+            if (strnlen(s, cap) < cap && !strncmp(s, "apsi-resources", 14)) {
+                const char *p = s + 14;
+                while (*p == ';') {
+                    p++;
+                    const char *e = strchr(p, ';');
+                    size_t len = e ? (size_t)(e - p) : strlen(p);
+                    char item[2300];
+                    if (len >= sizeof item) len = sizeof item - 1;
+                    memcpy(item, p, len); item[len] = 0;
+                    GRes r;
+                    memset(&r, 0, sizeof r);
+                    int used = 0;
+                    if (sscanf(item, "%c %63s %d %d %n", &r.kind, r.name, &r.binding, &r.size, &used) >= 3) {
+                        if (r.kind == 'U' && used > 0) snprintf(r.fields, sizeof r.fields, "%s", item + used);
+                        if (r.binding >= 0 && r.binding < nmax) {
+                            if (r.binding + 1 > *nres) *nres = r.binding + 1;
+                            res[r.binding] = r;
+                        }
+                    }
+                    p += len;
+                }
+                return 1;
+            }
+        }
+        i += wc;
+    }
+    return 0;
+}
+
+/* the numbers of v (a number, nested lists / tuples, a tensor), row by row, into out (at most cap): how many */
+static int64_t gfx_floats(AV v, float *out, int64_t cap) {
+    if (v.t == T_INT || v.t == T_BOOL) { if (cap > 0) out[0] = (float)v.i; return 1; }
+    if (v.t == T_FLOAT) { if (cap > 0) out[0] = (float)v.f; return 1; }
+    if (a_is(v, O_LIST) || a_is(v, O_TUPLE)) {
+        AList *l = (AList *)v.o;
+        int64_t n = 0;
+        for (int64_t i = 0; i < l->len; i++) n += gfx_floats(l->v[i], out + (n < cap ? n : cap), cap > n ? cap - n : 0);
+        return n;
+    }
+    if (is_t(v)) {
+        int sp = a_ntmp;
+        AV h = to_host(v); A_PUSH(h);
+        ATensor *t = TT(h);
+        for (int64_t i = 0; i < t->n && i < cap; i++) out[i] = (float)t_get(t, i);
+        a_ntmp = sp;
+        return t->n;
+    }
+    a_error("TypeError", "gfx: a number, a list of numbers or a tensor was expected, not %s", a_tname(v));
+    return 0;
+}
+
+static AV gfx_member(AV v, const char *name, const char *what) {
+    AV out;
+    if (a_is(v, O_DICT)) {
+        if (a_dict_get((ADict *)v.o, a_str(name), &out)) return out;
+    } else if (a_is(v, O_INST)) {
+        if (a_dict_get(((AInst *)v.o)->attrs, a_str(name), &out)) return out;
+    } else a_error("TypeError", "gfx: %s is a struct value or a dict of its fields, not %s", what, a_tname(v));
+    a_error("KeyError", "gfx: %s has no field %s", what, name);
+    return A_NONE;
+}
+
+/* a uniform block (std140) from a struct value or dict, by the note's fields "name:type:offset" */
+static void gfx_pack(const GRes *r, AV v, uint8_t *buf) {
+    memset(buf, 0, (size_t)r->size);
+    char fs[2048];
+    snprintf(fs, sizeof fs, "%s", r->fields);
+    for (char *tok = strtok(fs, " "); tok; tok = strtok(NULL, " ")) {
+        char *c1 = strchr(tok, ':'), *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+        if (!c1 || !c2) continue;
+        *c1 = 0; *c2 = 0;
+        const char *type = c1 + 1;
+        int off = atoi(c2 + 1);
+        AV x = v;                                      /* a.b: nested struct fields */
+        char path[256];
+        snprintf(path, sizeof path, "%s", tok);
+        for (char *seg = path, *dot; seg; seg = dot ? dot + 1 : NULL) {
+            dot = strchr(seg, '.');
+            if (dot) *dot = 0;
+            x = gfx_member(x, seg, r->name);
+        }
+        float tmp[16];
+        int need = type[0] == 'M' ? (type[1] - '0') * (type[1] - '0') : (type[0] == 'V' || type[1] == 'V') ?
+                   type[strlen(type) - 1] - '0' : 1;
+        int64_t got = gfx_floats(x, tmp, 16);
+        if (got != need)
+            a_error("ValueError", "gfx: field %s of %s is %s: give %d numbers, not %lld", tok, r->name, type, need, (long long)got);
+        if (type[0] == 'M') {                          /* column-major, 16 bytes a column; the value row by row */
+            int n = type[1] - '0';
+            for (int col = 0; col < n; col++) for (int row = 0; row < n; row++)
+                memcpy(buf + off + 16 * col + 4 * row, &tmp[row * n + col], 4);
+        } else if (type[0] == 'I' || type[0] == 'U' || type[0] == 'B') {
+            for (int k = 0; k < need; k++) { int32_t iv = (int32_t)tmp[k]; memcpy(buf + off + 4 * k, &iv, 4); }
+        } else if (type[0] == 'D') {
+            double d = tmp[0]; memcpy(buf + off, &d, 8);
+        } else memcpy(buf + off, tmp, 4 * (size_t)need);
+    }
+}
+
+static AV gfx_tensor(const float *p, int nd, const int64_t *sh) {
+    ATensor *t = t_new(DT_F64, nd, sh);
+    for (int64_t i = 0; i < t->n; i++) ((double *)t->p)[i] = p[i];
+    return a_obj(t);
+}
+
+/* __gfx_draw(vs, fs or none, vertices, resources, width, height, clear, cull, keep) */
+BI(lb_gfx_draw) {
+    (void)self; (void)kw;
+    if (n < 9) a_error("TypeError", "gfx.draw: missing arguments");
+    if (!a_is(a[0], O_BYTES)) a_error("TypeError", "gfx.draw: the first argument is a @vertex function");
+    int depth_only = a[1].t == T_NONE;
+    if (!depth_only && !a_is(a[1], O_BYTES)) a_error("TypeError", "gfx.draw: the second argument is a @fragment function");
+    AStr *vs = (AStr *)a[0].o, *fs = depth_only ? NULL : (AStr *)a[1].o;
+    GRes res[32];
+    memset(res, 0, sizeof res);
+    int nres = 0;
+    gfx_note(vs, res, 32, &nres);
+    if (fs) gfx_note(fs, res, 32, &nres);
+    int64_t w = a[4].t == T_INT ? a[4].i : 0, h = a[5].t == T_INT ? a[5].i : 0;
+    if (w < 1 || h < 1 || w > 16384 || h > 16384) a_error("ValueError", "gfx.draw: width and height are 1..16384");
+    /* vertices */
+    uint32_t comps[16] = {0};
+    int nin = spv_vertex_inputs((const uint32_t *)vs->s, (size_t)vs->len / 4, comps, 16);
+    uint32_t vfloats = 0;
+    for (int i = 0; i < nin; i++) vfloats += comps[i];
+    int64_t nv = gfx_floats(a[2], NULL, 0);
+    if (!vfloats || nv % vfloats) a_error("ValueError", "gfx.draw: %lld numbers do not make whole vertices of %u floats (the vertex stage's inputs side by side)", (long long)nv, vfloats);
+    int64_t nverts = nv / vfloats;
+    if (nverts % 3) a_error("ValueError", "gfx.draw: triangles need a multiple of 3 vertices, not %lld", (long long)nverts);
+    float *verts = (float *)malloc((size_t)(nv ? nv : 1) * 4);
+    gfx_floats(a[2], verts, nv);
+    /* resources by binding */
+    int kinds[32];
+    const void *datas[32];
+    size_t sizes[32];
+    uint32_t tw[32], th[32];
+    void *owned[32];
+    memset(owned, 0, sizeof owned);
+    if (!a_is(a[3], O_DICT) && a[3].t != T_NONE) a_error("TypeError", "gfx.draw: resources is a dict {name: value}");
+    for (int i = 0; i < nres; i++) {
+        kinds[i] = -1; datas[i] = NULL; sizes[i] = 0; tw[i] = th[i] = 0;
+        GRes *r = &res[i];
+        if (!r->kind) continue;
+        if (r->kind == 'B') a_error("TypeError", "gfx.draw: Buffer parameters (%s) are for kernels", r->name);
+        AV v;
+        if (a[3].t == T_NONE || !a_dict_get((ADict *)a[3].o, a_str(r->name), &v))
+            a_error("KeyError", "gfx.draw: no value for %s (resources is a dict: {\"%s\": ...})", r->name, r->name);
+        if (r->kind == 'U') {
+            uint8_t *b = (uint8_t *)malloc((size_t)r->size);
+            owned[i] = b;
+            gfx_pack(r, v, b);
+            kinds[i] = 0; datas[i] = b; sizes[i] = (size_t)r->size;
+        } else {                                       /* a texture: kept on the card, or an image tensor */
+            AV hv = v;
+            if (a_is(v, O_INST) || a_is(v, O_DICT)) hv = gfx_member(v, "handle", r->name);
+            if (hv.t == T_INT) {
+                if (hv.i <= 0) a_error("RuntimeError", "gfx.draw: texture %s was freed", r->name);
+                kinds[i] = 2; sizes[i] = (size_t)hv.i;
+                continue;
+            }
+            int sp = a_ntmp;
+            AV t = is_t(v) ? to_host(v) : t_from(v, DT_F64); A_PUSH(t);
+            ATensor *tt = TT(t);
+            if (!(tt->nd == 2 || (tt->nd == 3 && tt->sh[2] >= 1 && tt->sh[2] <= 4)))
+                a_error("ValueError", "gfx.draw: texture %s is an image (height, width, 1..4 channels)", r->name);
+            int64_t ih = tt->sh[0], iw = tt->sh[1], c = tt->nd == 3 ? tt->sh[2] : 1;
+            float *rgba = (float *)malloc((size_t)(iw * ih * 16));
+            owned[i] = rgba;
+            for (int64_t p = 0; p < iw * ih; p++) {
+                float px[4] = {0, 0, 0, 1};
+                for (int64_t k = 0; k < c; k++) px[k] = (float)t_get(tt, p * c + k);
+                if (c == 1) px[1] = px[2] = px[0];
+                memcpy(rgba + 4 * p, px, 16);
+            }
+            a_ntmp = sp;
+            kinds[i] = 1; datas[i] = rgba; sizes[i] = (size_t)(iw * ih * 16); tw[i] = (uint32_t)iw; th[i] = (uint32_t)ih;
+        }
+    }
+    float clear[4] = {0, 0, 0, 1};
+    if (a[6].t != T_NONE && gfx_floats(a[6], clear, 4) != 4) a_error("ValueError", "gfx.draw: clear is 4 numbers (red, green, blue, alpha)");
+    int cull = a_truthy(a[7]), keep = a_truthy(a[8]);
+    float *color = NULL, *depth = NULL;
+    if (!keep) {
+        if (depth_only) depth = (float *)malloc((size_t)(w * h * 4));
+        else color = (float *)malloc((size_t)(w * h * 16));
+    }
+    int kept = 0;
+    int rc = apsi_vk_draw((const uint32_t *)vs->s, (size_t)vs->len, fs ? (const uint32_t *)fs->s : NULL,
+                          fs ? (size_t)fs->len : 0, verts, (uint32_t)nverts, vfloats, nres, kinds, datas, sizes,
+                          tw, th, (uint32_t)w, (uint32_t)h, clear, cull, color, depth,
+                          keep && !depth_only ? &kept : NULL, keep && depth_only ? &kept : NULL);
+    free(verts);
+    for (int i = 0; i < nres; i++) free(owned[i]);
+    if (rc != 0) {
+        free(color); free(depth);
+        const char *m = apsi_vk_error();
+        a_error("RuntimeError", "gfx: %s%s", m, strstr(m, "loader") || strstr(m, "no device") ?
+                " (install a GPU driver, or Mesa's lavapipe to draw on the processor)" : "");
+    }
+    if (keep) return a_int(kept);
+    AV out;
+    if (depth_only) { int64_t sh[2] = {h, w}; out = gfx_tensor(depth, 2, sh); free(depth); }
+    else { int64_t sh[3] = {h, w, 4}; out = gfx_tensor(color, 3, sh); free(color); }
+    return out;
+}
+
+/* __gfx_texture(image) -> handle */
+BI(lb_gfx_texture) {
+    (void)self; (void)kw; (void)n;
+    int sp = a_ntmp;
+    AV t = is_t(a[0]) ? to_host(a[0]) : t_from(a[0], DT_F64); A_PUSH(t);
+    ATensor *tt = TT(t);
+    if (!(tt->nd == 2 || (tt->nd == 3 && tt->sh[2] >= 1 && tt->sh[2] <= 4)))
+        a_error("ValueError", "gfx.texture: an image (height, width, 1..4 channels)");
+    int64_t ih = tt->sh[0], iw = tt->sh[1], c = tt->nd == 3 ? tt->sh[2] : 1;
+    float *rgba = (float *)malloc((size_t)(iw * ih * 16));
+    for (int64_t p = 0; p < iw * ih; p++) {
+        float px[4] = {0, 0, 0, 1};
+        for (int64_t k = 0; k < c; k++) px[k] = (float)t_get(tt, p * c + k);
+        if (c == 1) px[1] = px[2] = px[0];
+        memcpy(rgba + 4 * p, px, 16);
+    }
+    a_ntmp = sp;
+    int k = apsi_vk_texture(rgba, (uint32_t)iw, (uint32_t)ih, 4);
+    free(rgba);
+    if (k <= 0) a_error("RuntimeError", "gfx: %s", apsi_vk_error());
+    return a_int(k);
+}
+
+BI(lb_gfx_texture_free) { (void)self; (void)kw; (void)n; if (a[0].t == T_INT) apsi_vk_texture_free((int)a[0].i); return A_NONE; }
+
+BI(lb_gfx_device) { (void)self; (void)kw; (void)n; (void)a; return a_str(apsi_vk_draw_device()); }
+
+static const TEnt gfx_builtins[] = {
+    {"__gfx_draw", lb_gfx_draw}, {"__gfx_texture", lb_gfx_texture}, {"__gfx_texture_free", lb_gfx_texture_free},
+    {"__gfx_device", lb_gfx_device}, {NULL, NULL}};

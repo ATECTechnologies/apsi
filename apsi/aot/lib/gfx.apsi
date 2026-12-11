@@ -1,0 +1,78 @@
+# use gfx: drawing with @vertex / @fragment stages (docs/SHADERS.md, "Drawing") in compiled programs. The same C
+# code as apsi run --python (apsi_vkgfx.c); what each binding is comes from Apsi's SPIR-V (apsi_gfxglue.c).
+
+class Texture:
+    fn __init__(self, handle, width, height):
+        self.handle = handle
+        self.width = width
+        self.height = height
+
+    fn free(self):
+        if self.handle > 0:
+            __gfx_texture_free(self.handle)
+        self.handle = 0
+
+    fn __repr__(self):
+        return f"<texture {self.width}x{self.height} on the card>"
+
+
+fn _shape_hw(image):
+    let t = tensor(image)
+    return (shape(t)[0], shape(t)[1])
+
+
+fn draw(vs, fs, vertices, resources=none, width=256, height=256, clear=none, cull=false, keep=false):
+    let r = __gfx_draw(vs, fs, vertices, resources if resources != none else {}, width, height, clear, cull, keep)
+    if keep:
+        return Texture(r, width, height)
+    return r
+
+
+fn draw_depth(vs, vertices, resources=none, width=1024, height=1024, cull=false, keep=false):
+    let r = __gfx_draw(vs, none, vertices, resources if resources != none else {}, width, height, none, cull, keep)
+    if keep:
+        return Texture(r, width, height)
+    return r
+
+
+fn texture(image):
+    let (h, w) = _shape_hw(image)
+    return Texture(__gfx_texture(image), w, h)
+
+
+fn device() = __gfx_device()
+
+
+fn perspective(fov_y_degrees, aspect, near, far):
+    let f = 1.0 / tan(fov_y_degrees * pi / 360.0)
+    return tensor([[f / aspect, 0.0, 0.0, 0.0],
+                   [0.0, f, 0.0, 0.0],
+                   [0.0, 0.0, far / (near - far), far * near / (near - far)],
+                   [0.0, 0.0, -1.0, 0.0]])
+
+
+fn ortho(left, right, bottom, top, near, far):
+    return tensor([[2.0 / (right - left), 0.0, 0.0, -(right + left) / (right - left)],
+                   [0.0, 2.0 / (top - bottom), 0.0, -(top + bottom) / (top - bottom)],
+                   [0.0, 0.0, 1.0 / (near - far), near / (near - far)],
+                   [0.0, 0.0, 0.0, 1.0]])
+
+
+fn _sub(a, b) = [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+fn _cross(a, b) = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+fn _dot(a, b) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+fn _unit(a):
+    let n = sqrt(_dot(a, a))
+    return [a[0] / n, a[1] / n, a[2] / n]
+
+
+fn look_at(eye, target, up):
+    let e = [float(eye[0]), float(eye[1]), float(eye[2])]
+    let f = _unit(_sub([float(target[0]), float(target[1]), float(target[2])], e))
+    let s = _unit(_cross(f, [float(up[0]), float(up[1]), float(up[2])]))
+    let u = _cross(s, f)
+    return tensor([[s[0], s[1], s[2], -_dot(s, e)],
+                   [u[0], u[1], u[2], -_dot(u, e)],
+                   [-f[0], -f[1], -f[2], _dot(f, e)],
+                   [0.0, 0.0, 0.0, 1.0]])

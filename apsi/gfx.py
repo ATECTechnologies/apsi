@@ -29,12 +29,24 @@ def _load():
     if _lib is not None:
         return _lib
     from .compile_cache import cache_dir
+    import pkgutil
+    names = ("apsi_gfxlib.c", "apsi_vk.c", "apsi_vkgfx.c", "apsi_vkdefs.h")
+    srcs = {n: pkgutil.get_data("apsi", "aot/rt/" + n) for n in names}     # (also from inside a built app)
     h = hashlib.sha256()
-    for n in ("apsi_gfxlib.c", "apsi_vk.c", "apsi_vkgfx.c", "apsi_vkdefs.h"):
-        with open(os.path.join(_RT, n), "rb") as fh:
-            h.update(fh.read())
+    for n in names:
+        h.update(srcs[n])
     d = os.path.join(cache_dir(), "gfx")
     os.makedirs(d, exist_ok=True)
+    sd = os.path.join(d, "src-" + h.hexdigest()[:16])
+    if not os.path.isdir(sd):
+        os.makedirs(sd + ".tmp", exist_ok=True)
+        for n in names:
+            with open(os.path.join(sd + ".tmp", n), "wb") as fh:
+                fh.write(srcs[n])
+        try:
+            os.replace(sd + ".tmp", sd)
+        except OSError:
+            pass
     ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
     path = os.path.join(d, f"apsi_gfx-{h.hexdigest()[:16]}{ext}")
     if not os.path.exists(path):
@@ -42,7 +54,7 @@ def _load():
         if cc is None:
             raise RuntimeErr("gfx: a C compiler is needed once to build the Vulkan runtime")
         tmp = path + f".{os.getpid()}.tmp"
-        cmd = [cc, "-O2", "-shared", "-fPIC", "-o", tmp, os.path.join(_RT, "apsi_gfxlib.c")]
+        cmd = [cc, "-O2", "-shared", "-fPIC", "-o", tmp, os.path.join(sd, "apsi_gfxlib.c")]
         if sys.platform.startswith("linux"):
             cmd.append("-ldl")
         r = subprocess.run(cmd, capture_output=True, text=True)
@@ -52,7 +64,11 @@ def _load():
     L = ctypes.CDLL(path)
     P, sz, u32 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32
     L.apsi_vk_draw.argtypes = [P, sz, P, sz, P, u32, u32, ctypes.c_int, P, P, P, P, P, u32, u32, P, ctypes.c_int,
-                               P, P]
+                               P, P, P, P]
+    L.apsi_vk_texture.argtypes = [P, u32, u32, ctypes.c_int]
+    L.apsi_vk_texture.restype = ctypes.c_int
+    L.apsi_vk_texture_free.argtypes = [ctypes.c_int]
+    L.apsi_vk_texture_free.restype = None
     L.apsi_vk_draw.restype = ctypes.c_int
     L.apsi_vk_error.restype = ctypes.c_char_p
     L.apsi_vk_draw_device.restype = ctypes.c_char_p
@@ -164,12 +180,41 @@ def _texture(x, name):
     rgba[:, :, :c] = a
     if c == 1:
         rgba[:, :, 1] = rgba[:, :, 2] = a[:, :, 0]
-    # v points up, as clip-space y does: v = 0 is the image's bottom row (so a shadow map drawn here is read with
-    # light_pos.xy * 0.5 + 0.5)
-    return np.ascontiguousarray(rgba[::-1]), w, h
+    return np.ascontiguousarray(rgba), w, h            # (the runtime stores rows bottom-up: v points up)
 
 
-def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color):
+class Texture:
+    """a texture kept on the card (gfx.texture(image), or a draw with keep=true): drawing with it uploads nothing"""
+
+    def __init__(self, handle, width, height):
+        self.handle, self.width, self.height = handle, width, height
+
+    def free(self):
+        if self.handle > 0 and _lib is not None:
+            _lib.apsi_vk_texture_free(self.handle)
+        self.handle = 0
+
+    def __del__(self):
+        try:
+            self.free()
+        except Exception:                                   # noqa: BLE001 - at exit the library may be gone
+            pass
+
+    def __repr__(self):
+        return f"<texture {self.width}x{self.height} on the card>"
+
+
+def texture(image):
+    """the image (height, width, 1..4 channels) as a texture on the card, uploaded once"""
+    t, w, h = _texture(image, "image")
+    L = _load()
+    k = L.apsi_vk_texture(t.ctypes.data_as(ctypes.c_void_p), w, h, 4)
+    if k <= 0:
+        raise RuntimeErr("gfx: " + (L.apsi_vk_error() or b"").decode(errors="replace"))
+    return Texture(k, w, h)
+
+
+def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color, keep=False):
     v_spv, f_spv, vst, fst, order = pipeline(vs, fs)
     verts = _arr(vertices, "the vertices")
     floats = sum(t.n if t.kind == "vec" else 1 for _, t in vst.inputs)
@@ -185,7 +230,7 @@ def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color):
     verts = np.ascontiguousarray(verts, dtype=np.float32)
     res = resources if isinstance(resources, dict) else (getattr(resources, "fields", None) or {})
     unis = {n: t for st in (vst, fst) if st is not None for n, t in st.uniforms}
-    kinds, datas, sizes, tw, th, keep = [], [], [], [], [], []
+    kinds, datas, sizes, tw, th, alive = [], [], [], [], [], []
     for name, kind in order:
         if kind == "buffers":
             raise RuntimeErr(f"gfx: Buffer parameters ({name}) are for kernels; give drawing a Uniform or Texture")
@@ -196,16 +241,22 @@ def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color):
                                                                                               res[name]))
             buf = ctypes.create_string_buffer(b, len(b))
             kinds.append(0), datas.append(ctypes.cast(buf, ctypes.c_void_p)), sizes.append(len(b))
-            tw.append(0), th.append(0), keep.append(buf)
+            tw.append(0), th.append(0), alive.append(buf)
+        elif isinstance(res[name], Texture):
+            if res[name].handle <= 0:
+                raise RuntimeErr(f"gfx: texture {name} was freed")
+            kinds.append(2), datas.append(None), sizes.append(res[name].handle)
+            tw.append(res[name].width), th.append(res[name].height)
         else:
             t, w, h = _texture(res[name], name)
             kinds.append(1), datas.append(t.ctypes.data_as(ctypes.c_void_p)), sizes.append(t.nbytes)
-            tw.append(w), th.append(h), keep.append(t)
+            tw.append(w), th.append(h), alive.append(t)
     n = len(kinds)
     L = _load()
     w, h = int(width), int(height)
-    color = np.empty((h, w, 4), dtype=np.float32) if want_color else None
-    depth = np.empty((h, w), dtype=np.float32) if not want_color else None
+    color = np.empty((h, w, 4), dtype=np.float32) if want_color and not keep else None
+    depth = np.empty((h, w), dtype=np.float32) if not want_color and not keep else None
+    kept = ctypes.c_int(0)
     cl = np.asarray(list(clear) if clear is not None else [0.0, 0.0, 0.0, 1.0], dtype=np.float32)
     if cl.size != 4:
         raise RuntimeErr("gfx: clear is 4 numbers (red, green, blue, alpha)")
@@ -217,23 +268,28 @@ def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color):
         (ctypes.c_size_t * max(n, 1))(*sizes), (ctypes.c_uint32 * max(n, 1))(*tw), (ctypes.c_uint32 * max(n, 1))(*th),
         w, h, cl.ctypes.data_as(ctypes.c_void_p), 1 if cull else 0,
         color.ctypes.data_as(ctypes.c_void_p) if color is not None else None,
-        depth.ctypes.data_as(ctypes.c_void_p) if depth is not None else None)
+        depth.ctypes.data_as(ctypes.c_void_p) if depth is not None else None,
+        ctypes.byref(kept) if keep and want_color else None, ctypes.byref(kept) if keep and not want_color else None)
     if rc != 0:
         msg = (L.apsi_vk_error() or b"").decode(errors="replace")
         hint = " (install a GPU driver, or Mesa's lavapipe to draw on the processor)" if "loader" in msg or \
             "no device" in msg else ""
         raise RuntimeErr(f"gfx: {msg}{hint}")
+    if keep:
+        return Texture(kept.value, w, h)
     return color.astype(np.float64) if want_color else depth.astype(np.float64)
 
 
-def draw(vs, fs, vertices, resources=None, width=256, height=256, clear=None, cull=False):
-    """the picture (height, width, 4 floats, HDR kept) of triangles drawn with the stages vs and fs"""
-    return _draw(vs, fs, vertices, resources or {}, width, height, clear, cull, True)
+def draw(vs, fs, vertices, resources=None, width=256, height=256, clear=None, cull=False, keep=False):
+    """the picture (height, width, 4 floats, HDR kept) of triangles drawn with the stages vs and fs;
+    keep=true: a Texture on the card instead (for a next pass), nothing comes back to the processor"""
+    return _draw(vs, fs, vertices, resources or {}, width, height, clear, cull, True, keep)
 
 
-def draw_depth(vs, vertices, resources=None, width=1024, height=1024, cull=False):
-    """the depth (height, width; 0 near .. 1 far) of the triangles seen through vs: a shadow map"""
-    return _draw(vs, None, vertices, resources or {}, width, height, None, cull, False)
+def draw_depth(vs, vertices, resources=None, width=1024, height=1024, cull=False, keep=False):
+    """the depth (height, width; 0 near .. 1 far) of the triangles seen through vs: a shadow map;
+    keep=true: the shadow map stays on the card as a Texture"""
+    return _draw(vs, None, vertices, resources or {}, width, height, None, cull, False, keep)
 
 
 def device():
@@ -272,5 +328,5 @@ def look_at(eye, target, up):
 
 
 def module():
-    return {"draw": draw, "draw_depth": draw_depth, "device": device, "perspective": perspective, "ortho": ortho,
+    return {"draw": draw, "draw_depth": draw_depth, "texture": texture, "device": device, "perspective": perspective, "ortho": ortho,
             "look_at": look_at}

@@ -112,6 +112,9 @@ def collect(entry, libraries=None):
     return files, notes
 
 
+_RT_IN_APP = ("apsi_gfxlib.c", "apsi_vk.c", "apsi_vkgfx.c", "apsi_vkdefs.h", "apsi_pqc.c")
+
+
 def _pycs(zf):
     """Add the Apsi runtime (with its subpackages) to the archive as bytecode (no compilation at start-up)."""
     pkg = os.path.dirname(os.path.abspath(__file__))
@@ -129,6 +132,10 @@ def _pycs(zf):
                     zf.write(out, f"{arc}/{name}c")
                 elif name == "MANIFEST.json" and rel == ".":
                     zf.write(os.path.join(root, name), f"apsi/{name}")
+                elif rel.replace(os.sep, "/") == "aot/rt" and name in _RT_IN_APP:
+                    zf.write(os.path.join(root, name), f"{arc}/{name}")   # (use gfx / pqc build them on first use)
+                elif rel.replace(os.sep, "/") == "shader/lib" and name.endswith(".apsi"):
+                    zf.write(os.path.join(root, name), f"{arc}/{name}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

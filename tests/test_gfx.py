@@ -85,3 +85,28 @@ gfx.draw(vs, fs, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], {}, 8, 8)
 '''
     r = run(src, tmp_path)
     assert "value 1 from vs is Vec2 but fs takes c: Vec3" in r.stderr
+
+
+def test_textures_keep_their_orientation_from_the_processor_and_the_card():
+    r = run(os.path.join(HERE, "texture.apsi"))
+    assert r.returncode == 0, r.stderr
+    want = "[1., 0., 0., 1.] [0., 1., 0., 1.] [0., 0., 1., 1.] [1., 1., 1., 1.]"
+    assert r.stdout.splitlines() == [want, want]
+
+
+def test_kept_shadow_map_matches_the_read_back_one():
+    r = run(os.path.join(HERE, "shadow.apsi"))
+    assert "kept shadow map gives the same picture true" in r.stdout and "kept picture 128 128" in r.stdout
+
+
+@pytest.mark.parametrize("prog", ["triangle", "shadow", "texture"])
+def test_compiled_programs_draw_the_same(tmp_path, prog):
+    """apsi build --native: the C runtime reads each binding from Apsi's SPIR-V; same output as apsi run"""
+    want = run(os.path.join(HERE, f"{prog}.apsi"))
+    out = tmp_path / "out"
+    b = subprocess.run([sys.executable, "-m", "apsi", "build", "--native", os.path.join(HERE, f"{prog}.apsi"),
+                        "-o", str(out)], cwd=ROOT, capture_output=True, text=True, timeout=900)
+    assert b.returncode == 0, b.stderr[-2000:]
+    got = subprocess.run([str(out / prog)], capture_output=True, text=True, timeout=300)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout == want.stdout

@@ -9,7 +9,7 @@ import struct
 from .lang import E, Stage, ShaderError, GLSL450
 from .types import T, VOID, BOOL, F32, F64, I32, U32, TEXTURE, vec, size_align_std430, field_offsets
 
-OP = {"Name": 5, "MemberName": 6, "ExtInstImport": 11, "ExtInst": 12, "MemoryModel": 14, "EntryPoint": 15,
+OP = {"SourceExtension": 4, "Name": 5, "MemberName": 6, "ExtInstImport": 11, "ExtInst": 12, "MemoryModel": 14, "EntryPoint": 15,
       "ExecutionMode": 16, "Capability": 17, "TypeVoid": 19, "TypeBool": 20, "TypeInt": 21, "TypeFloat": 22,
       "TypeVector": 23, "TypeMatrix": 24, "TypeImage": 25, "TypeSampledImage": 27, "TypeArray": 28,
       "TypeRuntimeArray": 29, "TypeStruct": 30, "TypePointer": 32, "TypeFunction": 33, "ConstantTrue": 41,
@@ -309,6 +309,13 @@ class Gen:
     def build(self):
         st, m = self.st, self.m
         self.setup()
+        if st.kind in ("vertex", "fragment"):
+            # the resources by binding, for the drawing runtime of compiled programs (apsi_gfxglue.c):
+            # "apsi-resources;U name binding size field:type:offset ...;T name binding"
+            info = resource_info(st)
+            sec = []
+            m.ins(sec, "SourceExtension", *_str_words(info))
+            m.names[:0] = sec
         void = m.t(VOID)
         fn = m.id()
         self.code = []
@@ -671,6 +678,40 @@ class Gen:
         if op in ("buffer", "uniform", "texture"):
             raise ShaderError(f"{op} {e.x} used as a value")
         raise ShaderError(f"expression {op}")
+
+
+def _flat_fields(t, base, prefix, out):
+    from .types import field_offsets
+    for name, ft, off in field_offsets(t, True):
+        if ft.kind == "struct":
+            _flat_fields(ft, base + off, prefix + name + ".", out)
+        else:
+            code = {"f32": "F", "i32": "I", "u32": "U", "bool": "B", "f64": "D"}.get(ft.kind)
+            if ft.kind == "vec":
+                code = {"f32": "V", "i32": "IV", "u32": "UV", "bool": "BV"}[ft.base] + str(ft.n)
+            elif ft.kind == "mat":
+                code = "M" + str(ft.n)
+            if code is None:
+                raise ShaderError(f"a uniform field of type {ft!r} ({prefix}{name}) cannot be filled from Apsi")
+            out.append(f"{prefix}{name}:{code}:{base + off}")
+
+
+def resource_info(st: Stage):
+    from .types import size_align_std430
+    parts = ["apsi-resources"]
+    b = 0
+    for name, _, _ in st.buffers:
+        parts.append(f"B {name} {st.binding(name, b)}")
+        b += 1
+    for name, t in st.uniforms:
+        fields = []
+        _flat_fields(t, 0, "", fields)
+        parts.append(f"U {name} {st.binding(name, b)} {size_align_std430(t, True)[0]} " + " ".join(fields))
+        b += 1
+    for name in st.textures:
+        parts.append(f"T {name} {st.binding(name, b)}")
+        b += 1
+    return ";".join(parts)
 
 
 def compile_stage(st: Stage):

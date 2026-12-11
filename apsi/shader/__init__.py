@@ -11,11 +11,22 @@ LIB = os.path.join(os.path.dirname(__file__), "lib")
 def library_source():
     """the shader library (lighting, shadows, tone mapping), written in the shader language itself"""
     parts = []
-    for n in sorted(os.listdir(LIB)) if os.path.isdir(LIB) else []:
-        if n.endswith(".apsi"):
-            with open(os.path.join(LIB, n), encoding="utf-8") as fh:
-                parts.append(fh.read())
+    if os.path.isdir(LIB):
+        for n in sorted(os.listdir(LIB)):
+            if n.endswith(".apsi"):
+                with open(os.path.join(LIB, n), encoding="utf-8") as fh:
+                    parts.append(fh.read())
+    else:                                               # inside a built app (a zip): by name
+        import pkgutil
+        for n in LIB_FILES:
+            try:
+                parts.append(pkgutil.get_data("apsi", "shader/lib/" + n).decode("utf-8"))
+            except (OSError, AttributeError):
+                pass
     return "\n\n".join(parts)
+
+
+LIB_FILES = ("lighting.apsi",)
 
 
 def front(src, with_library=True):

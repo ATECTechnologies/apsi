@@ -1,0 +1,17 @@
+use gfx
+
+@vertex
+fn vs(pos: Vec2):
+    return (vec4(pos, 0.0, 1.0), pos * 0.5 + vec2(0.5))
+
+@fragment
+fn fs(uv: Vec2, image: Texture) -> Vec4:
+    return sample(image, uv)
+
+# a 2 x 2 image: top-left red, top-right green, bottom-left blue, bottom-right white
+let image = [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 1.0], [1.0, 1.0, 1.0]]]
+let quad = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+let on_card = gfx.texture(image)
+for src in [image, on_card]:
+    let out = gfx.draw(vs, fs, quad, {"image": src}, 4, 4)
+    print(out[0, 0], out[0, 3], out[3, 0], out[3, 3])

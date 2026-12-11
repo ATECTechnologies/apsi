@@ -27,10 +27,16 @@ def _load():
     if _lib is not None:
         return _lib
     from .compile_cache import cache_dir
-    src = open(_SRC, "rb").read()
+    import pkgutil
+    src = pkgutil.get_data("apsi", "aot/rt/apsi_pqc.c")      # (also from inside a built app)
     tag = hashlib.sha256(src).hexdigest()[:16]
     d = os.path.join(cache_dir(), "pqc")
     os.makedirs(d, exist_ok=True)
+    srcpath = os.path.join(d, f"apsi_pqc-{tag}.c")
+    if not os.path.exists(srcpath):
+        with open(srcpath + ".tmp", "wb") as fh:
+            fh.write(src)
+        os.replace(srcpath + ".tmp", srcpath)
     ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
     path = os.path.join(d, f"apsi_pqc-{tag}{ext}")
     if not os.path.exists(path):
@@ -39,7 +45,7 @@ def _load():
             raise RuntimeErr("pqc: a C compiler is needed once to build the post-quantum code (or use a compiled "
                              "program: apsi build)")
         tmp = path + f".{os.getpid()}.tmp"
-        r = subprocess.run([cc, "-O2", "-shared", "-fPIC", "-o", tmp, _SRC], capture_output=True, text=True)
+        r = subprocess.run([cc, "-O2", "-shared", "-fPIC", "-o", tmp, srcpath], capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeErr("pqc: building the post-quantum code failed: " + r.stderr[-400:])
         os.replace(tmp, path)

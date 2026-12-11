@@ -37,6 +37,8 @@ def _builtin_names():
     lsrc = open(os.path.join(_RT, "apsi_lib.c"), encoding="utf-8").read()
     names |= set(re.findall(r'\{"(__[A-Za-z_0-9]+)", lb_[A-Za-z_0-9]+\}', lsrc))
     names |= set(re.findall(r'\{"([A-Za-z_0-9]+)", lg_[A-Za-z_0-9]+\}', lsrc))
+    gsrc = open(os.path.join(_RT, "apsi_gfxglue.c"), encoding="utf-8").read()
+    names |= set(re.findall(r'\{"(__[A-Za-z_0-9]+)", lb_[A-Za-z_0-9]+\}', gsrc))
     exc = re.search(r"a_exc_names\[A_NEXC\] = \{(.*?)\};", src, re.S).group(1)
     names |= set(re.findall(r'"([A-Za-z]+)"', exc))
     return names | {"cload", "ptr_f64", "ptr_f32", "ptr_i64", "ptr_i32", "ptr_u8", "ptr_void", "void", "cstr", "u8",
@@ -2910,11 +2912,22 @@ def _gpu_shaders(prog):
     names = {st.name for st in prog.body if isinstance(st, A.FnDef)}
     fr = Front(A.Program([st for st in prog.body if isinstance(st, (A.FnDef, A.StructDef))] +
                          [x for x in lib if not (isinstance(x, A.FnDef) and x.name in names)]))
-    out = {}
+    out, stages = {}, {}
     for fd in fds:
         try:
-            st = fr.stage(fd.name)
-            out[id(fd)] = (compile_stage(st), st)
+            stages[id(fd)] = fr.stage(fd.name)
+        except Exception as e:                       # noqa: BLE001 - the error, where the function is
+            raise CompileError(f"GPU function {fd.name}: {e}", fd)
+    # drawing stages share one resource numbering across the program, so any @vertex goes with any @fragment
+    # (gfx.draw pairs them at run time; the same name is the same resource)
+    from ..shader.lang import link_numbering
+    try:
+        link_numbering([st for st in stages.values() if st.kind in ("vertex", "fragment")])
+    except Exception as e:                           # noqa: BLE001
+        raise CompileError(f"GPU functions: {e}", fds[0])
+    for fd in fds:
+        try:
+            out[id(fd)] = (compile_stage(stages[id(fd)]), stages[id(fd)])
         except Exception as e:                       # noqa: BLE001 - the error, where the function is
             raise CompileError(f"GPU function {fd.name}: {e}", fd)
     return out
