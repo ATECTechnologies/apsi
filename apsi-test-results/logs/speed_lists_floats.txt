@@ -1,0 +1,12 @@
+$ /usr/local/bin/python -m apsi.aot.build /home/claude/apsi/tests/speed/lists_floats.apsi -o /home/claude/apsi/apsi-test-results/speed_lists_floats
+/home/claude/apsi/apsi-test-results/speed_lists_floats
+$ /home/claude/apsi/apsi-test-results/speed_lists_floats
+6.666661666676749e+17
+$ /home/claude/apsi/apsi-test-results/speed_lists_floats
+6.666661666676749e+17
+$ /home/claude/apsi/apsi-test-results/speed_lists_floats
+6.666661666676749e+17
+$ /usr/local/bin/python -m apsi run --python /home/claude/apsi/tests/speed/lists_floats.apsi
+6.666661666676749e+17
+$ /usr/local/bin/python -m apsi run --python /home/claude/apsi/tests/speed/lists_floats.apsi
+6.666661666676749e+17

@@ -211,6 +211,45 @@ def test_http2_server_native(tmp_path):
         assert got[1] == b'{"sum": 5}' and got[3] == b'{"sum": 7}' and got[5] == b'{"sum": 9}'
         assert got[7] == b"x" * 200000
         s.close()
+        # floods (PING, rapid reset): the server sends GOAWAY ENHANCE_YOUR_CALM and closes that connection only
+        for flood in ("ping", "rapid_reset"):
+            f = socket.create_connection(("127.0.0.1", port), timeout=10)
+            fc = h2c.H2Connection(h2.config.H2Configuration(client_side=True))
+            fc.initiate_connection()
+            if flood == "ping":
+                for k in range(3000):
+                    fc.ping(k.to_bytes(8, "big"))
+            else:
+                for k in range(600):
+                    sid = 1 + 2 * k
+                    fc.send_headers(sid, [(":method", "GET"), (":path", "/big"), (":scheme", "http"),
+                                          (":authority", "t")], end_stream=True)
+                    fc.reset_stream(sid)
+            try:
+                f.sendall(fc.data_to_send())
+            except OSError:
+                pass
+            codes = []
+            try:
+                while True:
+                    data = f.recv(65536)
+                    if not data:
+                        break
+                    try:
+                        evs = fc.receive_data(data)
+                    except Exception:                  # noqa: BLE001 - frames after our resets: only GOAWAY matters
+                        break
+                    codes += [e.error_code for e in evs if isinstance(e, h2.events.ConnectionTerminated)]
+                    if codes:
+                        break
+            except OSError:
+                pass
+            f.close()
+            assert codes and int(codes[0]) == 11, (flood, codes)
+        s = socket.create_connection(("127.0.0.1", port), timeout=10)   # other clients are still served
+        s.sendall(b"GET /big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        assert s.recv(12).startswith(b"HTTP/1.1 200")
+        s.close()
     finally:
         proc.terminate()
         proc.wait(timeout=10)

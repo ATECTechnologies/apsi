@@ -108,6 +108,8 @@ route matching reads each part from its fixed place.
 | Brute force / DoS | `app.rate_limit(rate, per, burst)` — a token bucket per IP → 429 with `Retry-After`; connection limit (`max_connections`) |
 | Stuck handlers | `handler_timeout` → 504 |
 | Path traversal | `app.static()` checks the real path, so nothing outside the folder can be served (including `%2e%2e`) |
+| HTTP/2 floods (own runtime) | Each connection is limited per second: 1,000 control frames (SETTINGS, PING, PRIORITY, WINDOW_UPDATE: CVE-2019-9512/9515), 200 stream resets ("rapid reset", CVE-2023-44487) and 1,000 empty frames (CVE-2019-9518). Answers the client does not read are capped at 8 MB. Past any limit the server sends GOAWAY with ENHANCE_YOUR_CALM and closes that connection only. A WINDOW_UPDATE past 2^31-1 is a flow-control error. `tests/test_native_aot.py` sends PING floods and rapid resets |
+| Weak TLS (own runtime) | TLS 1.2 at the least (`APSI_TLS_MIN=1.3` for 1.3 only), no TLS compression, no renegotiation; with TLS 1.2 the server picks ECDHE with AES-GCM or ChaCha20-Poly1305 in its own order |
 | Information leaks | clients never see a stack trace (only a `request id`); details go to the server log |
 | Clickjacking / MIME sniffing | `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, CSP, `Referrer-Policy`, `Permissions-Policy`, HSTS with TLS |
 | Authentication | `jwt_sign` / `jwt_verify` (HS256, `alg=none` refused, `exp`/`nbf` checked), `require_jwt`, `require_api_key` (constant-time compare) |

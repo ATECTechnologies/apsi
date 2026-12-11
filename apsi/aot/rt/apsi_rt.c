@@ -354,6 +354,9 @@ static ADict *new_dict(AKind kind) {
 AV a_dict(void) { return a_obj(new_dict(O_DICT)); }
 AV a_set(void) { return a_obj(new_dict(O_SET)); }
 
+/* where a hash starts its search in the index: the high bits mixed down (FNV's low bits follow the low bits of the
+   text's bytes, so keys like "w0" ... "w999" would crowd a few slots) */
+static inline uint64_t slot_of(uint64_t h) { h ^= h >> 32; h *= 0x9e3779b97f4a7c15ull; return h ^ (h >> 29); }
 static void dict_rehash(ADict *d) {
     /* compact the entries, then rebuild the index at twice the room */
     int64_t j = 0;
@@ -365,13 +368,13 @@ static void dict_rehash(ADict *d) {
     else if (d->icap != old) d->idx = (int64_t *)xrealloc(d->idx, sizeof(int64_t) * (size_t)d->icap);
     for (int64_t i = 0; i < d->icap; i++) d->idx[i] = -1;
     for (int64_t i = 0; i < d->nent; i++) {
-        uint64_t p = d->e[i].hash & (uint64_t)(d->icap - 1);
+        uint64_t p = slot_of(d->e[i].hash) & (uint64_t)(d->icap - 1);
         while (d->idx[p] >= 0) p = (p + 1) & (uint64_t)(d->icap - 1);
         d->idx[p] = i;
     }
 }
 static int64_t dict_find(ADict *d, AV k, uint64_t h, uint64_t *slot) {
-    uint64_t p = h & (uint64_t)(d->icap - 1);
+    uint64_t p = slot_of(h) & (uint64_t)(d->icap - 1);
     for (;;) {
         int64_t i = d->idx[p];
         if (i == -1) { if (slot) *slot = p; return -1; }
@@ -3500,8 +3503,7 @@ void a_dict_bump(AV d, AV k, AV dflt, AV r, AV getname) {
         AV cur = i >= 0 ? dd->e[i].v : dflt, nv; int64_t x;
         if (cur.t == T_INT && r.t == T_INT && !__builtin_add_overflow(cur.i, r.i, &x)) nv = a_int(x);
         else { int sp = a_ntmp; A_PUSH(cur); nv = a_binop(OP_ADD, cur, r); a_ntmp = sp; }
-        if (i >= 0 && i < dd->nent && dd->e[i].used && dd->e[i].hash == h && dd->e[i].k.t == k.t && dd->e[i].k.i == k.i)
-            dd->e[i].v = nv;                                     /* (still the same entry) */
+        if (i >= 0 && cur.t == T_INT && nv.t == T_INT) dd->e[i].v = nv;   /* (no other code ran: the same entry) */
         else a_dict_set(dd, k, nv);
         return;
     }

@@ -1,0 +1,12 @@
+$ /usr/local/bin/python -m apsi.aot.build /home/claude/apsi/tests/speed/startup.apsi -o /home/claude/apsi/apsi-test-results/speed_startup
+/home/claude/apsi/apsi-test-results/speed_startup
+$ /home/claude/apsi/apsi-test-results/speed_startup
+hello
+$ /home/claude/apsi/apsi-test-results/speed_startup
+hello
+$ /home/claude/apsi/apsi-test-results/speed_startup
+hello
+$ /usr/local/bin/python -m apsi run --python /home/claude/apsi/tests/speed/startup.apsi
+hello
+$ /usr/local/bin/python -m apsi run --python /home/claude/apsi/tests/speed/startup.apsi
+hello

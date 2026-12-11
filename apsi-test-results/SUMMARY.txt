@@ -1,0 +1,15 @@
+Apsi test run, 2026-12-11 16:20:52  (Linux-6.18.44-fc-v1523-x86_64-with-glibc2.39)
+
+[1/1] speed
+PASS  speed     calls_fib                                        0.1 s  native 0.065 s | apsi run 0.366 s | 5.6x  (built in 0.3 s)
+PASS  speed     dicts_strings                                    0.3 s  native 0.316 s | apsi run 0.768 s | 2.4x  (built in 0.3 s)
+PASS  speed     lists_floats                                     0.1 s  native 0.065 s | apsi run 0.872 s | 13.5x  (built in 0.3 s)
+PASS  speed     loop_ints                                        0.1 s  native 0.115 s | apsi run 1.421 s | 12.3x  (built in 0.3 s)
+PASS  speed     objects                                          0.2 s  native 0.216 s | apsi run 0.569 s | 2.6x  (built in 0.3 s)
+PASS  speed     rt_video                                         2.8 s  native 2.829 s | apsi run 8.599 s | 3.0x  (built in 0.7 s)
+PASS  speed     startup                                          0.0 s  native 0.002 s | apsi run 0.215 s | 102.0x  (built in 0.3 s)
+PASS  speed     tensors                                          0.1 s  native 0.116 s | apsi run 0.317 s | 2.7x  (built in 0.3 s)
+PASS  speed     text_scan                                        0.1 s  native 0.065 s | apsi run 0.417 s | 6.4x  (built in 0.3 s)
+      native is 6.8x apsi run's speed over these 9 programs (geometric mean)
+
+TOTAL  9 passed, 0 failed, 0 skipped  in 1.0 min

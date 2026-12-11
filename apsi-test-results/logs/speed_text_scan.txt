@@ -1,0 +1,12 @@
+$ /usr/local/bin/python -m apsi.aot.build /home/claude/apsi/tests/speed/text_scan.apsi -o /home/claude/apsi/apsi-test-results/speed_text_scan
+/home/claude/apsi/apsi-test-results/speed_text_scan
+$ /home/claude/apsi/apsi-test-results/speed_text_scan
+420000
+$ /home/claude/apsi/apsi-test-results/speed_text_scan
+420000
+$ /home/claude/apsi/apsi-test-results/speed_text_scan
+420000
+$ /usr/local/bin/python -m apsi run --python /home/claude/apsi/tests/speed/text_scan.apsi
+420000
+$ /usr/local/bin/python -m apsi run --python /home/claude/apsi/tests/speed/text_scan.apsi
+420000

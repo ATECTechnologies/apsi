@@ -2627,17 +2627,31 @@ typedef struct {
 } RtBg;
 /* the light level that explains a pixel best: its own tile's, a neighbouring tile's (a light edge inside a tile),
    tried in a fixed order so both runtimes choose alike */
-static inline float rt_pick_shift(const RtBg *B, int64_t y, int64_t tix, float dm, float m) {
+static inline float rt_pick_shift_k(const RtBg *B, int64_t y, int64_t tix, float dm, float m, int *kk) {
     int64_t ty = y / B->T, gh = (B->H + B->T - 1) / B->T;
     const float *t = B->ts + ty * B->gw;
-    float best = t[tix], e = fabsf(dm - best), c;
+    float best = t[tix], e = fabsf(dm - best), c; int k = 0;
+    *kk = 0;
     if (!B->local) return best;   /* (no tiles: the gain below is not tried either) */
-    if (tix > 0) { c = t[tix - 1]; if (fabsf(dm - c) < e) { e = fabsf(dm - c); best = c; } }
-    if (tix + 1 < B->gw) { c = t[tix + 1]; if (fabsf(dm - c) < e) { e = fabsf(dm - c); best = c; } }
-    if (ty > 0) { c = t[tix - B->gw]; if (fabsf(dm - c) < e) { e = fabsf(dm - c); best = c; } }
-    if (ty + 1 < gh) { c = t[tix + B->gw]; if (fabsf(dm - c) < e) { e = fabsf(dm - c); best = c; } }
-    if (B->gain != 1.0f) { c = (B->gain - 1.0f) * m; if (fabsf(dm - c) < e) best = c; }   /* light that scales the scene */
+    if (tix > 0) { c = t[tix - 1]; if (fabsf(dm - c) < e) { e = fabsf(dm - c); best = c; k = 1; } }
+    if (tix + 1 < B->gw) { c = t[tix + 1]; if (fabsf(dm - c) < e) { e = fabsf(dm - c); best = c; k = 2; } }
+    if (ty > 0) { c = t[tix - B->gw]; if (fabsf(dm - c) < e) { e = fabsf(dm - c); best = c; k = 3; } }
+    if (ty + 1 < gh) { c = t[tix + B->gw]; if (fabsf(dm - c) < e) { e = fabsf(dm - c); best = c; k = 4; } }
+    if (B->gain != 1.0f) { c = (B->gain - 1.0f) * m; if (fabsf(dm - c) < e) { best = c; k = 5; } }   /* light that scales the scene */
+    *kk = k;
     return best;
+}
+/* the value rt_pick_shift_k chose (its number k), without trying the others again */
+static inline float rt_shift_of(const RtBg *B, int64_t y, int64_t tix, int k, float m) {
+    const float *t = B->ts + (y / B->T) * B->gw;
+    switch (k) {
+    case 1: return t[tix - 1];
+    case 2: return t[tix + 1];
+    case 3: return t[tix - B->gw];
+    case 4: return t[tix + B->gw];
+    case 5: return (B->gain - 1.0f) * m;
+    default: return t[tix];
+    }
 }
 /* pass 1 reads the model and marks each pixel (bit 0 foreground, bit 1 shadow); pass 2 then learns. Two passes, so
    the shadow test's neighbours are always the model before this frame, whichever core runs which rows. */
@@ -2649,7 +2663,7 @@ static void rt_bg_mark(void *p, int64_t q) {
           const int64_t xe = xb + B->T < W ? xb + B->T : W;
           for (int64_t xx = xb; xx < xe; xx++) {
             int64_t i = y * W + xx;
-            float x = B->x[i], m = B->m[i], s = rt_pick_shift(B, y, tix, x - m, m);
+            int kk; float x = B->x[i], m = B->m[i], s = rt_pick_shift_k(B, y, tix, x - m, m, &kk);
             float d = x - m - s, sq = d * d, lim = B->va[i] * B->k2; if (lim < B->md2) lim = B->md2;
             int fg = !B->learning && sq > lim, shadow = 0;
             if (fg && B->shadows) {        /* darker by a steady factor with the scene's texture still there: a shadow */
@@ -2660,7 +2674,7 @@ static void rt_bg_mark(void *p, int64_t q) {
                     if (fabsf(gx) + fabsf(gy) < 10.0f) { fg = 0; shadow = 1; }
                 }
             }
-            B->raw[i] = (uint8_t)(fg | (shadow << 1));
+            B->raw[i] = (uint8_t)(fg | (shadow << 1) | (kk << 2));   /* (and which light: pass 2 needs no search) */
           }
         }
     }
@@ -2673,7 +2687,7 @@ static void rt_bg_part(void *p, int64_t q) {
           const int64_t xe = xb + B->T < W ? xb + B->T : W;
           for (int64_t xx = xb; xx < xe; xx++) {
             int64_t i = y * W + xx;
-            float x = B->x[i], m = B->m[i], va = B->va[i], s = rt_pick_shift(B, y, tix, x - m, m);
+            float x = B->x[i], m = B->m[i], va = B->va[i], s = rt_shift_of(B, y, tix, B->raw[i] >> 2, m);
             float d = x - m - s, sq = d * d;
             int fg = B->raw[i] & 1, shadow = (B->raw[i] >> 1) & 1;
             float mv = x - B->pv[i] - s, slim = va * (B->k2 / 4); if (slim < B->md2 / 4) slim = B->md2 / 4;

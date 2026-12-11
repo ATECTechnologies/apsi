@@ -1,0 +1,12 @@
+$ /usr/local/bin/python -m apsi.aot.build /home/claude/apsi/tests/speed/objects.apsi -o /home/claude/apsi/apsi-test-results/speed_objects
+/home/claude/apsi/apsi-test-results/speed_objects
+$ /home/claude/apsi/apsi-test-results/speed_objects
+3.33332833336562e+17
+$ /home/claude/apsi/apsi-test-results/speed_objects
+3.33332833336562e+17
+$ /home/claude/apsi/apsi-test-results/speed_objects
+3.33332833336562e+17
+$ /usr/local/bin/python -m apsi run --python /home/claude/apsi/tests/speed/objects.apsi
+3.33332833336562e+17
+$ /usr/local/bin/python -m apsi run --python /home/claude/apsi/tests/speed/objects.apsi
+3.33332833336562e+17

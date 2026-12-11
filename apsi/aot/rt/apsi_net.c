@@ -45,6 +45,7 @@ static struct {
     unsigned long (*err_get)(void); void (*err_string)(unsigned long, char *, size_t);
     const char *(*verify_string)(long);
 } ossl;
+static void tls_harden(void *ctx, int server);
 static int ossl_load(void) {
     if (ossl.state) return ossl.state > 0;
     ossl.state = -1;
@@ -82,7 +83,21 @@ static int ossl_load(void) {
     if (ca && *ca && ossl.ctx_load) ossl.ctx_load(ossl.ctx, ca, NULL);
     if (ossl.ctx_default_paths) ossl.ctx_default_paths(ossl.ctx);
     if (ossl.ctx_verify) ossl.ctx_verify(ossl.ctx, 1, NULL);              /* SSL_VERIFY_PEER */
+    tls_harden(ossl.ctx, 0);
     ossl.state = 1; return 1;
+}
+
+/* Safe TLS settings for both ends: TLS 1.2 at the least (APSI_TLS_MIN=1.3 for 1.3 only), no TLS compression (CRIME),
+   no renegotiation; a server also prefers its own order of forward-secret AEAD ciphers (ECDHE with AES-GCM or
+   ChaCha20-Poly1305) for TLS 1.2. */
+static void tls_harden(void *ctx, int server) {
+    long (*ctx_ctrl)(void *, int, long, void *) = NULL; uint64_t (*set_opts)(void *, uint64_t) = NULL; int (*ciphers)(void *, const char *) = NULL;
+    *(void **)&ctx_ctrl = dlsym(ossl.ssl, "SSL_CTX_ctrl"); *(void **)&set_opts = dlsym(ossl.ssl, "SSL_CTX_set_options");
+    *(void **)&ciphers = dlsym(ossl.ssl, "SSL_CTX_set_cipher_list");
+    const char *mn = getenv("APSI_TLS_MIN");
+    if (ctx_ctrl) ctx_ctrl(ctx, 123, mn && !strcmp(mn, "1.3") ? 0x0304 : 0x0303, NULL);   /* SSL_CTRL_SET_MIN_PROTO_VERSION */
+    if (set_opts) set_opts(ctx, 0x00020000ULL | 0x40000000ULL | (server ? 0x00400000ULL : 0));   /* NO_COMPRESSION, NO_RENEGOTIATION, CIPHER_SERVER_PREFERENCE */
+    if (server && ciphers) ciphers(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!eNULL:!MD5:!RC4:!3DES:!SHA1");
 }
 
 /* ---- TLS for the HTTP / WebSocket server (OpenSSL: the system's, or on Windows an OpenSSL DLL as above) */
@@ -114,6 +129,7 @@ static int srv_tls_setup(const char *cert, const char *key, char *err, size_t er
     if (!osrv.server_method || !osrv.use_chain || !osrv.use_key || !osrv.accept) { snprintf(err, errn, "this libssl has no TLS server functions"); return 0; }
     osrv.ctx = ossl.ctx_new(osrv.server_method());
     if (!osrv.ctx) { snprintf(err, errn, "TLS: no server context"); return 0; }
+    tls_harden(osrv.ctx, 1);
     if (osrv.use_chain(osrv.ctx, cert) != 1) { snprintf(err, errn, "TLS: cannot read the certificate %s", cert); return 0; }
     if (osrv.use_key(osrv.ctx, key, 1) != 1) { snprintf(err, errn, "TLS: cannot read the private key %s", key); return 0; }      /* SSL_FILETYPE_PEM */
     if (osrv.check_key && osrv.check_key(osrv.ctx) != 1) { snprintf(err, errn, "TLS: the private key does not match the certificate"); return 0; }

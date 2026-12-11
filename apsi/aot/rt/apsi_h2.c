@@ -90,7 +90,15 @@ typedef struct {
     H2Ent *dyn; int ndyn; size_t dynsize, dynmax;                  /* the decoder's dynamic table (newest first) */
     H2Stream *st; int nst; int32_t last_id, cont_id;
     int64_t conn_window, init_window; uint32_t max_frame; int goaway;
+    double win_t0; int64_t win_ctl, win_rst, win_empty;            /* abuse counters of the current second */
 } H2;
+/* Limits against the known HTTP/2 floods, per connection and second: frames that cost the server work but carry no
+   request (SETTINGS, PING, PRIORITY, WINDOW_UPDATE: CVE-2019-9512/9515), streams opened and reset at once ("rapid
+   reset", CVE-2023-44487), empty DATA / HEADERS frames (CVE-2019-9518). Past one, GOAWAY with ENHANCE_YOUR_CALM. */
+#define H2_MAX_CTL_PER_S 1000
+#define H2_MAX_RST_PER_S 200
+#define H2_MAX_EMPTY_PER_S 1000
+#define H2_MAX_BACKLOG (8 << 20)                                   /* answers queued but not read by the client */
 static void h2_dyn_evict(H2 *h) {
     while (h->ndyn && h->dynsize > h->dynmax) { H2Ent *e = &h->dyn[--h->ndyn]; h->dynsize -= e->size; free(e->name); free(e->value); }
 }
@@ -281,6 +289,12 @@ static int h2_frames(Srv *S, Conn *c) {
         const unsigned char *p = f + 9; size_t n = len;
         pos += 9 + len;
         if (h->cont_id && (type != 9 || sid != h->cont_id)) { h2_goaway(c, h, 1); break; }
+        if (S->round_start - h->win_t0 >= 1.0) { h->win_t0 = S->round_start; h->win_ctl = h->win_rst = h->win_empty = 0; }
+        if (type == 2 || type == 4 || type == 6 || type == 8) h->win_ctl++;
+        else if (type == 3) h->win_rst++;
+        else if ((type == 0 || type == 9) && len == 0 && !(flags & 1)) h->win_empty++;
+        if (h->win_ctl > H2_MAX_CTL_PER_S || h->win_rst > H2_MAX_RST_PER_S || h->win_empty > H2_MAX_EMPTY_PER_S ||
+            c->outl - c->outpos > H2_MAX_BACKLOG) { h2_goaway(c, h, 11); break; }          /* ENHANCE_YOUR_CALM */
         switch (type) {
         case 0: {                                                                  /* DATA */
             H2Stream *s = sid ? h2_stream(h, sid) : NULL;
@@ -339,7 +353,8 @@ static int h2_frames(Srv *S, Conn *c) {
             if (n != 4) { h2_goaway(c, h, 6); goto done; }
             uint32_t inc = (((uint32_t)p[0] & 0x7f) << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
             if (!inc) { if (sid) h2_rst(c, (uint32_t)sid, 1); else h2_goaway(c, h, 1); break; }
-            if (!sid) h->conn_window += inc; else { H2Stream *s = h2_stream(h, sid); if (s) s->window += inc; }
+            if (!sid) { h->conn_window += inc; if (h->conn_window > 0x7fffffff) { h2_goaway(c, h, 3); goto done; } }   /* FLOW_CONTROL_ERROR */
+            else { H2Stream *s = h2_stream(h, sid); if (s) { s->window += inc; if (s->window > 0x7fffffff) { h2_rst(c, (uint32_t)sid, 3); h2_stream_free(h, s); } } }
             h2_pump(c, h);
             break;
         }

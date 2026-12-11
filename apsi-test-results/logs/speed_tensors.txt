@@ -1,0 +1,12 @@
+$ /usr/local/bin/python -m apsi.aot.build /home/claude/apsi/tests/speed/tensors.apsi -o /home/claude/apsi/apsi-test-results/speed_tensors
+/home/claude/apsi/apsi-test-results/speed_tensors
+$ /home/claude/apsi/apsi-test-results/speed_tensors
+true
+$ /home/claude/apsi/apsi-test-results/speed_tensors
+true
+$ /home/claude/apsi/apsi-test-results/speed_tensors
+true
+$ /usr/local/bin/python -m apsi run --python /home/claude/apsi/tests/speed/tensors.apsi
+true
+$ /usr/local/bin/python -m apsi run --python /home/claude/apsi/tests/speed/tensors.apsi
+true

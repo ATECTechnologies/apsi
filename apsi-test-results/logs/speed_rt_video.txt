@@ -1,0 +1,12 @@
+$ /usr/local/bin/python -m apsi.aot.build /home/claude/apsi/tests/speed/rt_video.apsi -o /home/claude/apsi/apsi-test-results/speed_rt_video
+/home/claude/apsi/apsi-test-results/speed_rt_video
+$ /home/claude/apsi/apsi-test-results/speed_rt_video
+300 0 1
+$ /home/claude/apsi/apsi-test-results/speed_rt_video
+300 0 1
+$ /home/claude/apsi/apsi-test-results/speed_rt_video
+300 0 1
+$ /usr/local/bin/python -m apsi run --python /home/claude/apsi/tests/speed/rt_video.apsi
+300 0 1
+$ /usr/local/bin/python -m apsi run --python /home/claude/apsi/tests/speed/rt_video.apsi
+300 0 1
