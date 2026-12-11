@@ -1,0 +1,49 @@
+# Lists built by append loops and comprehensions of Ints / Floats, and sorted, inside functions: machine code
+# with a tensor in place of the list (the results as with Python's lists).
+fn listops(n):
+    var xs = []
+    for i in range(n):
+        xs.append(i * 2)
+    var t = 0
+    for x in xs:
+        if x % 3 == 0:
+            t += x
+    return t
+
+fn evens(n):
+    var xs = []
+    for i in range(1, n):
+        if i % 2 == 0:
+            xs.append(i * 0.5)
+    var s = 0.0
+    for k in range(len(xs)):
+        s += xs[k] * k
+    return s + len(xs)
+
+fn sorted_mid(n):
+    var xs = [(i * 7919) % 10007 for i in range(n)]
+    var m = 0
+    for x in xs:
+        if x > m:
+            m = x
+    return m
+
+print(listops(1000000), evens(11), evens(0), sorted_mid(30000))
+
+fn s1(n):
+    var xs = [(i * 7919) % 10007 - 5000 for i in range(n)]
+    xs.sort()
+    return xs[0] * 1000000 + xs[n // 2] * 1000 + xs[n - 1]
+
+fn s2(n):
+    var ys = []
+    for i in range(n):
+        if i % 3 != 0:
+            ys.append(((i * 37) % 101) * 0.5 - 20.0)
+    ys.sort()
+    var t = 0.0
+    for k in range(len(ys)):
+        t += ys[k] * (k + 1)
+    return t
+
+print(s1(30001), s1(5), s2(1000), s2(2), s2(0))

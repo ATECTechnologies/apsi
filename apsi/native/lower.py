@@ -137,6 +137,56 @@ def _surely_float(e):
     return False
 
 
+def _surely_int(e, ints):
+    """True when `e` is an Int whatever the values of its names, given `ints`: names that hold Ints (loop
+    variables of range(), names bound to Int literals)"""
+    if isinstance(e, A.Num) and e.unit is None:
+        return isinstance(e.value, int) and not isinstance(e.value, bool)
+    if isinstance(e, A.Name):
+        return e.id in ints
+    if isinstance(e, A.Unary) and e.op in ("-", "+"):
+        return _surely_int(e.operand, ints)
+    if isinstance(e, A.Binary) and e.op in ("+", "-", "*", "//", "%"):
+        return _surely_int(e.left, ints) and _surely_int(e.right, ints)
+    if isinstance(e, A.Call) and isinstance(e.func, A.Name) and e.func.id == "len" and len(e.args) == 1:
+        return True
+    if isinstance(e, A.IfExpr):
+        return _surely_int(e.a, ints) and _surely_int(e.b, ints)
+    return False
+
+
+def _int_names(body):
+    """names that only ever hold Ints: range() loop variables and names bound only to Int literals / to Int
+    expressions of such names (a fixed point)"""
+    binds = {}
+    for n in _walk_all(body):
+        if isinstance(n, A.For):
+            for t in n.targets:
+                if isinstance(t, str):
+                    rng = isinstance(n.iter, A.Call) and isinstance(n.iter.func, A.Name) and n.iter.func.id == "range" \
+                        or isinstance(n.iter, A.Range)
+                    binds.setdefault(t, []).append("range" if rng and len(n.targets) == 1 else None)
+        elif isinstance(n, A.Let):
+            for t in n.targets:
+                if isinstance(t, str):
+                    binds.setdefault(t, []).append(n.value if len(n.targets) == 1 else None)
+        elif isinstance(n, (A.Assign, A.AugAssign)):
+            for t in [n.target] + list(getattr(n, "more", None) or []):
+                if isinstance(t, A.Name):
+                    v = n.value if isinstance(n, A.Assign) else A.Binary(n.op, A.Name(t.id), n.value)
+                    binds.setdefault(t.id, []).append(v if isinstance(n, A.Assign) or
+                                                      n.op in ("+", "-", "*", "//", "%") else None)
+    ints = set(binds)
+    changed = True
+    while changed:
+        changed = False
+        for k in list(ints):
+            if not all(v == "range" or (v is not None and v != "range" and _surely_int(v, ints)) for v in binds[k]):
+                ints.discard(k)
+                changed = True
+    return ints
+
+
 def _has(node, kinds):
     stack = [node]
     while stack:
@@ -172,13 +222,30 @@ def _root(t):
     return t.id if isinstance(t, A.Name) else None
 
 
-def _stores_ok(body, name):
-    """Every plain store into list `name` (`name[i] = v`) puts a float there, so a float tensor holds exactly what
-    the list would; and the name is never bound again to something else."""
+def _bare(e, name):
+    """`name` appears in e other than indexed (name[i]) or given to len / sum / min / max"""
+    ok = set()
+    for n in _walk_all(e):
+        if isinstance(n, A.Index) and isinstance(n.obj, A.Name):
+            ok.add(id(n.obj))
+        elif isinstance(n, A.Call) and isinstance(n.func, A.Name) and n.func.id in ("len", "sum", "min", "max"):
+            ok.update(id(a) for a in n.args)
+    return any(isinstance(n, A.Name) and n.id == name and id(n) not in ok for n in _walk_all(e))
+
+
+def _stores_ok(body, name, ints=None):
+    """Every plain store into list `name` (`name[i] = v`) puts a float there (an Int with `ints`: the names
+    holding Ints), so a tensor holds exactly what the list would; and the name is never bound again to something
+    else, or given a method call (append ...)."""
     for n in _walk_all(body):
+        if isinstance(n, (A.Return, A.Yield)) and n.value is not None and _bare(n.value, name):
+            return False                                # (given back: a list, not a tensor)
+        if isinstance(n, A.Attr) and isinstance(n.obj, A.Name) and n.obj.id == name and n.name != "sort":
+            return False                                # (xs.sort(): sorted in place by the native code)
         if isinstance(n, A.Assign):
             for t in [n.target] + list(n.more or []):
-                if isinstance(t, A.Index) and _root(t) == name and not _surely_float(n.value):
+                if isinstance(t, A.Index) and _root(t) == name and \
+                        not (_surely_int(n.value, ints) if ints is not None else _surely_float(n.value)):
                     return False
                 if isinstance(t, A.Name) and t.id == name:
                     return False
@@ -225,26 +292,126 @@ def _comp_fill(st, body):
         n = it.end
     else:
         return None
-    if not _surely_float(e.elem) or _has(e.elem, (A.ListComp, A.Lambda, A.GenExp, A.DictComp, A.SetComp,
-                                                    A.NamedExpr, A.YieldExpr, A.Await)):
+    ints = None
+    if _has(e.elem, (A.ListComp, A.Lambda, A.GenExp, A.DictComp, A.SetComp, A.NamedExpr, A.YieldExpr, A.Await)):
         return None
+    if not _surely_float(e.elem):
+        ints = _int_names(body) | {e.targets[0]}
+        if not _surely_int(e.elem, ints):
+            return None
     name = st.targets[0]
-    if not _stores_ok(body, name):
+    if not _stores_ok(body, name, ints):
         return None
     _LC[0] += 1
     iv = f"__lc{_LC[0]}"
     kw = dict(line=st.line, col=st.col)
     elem = _rename(copy.deepcopy(e.elem), e.targets[0], iv)
-    let = A.Let([name], st.type, A.Call(A.Name("zeros", **kw), [n], [], **kw), st.mutable, **kw)
+    dt = [] if ints is None else [("dtype", A.Str("i64", **kw))]
+    let = A.Let([name], st.type, A.Call(A.Name("zeros", **kw), [n], dt, **kw), st.mutable, **kw)
     fill = A.For([iv], A.Call(A.Name("range", **kw), [n], [], **kw),
                  [A.Assign(A.Index(A.Name(name, **kw), A.Name(iv, **kw), **kw), elem, None, **kw)],
                  None, None, None, None, **kw)
     return [let, fill]
 
 
-def _blocks(stmts, body):
+def _appends(stmts, name, out):
+    """the `name.append(E)` statements of a loop body (inside ifs, not inner loops), or None when `name` is used
+    there any other way"""
+    for st in stmts:
+        if isinstance(st, A.ExprStmt) and isinstance(st.expr, A.Call) and isinstance(st.expr.func, A.Attr) and \
+                isinstance(st.expr.func.obj, A.Name) and st.expr.func.obj.id == name:
+            if st.expr.func.name != "append" or len(st.expr.args) != 1 or st.expr.kwargs or \
+                    any(isinstance(x, A.Name) and x.id == name for x in _walk_all(st.expr.args)):
+                return None
+            out.append(st)
+        elif isinstance(st, A.If):
+            for c, b in st.branches:
+                if any(isinstance(x, A.Name) and x.id == name for x in _walk_all(c)) or _appends(b, name, out) is None:
+                    return None
+            if st.else_body and _appends(st.else_body, name, out) is None:
+                return None
+        elif any(isinstance(x, A.Name) and x.id == name for x in _walk_all(st)):
+            return None
+    return out
+
+
+def _replace_appends(stmts, ids, buf, cnt, kw):
+    """xs.append(E) -> buf[cnt] = E; cnt += 1 (in these statements and their ifs)"""
     out = []
     for st in stmts:
+        if id(st) in ids:
+            out.append(A.Assign(A.Index(A.Name(buf, **kw), A.Name(cnt, **kw), **kw), st.expr.args[0], None, **kw))
+            out.append(A.AugAssign(A.Name(cnt, **kw), "+", A.Num(1, "1", None, **kw), **kw))
+            continue
+        if isinstance(st, A.If):
+            st.branches = [(c, _replace_appends(b, ids, buf, cnt, kw)) for c, b in st.branches]
+            if st.else_body:
+                st.else_body = _replace_appends(st.else_body, ids, buf, cnt, kw)
+        out.append(st)
+    return out
+
+
+def _append_fill(stmts, k, body):
+    """`var xs = []` then `for i in range(...)` whose body only appends to xs (under ifs too): a tensor as large as
+    the loop, filled from the front, and xs its filled part (`buf[0:count]`). Floats or Ints only, as decided by
+    the appended expressions; xs then only read (or set to the same type) later."""
+    st = stmts[k]
+    if not (isinstance(st, A.Let) and len(st.targets) == 1 and isinstance(st.targets[0], str) and
+            isinstance(st.value, A.ListLit) and not st.value.items and st.type is None) or k + 1 >= len(stmts):
+        return None
+    loop = stmts[k + 1]
+    name = st.targets[0]
+    if not (isinstance(loop, A.For) and len(loop.targets) == 1 and isinstance(loop.targets[0], str) and
+            not loop.else_body and not loop.parallel and not loop.is_async):
+        return None
+    it = loop.iter
+    if isinstance(it, A.Call) and isinstance(it.func, A.Name) and it.func.id == "range" and not it.kwargs and \
+            len(it.args) in (1, 2):
+        lo, hi = (None, it.args[0]) if len(it.args) == 1 else (it.args[0], it.args[1])
+    elif isinstance(it, A.Range) and not it.inclusive:
+        lo, hi = it.start, it.end
+    else:
+        return None
+    if _has(loop.body, (A.Break, A.Continue, A.Return, A.Yield, A.YieldExpr, A.Try, A.Lambda, A.FnDef, A.For,
+                        A.While)):
+        return None
+    apps = _appends(loop.body, name, [])
+    if not apps:
+        return None
+    vals = [a.expr.args[0] for a in apps]
+    ints = None
+    if not all(_surely_float(v) for v in vals):
+        ints = _int_names(body)
+        if not all(_surely_int(v, ints) for v in vals):
+            return None
+    rest = stmts[k + 2:]
+    if not _stores_ok(rest, name, ints):
+        return None
+    _LC[0] += 1
+    buf, cnt = f"__ab{_LC[0]}", f"__ak{_LC[0]}"
+    kw = dict(line=st.line, col=st.col)
+    size = hi if lo is None else A.Binary("-", copy.deepcopy(hi), copy.deepcopy(lo), **kw)
+    size = A.Call(A.Name("max", **kw), [size, A.Num(0, "0", None, **kw)], [], **kw)
+    dt = [] if ints is None else [("dtype", A.Str("i64", **kw))]
+    loop.body = _replace_appends(loop.body, {id(a) for a in apps}, buf, cnt, kw)
+    return [A.Let([buf], None, A.Call(A.Name("zeros", **kw), [size], dt, **kw), True, **kw),
+            A.Let([cnt], None, A.Num(0, "0", None, **kw), True, **kw),
+            loop,
+            A.Let([name], None, A.Index(A.Name(buf, **kw), A.Slice(A.Num(0, "0", None, **kw), A.Name(cnt, **kw),
+                                                                     None, **kw), **kw), st.mutable, **kw)]
+
+
+def _blocks(stmts, body):
+    out = []
+    k = 0
+    while k < len(stmts):
+        st = stmts[k]
+        r = _append_fill(stmts, k, body)
+        if r is not None:
+            out.extend(r)
+            k += 2
+            continue
+        k += 1
         r = _comp_fill(st, body)
         if r is not None:
             out.extend(r)

@@ -447,6 +447,31 @@ AV a_func(const char *name, AFnCode code, int ncells, int ndef) {
     for (int i = 0; i < ndef; i++) f->defaults[i] = A_NONE;
     return a_obj(f);
 }
+/* xs.sort() in machine code: a stable merge sort of n numbers (kind 0: doubles, 1: int64) `stride` apart, as
+   Python's sort orders them; 1 (nothing changed) when a double is a NaN */
+#define SORT_BODY(T) { \
+    T *a = (T *)xmalloc(sizeof(T) * (size_t)n * 2), *b = a + n; \
+    for (int64_t i = 0; i < n; i++) a[i] = ((T *)p)[i * stride]; \
+    for (int64_t w = 1; w < n; w *= 2) { \
+        for (int64_t lo = 0; lo < n; lo += 2 * w) { \
+            int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n, i = lo, j = mid, k = lo; \
+            while (i < mid && j < hi) b[k++] = a[j] < a[i] ? a[j++] : a[i++]; \
+            while (i < mid) b[k++] = a[i++]; \
+            while (j < hi) b[k++] = a[j++]; \
+        } \
+        T *t = a; a = b; b = t; \
+    } \
+    for (int64_t i = 0; i < n; i++) ((T *)p)[i * stride] = a[i]; \
+    free(a < b ? a : b); }
+int64_t apsi_sort_num(int64_t kind, void *p, int64_t n, int64_t stride) {
+    if (n < 2) return 0;
+    if (kind == 0) {
+        for (int64_t i = 0; i < n; i++) if (((double *)p)[i * stride] != ((double *)p)[i * stride]) return 1;
+        SORT_BODY(double)
+    } else SORT_BODY(int64_t)
+    return 0;
+}
+
 /* a function object like `body` (name, defaults, arity) whose calls go to `code` first: machine code for some
    argument types, which calls `body` (kept in its one cell) for the others */
 AV a_func_fast(AV body, AFnCode code) {
@@ -4561,10 +4586,35 @@ A_CC AV a_binop_at(int op, AV a, AV b, int pos) { AT_BEGIN(pos) AV r = a_binop(o
 A_CC AV a_cmp_at(int op, AV a, AV b, int pos) { AT_BEGIN(pos) AV r = a_cmp_slow(op, a, b); AT_END return r; }
 A_CC AV a_getitem_at_slow(AV o, AV i, int pos) { AT_BEGIN(pos) AV r = a_getitem(o, i); AT_END return r; }
 A_CC AV a_getitem2_at(AV o, AV i, AV j, int pos) { AT_BEGIN(pos) AV r = a_getitem2(o, i, j); AT_END return r; }
+/* an instance's own field by name: each place remembers where in the instance's dict it found the name last time
+   (instances of one struct put their fields in the same order), checked before it is used */
+static int32_t at_ic[4096];
+static inline int ic_key_is(ADEnt *e, AV key) {
+    AV k = e->k;
+    if (k.t == key.t && k.i == key.i) return 1;
+    return k.t == T_OBJ && key.t == T_OBJ && k.o->kind == O_STR && key.o->kind == O_STR && STR(k)->len == STR(key)->len &&
+           !memcmp(STR(k)->s, STR(key)->s, (size_t)STR(key)->len);
+}
 A_CC AV a_attrk_at(AV o, AV key, int pos) {                   /* a_attrk; the place only for the general path */
     if (a_is(o, O_INST)) {
         AInst *s = (AInst *)o.o; AV v;
-        if (a_dict_get(s->attrs, key, &v)) { if (!a_is(v, O_INST) || !descr_kind(v)) return v; goto general; }
+        ADict *d = s->attrs; int32_t *ic = &at_ic[(unsigned)pos & 4095];
+        int64_t i = *ic;
+        if (i < d->nent && d->e[i].used && ic_key_is(&d->e[i], key)) {
+            v = d->e[i].v;
+            if (!a_is(v, O_INST) || !descr_kind(v)) return v;
+            goto general;
+        }
+        if (key.t == T_OBJ && key.o->kind == O_STR && d->len) {
+            uint64_t h = hash_of(key);
+            i = dict_find(d, key, h, NULL);
+            if (i >= 0) {
+                *ic = (int32_t)i;
+                v = d->e[i].v;
+                if (!a_is(v, O_INST) || !descr_kind(v)) return v;
+                goto general;
+            }
+        } else if (a_dict_get(s->attrs, key, &v)) { if (!a_is(v, O_INST) || !descr_kind(v)) return v; goto general; }
         for (AClass *c = s->cls; c; c = c->base) if (a_dict_get(c->attrs, key, &v)) { if (a_is(v, O_INST) && descr_kind(v)) goto general; return a_is(v, O_FUNC) ? a_bound(o, v) : v; }
     }
 general:;

@@ -14,7 +14,7 @@ from .. import ast as A
 
 SCALAR = {"Int": "i", "Float": "f", "Bool": "b"}
 # what the object may call: the C library, LLVM's intrinsics and the runtime's apsi_err / apsi_gemm (apsi_gemm.c)
-_ALLOWED = {"malloc", "calloc", "free", "memset", "memcpy", "memmove", "apsi_gemm", "apsi_parallel",
+_ALLOWED = {"malloc", "calloc", "free", "memset", "memcpy", "memmove", "apsi_gemm", "apsi_parallel", "apsi_sort_num",
             "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "exp", "expm1", "log",
             "log10", "log2", "log1p", "pow", "fmod", "cbrt", "hypot", "erf", "erfc", "sinf", "cosf", "tanf", "asinf",
             "acosf", "atanf", "atan2f", "sinhf", "coshf", "tanhf", "expf", "logf", "log10f", "log2f", "powf",

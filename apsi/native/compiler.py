@@ -2999,7 +2999,28 @@ class FnEmitter:
                 name = f.name
                 if name in NATIVE_BUILTINS and obj is not None and obj is self.r.builtin_obj(name):
                     return self.builtin(name, e)
+        if isinstance(f, A.Attr) and f.name == "sort" and not e.args and not e.kwargs and self.fallback and \
+                isinstance(f.obj, A.Name) and self.find(f.obj.id) is not None:
+            return self.sort_list(f.obj, e)
         raise Unsupported("this kind of call", e)
+
+    def sort_list(self, obj, e):
+        """xs.sort() of a list of numbers held as a tensor (machine code made without @native: the runtime's
+        stable sort; a NaN leaves the machine code, as Python's order with NaNs is its own)"""
+        v = self.expr(obj)
+        if not is_arr(v.t) or v.t[2] != 1 or v.t[1] not in ("f8", "i8"):
+            raise Unsupported("sort() of this value", e)
+        if self.dry:
+            return Val(NONE, None)
+        bd = self.f.b
+        st = v.v
+        ptr = bd.bitcast(bd.extract_value(st, 0), i8p())
+        n = bd.extract_value(st, [2, 0])
+        stride = ir.Constant(i64t(), 1) if v.t[3] else bd.extract_value(st, [3, 0])
+        fn = self.mc.decl("apsi_sort_num", i64t(), [i64t(), i8p(), i64t(), i64t()])
+        r = bd.call(fn, [ir.Constant(i64t(), 0 if v.t[1] == "f8" else 1), ptr, n, stride])
+        self.check(bd.icmp_signed("==", r, ir.Constant(i64t(), 0)), E_ASSERT, e)
+        return Val(NONE, None)
 
     def call_apsi(self, info, e):
         fd, pyfn, free, opts = info
