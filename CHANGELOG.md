@@ -3,6 +3,10 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- gfx windows: two frames in flight (a frame is submitted and shown without waiting for it; its buffers live until
+  its slot comes round). On lavapipe the frame time did not change measurably (0.82 vs 0.85 ms best of 3: the
+  "card" is the same processor); on a real card it lets the processor prepare the next frame meanwhile (not
+  measured yet).
 - gfx: the render targets and framebuffers are kept while the size stays the same: a 320 x 240 window frame on
   lavapipe went from 1.43 to 1.05 ms (best of 3 runs of 3000 frames each, same machine).
 - `use netgame` (docs/NETGAME.md): UDP game networking in both engines: hybrid X25519 + ML-KEM-512 handshake with an

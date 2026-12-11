@@ -35,7 +35,15 @@ VKF(vkCmdCopyBufferToImage); VKF(vkCmdSetViewport); VKF(vkCmdSetScissor); VKF(vk
 
 static int gfx_state;                                  /* 0 not tried, 1 ready, -1 cannot draw */
 static VkCommandPool gfx_pool;
-static VkCommandBuffer gfx_cbuf;
+static VkCommandBuffer gfx_cbuf, gfx_cbuf_main;    /* (gfx_cbuf: the one being recorded) */
+
+/* frames in flight: a window's frame is submitted and presented without waiting for it; its buffers, descriptor
+   set and uploaded textures stay alive until the frame two presents later reuses the slot */
+#define GFX_FRAMES 2
+typedef struct { VkCommandBuffer cb; VkFence fence; int pending; void *bufs[72]; int nbufs; VkDescriptorSet set;
+                 VkDescriptorPool pool; void *tex; int ntex; } GFrame;
+static GFrame gfx_fr[GFX_FRAMES];
+static int gfx_fr_next;
 static VkFence gfx_fence;
 static VkSampler gfx_sampler;
 static int32_t gfx_depth_fmt = VK_FORMAT_D32_SFLOAT;
@@ -56,7 +64,13 @@ static int gfx_init(void) {
     if (vkCreateCommandPool(vk_dev, &pci, NULL, &gfx_pool) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: command pool"); return 0; }
     VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, gfx_pool,
                                        VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-    vkAllocateCommandBuffers(vk_dev, &cai, &gfx_cbuf);
+    vkAllocateCommandBuffers(vk_dev, &cai, &gfx_cbuf_main);
+    gfx_cbuf = gfx_cbuf_main;
+    for (int k = 0; k < GFX_FRAMES; k++) {
+        vkAllocateCommandBuffers(vk_dev, &cai, &gfx_fr[k].cb);
+        VkFenceCreateInfo ffi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0};
+        vkCreateFence(vk_dev, &ffi, NULL, &gfx_fr[k].fence);
+    }
     VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0};
     vkCreateFence(vk_dev, &fci, NULL, &gfx_fence);
     VkSamplerCreateInfo sci;
@@ -184,7 +198,10 @@ static GPipe *gfx_pipe(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_
                                VK_PIPELINE_STAGE_TRANSFER_BIT,
                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                                VK_ACCESS_TRANSFER_READ_BIT, 0};
-    VkRenderPassCreateInfo rpi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, na, at, 1, &sub, 1, &dep};
+    VkSubpassDependency deps[2] = {dep, {~0u, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,      /* the previous frame's copies */
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, 0,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0}};
+    VkRenderPassCreateInfo rpi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, na, at, 1, &sub, 2, deps};
     if (vkCreateRenderPass(vk_dev, &rpi, NULL, &g->rp) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: render pass"); return NULL; }
     VkPipelineShaderStageCreateInfo st[2];
     memset(st, 0, sizeof st);
@@ -300,6 +317,20 @@ static void gfx_layout(VkImage img, VkFlags aspect, int32_t from, int32_t to, Vk
     vkCmdPipelineBarrier(gfx_cbuf, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
+static void gfx_frame_retire(GFrame *f) {
+    if (!f->pending) return;
+    vkWaitForFences(vk_dev, 1, &f->fence, 1, ~0ULL);
+    for (int i = 0; i < f->nbufs; i++) ((VBuf *)f->bufs[i])->busy = 0;
+    if (f->set) vkFreeDescriptorSets(vk_dev, f->pool, 1, &f->set);
+    GImg *t = (GImg *)f->tex;
+    for (int i = 0; i < f->ntex; i++) gimg_free(&t[i]);
+    free(f->tex);
+    memset(f->bufs, 0, sizeof f->bufs);
+    f->nbufs = 0; f->set = 0; f->tex = NULL; f->ntex = 0; f->pending = 0;
+}
+
+static void gfx_drain(void) { for (int k = 0; k < GFX_FRAMES; k++) gfx_frame_retire(&gfx_fr[k]); }
+
 /* ---- the render targets (float color, depth), kept while draws keep their size */
 static GImg gfx_rt_color, gfx_rt_depth;
 static uint32_t gfx_rt_w, gfx_rt_h;
@@ -307,6 +338,7 @@ static uint64_t gfx_rt_gen;
 
 static int gfx_targets(uint32_t w, uint32_t h) {
     if (gfx_rt_color.img && gfx_rt_w == w && gfx_rt_h == h) return 1;
+    gfx_drain();
     gimg_free(&gfx_rt_color); gimg_free(&gfx_rt_depth);
     gfx_rt_gen++;
     gfx_rt_w = gfx_rt_h = 0;
@@ -429,6 +461,12 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     }
     if (color_keep) *color_keep = 0;
     if (depth_keep) *depth_keep = 0;
+    /* a window's frame with nothing to read back goes without waiting (frames in flight); anything else waits for
+       the frames before it and for itself */
+    int async = gfx_present_to && !color_out && !depth_out && !color_keep && !depth_keep;
+    GFrame *fr = async ? &gfx_fr[gfx_fr_next] : NULL;
+    if (fr) gfx_frame_retire(fr); else gfx_drain();
+    gfx_cbuf = fr ? fr->cb : gfx_cbuf_main;
     if (!w || !h || w > 16384 || h > 16384) { snprintf(vk_err, sizeof vk_err, "draw: the size %ux%u is not 1..16384 on each side", w, h); return -1; }
     uint32_t comps[16] = {0};
     int nin = spv_vertex_inputs(vs, vsn / 4, comps, 16);
@@ -567,13 +605,30 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     vkCmdPipelineBarrier(gfx_cbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     vkEndCommandBuffer(gfx_cbuf);
     VkFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    int slot = gfx_fr_next;
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, gfx_present_to ? 1u : 0u,
-                       gfx_present_to ? &gfx_present_to->acquired : NULL, gfx_present_to ? &wait_stage : NULL, 1,
-                       &gfx_cbuf, 0, NULL};
-    vkResetFences(vk_dev, 1, &gfx_fence);
-    if (vkQueueSubmit(vk_gqueue, 1, &si, gfx_fence) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: submit"); goto done; }
-    if (vkWaitForFences(vk_dev, 1, &gfx_fence, 1, ~0ULL) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: the device was lost while drawing"); goto done; }
-    if (gfx_present_to && !gwin_present(gfx_present_to)) goto done;
+                       gfx_present_to ? &gfx_present_to->acquired[slot] : NULL, gfx_present_to ? &wait_stage : NULL, 1,
+                       &gfx_cbuf, gfx_present_to ? 1u : 0u, gfx_present_to ? &gfx_present_to->done[gfx_present_idx] : NULL};
+    VkFence fence = fr ? fr->fence : gfx_fence;
+    vkResetFences(vk_dev, 1, &fence);
+    if (vkQueueSubmit(vk_gqueue, 1, &si, fence) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: submit"); goto done; }
+    if (fr) {                                         /* in flight: what it uses stays until the slot comes round */
+        fr->pending = 1;
+        if (vb) fr->bufs[fr->nbufs++] = vb;
+        for (int i = 0; i < nres; i++) { if (ub[i]) fr->bufs[fr->nbufs++] = ub[i]; if (tb[i]) fr->bufs[fr->nbufs++] = tb[i]; }
+        fr->set = set; fr->pool = g->dpool;
+        int nt = 0;
+        for (int i = 0; i < nres; i++) if (tex[i].img) nt++;
+        if (nt) {
+            GImg *keep = (GImg *)calloc((size_t)nt, sizeof(GImg));
+            for (int i = 0, k = 0; i < nres; i++) if (tex[i].img) { keep[k++] = tex[i]; memset(&tex[i], 0, sizeof tex[i]); }
+            fr->tex = keep; fr->ntex = nt;
+        }
+        vb = NULL; set = 0;
+        for (int i = 0; i < nres; i++) ub[i] = tb[i] = NULL;
+        gfx_fr_next = (gfx_fr_next + 1) % GFX_FRAMES;
+    } else if (vkWaitForFences(vk_dev, 1, &fence, 1, ~0ULL) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: the device was lost while drawing"); goto done; }
+    if (gfx_present_to && !gwin_present(gfx_present_to, slot)) goto done;
     if (cb) memcpy(color_out, cb->map, (size_t)w * h * 16);
     if (db) {
         if (gfx_depth_fmt == VK_FORMAT_D16_UNORM) {
@@ -591,6 +646,7 @@ done:
     }
     if (ck && ck != cb) ck->busy = 0;
     if (dk && dk != db) dk->busy = 0;
+    gfx_cbuf = gfx_cbuf_main;
     if (set) vkFreeDescriptorSets(vk_dev, g->dpool, 1, &set);
     (void)fb;
     for (int i = 0; i < nres; i++) { gimg_free(&tex[i]); if (ub[i]) ub[i]->busy = 0; if (tb[i]) tb[i]->busy = 0; }

@@ -53,7 +53,7 @@ typedef struct {
     void *dpy; unsigned long xwin; unsigned long wm_delete;          /* X11 */
     void *hwnd;                                                      /* Win32 */
     VkSurfaceKHR surface; VkSwapchainKHR swap; VkImage imgs[8]; uint32_t nimg; int32_t fmt; uint32_t sw, sh;
-    VkSemaphore acquired; int stale;
+    VkSemaphore acquired[2], done[8]; int stale;          /* per frame in flight; per window image */
 } GWin;
 static GWin gwins[8];
 
@@ -252,6 +252,7 @@ static int wsi_load(void) {
 static int gwin_swapchain(GWin *g) {
     if (g->swap && !g->stale) return 1;
     vkDeviceWaitIdle(vk_dev);
+    gfx_drain();
     VkSurfaceCapabilitiesKHR cap;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk_phys, g->surface, &cap) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "window: surface capabilities"); return 0; }
     uint32_t w = cap.currentExtent.width != 0xFFFFFFFFu ? cap.currentExtent.width : (uint32_t)g->w;
@@ -292,9 +293,10 @@ static int gwin_swapchain(GWin *g) {
     g->swap = sc; g->fmt = pick.format; g->sw = w; g->sh = h; g->stale = 0;
     g->nimg = 8;
     vkGetSwapchainImagesKHR(vk_dev, sc, &g->nimg, g->imgs);
-    if (!g->acquired) {
+    if (!g->acquired[0]) {
         VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0};
-        vkCreateSemaphore(vk_dev, &si, NULL, &g->acquired);
+        for (int k = 0; k < 2; k++) vkCreateSemaphore(vk_dev, &si, NULL, &g->acquired[k]);
+        for (int k = 0; k < 8; k++) vkCreateSemaphore(vk_dev, &si, NULL, &g->done[k]);
     }
     return 1;
 }
@@ -306,7 +308,7 @@ static uint32_t gfx_present_idx;
 static int gwin_acquire(GWin *g) {
     for (int attempt = 0; attempt < 3; attempt++) {
         if (!gwin_swapchain(g)) return 0;
-        VkResult r = vkAcquireNextImageKHR(vk_dev, g->swap, ~0ULL, g->acquired, 0, &gfx_present_idx);
+        VkResult r = vkAcquireNextImageKHR(vk_dev, g->swap, ~0ULL, g->acquired[gfx_fr_next], 0, &gfx_present_idx);
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) return 1;
         if (r == VK_ERROR_OUT_OF_DATE_KHR) { g->stale = 1; continue; }
         snprintf(vk_err, sizeof vk_err, "window: acquiring an image failed (%d)", (int)r);
@@ -332,8 +334,9 @@ static void gwin_record_blit(GWin *g, VkImage src, uint32_t w, uint32_t h) {
                VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 }
 
-static int gwin_present(GWin *g) {
-    VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 0, NULL, 1, &g->swap, &gfx_present_idx, NULL};
+static int gwin_present(GWin *g, int slot) {
+    (void)slot;
+    VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &g->done[gfx_present_idx], 1, &g->swap, &gfx_present_idx, NULL};
     VkResult r = vkQueuePresentKHR(vk_gqueue, &pi);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) { g->stale = 1; return 1; }
     if (r != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "window: present failed (%d)", (int)r); return 0; }
@@ -394,7 +397,9 @@ void apsi_win_close(int id) {
     if (!g) return;
     vkDeviceWaitIdle(vk_dev);
     if (g->swap) vkDestroySwapchainKHR(vk_dev, g->swap, NULL);
-    if (g->acquired) vkDestroySemaphore(vk_dev, g->acquired, NULL);
+    gfx_drain();
+    for (int k = 0; k < 2; k++) if (g->acquired[k]) vkDestroySemaphore(vk_dev, g->acquired[k], NULL);
+    for (int k = 0; k < 8; k++) if (g->done[k]) vkDestroySemaphore(vk_dev, g->done[k], NULL);
     if (g->surface) vkDestroySurfaceKHR(vk_inst, g->surface, NULL);
     gwin_destroy(g);
     memset(g, 0, sizeof *g);
