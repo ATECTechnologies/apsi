@@ -140,3 +140,40 @@ fn fog(color: Vec3, fog_color: Vec3, dist: Float, density: Float) -> Vec3:
 
 fn rim(n: Vec3, v: Vec3, power: Float) -> Float:
     return pow(1.0 - max(dot(normalize(n), normalize(v)), 0.0), power)
+
+# ---- 2D lighting and shadows (positions in pixels; an occluder distance field from gfx.sdf, in pixels)
+fn sdf_circle(p: Vec2, center: Vec2, radius: Float) -> Float:
+    return length(p - center) - radius
+
+fn sdf_box(p: Vec2, center: Vec2, half_size: Vec2) -> Float:
+    let d = abs(p - center) - half_size
+    return length(max(d, vec2(0.0))) + min(max(d.x, d.y), 0.0)
+
+fn light_2d(p: Vec2, light: Vec2, radius: Float) -> Float:
+    # a point light's reach in 2D: 1 at the light, smoothly 0 at radius
+    let x = clamp(1.0 - length(p - light) / radius, 0.0, 1.0)
+    return x * x
+
+fn normal_light_2d(normal: Vec3, p: Vec2, light: Vec2, height: Float) -> Float:
+    # a normal-mapped sprite lit by a light standing height pixels above the picture
+    return max(dot(normalize(normal), normalize(vec3(light - p, height))), 0.0)
+
+fn shadow_2d(sdf: Texture, size: Vec2, p: Vec2, light: Vec2, softness: Float) -> Float:
+    # soft shadow by sphere tracing the distance field from the pixel to the light: 1 lit, 0 in shadow;
+    # the penumbra widens with the distance to the occluder (softness: larger is harder)
+    let to = light - p
+    let dist = length(to)
+    if dist < 0.001:
+        return 1.0
+    let dir = to / dist
+    var t = 1.0
+    var lit = 1.0
+    for i in 0..64:
+        if t < dist:
+            let q = p + dir * t
+            let d = sample_lod(sdf, vec2(q.x / size.x, 1.0 - q.y / size.y), 0.0).x   # (pixels: y down)
+            if d < 0.5:
+                lit = 0.0
+            lit = min(lit, softness * d / t)
+            t += max(d, 1.0)
+    return clamp(lit, 0.0, 1.0)

@@ -1,0 +1,43 @@
+use gfx
+
+struct Light2D:
+    proj: Mat4
+    light: Vec2
+    size: Vec2
+    radius: Float
+    color: Vec3
+
+@vertex
+fn vs2(pos: Vec2, uv: Vec2, scene: Uniform[Light2D]):
+    return (scene.proj * vec4(pos, 0.0, 1.0), pos, uv)
+
+@fragment
+fn lit2d(pos: Vec2, uv: Vec2, scene: Uniform[Light2D], albedo: Texture, occluders: Texture) -> Vec4:
+    let base = sample(albedo, uv)
+    let l = light_2d(pos, scene.light, scene.radius) * shadow_2d(occluders, scene.size, pos, scene.light, 8.0)
+    return vec4(base.xyz * (scene.color * l + vec3(0.05)), base.w)
+
+# a 128 x 96 room: a wall block in the middle, the light on the left
+let w = 128
+let h = 96
+var mask = zeros(h, w)
+for y in range(40, 56):
+    for x in range(60, 68):
+        mask[y, x] = 1.0
+let field = gfx.sdf(mask)
+print("sdf", field[48, 64], field[48, 50], field[10, 64])
+let floor = ones(4, 4, 3) * 0.8
+let quad = gfx.sprite(0.0, 0.0, w, h)
+let scene = {"proj": gfx.ortho2d(w, h), "light": [20.0, 48.0], "size": [float(w), float(h)], "radius": 200.0,
+             "color": [1.5, 1.4, 1.2]}
+let img = gfx.draw(vs2, lit2d, quad, {"scene": scene, "albedo": floor, "occluders": field}, w, h, blend="alpha",
+                   depth=false)
+print("lit in front", img[48, 40, 0] > 0.5)
+print("dark behind the wall", img[48, 100, 0] < 0.1)
+print("open side lit", img[10, 100, 0] > 0.3)
+var soft = 0
+for y in range(0, h):
+    let v = img[y, 110, 0]
+    if v > 0.08 and v < 0.5:
+        soft += 1
+print("soft penumbra", soft > 3)

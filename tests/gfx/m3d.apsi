@@ -1,0 +1,17 @@
+use gfx
+
+let q = gfx.quat([0.0, 0.0, 1.0], 90.0)
+print(round(gfx.quat_rotate(q, [1.0, 0.0, 0.0]), 9))
+let q2 = gfx.quat_mul(gfx.quat([1.0, 0.0, 0.0], 90.0), q)
+print(round(gfx.quat_rotate(q2, [1.0, 0.0, 0.0]), 9))
+print(round(gfx.quat_matrix(q) @ [1.0, 0.0, 0.0, 1.0], 9))
+print(round(gfx.slerp(gfx.quat([0.0, 1.0, 0.0], 0.0), gfx.quat([0.0, 1.0, 0.0], 90.0), 0.5), 9))
+print(round(gfx.rotate([0.0, 1.0, 0.0], 90.0) @ gfx.translate(1.0, 2.0, 3.0) @ gfx.scale(2.0) @ [1.0, 1.0, 1.0, 1.0], 9))
+let p = gfx.perspective_reverse_z(60.0, 1.0, 0.1)
+let near = p @ [0.0, 0.0, -0.1, 1.0]
+let far = p @ [0.0, 0.0, -100000.0, 1.0]
+print(round(near[2] / near[3], 9), round(far[2] / far[3], 9))
+# a world 10 000 km wide: positions relative to the camera
+let verts = gfx.relative([[1.0e7 + 1.0, 2.0, 3.0, 0.5], [1.0e7, 0.0, 0.0, 0.25]], [1.0e7, 0.0, 0.0])
+print(verts)
+print(round(gfx.look_at_relative([1.0e7, 0.0, 5.0], [1.0e7, 0.0, 0.0], [0.0, 1.0, 0.0]), 9))

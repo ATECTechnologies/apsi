@@ -99,7 +99,27 @@ def test_kept_shadow_map_matches_the_read_back_one():
     assert "kept shadow map gives the same picture true" in r.stdout and "kept picture 128 128" in r.stdout
 
 
-@pytest.mark.parametrize("prog", ["triangle", "shadow", "texture"])
+def test_reverse_z_keeps_far_surfaces_apart():
+    r = run(os.path.join(HERE, "zfight.apsi"))
+    assert "standard: wrong pixels 4096" in r.stdout and "reverse-z: wrong pixels 0" in r.stdout
+
+
+def test_3d_math():
+    r = run(os.path.join(HERE, "m3d.apsi"))
+    assert r.returncode == 0, r.stderr
+    out = r.stdout.splitlines()
+    assert out[0] == "[0., 1., 0.]" and out[1] == "[0., 0., 1.]" and out[4] == "[5., 4., -3., 1.]"
+    assert out[5] == "1.0 1e-06"
+
+
+def test_2d_light_with_soft_shadows_from_a_distance_field():
+    r = run(os.path.join(HERE, "light2d.apsi"))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines() == ["sdf -3.5 9.5 29.5", "lit in front true", "dark behind the wall true",
+                                     "open side lit true", "soft penumbra true"]
+
+
+@pytest.mark.parametrize("prog", ["triangle", "shadow", "texture", "zfight", "m3d", "light2d"])
 def test_compiled_programs_draw_the_same(tmp_path, prog):
     """apsi build --native: the C runtime reads each binding from Apsi's SPIR-V; same output as apsi run"""
     want = run(os.path.join(HERE, f"{prog}.apsi"))

@@ -1,3 +1,4 @@
+#include <math.h>
 /* Drawing with Vulkan: @vertex / @fragment stages written in Apsi (compiled by Apsi to SPIR-V) rendered offscreen
    into a float RGBA image (HDR: values above 1 are kept) and a depth image, on any vendor's card or on the processor
    with lavapipe. Included after apsi_vk.c (one context per process).
@@ -109,6 +110,12 @@ static int spv_vertex_inputs(const uint32_t *w, size_t nwords, uint32_t *comps, 
     return n;
 }
 
+/* draw flags (the `cull` argument) */
+#define GFX_CULL 1          /* drop triangles facing away */
+#define GFX_REVERSE_Z 2     /* depth 1 near .. 0 far, cleared to 0: far more precision far away */
+#define GFX_BLEND 4         /* alpha blending (src * a + dst * (1 - a)) */
+#define GFX_ADD 8           /* additive blending (lights) */
+#define GFX_NO_DEPTH 16     /* no depth test or write (2D in drawing order) */
 typedef struct { uint64_t hv, hf; size_t nv, nf; uint32_t vfloats; int nres; int kinds[32]; int cull, color;
                  VkShaderModule vm, fm; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkRenderPass rp;
                  VkPipeline pipe; VkDescriptorPool dpool; } GPipe;
@@ -200,7 +207,7 @@ static GPipe *gfx_pipe(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_
     VkPipelineRasterizationStateCreateInfo rs;
     memset(&rs, 0, sizeof rs);
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = cull ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
+    rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = (cull & GFX_CULL) ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
     rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo ms;
     memset(&ms, 0, sizeof ms);
@@ -208,10 +215,19 @@ static GPipe *gfx_pipe(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_
     VkPipelineDepthStencilStateCreateInfo ds;
     memset(&ds, 0, sizeof ds);
     ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    ds.depthTestEnable = 1; ds.depthWriteEnable = 1; ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL; ds.maxDepthBounds = 1.0f;
+    ds.depthTestEnable = !(cull & GFX_NO_DEPTH); ds.depthWriteEnable = !(cull & GFX_NO_DEPTH);
+    ds.depthCompareOp = (cull & GFX_REVERSE_Z) ? 6 /* GREATER_OR_EQUAL */ : VK_COMPARE_OP_LESS_OR_EQUAL;
+    ds.maxDepthBounds = 1.0f;
     VkPipelineColorBlendAttachmentState cba;
     memset(&cba, 0, sizeof cba);
     cba.colorWriteMask = VK_COLOR_COMPONENT_RGBA;
+    if (cull & (GFX_BLEND | GFX_ADD)) {                /* 2D: sprites over the picture, or lights added up */
+        cba.blendEnable = 1;
+        cba.srcColorBlendFactor = (cull & GFX_ADD) ? 1 /* ONE */ : 6 /* SRC_ALPHA */;
+        cba.dstColorBlendFactor = (cull & GFX_ADD) ? 1 : 7 /* ONE_MINUS_SRC_ALPHA */;
+        cba.srcAlphaBlendFactor = 1; cba.dstAlphaBlendFactor = (cull & GFX_ADD) ? 1 : 7;
+        cba.colorBlendOp = cba.alphaBlendOp = 0;       /* ADD */
+    }
     VkPipelineColorBlendStateCreateInfo cbs;
     memset(&cbs, 0, sizeof cbs);
     cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -490,7 +506,7 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     memset(cv, 0, sizeof cv);
     uint32_t ncv = 0;
     if (g->color) { for (int k = 0; k < 4; k++) cv[0].color[k] = clear ? clear[k] : (k == 3 ? 1.0f : 0.0f); ncv = 1; }
-    cv[ncv].depthStencil.depth = 1.0f; ncv++;
+    cv[ncv].depthStencil.depth = (cull & GFX_REVERSE_Z) ? 0.0f : 1.0f; ncv++;
     VkRenderPassBeginInfo rbi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, g->rp, fb, {{0, 0}, {w, h}}, ncv, cv};
     vkCmdBeginRenderPass(gfx_cbuf, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(gfx_cbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipe);
@@ -550,3 +566,62 @@ done:
 }
 
 const char *apsi_vk_draw_device(void) { return gfx_init() ? vk_props.deviceName : ""; }
+
+/* ---- the signed distance field of a mask (2D shadows): exact Euclidean distances in pixels (Felzenszwalb and
+   Huttenlocher's two passes of 1D lower envelopes), positive outside the occluders, negative inside. Plain C: the
+   same in both engines, no card needed. */
+static void edt_1d(const double *f, int64_t n, double *d, int64_t *v, double *z) {
+    int64_t k = 0;
+    v[0] = 0; z[0] = -1e30; z[1] = 1e30;
+    for (int64_t q = 1; q < n; q++) {
+        double s = ((f[q] + (double)q * q) - (f[v[k]] + (double)v[k] * v[k])) / (2.0 * (double)(q - v[k]));
+        while (s <= z[k]) {                            /* (z[0] is -inf: k stays >= 0) */
+            k--;
+            s = ((f[q] + (double)q * q) - (f[v[k]] + (double)v[k] * v[k])) / (2.0 * (double)(q - v[k]));
+        }
+        k++;
+        v[k] = q; z[k] = s; z[k + 1] = 1e30;
+    }
+    k = 0;
+    for (int64_t q = 0; q < n; q++) {
+        while (z[k + 1] < (double)q) k++;
+        d[q] = ((double)q - (double)v[k]) * ((double)q - (double)v[k]) + f[v[k]];
+    }
+}
+
+static int edt_2d(double *g, int64_t w, int64_t h) {          /* g: 0 at sources, a big number elsewhere */
+    int64_t n = w > h ? w : h;
+    double *f = (double *)calloc((size_t)n, 8), *d = (double *)malloc((size_t)n * 8), *z = (double *)malloc((size_t)(n + 1) * 8);
+    int64_t *v = (int64_t *)malloc((size_t)n * 8);
+    if (!f || !d || !z || !v) { free(f); free(d); free(z); free(v); return 0; }
+    for (int64_t x = 0; x < w; x++) {
+        for (int64_t y = 0; y < h; y++) f[y] = g[y * w + x];
+        edt_1d(f, h, d, v, z);
+        for (int64_t y = 0; y < h; y++) g[y * w + x] = d[y];
+    }
+    for (int64_t y = 0; y < h; y++) {
+        for (int64_t x = 0; x < w; x++) f[x] = g[y * w + x];
+        edt_1d(f, w, d, v, z);
+        for (int64_t x = 0; x < w; x++) g[y * w + x] = d[x];
+    }
+    free(f); free(d); free(z); free(v);
+    return 1;
+}
+
+int apsi_sdf(const float *mask, int64_t w, int64_t h, float *out) {
+    if (w < 1 || h < 1) return -1;
+    double *in = (double *)malloc((size_t)(w * h) * 8), *outside = (double *)malloc((size_t)(w * h) * 8);
+    if (!in || !outside) { free(in); free(outside); return -1; }
+    const double big = 1e12;                          /* (above any squared distance, exact enough in double) */
+    for (int64_t i = 0; i < w * h; i++) {
+        int occ = mask[i] > 0.5f;
+        outside[i] = occ ? 0.0 : big;                  /* distance to the nearest occluder pixel */
+        in[i] = occ ? big : 0.0;                       /* inside: distance to the nearest free pixel */
+    }
+    int ok = edt_2d(outside, w, h) && edt_2d(in, w, h);
+    if (ok)
+        for (int64_t i = 0; i < w * h; i++)
+            out[i] = mask[i] > 0.5f ? -(float)(sqrt(in[i]) - 0.5) : (float)(sqrt(outside[i]) - 0.5);
+    free(in); free(outside);
+    return ok ? 0 : -1;
+}

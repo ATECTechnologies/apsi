@@ -194,7 +194,7 @@ BI(lb_gfx_draw) {
     }
     float clear[4] = {0, 0, 0, 1};
     if (a[6].t != T_NONE && gfx_floats(a[6], clear, 4) != 4) a_error("ValueError", "gfx.draw: clear is 4 numbers (red, green, blue, alpha)");
-    int cull = a_truthy(a[7]), keep = a_truthy(a[8]);
+    int cull = a[7].t == T_INT ? (int)a[7].i : a_truthy(a[7]) ? 1 : 0, keep = a_truthy(a[8]);   /* draw flags */
     float *color = NULL, *depth = NULL;
     if (!keep) {
         if (depth_only) depth = (float *)malloc((size_t)(w * h * 4));
@@ -245,8 +245,27 @@ BI(lb_gfx_texture) {
 
 BI(lb_gfx_texture_free) { (void)self; (void)kw; (void)n; if (a[0].t == T_INT) apsi_vk_texture_free((int)a[0].i); return A_NONE; }
 
+/* __gfx_sdf(mask) -> the signed distance field (pixels), a tensor (height, width) */
+BI(lb_gfx_sdf) {
+    (void)self; (void)kw; (void)n;
+    int sp = a_ntmp;
+    AV t = is_t(a[0]) ? to_host(a[0]) : t_from(a[0], DT_F64); A_PUSH(t);
+    ATensor *tt = TT(t);
+    if (tt->nd != 2 && tt->nd != 3) a_error("ValueError", "gfx.sdf: a mask is (height, width) numbers");
+    int64_t h = tt->sh[0], w = tt->sh[1], c = tt->nd == 3 ? tt->sh[2] : 1;
+    int64_t pick = (c == 2 || c == 4) ? c - 1 : 0;   /* (the alpha channel of an image) */
+    float *m = (float *)malloc((size_t)(w * h) * 4), *o = (float *)malloc((size_t)(w * h) * 4);
+    for (int64_t i = 0; i < w * h; i++) m[i] = (float)t_get(tt, i * c + pick);
+    a_ntmp = sp;
+    if (apsi_sdf(m, w, h, o) != 0) { free(m); free(o); a_error("MemoryError", "gfx.sdf: out of memory"); }
+    int64_t sh[2] = {h, w};
+    AV r = gfx_tensor(o, 2, sh);
+    free(m); free(o);
+    return r;
+}
+
 BI(lb_gfx_device) { (void)self; (void)kw; (void)n; (void)a; return a_str(apsi_vk_draw_device()); }
 
 static const TEnt gfx_builtins[] = {
     {"__gfx_draw", lb_gfx_draw}, {"__gfx_texture", lb_gfx_texture}, {"__gfx_texture_free", lb_gfx_texture_free},
-    {"__gfx_device", lb_gfx_device}, {NULL, NULL}};
+    {"__gfx_device", lb_gfx_device}, {"__gfx_sdf", lb_gfx_sdf}, {NULL, NULL}};

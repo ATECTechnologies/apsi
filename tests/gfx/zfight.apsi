@@ -1,0 +1,27 @@
+use gfx
+
+struct Cam:
+    view_proj: Mat4
+
+@vertex
+fn vs(pos: Vec3, rgb: Vec3, cam: Uniform[Cam]):
+    return (cam.view_proj * vec4(pos, 1.0), rgb)
+
+@fragment
+fn fs(rgb: Vec3) -> Vec4:
+    return vec4(rgb, 1.0)
+
+fn plane(z, r, g, b):
+    let s = 50000.0
+    return [[-s, -s, z, r, g, b], [s, -s, z, r, g, b], [s, s, z, r, g, b],
+            [-s, -s, z, r, g, b], [s, s, z, r, g, b], [-s, s, z, r, g, b]]
+
+# the far red plane is drawn last: only a correct depth test keeps the nearer green one in front
+let verts = plane(-50000.0, 0.0, 1.0, 0.0) + plane(-50000.5, 1.0, 0.0, 0.0)
+let view = gfx.look_at([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0])
+let standard = gfx.draw(vs, fs, verts, {"cam": {"view_proj": gfx.perspective(60.0, 1.0, 0.01, 1000000.0) @ view}}, 64, 64)
+let reversed = gfx.draw(vs, fs, verts, {"cam": {"view_proj": gfx.perspective_reverse_z(60.0, 1.0, 0.01) @ view}}, 64, 64,
+                        reverse_z=true)
+print(standard[32, 32], reversed[32, 32])
+print("standard: wrong pixels", sum(standard[:, :, 0] > 0.5))
+print("reverse-z: wrong pixels", sum(reversed[:, :, 0] > 0.5))

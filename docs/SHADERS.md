@@ -125,6 +125,26 @@ let lit = gfx.draw(vs, fs, verts, {"scene": scene, "shadow_map": shadow}, 1280, 
   note Apsi writes into the SPIR-V); `tests/test_gfx.py` draws a lit scene with a shadow map on lavapipe and
   compares the three. In compiled programs all drawing stages share one resource numbering.
 
+### Steady 3D
+
+- `reverse_z=true` with `gfx.perspective_reverse_z(fov_y, aspect, near)`: depth 1 at near and 0 at infinity (no far
+  plane). Float depth then keeps its precision far away: two walls 0.5 apart at 50 km are drawn right
+  (tests/gfx/zfight.apsi: all 4096 pixels wrong with the usual projection, none with reverse-Z).
+- Big worlds without shaking: keep positions in Float (64-bit) on the processor and give the card positions
+  relative to the camera: `gfx.relative(vertices, eye)` with `gfx.look_at_relative(eye, target, up)`.
+- `gfx.translate`, `gfx.scale`, `gfx.rotate(axis, degrees)`, quaternions (`gfx.quat`, `quat_mul`, `quat_rotate`,
+  `quat_matrix`, `slerp`, `quat_normalize`): rotations without gimbal lock and smooth interpolation.
+
+### 2D
+
+- `gfx.ortho2d(width, height)`: pixel coordinates, (0, 0) top-left, y down. `gfx.sprite(x, y, w, h, u0, v0, u1, v1,
+  extra...)`: the 6 vertices of a rectangle (texture part from a sprite sheet, v = 0 the image's top row); add the
+  sprites of a frame together and draw them in one call. `blend="alpha"` (or `"add"` for lights), `depth=false`
+  draws in order.
+- Lights and soft shadows in 2D (shader library): `light_2d`, `normal_light_2d` (normal-mapped sprites),
+  `shadow_2d(sdf, size, p, light, softness)` sphere-traces a distance field of the occluders; `gfx.sdf(mask)` makes
+  it exactly (Euclidean, in pixels) from any mask or sprite alpha; `sdf_circle`, `sdf_box` for shapes.
+
 ## Not yet
 
 Windows and swap chains, buffers of vectors / structs from Apsi, shared (workgroup) memory and

@@ -71,6 +71,8 @@ def _load():
     L.apsi_vk_texture_free.restype = None
     L.apsi_vk_draw.restype = ctypes.c_int
     L.apsi_vk_error.restype = ctypes.c_char_p
+    L.apsi_sdf.argtypes = [P, ctypes.c_int64, ctypes.c_int64, P]
+    L.apsi_sdf.restype = ctypes.c_int
     L.apsi_vk_draw_device.restype = ctypes.c_char_p
     _lib = L
     return L
@@ -214,6 +216,20 @@ def texture(image):
     return Texture(k, w, h)
 
 
+GFX_CULL, GFX_REVERSE_Z, GFX_BLEND, GFX_ADD, GFX_NO_DEPTH = 1, 2, 4, 8, 16
+
+
+def _flags(cull, reverse_z, blend, depth):
+    f = (GFX_CULL if cull else 0) | (GFX_REVERSE_Z if reverse_z else 0) | (0 if depth else GFX_NO_DEPTH)
+    if blend in (None, False, "none"):
+        return f
+    if blend in ("alpha", True):
+        return f | GFX_BLEND
+    if blend == "add":
+        return f | GFX_ADD
+    raise RuntimeErr(f'gfx: blend is "alpha", "add" or none, not {blend!r}')
+
+
 def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color, keep=False):
     v_spv, f_spv, vst, fst, order = pipeline(vs, fs)
     verts = _arr(vertices, "the vertices")
@@ -266,7 +282,7 @@ def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color, k
         vsb, len(v_spv), fsb, len(f_spv) if f_spv is not None else 0, verts.ctypes.data_as(ctypes.c_void_p),
         verts.shape[0], floats, n, (ctypes.c_int * max(n, 1))(*kinds), (ctypes.c_void_p * max(n, 1))(*datas),
         (ctypes.c_size_t * max(n, 1))(*sizes), (ctypes.c_uint32 * max(n, 1))(*tw), (ctypes.c_uint32 * max(n, 1))(*th),
-        w, h, cl.ctypes.data_as(ctypes.c_void_p), 1 if cull else 0,
+        w, h, cl.ctypes.data_as(ctypes.c_void_p), int(cull),
         color.ctypes.data_as(ctypes.c_void_p) if color is not None else None,
         depth.ctypes.data_as(ctypes.c_void_p) if depth is not None else None,
         ctypes.byref(kept) if keep and want_color else None, ctypes.byref(kept) if keep and not want_color else None)
@@ -280,16 +296,21 @@ def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color, k
     return color.astype(np.float64) if want_color else depth.astype(np.float64)
 
 
-def draw(vs, fs, vertices, resources=None, width=256, height=256, clear=None, cull=False, keep=False):
+def draw(vs, fs, vertices, resources=None, width=256, height=256, clear=None, cull=False, keep=False,
+         reverse_z=False, blend=None, depth=True):
     """the picture (height, width, 4 floats, HDR kept) of triangles drawn with the stages vs and fs;
-    keep=true: a Texture on the card instead (for a next pass), nothing comes back to the processor"""
-    return _draw(vs, fs, vertices, resources or {}, width, height, clear, cull, True, keep)
+    keep=true: a Texture on the card instead (for a next pass), nothing comes back to the processor;
+    reverse_z=true: with perspective_reverse_z (depth 1 near .. 0 far); blend="alpha" / "add"; depth=false: 2D,
+    in drawing order"""
+    return _draw(vs, fs, vertices, resources or {}, width, height, clear, _flags(cull, reverse_z, blend, depth),
+                 True, keep)
 
 
-def draw_depth(vs, vertices, resources=None, width=1024, height=1024, cull=False, keep=False):
+def draw_depth(vs, vertices, resources=None, width=1024, height=1024, cull=False, keep=False, reverse_z=False):
     """the depth (height, width; 0 near .. 1 far) of the triangles seen through vs: a shadow map;
     keep=true: the shadow map stays on the card as a Texture"""
-    return _draw(vs, None, vertices, resources or {}, width, height, None, cull, False, keep)
+    return _draw(vs, None, vertices, resources or {}, width, height, None, _flags(cull, reverse_z, None, True),
+                 False, keep)
 
 
 def device():
@@ -327,6 +348,136 @@ def look_at(eye, target, up):
     return m
 
 
+# ---------------------------------------------------------------- steady 3D: precision far away, big worlds
+def perspective_reverse_z(fov_y_degrees, aspect, near):
+    """an infinite perspective with depth 1 at near and 0 at infinity (draw with reverse_z=true): float depth keeps
+    its precision where it is needed, so far surfaces do not flicker (no z-fighting) and there is no far plane"""
+    f = 1.0 / math.tan(math.radians(fov_y_degrees) / 2.0)
+    m = np.zeros((4, 4))
+    m[0, 0], m[1, 1], m[2, 3], m[3, 2] = f / aspect, f, near, -1.0
+    return m
+
+
+def translate(x, y, z):
+    m = np.eye(4)
+    m[:3, 3] = (x, y, z)
+    return m
+
+
+def scale(x, y=None, z=None):
+    y = x if y is None else y
+    z = x if z is None else z
+    return np.diag([float(x), float(y), float(z), 1.0])
+
+
+def quat(axis, degrees):
+    """the rotation by degrees about axis, as a quaternion [x, y, z, w] (no gimbal lock, smooth slerp)"""
+    a = _arr(axis, "quat").reshape(3)
+    n = np.linalg.norm(a)
+    if n == 0:
+        raise RuntimeErr("gfx.quat: the axis is the zero vector")
+    h = math.radians(degrees) / 2.0
+    return np.concatenate([a / n * math.sin(h), [math.cos(h)]])
+
+
+def quat_mul(a, b):
+    """the product a * b: the rotation b, then a"""
+    x1, y1, z1, w1 = _arr(a, "quat_mul").reshape(4)
+    x2, y2, z2, w2 = _arr(b, "quat_mul").reshape(4)
+    return np.array([w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2, w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+                     w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2, w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2])
+
+
+def quat_normalize(q):
+    q = _arr(q, "quat_normalize").reshape(4)
+    return q / np.linalg.norm(q)
+
+
+def quat_rotate(q, v):
+    x, y, z, w = _arr(q, "quat_rotate").reshape(4)
+    u, p = np.array([x, y, z]), _arr(v, "quat_rotate").reshape(3)
+    t = 2.0 * np.cross(u, p)
+    return p + w * t + np.cross(u, t)
+
+
+def quat_matrix(q):
+    x, y, z, w = quat_normalize(q)
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w), 0.0],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w), 0.0],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y), 0.0],
+                     [0.0, 0.0, 0.0, 1.0]])
+
+
+def slerp(a, b, t):
+    """the rotation t of the way from a to b along the shortest arc"""
+    a, b = quat_normalize(a), quat_normalize(b)
+    d = float(a @ b)
+    if d < 0.0:
+        b, d = -b, -d
+    if d > 0.9995:
+        return quat_normalize(a + t * (b - a))
+    th = math.acos(d)
+    return (math.sin((1 - t) * th) * a + math.sin(t * th) * b) / math.sin(th)
+
+
+def rotate(axis, degrees):
+    return quat_matrix(quat(axis, degrees))
+
+
+def relative(vertices, origin):
+    """the vertices with origin (usually the camera) subtracted from their first three numbers, in Float (64-bit)
+    before the card's 32-bit floats: a world thousands of kilometres wide draws without shaking"""
+    v = np.array(_arr(vertices, "relative"), dtype=np.float64)
+    o = _arr(origin, "relative").reshape(3)
+    if v.ndim != 2 or v.shape[1] < 3:
+        raise RuntimeErr("gfx.relative: vertices are rows of at least 3 numbers (x, y, z first)")
+    v[:, :3] -= o
+    return v
+
+
+def look_at_relative(eye, target, up):
+    """look_at for vertices made with relative(vertices, eye): the camera at the origin"""
+    e = _arr(eye, "look_at_relative").reshape(3)
+    return look_at([0.0, 0.0, 0.0], _arr(target, "look_at_relative").reshape(3) - e, up)
+
+
+# ---------------------------------------------------------------- 2D
+def ortho2d(width, height):
+    """pixel coordinates for 2D: (0, 0) the top-left corner, (width, height) the bottom-right, y down"""
+    return ortho(0.0, float(width), float(height), 0.0, -1.0, 1.0)
+
+
+def sprite(x, y, w, h, u0=0.0, v0=0.0, u1=1.0, v1=1.0, *extra):
+    """the 6 vertices (2 triangles) of a w x h rectangle at pixel (x, y), each [x, y, u, v, extra...]; the texture
+    part from (u0, v0) to (u1, v1) with v = 0 the image's top row, as images are written (atlases, sprite sheets)"""
+    e = [float(a) for a in extra]
+    a, b = [x, y, u0, v0] + e, [x + w, y, u1, v0] + e
+    c, d = [x + w, y + h, u1, v1] + e, [x, y + h, u0, v1] + e
+    rows = [a, d, c, a, c, b]
+    out = np.array(rows, dtype=np.float64)
+    out[:, 3] = 1.0 - out[:, 3]                     # (the card's v points up)
+    return out
+
+
+def sdf(mask):
+    """the signed distance field (pixels; positive outside, negative inside) of a mask (height, width): occluders
+    where it is above 0.5. Exact Euclidean distances; give it to shadow_2d as a texture"""
+    m = np.ascontiguousarray(_arr(mask, "sdf"), dtype=np.float32)
+    if m.ndim == 3:
+        m = np.ascontiguousarray(m[:, :, -1] if m.shape[2] in (2, 4) else m[:, :, 0])
+    if m.ndim != 2:
+        raise RuntimeErr("gfx.sdf: a mask is (height, width) numbers")
+    out = np.empty_like(m)
+    if _load().apsi_sdf(m.ctypes.data_as(ctypes.c_void_p), m.shape[1], m.shape[0],
+                        out.ctypes.data_as(ctypes.c_void_p)) != 0:
+        raise RuntimeErr("gfx.sdf: out of memory")
+    return out.astype(np.float64)
+
+
 def module():
-    return {"draw": draw, "draw_depth": draw_depth, "texture": texture, "device": device, "perspective": perspective, "ortho": ortho,
-            "look_at": look_at}
+    return {"draw": draw, "draw_depth": draw_depth, "texture": texture, "device": device, "perspective": perspective,
+            "ortho": ortho, "look_at": look_at, "perspective_reverse_z": perspective_reverse_z,
+            "translate": translate, "scale": scale, "rotate": rotate, "quat": quat, "quat_mul": quat_mul,
+            "quat_normalize": quat_normalize, "quat_rotate": quat_rotate, "quat_matrix": quat_matrix,
+            "slerp": slerp, "relative": relative, "look_at_relative": look_at_relative, "ortho2d": ortho2d,
+            "sprite": sprite, "sdf": sdf}

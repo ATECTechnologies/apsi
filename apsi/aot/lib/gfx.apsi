@@ -21,15 +21,35 @@ fn _shape_hw(image):
     return (shape(t)[0], shape(t)[1])
 
 
-fn draw(vs, fs, vertices, resources=none, width=256, height=256, clear=none, cull=false, keep=false):
-    let r = __gfx_draw(vs, fs, vertices, resources if resources != none else {}, width, height, clear, cull, keep)
+fn _flags(cull, reverse_z, blend, depth):
+    var f = 0
+    if cull:
+        f += 1
+    if reverse_z:
+        f += 2
+    if not depth:
+        f += 16
+    if blend == "alpha" or blend == true:
+        f += 4
+    elif blend == "add":
+        f += 8
+    elif blend != none and blend != false and blend != "none":
+        raise ValueError(f"gfx: blend is \"alpha\", \"add\" or none, not {blend}")
+    return f
+
+
+fn draw(vs, fs, vertices, resources=none, width=256, height=256, clear=none, cull=false, keep=false,
+        reverse_z=false, blend=none, depth=true):
+    let r = __gfx_draw(vs, fs, vertices, resources if resources != none else {}, width, height, clear,
+                       _flags(cull, reverse_z, blend, depth), keep)
     if keep:
         return Texture(r, width, height)
     return r
 
 
-fn draw_depth(vs, vertices, resources=none, width=1024, height=1024, cull=false, keep=false):
-    let r = __gfx_draw(vs, none, vertices, resources if resources != none else {}, width, height, none, cull, keep)
+fn draw_depth(vs, vertices, resources=none, width=1024, height=1024, cull=false, keep=false, reverse_z=false):
+    let r = __gfx_draw(vs, none, vertices, resources if resources != none else {}, width, height, none,
+                       _flags(cull, reverse_z, none, true), keep)
     if keep:
         return Texture(r, width, height)
     return r
@@ -72,7 +92,145 @@ fn look_at(eye, target, up):
     let f = _unit(_sub([float(target[0]), float(target[1]), float(target[2])], e))
     let s = _unit(_cross(f, [float(up[0]), float(up[1]), float(up[2])]))
     let u = _cross(s, f)
-    return tensor([[s[0], s[1], s[2], -_dot(s, e)],
-                   [u[0], u[1], u[2], -_dot(u, e)],
+    return tensor([[s[0], s[1], s[2], 0.0 - _dot(s, e)],
+                   [u[0], u[1], u[2], 0.0 - _dot(u, e)],
                    [-f[0], -f[1], -f[2], _dot(f, e)],
                    [0.0, 0.0, 0.0, 1.0]])
+
+
+# ---------------------------------------------------------------- steady 3D (as apsi/gfx.py)
+fn perspective_reverse_z(fov_y_degrees, aspect, near):
+    let f = 1.0 / tan(fov_y_degrees * pi / 360.0)
+    return tensor([[f / aspect, 0.0, 0.0, 0.0],
+                   [0.0, f, 0.0, 0.0],
+                   [0.0, 0.0, 0.0, float(near)],
+                   [0.0, 0.0, -1.0, 0.0]])
+
+
+fn translate(x, y, z):
+    return tensor([[1.0, 0.0, 0.0, float(x)], [0.0, 1.0, 0.0, float(y)], [0.0, 0.0, 1.0, float(z)],
+                   [0.0, 0.0, 0.0, 1.0]])
+
+
+fn scale(x, y=none, z=none):
+    let sy = x if y == none else y
+    let sz = x if z == none else z
+    return tensor([[float(x), 0.0, 0.0, 0.0], [0.0, float(sy), 0.0, 0.0], [0.0, 0.0, float(sz), 0.0],
+                   [0.0, 0.0, 0.0, 1.0]])
+
+
+fn _v(a, n):
+    let out = []
+    for k in range(n):
+        out.append(float(a[k]))
+    return out
+
+
+fn quat(axis, degrees):
+    let a = _v(axis, 3)
+    let n = sqrt(_dot(a, a))
+    if n == 0.0:
+        raise ValueError("gfx.quat: the axis is the zero vector")
+    let h = degrees * pi / 360.0
+    let s = sin(h) / n
+    return tensor([a[0] * s, a[1] * s, a[2] * s, cos(h)])
+
+
+fn quat_mul(a, b):
+    let p = _v(a, 4)
+    let q = _v(b, 4)
+    return tensor([p[3] * q[0] + p[0] * q[3] + p[1] * q[2] - p[2] * q[1],
+                   p[3] * q[1] - p[0] * q[2] + p[1] * q[3] + p[2] * q[0],
+                   p[3] * q[2] + p[0] * q[1] - p[1] * q[0] + p[2] * q[3],
+                   p[3] * q[3] - p[0] * q[0] - p[1] * q[1] - p[2] * q[2]])
+
+
+fn quat_normalize(q):
+    let p = _v(q, 4)
+    let n = sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + p[3] * p[3])
+    return tensor([p[0] / n, p[1] / n, p[2] / n, p[3] / n])
+
+
+fn quat_rotate(q, v):
+    let p = _v(q, 4)
+    let u = [p[0], p[1], p[2]]
+    let w = p[3]
+    let x = _v(v, 3)
+    let c = _cross(u, x)
+    let t = [2.0 * c[0], 2.0 * c[1], 2.0 * c[2]]
+    let c2 = _cross(u, t)
+    return tensor([x[0] + w * t[0] + c2[0], x[1] + w * t[1] + c2[1], x[2] + w * t[2] + c2[2]])
+
+
+fn quat_matrix(q):
+    let p = _v(quat_normalize(q), 4)
+    let x = p[0]
+    let y = p[1]
+    let z = p[2]
+    let w = p[3]
+    return tensor([[1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w), 0.0],
+                   [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w), 0.0],
+                   [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y), 0.0],
+                   [0.0, 0.0, 0.0, 1.0]])
+
+
+fn slerp(a, b, t):
+    let p = _v(quat_normalize(a), 4)
+    var q = _v(quat_normalize(b), 4)
+    var d = p[0] * q[0] + p[1] * q[1] + p[2] * q[2] + p[3] * q[3]
+    if d < 0.0:
+        q = [-q[0], -q[1], -q[2], -q[3]]
+        d = -d
+    if d > 0.9995:
+        return quat_normalize([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]), p[2] + t * (q[2] - p[2]),
+                               p[3] + t * (q[3] - p[3])])
+    let th = acos(d)
+    let sa = sin((1.0 - t) * th) / sin(th)
+    let sb = sin(t * th) / sin(th)
+    return tensor([sa * p[0] + sb * q[0], sa * p[1] + sb * q[1], sa * p[2] + sb * q[2], sa * p[3] + sb * q[3]])
+
+
+fn rotate(axis, degrees) = quat_matrix(quat(axis, degrees))
+
+
+fn relative(vertices, origin):
+    let o = _v(origin, 3)
+    let v = tensor(vertices) * 1.0
+    let n = shape(v)
+    if len(n) != 2 or n[1] < 3:
+        raise ValueError("gfx.relative: vertices are rows of at least 3 numbers (x, y, z first)")
+    var out = []
+    for r in range(n[0]):
+        var row = []
+        for c in range(n[1]):
+            row.append(float(v[r, c]) - (o[c] if c < 3 else 0.0))
+        out.append(row)
+    return tensor(out)
+
+
+fn look_at_relative(eye, target, up):
+    let e = _v(eye, 3)
+    let t = _v(target, 3)
+    return look_at([0.0, 0.0, 0.0], [t[0] - e[0], t[1] - e[1], t[2] - e[2]], up)
+
+
+# ---------------------------------------------------------------- 2D (as apsi/gfx.py)
+fn ortho2d(width, height) = ortho(0.0, float(width), float(height), 0.0, -1.0, 1.0)
+
+
+fn sprite(x, y, w, h, u0=0.0, v0=0.0, u1=1.0, v1=1.0, *extra):
+    var e = []
+    for a in extra:
+        e.append(float(a))
+    let x0 = float(x)
+    let y0 = float(y)
+    let x1 = float(x) + float(w)
+    let y1 = float(y) + float(h)
+    let a = [x0, y0, float(u0), 1.0 - float(v0)] + e
+    let b = [x1, y0, float(u1), 1.0 - float(v0)] + e
+    let c = [x1, y1, float(u1), 1.0 - float(v1)] + e
+    let d = [x0, y1, float(u0), 1.0 - float(v1)] + e
+    return tensor([a, d, c, a, c, b])
+
+
+fn sdf(mask) = __gfx_sdf(mask)
