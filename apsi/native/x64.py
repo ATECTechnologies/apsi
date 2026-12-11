@@ -2422,6 +2422,18 @@ class FnGen:
                 self.copy_value_to(v, RDX, 0, size_align(t)[0])
         a.jmp(self.lab + "@exit")
 
+    def op_fneg(self, ins, bb):
+        """-x: the sign bit flipped (also for 0.0 and NaN, as LLVM's fneg)"""
+        if not _is_dbl(ins.type):
+            raise Unsupported("fneg of this type")
+        a = self.a
+        self.dbl_into(0, ins.operands[0])
+        a.movq_r_x(RAX, 0)
+        a.mov_imm(RCX, -(1 << 63))
+        a.alu("xor", RAX, RCX)
+        a.movq_x_r(0, RAX)
+        return self.put_dbl(ins)
+
     def op_ret_void(self, ins, bb):
         self.a.jmp(self.lab + "@exit")
 
