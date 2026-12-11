@@ -512,10 +512,11 @@ _CFUN = {"pow": "pow", "exp": "exp", "log": "log", "log10": "log10", "log2": "lo
 
 # -------------------------------------------------------------------------------------------------- functions
 class FnGen:
-    def __init__(self, mod, fn, asm, win, internal_names, lab=None, avx=False):
+    def __init__(self, mod, fn, asm, win, internal_names, lab=None, avx=False, cconv=None):
         self.mod, self.fn, self.a, self.win = mod, fn, asm, win
         self.avx = avx
         self.internal = internal_names
+        self.cconv = cconv if cconv is not None else set()   # module functions called with the C convention
         self.slots = {}            # id(value) -> rbp offset (negative)
         self.frame = 56            # bytes used below rbp: saved rsi, rdi, rbx, r12 - r15
         self.out_area = 0          # outgoing arguments of the module's own calls
@@ -2577,6 +2578,8 @@ class FnGen:
         args = list(ins.args)
         if name.startswith("llvm."):
             return self.intrinsic(ins, name, args)
+        if id(f) in self.internal and id(f) in self.cconv:   # one of the module's functions, numbers only:
+            return self.c_call(name, args, ins, label=self.internal[id(f)])   # arguments in registers
         if id(f) in self.internal:                            # one of the module's functions: our convention
             off = self.outp
             for x in args:
@@ -2595,7 +2598,7 @@ class FnGen:
             return
         self.c_call(name, args, ins)
 
-    def c_call(self, name, args, ins):
+    def c_call(self, name, args, ins, label=None):
         """a C function: arguments in registers by the platform's convention"""
         a = self.a
         ints = INT_REGS_WIN if self.win else INT_REGS_SYSV
@@ -2644,8 +2647,12 @@ class FnGen:
         if not self.win:
             for x, off in self.xcall.items():                 # xmm8-15 are not kept by System V C functions
                 a.movsd_store(RBP, off, x)
-            a.mov_imm(RAX, nf)                                # al: vector registers used (varargs rule)
-        a.call_sym(name)
+            if label is None:
+                a.mov_imm(RAX, nf)                            # al: vector registers used (varargs rule)
+        if label is not None:
+            a.call_label(label)
+        else:
+            a.call_sym(name)
         if not self.win:
             for x, off in self.xcall.items():
                 a.movsd_load(x, RBP, off)
@@ -2796,12 +2803,16 @@ def compile_module(module, exported, fmt="elf", avx=False):
                             addr_taken.add(id(o))                 # (called from C: the C convention)
                             if id(o) not in done and o not in order:
                                 order.append(o)
+    cconv = set(addr_taken)
+    for f in order:
+        if f.linkage in ("internal", "private") and _regs_only(f, win):
+            cconv.add(id(f))                            # numbers in, a number out: registers both ways
     for f in order:
         starts[f.name] = len(asm.b)
         g = done[id(f)]
-        if id(f) in addr_taken:
+        if id(f) in cconv:
             g.linkage = "external"
-        FnGen(module, g, asm, win, labels, lab=f"F{id(f)}_", avx=avx).gen()
+        FnGen(module, g, asm, win, labels, lab=f"F{id(f)}_", avx=avx, cconv=cconv).gen()
         while len(asm.b) % 16:
             asm.b.append(0xCC)
     asm.finish()
@@ -2812,6 +2823,23 @@ def compile_module(module, exported, fmt="elf", avx=False):
                 asm.b[pos - 2] = 0x8D                         # mov r,[rip+x] -> lea r,[rip+x]
         return _coff(bytes(asm.b), syms, asm.relocs)
     return _elf(bytes(asm.b), syms, asm.relocs)
+
+
+def _regs_only(f, win):
+    """every argument fits a register of the C convention and the result is a number (or nothing)"""
+    t = f.function_type if hasattr(f, "function_type") else f.type.pointee
+    rt = t.return_type
+    if not (_tn(rt) == "VoidType" or _is_dbl(rt) or _scalar_int(rt)):
+        return False
+    ni = nf = 0
+    for a in f.args:
+        if _is_dbl(a.type):
+            nf += 1
+        elif _scalar_int(a.type):
+            ni += 1
+        else:
+            return False
+    return ni + nf <= 4 if win else (ni <= 6 and nf <= 8)
 
 
 def _elf(text, syms, relocs):
