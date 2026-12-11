@@ -1,0 +1,20 @@
+#pragma once
+#include <sys/types.h>
+void *mmap(void *, size_t, int, int, int, off_t); int munmap(void *, size_t); int mprotect(void *, size_t, int);
+int madvise(void *, size_t, int);
+#define PROT_NONE 0
+#define PROT_READ 1
+#define PROT_WRITE 2
+#define PROT_EXEC 4
+#define MAP_SHARED 1
+#define MAP_PRIVATE 2
+#define MAP_FAILED ((void *)-1)
+#ifdef __APPLE__
+#define MAP_ANONYMOUS 0x1000
+#define MAP_STACK 0
+#else
+#define MAP_ANONYMOUS 0x20
+#define MAP_STACK 0x20000
+#define MAP_NORESERVE 0x4000
+#endif
+#define MAP_ANON MAP_ANONYMOUS

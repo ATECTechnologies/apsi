@@ -155,8 +155,10 @@ def convert(fn):
                 kw["idx"] = list(ins.indices)
             if op == "call":
                 kw["callee"] = ins.callee
-            if op in ("store atomic", "load atomic"):
+            if op in ("store atomic", "load atomic", "atomicrmw", "cmpxchg"):
                 kw["ordering"] = getattr(ins, "ordering", "seq_cst")
+            if op == "atomicrmw":
+                kw["operation"] = ins.operation
             ni = Instr(op, [], ins.type, **kw)
             ni.parent = b
             vals[id(ins)] = ni

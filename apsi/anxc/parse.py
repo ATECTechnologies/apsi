@@ -522,11 +522,21 @@ class Parser:
             while self.peek()[1] in ("static", "const", "restrict", "__restrict"):
                 self.next()
             n = None
+            vla = None
             if not self.at("]"):
-                n = self.eval(self.assign())
+                e = self.assign()
+                try:
+                    n = self.eval(e)
+                except CError:
+                    if getattr(self, "fn", None) is None:
+                        raise
+                    vla = e                                   # a variable-length array (its size at run time)
             self.expect("]")
             inner = self.type_suffix(ty)
-            return self.tgt.array(inner, n)
+            t = self.tgt.array(inner, n)
+            if vla is not None:
+                t.vla = vla
+            return t
         return ty
 
     def typename(self):
@@ -535,9 +545,25 @@ class Parser:
         return ty
 
     # ---- top level
+    def static_assert(self):
+        """_Static_assert(expr, "message"): checked here, no code"""
+        if self.peek()[1] not in ("_Static_assert", "static_assert"):
+            return False
+        t = self.next()
+        self.expect("(")
+        ok = self.eval(self.cond_expr(self.assign()) if False else self.assign())
+        msg = ""
+        if self.accept(","):
+            msg = self.next()[1]
+        self.expect(")")
+        self.accept(";")
+        if not ok:
+            raise CError(f"static assertion failed: {msg}", t)
+        return True
+
     def program(self):
         while self.peek()[0] != "eof":
-            if self.accept(";"):
+            if self.accept(";") or self.static_assert():
                 continue
             attrs = set()
             base, st = self.declspec(attrs)
@@ -777,6 +803,8 @@ class Parser:
             self.push()
         items = []
         while not self.accept("}"):
+            if self.static_assert():
+                continue
             if self.is_typename() and not self.at(":", 1):
                 items.extend(self.local_decl())
             else:
@@ -814,6 +842,13 @@ class Parser:
                     o.ty = o.init.ty if o.init.ty is not None else ty
                 self.globals.append(o)
                 self.declare(name, o)
+            elif ty.kind == "array" and getattr(ty, "vla", None) is not None:
+                o = Obj(name, self.tgt.ptr(ty.base), local=True)        # the array's address, made at run time
+                self.declare(name, o)
+                self.fn.locals.append(o)
+                n = N("vla", None)
+                n.obj, n.a, n.val = o, ty.vla, ty.base.size
+                out.append(n)
             else:
                 o = Obj(name, ty, local=True)
                 for a in attrs:
@@ -1326,6 +1361,14 @@ class Parser:
         n.val = ft
         return n
 
+    _ATOMICS = {"__atomic_load_n", "__atomic_store_n", "__atomic_load", "__atomic_store", "__atomic_exchange_n",
+                "__atomic_exchange", "__atomic_compare_exchange_n", "__atomic_compare_exchange", "__atomic_fetch_add",
+                "__atomic_fetch_sub", "__atomic_fetch_and", "__atomic_fetch_or", "__atomic_fetch_xor",
+                "__atomic_add_fetch", "__atomic_sub_fetch", "__atomic_and_fetch", "__atomic_or_fetch",
+                "__atomic_xor_fetch", "__atomic_thread_fence", "__atomic_signal_fence", "__sync_synchronize",
+                "__sync_fetch_and_add", "__sync_fetch_and_sub", "__sync_add_and_fetch", "__sync_sub_and_fetch",
+                "__sync_bool_compare_and_swap", "__sync_val_compare_and_swap", "__sync_lock_test_and_set",
+                "__sync_lock_release", "__sync_fetch_and_or", "__sync_fetch_and_and"}
     _BUILTINS = {"__builtin_expect", "__builtin_unreachable", "__builtin_trap", "__builtin_clz", "__builtin_clzl",
                  "__builtin_clzll", "__builtin_ctz", "__builtin_ctzl", "__builtin_ctzll", "__builtin_popcount",
                  "__builtin_popcountl", "__builtin_popcountll", "__builtin_bswap16", "__builtin_bswap32",
@@ -1367,6 +1410,14 @@ class Parser:
                "__builtin_memmove": self.tgt.ptr(self.t_void)}.get(name, self.t_void)
         if name == "__builtin_va_arg":
             ret = args[1].ty
+        if name in self._ATOMICS:
+            if name in ("__atomic_thread_fence", "__sync_synchronize", "__atomic_signal_fence", "__atomic_store_n",
+                        "__atomic_store", "__atomic_load", "__atomic_exchange"):
+                ret = self.t_void
+            elif "compare_exchange" in name or name == "__sync_bool_compare_and_swap":
+                ret = self.t_bool
+            else:
+                ret = self.decay(args[0]).ty.base
         n = N("builtin", ret, tok=t)
         n.val = name
         n.args = [self.decay(a) if a.op != "typearg" else a for a in args]
@@ -1435,7 +1486,7 @@ class Parser:
                         break
                 self.expect(")")
                 return self.num(off, self.t_size)
-            if s in self._BUILTINS:
+            if s in self._BUILTINS or s in self._ATOMICS:
                 return N("builtin", None, val=s, tok=t)
             x = self.lookup(s)
             if x is None:

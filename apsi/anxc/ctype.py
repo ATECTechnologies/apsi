@@ -3,7 +3,7 @@
 
 class CType:
     __slots__ = ("kind", "size", "align", "unsigned", "base", "length", "fields", "ret", "params", "variadic",
-                 "abi", "name", "complete", "is_const", "tag", "bits")
+                 "abi", "name", "complete", "is_const", "tag", "bits", "vla")
 
     def __init__(self, kind, size=0, align=1, unsigned=False, base=None):
         self.kind, self.size, self.align, self.unsigned, self.base = kind, size, align, unsigned, base
@@ -18,6 +18,7 @@ class CType:
         self.is_const = False
         self.tag = None
         self.bits = None
+        self.vla = None
 
     def __repr__(self):
         if self.kind == "ptr":

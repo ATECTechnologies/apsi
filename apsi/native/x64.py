@@ -119,6 +119,16 @@ def _is_dbl(t):
     return _tn(t) == "DoubleType"
 
 
+def _is_flt(t):
+    """float: held as a double in xmm registers and value slots (exact), rounded to float precision after each
+    operation, 4 bytes in memory"""
+    return _tn(t) == "FloatType"
+
+
+def _is_fp(t):
+    return _tn(t) in ("DoubleType", "FloatType")
+
+
 def _is_ptr(t):
     return _tn(t) == "PointerType"
 
@@ -466,6 +476,22 @@ class Asm:
             self._rr([0x0F, 0x57], x, x, w=False, pre=(0x66,))     # xorpd x, x: no wait on x's old value
         self._rr([0x0F, 0x2A], x, r, pre=(0xF2,))
 
+    def round_f32(self, x):                          # x = (double)(float)x
+        self._rr([0x0F, 0x5A], x, x, w=False, pre=(0xF2,))   # cvtsd2ss
+        self._rr([0x0F, 0x5A], x, x, w=False, pre=(0xF3,))   # cvtss2sd
+
+    def to_f32(self, x):                             # cvtsd2ss x, x (the float in the low 4 bytes)
+        self._rr([0x0F, 0x5A], x, x, w=False, pre=(0xF2,))
+
+    def from_f32(self, x):                           # cvtss2sd x, x
+        self._rr([0x0F, 0x5A], x, x, w=False, pre=(0xF3,))
+
+    def movss_load(self, x, base, disp):
+        self._rm([0x0F, 0x10], x, base, disp, w=False, pre=(0xF3,))
+
+    def movss_store(self, base, disp, x):
+        self._rm([0x0F, 0x11], x, base, disp, w=False, pre=(0xF3,))
+
     def cvttsd2si(self, r, x):
         self._rr([0x0F, 0x2C], r, x, pre=(0xF2,))
 
@@ -599,10 +625,30 @@ class FnGen:
         self._value(v)
         self.a.load(r, RBP, self.slot(v), 8)
 
+    def fmem_load(self, x, base, disp, t):
+        """a Float / Double from memory (a float widened)"""
+        if _is_flt(t):
+            self.a.movss_load(x, base, disp)
+            self.a.from_f32(x)
+        else:
+            self.a.movsd_load(x, base, disp)
+
+    def fmem_store(self, base, disp, x, t):
+        """xmm x to memory as t (a float narrowed: x is kept)"""
+        if _is_flt(t):
+            if x != 0:
+                self.a.movapd(0, x)                           # (xmm0 is scratch; x keeps its value)
+            self.a.to_f32(0)
+            self.a.movss_store(base, disp, 0)
+        else:
+            self.a.movsd_store(base, disp, x)
+
     def dbl_into(self, x, v):
         if _tn(v) == "Constant":
             c = v.constant
             c = 0.0 if c is None or not isinstance(c, (int, float)) else float(c)
+            if _is_flt(v.type):
+                c = struct.unpack("<f", struct.pack("<f", c))[0] if abs(c) < 3.5e38 or c != c else c
             self.a.const_f64(x, struct.unpack("<Q", struct.pack("<d", c))[0])
             return
         self._value(v)
@@ -665,9 +711,10 @@ class FnGen:
         self.a.shift_imm("sar", r, 64 - w)
 
     # copy a value of any type (its slot bytes) to memory at [base + disp]
-    def copy_value_to(self, v, base, disp, size):
+    def copy_value_to(self, v, base, disp, size, ssa=False):
+        """ssa: the destination is a value slot (a float is kept as its double there)"""
         t = v.type
-        if _tn(v) == "Constant" and not (_scalar_int(t) or _is_dbl(t)):
+        if _tn(v) == "Constant" and not (_scalar_int(t) or _is_fp(t)):
             c = v.constant
             if isinstance(c, (list, tuple)):                  # a constant aggregate: element by element
                 for i, e in enumerate(c):
@@ -698,6 +745,13 @@ class FnGen:
                 return
             self.dbl_into(1, v)
             self.a.movsd_store(base, disp, 1)
+            return
+        if _is_flt(t):
+            self.dbl_into(1, v)
+            if ssa:
+                self.a.movsd_store(base, disp, 1)
+            else:
+                self.fmem_store(base, disp, 1, t)
             return
         self._value(v)
         src = self.slot(v)
@@ -1333,8 +1387,8 @@ class FnGen:
                 if _tn(ins.type) != "VoidType" and ins.opname not in ("store", "br", "ret"):
                     self.slot(ins)
                 if ins.opname == "alloca":
-                    if ins.operands:
-                        raise Unsupported("alloca with a count")
+                    if ins.operands:                          # a run-time size (C's VLAs, alloca()): below rsp
+                        continue
                     s, al = size_align(ins.allocated_type)
                     self.slots[("mem", id(ins))] = self.alloc(max(s, 1), max(al, 8))
         self.analyse()
@@ -1367,6 +1421,7 @@ class FnGen:
         nargs = max([sum(x.type.count if _tn(x.type) == "ArrayType" else 1 for x in ins.args)
                      for bb in fn.blocks for ins in bb.instructions if ins.opname == "call"] or [0])
         bottom = 32 + 8 * max(0, nargs - 4)                 # Windows' 32-byte shadow space + stacked C arguments
+        self.bottom = (bottom + 15) // 16 * 16
         frame = (self.frame + bottom + 15) // 16 * 16
         self.rsp_off = -frame                               # rsp = rbp - frame (fixed for the whole body)
         # prologue: push rbp; mov rbp, rsp; push rsi; push rdi; sub rsp, frame - 16
@@ -1544,19 +1599,23 @@ class FnGen:
             return off
         for k, arg in enumerate(self.fn.args):
             t = arg.type
-            if _is_dbl(t):
+            if _is_fp(t):
                 if self.win:
                     if k >= 4:
                         off = 16 + 32 + 8 * (k - 4)
-                        a.movsd_load(0, RBP, off)
+                        self.fmem_load(0, RBP, off, t)
                         a.movsd_store(RBP, self.slot(arg), 0)
                         continue
+                    if _is_flt(t):
+                        a.from_f32(k)
                     a.movsd_store(RBP, self.slot(arg), k)
                 else:
                     if nf >= 8:
-                        a.movsd_load(0, RBP, from_stack())
+                        self.fmem_load(0, RBP, from_stack(), t)
                         a.movsd_store(RBP, self.slot(arg), 0)
                         continue
+                    if _is_flt(t):
+                        a.from_f32(nf)
                     a.movsd_store(RBP, self.slot(arg), nf)
                     nf += 1
             elif _scalar_int(t):
@@ -1605,6 +1664,12 @@ class FnGen:
             return m(ins, bb)
         if op in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "sdiv", "srem", "udiv", "urem"):
             return self.int_binop(ins)
+        if op in ("fadd", "fsub", "fmul", "fdiv") and _is_flt(ins.type):   # in double, then rounded (exact)
+            self.dbl_into(0, ins.operands[0])
+            self.dbl_into(1, ins.operands[1])
+            a.sse(op[1:], 0, 1)
+            a.round_f32(0)
+            return self.put_dbl(ins, 0)
         if op in ("fadd", "fsub", "fmul", "fdiv"):
             if not _is_dbl(ins.type):
                 raise Unsupported(f"{op} on {ins.type}")
@@ -1817,6 +1882,34 @@ class FnGen:
             self.int_into(RAX, src)
             self.sext(RAX, st.width)
             return self.put_int(ins)
+        if op in ("sitofp", "uitofp") and _is_fp(dt):
+            if op == "uitofp" and st.width == 64:              # an unsigned 64-bit value: halved when too large
+                self.int_into(RAX, src)
+                a.mov_rr(RCX, RAX)
+                a.shift_imm("shr", RCX, 1)
+                a.mov_rr(RDX, RAX)
+                a.alu_imm("and", RDX, 1)
+                a.alu("or", RCX, RDX)                         # (x >> 1) | (x & 1): rounds as x would
+                a.alu("test", RAX, RAX)
+                a.cvtsi2sd(0, RAX)                            # (no flags changed)
+                a.cvtsi2sd(1, RCX)
+                a.sse("add", 1, 1)
+                a.e(0x79)                                     # jns: below 2^63, xmm0 is right
+                at = len(a.b)
+                a.b.append(0)
+                a.movapd(0, 1)
+                a.b[at] = len(a.b) - at - 1
+                if _is_flt(dt):
+                    a.round_f32(0)
+                return self.put_dbl(ins, 0)
+            if op == "uitofp" or _is_flt(dt):
+                self.int_into(RAX, src)
+                if op == "sitofp":
+                    self.sext(RAX, st.width)
+                a.cvtsi2sd(0, RAX)
+                if _is_flt(dt):
+                    a.round_f32(0)
+                return self.put_dbl(ins, 0)
         if op == "sitofp" and _is_dbl(dt):
             w = self.where(src, "i") if st.width == 64 else None
             r = w[1] if w is not None and w[0] == "reg" else None
@@ -1828,10 +1921,35 @@ class FnGen:
             a.cvtsi2sd(d, r)
             self.put_dbl(ins, d)
             return
-        if op == "fptosi" and _is_dbl(st):
+        if op == "fptosi" and _is_fp(st):
             self.dbl_into(0, src)
             a.cvttsd2si(RAX, 0)
             return self.put_int(ins)
+        if op == "fptoui" and _is_fp(st):                     # 2^63 and above: through x - 2^63
+            self.dbl_into(0, src)
+            a.cvttsd2si(RAX, 0)
+            if dt.width == 64:
+                a.const_f64(1, 0x43E0000000000000)
+                a.sse("sub", 0, 1)
+                a.cvttsd2si(RCX, 0)
+                a.mov_imm(RDX, -(1 << 63))
+                a.alu("xor", RCX, RDX)
+                a.alu("test", RAX, RAX)
+                a.raw_rr([0x0F, 0x48], RAX, RCX, w=True)      # cmovs rax, rcx
+            return self.put_int(ins)
+        if op in ("bitcast", "freeze") and _is_flt(st) and _is_flt(dt):
+            self.dbl_into(0, src)
+            return self.put_dbl(ins)
+        if op == "bitcast" and _is_flt(st) and _is_int(dt) and dt.width == 32:
+            self.dbl_into(0, src)
+            a.to_f32(0)
+            a._rr([0x0F, 0x7E], 0, RAX, w=False, pre=(0x66,))  # movd eax, xmm0
+            return self.put_int(ins, clean=True)
+        if op == "bitcast" and _is_int(st) and st.width == 32 and _is_flt(dt):
+            self.int_into(RAX, src)
+            a._rr([0x0F, 0x6E], 0, RAX, w=False, pre=(0x66,))  # movd xmm0, eax
+            a.from_f32(0)
+            return self.put_dbl(ins)
         if op in ("bitcast", "freeze") and _is_dbl(st) and _is_dbl(dt):
             self.dbl_into(0, src)
             return self.put_dbl(ins)
@@ -2003,7 +2121,7 @@ class FnGen:
             a.alu("test", RDX, RDX)
             a.cmov(CC["e"], RAX, RCX)
             return self.put_int(ins, clean=True)
-        if _is_dbl(ins.type):
+        if _is_fp(ins.type):
             l1 = self.newlab()
             self.int_into(RDX, cond)
             self.dbl_into(0, y)
@@ -2019,10 +2137,10 @@ class FnGen:
         self.int_into(RAX, cond)
         a.alu("test", RAX, RAX)
         a.jcc(CC["e"], l1)
-        self.copy_value_to(x, RBP, d, n if not (_scalar_int(ins.type) or _is_dbl(ins.type)) else 8)
+        self.copy_value_to(x, RBP, d, n if not (_scalar_int(ins.type) or _is_fp(ins.type)) else 8, ssa=True)
         a.jmp(l2)
         a.label(l1)
-        self.copy_value_to(y, RBP, d, n if not (_scalar_int(ins.type) or _is_dbl(ins.type)) else 8)
+        self.copy_value_to(y, RBP, d, n if not (_scalar_int(ins.type) or _is_fp(ins.type)) else 8, ssa=True)
         a.label(l2)
 
     def newlab(self):
@@ -2031,6 +2149,21 @@ class FnGen:
 
     def op_alloca(self, ins, bb):
         if id(ins) in self.preg or id(ins) in self.xreg:
+            return
+        if ins.operands:                                      # rsp moves down (the outgoing area stays at rsp)
+            a = self.a
+            self.int_into(RAX, ins.operands[0])
+            n = size_align(ins.allocated_type)[0]
+            if n != 1:
+                a.mov_imm(RCX, n)
+                a.raw_rr([0x0F, 0xAF], RAX, RCX)              # imul rax, rcx
+            a.mov_imm(RCX, 15)
+            a.alu("add", RAX, RCX)
+            a.mov_imm(RCX, -16)
+            a.alu("and", RAX, RCX)
+            a.alu("sub", RSP, RAX)
+            a.lea(RAX, RSP, self.bottom)
+            self.a.store(RBP, self.slot(ins), RAX)
             return
         self.a.lea(RAX, RBP, self.slots[("mem", id(ins))])
         self.a.store(RBP, self.slot(ins), RAX)
@@ -2090,6 +2223,9 @@ class FnGen:
             d = self.dest(ins, "x")
             a.movsd_load(d, base, disp)
             self.put_dbl(ins, d)
+        elif _is_flt(t):
+            self.fmem_load(0, base, disp, t)
+            self.put_dbl(ins, 0)
         else:
             self.copy_mem(base, disp, RBP, self.slot(ins), s)
 
@@ -2141,7 +2277,80 @@ class FnGen:
         self.copy_value_to(val, base, disp, s)
 
     def op_store_atomic(self, ins, bb):
+        t = ins.operands[0].type
+        if _scalar_int(t) and size_align(t)[0] != 8:          # xchg of the value's own size
+            a = self.a
+            s = size_align(t)[0]
+            self.int_into(RCX, ins.operands[0])
+            self.int_into(RDX, ins.operands[1])
+            self._xchg(RCX, RDX, s)
+            return
         self.op_store(ins, bb, atomic=True)
+
+    def _xchg(self, r, base, s):
+        """xchg [base], r (size s; always locked)"""
+        pre = (0x66,) if s == 2 else ()
+        self.a.raw_rm([0x86] if s == 1 else [0x87], r, base, 0, w=(s == 8), pre=pre)
+
+    def op_atomicrmw(self, ins, bb):
+        """old = *p; *p = old op v (lock xadd / xchg; a cmpxchg loop for and, or, xor, nand, max ...)"""
+        a = self.a
+        op = getattr(ins, "operation", None) or getattr(ins, "op", None)
+        t = ins.type
+        if not _scalar_int(t):
+            raise Unsupported("atomicrmw of this type")
+        s = size_align(t)[0]
+        w = s == 8
+        pre = (0x66,) if s == 2 else ()
+        self.int_into(RDX, ins.operands[0])                   # the address
+        self.int_into(RCX, ins.operands[1])
+        if op in ("add", "sub"):
+            if op == "sub":
+                a.raw_rr([0xF7], 3, RCX, w=True)             # neg rcx
+            a.e(0xF0)                                         # lock xadd [rdx], rcx
+            a.raw_rm([0x0F, 0xC0] if s == 1 else [0x0F, 0xC1], RCX, RDX, 0, w=w, pre=pre)
+            a.mov_rr(RAX, RCX)
+        elif op == "xchg":
+            self._xchg(RCX, RDX, s)
+            a.mov_rr(RAX, RCX)
+        elif op in ("and", "or", "xor"):
+            tmp = self.slot(ins)                              # (v kept here: only rax rcx rdx are free)
+            a.store(RBP, tmp, RCX)
+            a.load(RAX, RDX, 0, s)                            # rax = old
+            loop = self.lab + f"rmw{id(ins)}"
+            a.label(loop)
+            a.mov_rr(RCX, RAX)
+            a.alu_m(op, RCX, RBP, tmp)                        # rcx = old op v
+            a.e(0xF0)                                         # lock cmpxchg [rdx], rcx
+            a.raw_rm([0x0F, 0xB0] if s == 1 else [0x0F, 0xB1], RCX, RDX, 0, w=w, pre=pre)
+            a.e(0x75)                                         # jne loop (rax: the value seen)
+            a.b.append((a.labels[loop] - (len(a.b) + 1)) & 0xFF)
+        else:
+            raise Unsupported(f"atomicrmw {op}")
+        if s < 8:
+            self.mask(RAX, 8 * s)
+        self.put_int(ins)
+
+    def op_fence(self, ins, bb):
+        self.a.e(0x0F, 0xAE, 0xF0)                            # mfence
+
+    def op_cmpxchg(self, ins, bb):
+        """{old, ok}: lock cmpxchg; ok when the memory held the expected value"""
+        a = self.a
+        t = ins.operands[1].type
+        if not _scalar_int(t):
+            raise Unsupported("cmpxchg of this type")
+        s = size_align(t)[0]
+        pre = (0x66,) if s == 2 else ()
+        self.int_into(RDX, ins.operands[0])
+        self.int_into(RCX, ins.operands[2])
+        self.int_into(RAX, ins.operands[1])
+        a.e(0xF0)
+        a.raw_rm([0x0F, 0xB0] if s == 1 else [0x0F, 0xB1], RCX, RDX, 0, w=(s == 8), pre=pre)
+        a.raw_rr([0x0F, 0x94], 0, RCX, w=False)               # sete cl
+        d = self.slot(ins)
+        a.store(RBP, d, RAX, s)
+        a.store(RBP, d + s, RCX, 1)
 
     def op_getelementptr(self, ins, bb):
         a = self.a
@@ -2211,8 +2420,8 @@ class FnGen:
             if _is_int(t) and 1 < t.width < 8 * s:              # (an i1 in memory is always 0 or 1)
                 self.mask(RAX, t.width)
             return self.put_int(ins, clean=True)
-        if _is_dbl(t):
-            self.a.movsd_load(0, base, disp)
+        if _is_fp(t):
+            self.fmem_load(0, base, disp, t)
             return self.put_dbl(ins)
         self.copy_mem(base, disp, RBP, self.slot(ins), s)
 
@@ -2275,7 +2484,7 @@ class FnGen:
             for q, w in pending:
                 if q is not p and src_loc.get(id(q)) == d and id(q) not in diverted:
                     self.copy_value_to(w, RBP, self.phitmp[id(q)], _slot(q.type) if not (
-                        _scalar_int(q.type) or _is_dbl(q.type)) else 8)
+                        _scalar_int(q.type) or _is_fp(q.type)) else 8, ssa=True)
                     diverted[id(q)] = ("tmp", q)
                     src_loc[id(q)] = ("m", ("tmp", id(q)))
         return self.put_phi_done(src_bb, dst_bb)
@@ -2304,8 +2513,8 @@ class FnGen:
             else:
                 self.dbl_into(r, v)
             return
-        self.copy_value_to(v, RBP, self.slot(p), _slot(p.type) if not (_scalar_int(p.type) or _is_dbl(p.type))
-                           else 8)
+        self.copy_value_to(v, RBP, self.slot(p), _slot(p.type) if not (_scalar_int(p.type) or _is_fp(p.type))
+                           else 8, ssa=True)
 
     # ------------------------------------------------------------------------------- SIMD for map loops
     def plan_vector(self):
@@ -2701,8 +2910,10 @@ class FnGen:
         if v is not None:
             t = v.type
             if self.exported:
-                if _is_dbl(t):
+                if _is_fp(t):
                     self.dbl_into(0, v)
+                    if _is_flt(t):
+                        a.to_f32(0)
                 elif _scalar_int(t):
                     self.int_into(RAX, v)
                 elif _tn(t) == "LiteralStructType" and not self.win and len(t.elements) <= 2:
@@ -2711,20 +2922,33 @@ class FnGen:
                     src = self.slot(v)
                     ri, rx = [RAX, RDX], [0, 1]
                     for k, et in enumerate(t.elements):
-                        if _is_dbl(et):
-                            a.movsd_load(rx.pop(0), RBP, src + 8 * k)
+                        if _is_fp(et):
+                            x = rx.pop(0)
+                            if _is_flt(et):
+                                a.movss_load(x, RBP, src + 8 * k)
+                            else:
+                                a.movsd_load(x, RBP, src + 8 * k)
                         else:
                             a.load(ri.pop(0), RBP, src + 8 * k, 8)
                 else:
                     raise Unsupported("an exported function returning a struct")
             else:
                 a.load(RDX, RBP, self.retp)
-                self.copy_value_to(v, RDX, 0, size_align(t)[0])
+                self.copy_value_to(v, RDX, 0, size_align(t)[0] if not _is_flt(t) else 8, ssa=True)
         a.jmp(self.lab + "@exit")
+
+    def op_fpext(self, ins, bb):
+        self.dbl_into(0, ins.operands[0])                     # (a float is held as its double already)
+        return self.put_dbl(ins)
+
+    def op_fptrunc(self, ins, bb):
+        self.dbl_into(0, ins.operands[0])
+        self.a.round_f32(0)
+        return self.put_dbl(ins)
 
     def op_fneg(self, ins, bb):
         """-x: the sign bit flipped (also for 0.0 and NaN, as LLVM's fneg)"""
-        if not _is_dbl(ins.type):
+        if not _is_fp(ins.type):
             raise Unsupported("fneg of this type")
         a = self.a
         self.dbl_into(0, ins.operands[0])
@@ -2759,7 +2983,7 @@ class FnGen:
             off = self.outp
             for x in args:
                 n = _slot(x.type)
-                self.copy_value_to(x, RBP, off, n if not (_scalar_int(x.type) or _is_dbl(x.type)) else 8)
+                self.copy_value_to(x, RBP, off, n if not (_scalar_int(x.type) or _is_fp(x.type)) else 8, ssa=True)
                 off += n
             a.lea(RDI, RBP, self.outp)
             if _tn(ins.type) != "VoidType":
@@ -2786,14 +3010,14 @@ class FnGen:
                 n = 8 * x.type.count
                 mem.append((8 * len(stack) + sum(m[2] for m in mem), x, n))
                 continue
-            if not (_is_dbl(x.type) or _scalar_int(x.type)):
+            if not (_is_fp(x.type) or _scalar_int(x.type)):
                 raise Unsupported("a C call with a struct argument")
             if self.win:
                 if k >= 4:
                     stack.append((32 + 8 * (k - 4), x))
                 else:
-                    plan.append(("x", k, x) if _is_dbl(x.type) else ("r", ints[k], x))
-            elif _is_dbl(x.type):
+                    plan.append(("x", k, x) if _is_fp(x.type) else ("r", ints[k], x))
+            elif _is_fp(x.type):
                 if nf >= 8:
                     stack.append((8 * len(stack) + sum(m[2] for m in mem), x))
                 else:
@@ -2807,21 +3031,25 @@ class FnGen:
                     ni += 1
         for off, x, n in mem:
             if _tn(x) == "Constant":
-                self.copy_value_to(x, RBP, self.rsp_off + off, n)
+                self.copy_value_to(x, RSP, off, n)
             else:
-                self.copy_mem(RBP, self.slot(x), RBP, self.rsp_off + off, n)
+                self.copy_mem(RBP, self.slot(x), RSP, off, n)
         for off, x in stack:
-            if _is_dbl(x.type):
+            if _is_fp(x.type):
                 self.dbl_into(0, x)
-                a.movsd_store(RBP, self.rsp_off + off, 0)
+                if _is_flt(x.type):
+                    a.to_f32(0)
+                a.movsd_store(RSP, off, 0)
             else:
                 self.int_into(RAX, x)
                 if _is_int(x.type) and 1 < x.type.width < 64:
                     self.sext(RAX, x.type.width)
-                a.store(RBP, self.rsp_off + off, RAX)
+                a.store(RSP, off, RAX)
         for kind, r, x in plan:                               # floats first (dbl_into uses rax)
             if kind == "x":
                 self.dbl_into(r, x)
+                if _is_flt(x.type):
+                    a.to_f32(r)                               # (a float argument: single precision)
         for kind, r, x in plan:
             if kind == "r":
                 if _is_int(x.type) and x.type.width < 64:
@@ -2846,7 +3074,9 @@ class FnGen:
             for x, off in self.xcall.items():
                 a.movsd_load(x, RBP, off)
         t = ins.type
-        if _is_dbl(t):
+        if _is_fp(t):
+            if _is_flt(t):
+                a.from_f32(0)
             self.put_dbl(ins, 0)
         elif _scalar_int(t):
             if _is_int(t) and t.width == 32:
@@ -2857,8 +3087,12 @@ class FnGen:
             ri, rx = [RAX, RDX], [0, 1]
             off = 0
             for et in t.elements:
-                if _is_dbl(et):
-                    a.movsd_store(RBP, d + off, rx.pop(0))
+                if _is_fp(et):
+                    x = rx.pop(0)
+                    if _is_flt(et):
+                        a.movss_store(RBP, d + off, x)
+                    else:
+                        a.movsd_store(RBP, d + off, x)
                 else:
                     a.store(RBP, d + off, ri.pop(0))
                 off += 8

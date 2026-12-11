@@ -20,7 +20,9 @@ def predefined(tgt):
          "__linux__": 1 if tgt.os == "linux" else None, "__APPLE__": 1 if tgt.os == "macos" else None,
          "__CHAR_BIT__": 8, "__SIZEOF_POINTER__": 8, "__SIZEOF_LONG__": tgt.long_size,
          "__BYTE_ORDER__": 1234, "__ORDER_LITTLE_ENDIAN__": 1234, "__ORDER_BIG_ENDIAN__": 4321,
-         "__clang__": 1 if tgt.win else None}
+         "__clang__": 1 if tgt.win else None, "__ATOMIC_RELAXED": 0, "__ATOMIC_CONSUME": 1, "__ATOMIC_ACQUIRE": 2,
+         "__ATOMIC_RELEASE": 3, "__ATOMIC_ACQ_REL": 4, "__ATOMIC_SEQ_CST": 5, "__SIZEOF_INT128__": 16,
+         "__GCC_ATOMIC_INT_LOCK_FREE": 2}
     return {k: v for k, v in d.items() if v is not None}
 
 

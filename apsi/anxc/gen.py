@@ -458,6 +458,11 @@ class Gen:
             self.expr(n.a)
         elif op == "init":
             self.init_local(n.obj, n.init)
+        elif op == "vla":
+            cnt = self.int_cast(self.expr(n.a), I64, not n.a.ty.unsigned)
+            p = self.b.alloca(I8, self.b.mul(cnt, ir.Constant(I64, max(n.val, 1))))
+            p.align = 16
+            self.store_scalar(p, n.obj)
         elif op == "if":
             then, els, end = self.new_block("then"), self.new_block("else") if n.c else None, self.new_block("endif")
             self.cond_branch(n.a, then, els or end)
@@ -1096,6 +1101,73 @@ class Gen:
             return addr
         return self.load_raw(addr, ity(ty))
 
+    def atomic(self, name, a, e):
+        """GCC's __atomic_* / __sync_* builtins as LLVM atomic instructions (sequentially consistent)"""
+        if name in ("__atomic_thread_fence", "__sync_synchronize", "__atomic_signal_fence"):
+            self.b.fence("seq_cst")
+            return ir.Constant(I32, 0)
+        p = self.expr(a[0])
+        vt = a[0].ty.base if a[0].ty.kind == "ptr" else a[0].ty
+        t = ity(vt)
+        flt = not isinstance(t, ir.IntType)
+        it = ir.IntType(8 * vt.size) if flt else t
+        ptr = self.b.bitcast(p, it.as_pointer())
+
+        def val(n):
+            v = self.convert(self.expr(n), n.ty, vt)
+            return self.b.bitcast(v, it) if flt else v
+
+        def out(v):
+            return self.b.bitcast(v, t) if flt else v
+        if name in ("__atomic_load_n", "__atomic_load"):
+            v = self.b.load_atomic(ptr, "seq_cst", max(vt.size, 1))
+            if name == "__atomic_load":
+                self.store_raw(v, self.expr(a[1]), it)
+                return ir.Constant(I32, 0)
+            return out(v)
+        if name in ("__atomic_store_n", "__atomic_store", "__sync_lock_release"):
+            v = ir.Constant(it, 0) if name == "__sync_lock_release" else \
+                (self.load_raw(self.expr(a[1]), it) if name == "__atomic_store" else val(a[1]))
+            self.b.store_atomic(v, ptr, "seq_cst", max(vt.size, 1))
+            return ir.Constant(I32, 0)
+        if name in ("__atomic_exchange_n", "__atomic_exchange", "__sync_lock_test_and_set"):
+            v = self.load_raw(self.expr(a[1]), it) if name == "__atomic_exchange" else val(a[1])
+            r = self.b.atomic_rmw("xchg", ptr, v, "seq_cst")
+            if name == "__atomic_exchange":
+                self.store_raw(r, self.expr(a[2]), it)
+                return ir.Constant(I32, 0)
+            return out(r)
+        if "compare_exchange" in name or "compare_and_swap" in name:
+            if name.startswith("__sync"):
+                exp, new = val(a[1]), val(a[2])
+            else:
+                ep = self.expr(a[1])
+                exp = self.load_raw(ep, it)
+                new = self.load_raw(self.expr(a[2]), it) if name == "__atomic_compare_exchange" else val(a[2])
+            r = self.b.cmpxchg(ptr, exp, new, "seq_cst", "seq_cst")
+            old, ok = self.b.extract_value(r, 0), self.b.extract_value(r, 1)
+            if name == "__sync_val_compare_and_swap":
+                return out(old)
+            if not name.startswith("__sync"):
+                self.store_raw(old, ep, it)                   # (the value seen, as GCC writes it back)
+            return self.b.zext(ok, I8)
+        op = None
+        for k in ("add", "sub", "and", "or", "xor"):
+            if f"_{k}_fetch" in name or f"fetch_{k}" in name or f"_{k}_and_fetch" in name or f"fetch_and_{k}" in name:
+                op = k
+        if op is None or flt:
+            raise CError(f"{name} is not supported by ANX C yet")
+        v = val(a[1])
+        if vt.kind == "ptr":
+            raise CError(f"{name} on a pointer is not supported by ANX C yet")
+        r = self.b.atomic_rmw(op, ptr, v, "seq_cst")
+        if "fetch_" in name and not name.startswith("__atomic_fetch") and not name.startswith("__sync_fetch"):
+            pass
+        if name.endswith("_fetch") or "_and_fetch" in name:      # the new value
+            return {"add": self.b.add, "sub": self.b.sub, "and": self.b.and_, "or": self.b.or_,
+                    "xor": self.b.xor}[op](r, v)
+        return r
+
     def e_builtin(self, e):
         name = e.val
         a = e.args
@@ -1180,6 +1252,33 @@ class Gen:
         if name == "__builtin_alloca":
             sz = self.int_cast(self.expr(a[0]), I64, False)
             return self.b.alloca(I8, sz)
+        if name.startswith("__atomic_") or name.startswith("__sync_"):
+            return self.atomic(name, a, e)
+        if name == "__builtin_signbit":
+            v = self.expr(a[0])
+            w = 64 if isinstance(v.type, ir.DoubleType) else 32
+            bits = self.b.bitcast(v, ir.IntType(w))
+            return self.int_cast(self.b.lshr(bits, ir.Constant(ir.IntType(w), w - 1)), I32, False)
+        if name == "__builtin_copysign":
+            x = self.convert(self.expr(a[0]), a[0].ty, e.ty)
+            y = self.convert(self.expr(a[1]), a[1].ty, e.ty)
+            bx, by = self.b.bitcast(x, I64), self.b.bitcast(y, I64)
+            sign = ir.Constant(I64, -(1 << 63))
+            r = self.b.or_(self.b.and_(bx, ir.Constant(I64, (1 << 63) - 1)), self.b.and_(by, sign))
+            return self.b.bitcast(r, F64)
+        if name in ("__builtin_fmin", "__builtin_fmax"):
+            f = self.m.globals.get(name[10:]) or ir.Function(self.m, ir.FunctionType(F64, [F64, F64]), name=name[10:])
+            return self.b.call(f, [self.convert(self.expr(x), x.ty, e.ty) for x in a[:2]])
+        if name in ("__builtin_parity", "__builtin_ffs", "__builtin_ffsll"):
+            v = self.expr(a[0])
+            w = v.type.width
+            if name == "__builtin_parity":
+                r = self.b.call(intr(f"llvm.ctpop.i{w}", v.type, [v.type]), [v])
+                return self.int_cast(self.b.and_(r, ir.Constant(v.type, 1)), I32, False)
+            tz = self.b.call(intr(f"llvm.cttz.i{w}", v.type, [v.type, I1]), [v, ir.Constant(I1, 0)])
+            one = self.b.add(tz, ir.Constant(v.type, 1))
+            z = self.b.icmp_unsigned("==", v, ir.Constant(v.type, 0))
+            return self.int_cast(self.b.select(z, ir.Constant(v.type, 0), one), I32, False)
         raise CError(f"{name} is not supported by ANX C yet")
 
 
