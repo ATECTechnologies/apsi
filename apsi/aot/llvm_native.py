@@ -19,7 +19,7 @@ _ALLOWED = {"malloc", "calloc", "free", "memset", "memcpy", "memmove", "apsi_gem
             "log10", "log2", "log1p", "pow", "fmod", "cbrt", "hypot", "erf", "erfc", "sinf", "cosf", "tanf", "asinf",
             "acosf", "atanf", "atan2f", "sinhf", "coshf", "tanhf", "expf", "logf", "log10f", "log2f", "powf",
             "fmodf", "cbrtf", "exp2", "exp2f", "floor", "ceil", "trunc", "round", "nearbyint", "rint", "fmin",
-            "fmax", "floorf", "ceilf", "truncf", "roundf"}
+            "fmax", "floorf", "ceilf", "truncf", "roundf", "apsi_round_digits"}
 
 
 def native_options(fd):

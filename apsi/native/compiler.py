@@ -3187,6 +3187,22 @@ class FnEmitter:
         if name == "bool":
             v = one()
             return Val(BOOL, self.truth(v, e), DIMLESS)
+        if name == "round" and len(args) == 2 and not kw:
+            v, nd = self.expr(args[0]), self.expr(args[1])
+            if nd.t not in (I64, BOOL):
+                raise Unsupported("round() with digits that are not a whole number", e)
+            if v.t in (I64, BOOL):
+                c = args[1].value if isinstance(args[1], A.Num) else None
+                if isinstance(c, int) and not isinstance(c, bool) and c >= 0:
+                    return self.as_int(v)                     # round(int, n >= 0) is the int itself
+                raise Unsupported("round() of an Int to tens / hundreds", e)
+            if v.t not in (F64, F32):
+                raise Unsupported(f"round() of {tname(v.t)}", e)
+            if self.dry:
+                return Val(F64, None, v.d)
+            fv = v.v if v.t == F64 else bd.fpext(v.v, ir.DoubleType())
+            fn = self.mc.decl("apsi_round_digits", ir.DoubleType(), [ir.DoubleType(), i64t()])
+            return Val(F64, bd.call(fn, [fv, self.as_int(nd).v]), v.d)
         if name == "round":
             if len(args) != 1 or kw:
                 raise Unsupported("round() with digits", e)

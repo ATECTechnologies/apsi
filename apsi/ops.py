@@ -226,16 +226,21 @@ def ceil(x):
     return Quantity(r, x.dim) if q else r
 
 
-def round_(x, digits=0):
+def round_(x, digits=None):
     if isinstance(x, Quantity):
         return Quantity(round_(x.v, digits), x.dim)
     v = raw(x)
     if isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool):
-        # Python's correctly rounded round(): round(2.675, 2) == 2.67, round(2.5) == 2 (ties to even)
-        r = round(float(v), int(digits)) if digits else round(float(v))
-        return r
-    r = py(np.round(v, digits))
-    if digits == 0 and isinstance(r, float) and r.is_integer():
+        # Python's correctly rounded round(): round(2.675, 2) == 2.67, round(2.5) == 2 (ties to even);
+        # with digits a float stays a float (round(2.5, 0) == 2.0) and an Int stays an Int (round(7, 2) == 7),
+        # as in Python and in compiled programs
+        if digits is None:
+            return round(float(v)) if not isinstance(v, (int, np.integer)) else int(v)
+        if isinstance(v, (int, np.integer)):
+            return round(int(v), int(digits))
+        return round(float(v), int(digits))
+    r = py(np.round(v, digits or 0))
+    if digits is None and isinstance(r, float) and r.is_integer():
         return int(r)
     return r
 

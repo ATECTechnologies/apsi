@@ -221,6 +221,9 @@ class Engine:
         pcb = ctypes.CFUNCTYPE(None, ctypes.c_int64, ctypes.c_void_p)(_print_cb)
         self._callbacks.append(pcb)
         llvm.add_symbol("apsi_print", ctypes.cast(pcb, ctypes.c_void_p).value)
+        rcb = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_double, ctypes.c_int64)(_round_digits_cb)
+        self._callbacks.append(rcb)
+        llvm.add_symbol("apsi_round_digits", ctypes.cast(rcb, ctypes.c_void_p).value)
 
     def _build_runtime(self):
         """The chunk runner every worker thread executes (claims chunks with an atomic counter)."""
@@ -621,6 +624,14 @@ def _as_numpy(desc, nd, dtype):
     span = 1 + sum((n - 1) * st for n, st in zip(shape, strides) if n)
     buf = (ctypes.c_char * max(1, span * dtype.itemsize)).from_address(data) if data else bytearray(dtype.itemsize)
     return np.ndarray(shape, dtype=dtype, buffer=buf, strides=tuple(st * dtype.itemsize for st in strides))
+
+
+def _round_digits_cb(x, nd):
+    """round(x, nd) for machine code on the Python host: Python's own (the C runtime's apsi_round_digits agrees)"""
+    try:
+        return float(round(x, nd))
+    except (OverflowError, ValueError):
+        return x
 
 
 def _matmul_cb(code, da, db, dout):

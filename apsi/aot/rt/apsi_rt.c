@@ -3682,6 +3682,7 @@ static A_CC AV b_filter(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (
 static A_CC AV b_any(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; int sp = a_ntmp; AV it = a_iter(a[0]), x; A_PUSH(it); while (a_next(it, &x)) if (a_truthy(x)) { a_ntmp = sp; return a_bool(1); } a_ntmp = sp; return a_bool(0); }
 static A_CC AV b_all(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; int sp = a_ntmp; AV it = a_iter(a[0]), x; A_PUSH(it); while (a_next(it, &x)) if (!a_truthy(x)) { a_ntmp = sp; return a_bool(0); } a_ntmp = sp; return a_bool(1); }
 #define U_ROUND_ID 15                                           /* U_ROUND in apsi_tensor.c */
+double apsi_round_digits(double x, int64_t nd);
 static A_CC AV b_round(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
     if (a_is_tn(a[0])) {                                        /* elementwise, as numpy: rint(x * 10^d) / 10^d */
@@ -3692,13 +3693,27 @@ static A_CC AV b_round(int n, AV *a, ADict *kw, AV self) {
         AV r = a_tensor_unary(U_ROUND_ID, t); A_PUSH(r);
         r = a_binop(OP_DIV, r, m); a_ntmp = sp; return r;
     }
-    if (a[0].t == T_INT || a[0].t == T_BOOL) return a_int(a[0].i);
+    if (a[0].t == T_INT || a[0].t == T_BOOL) {
+        if (n < 2 || a[1].t == T_NONE || a[1].i >= 0) return a_int(a[0].i);
+        if (a[1].i < -18) return a_int(0);                     /* round(1234, -2) == 1200: tens, hundreds, ties to even */
+        int64_t m = 1; for (int64_t k = 0; k < -a[1].i; k++) m *= 10;
+        int64_t x = a[0].i, q = x / m, r = x % m;
+        if (r < 0) { r += m; q -= 1; }
+        if (2 * r > m || (2 * r == m && (q & 1))) q += 1;
+        return a_int(q * m);
+    }
     double x = fval(a[0]);
     if (n < 2 || a[1].t == T_NONE) { double r = nearbyint(x); return a_int((int64_t)r); }
-    char buf[64]; int nd = (int)a[1].i;
-    if (nd < 0) { double m = pow(10.0, (double)-nd); return a_float(nearbyint(x / m) * m); }
-    snprintf(buf, sizeof buf, "%.*f", nd > 30 ? 30 : nd, x);     /* exact decimal rounding, half to even */
-    return a_float(strtod(buf, NULL));
+    return a_float(apsi_round_digits(x, a[1].i));
+}
+/* round(x, nd) of a float, as Python: the exact decimal value rounded half to even (also called by machine code) */
+double apsi_round_digits(double x, int64_t nd) {
+    if (!isfinite(x)) return x;
+    if (nd < 0) { if (nd < -308) return 0.0 * x; double m = pow(10.0, (double)-nd); return nearbyint(x / m) * m; }
+    if (nd > 323) return x;
+    char buf[400];
+    snprintf(buf, sizeof buf, "%.*f", (int)nd, x);                /* exact decimal rounding, half to even */
+    return strtod(buf, NULL);
 }
 static A_CC AV b_isinstance(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_bool(a_isinstance(a[0], a[1])); }
 static A_CC AV b_ord(int n, AV *a, ADict *kw, AV self) {

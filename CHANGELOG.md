@@ -3,6 +3,9 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- `round(x, digits)` is machine code (ANX / LLVM) instead of leaving the function to C; both engines now agree
+  with Python: round(2.5, 0) == 2.0, round(7, 2) == 7, round(1250, -2) == 1200 (the Python host gave 2 / 7.0, the
+  compiled runtime ignored negative digits for Ints).
 - `use gfx` (docs/SHADERS.md, "Drawing"): `@vertex` / `@fragment` stages drawn through Vulkan offscreen into float
   (HDR) pictures and depth maps; a shadow-map pass then a lit PBR pass works on lavapipe (tests/test_gfx.py). The two
   stages share one resource numbering and their interface is checked. Textures and shadow maps stay on the card
