@@ -2108,8 +2108,20 @@ def hoist_consts(f):
     return bool(made)
 
 
-def optimize(f, bodies=None, skip_extra=None):
-    """the passes, in order; returns f (changed in place)"""
+def optimize(f, bodies=None, skip_extra=None, quick=False):
+    """the passes, in order; returns f (changed in place). quick: a large function (C code): the passes that pay
+    on every function (mem2reg, folding, one value numbering) and no inlining into it"""
+    if quick:
+        f.optional_done = set()
+        simplify(f)
+        mem2reg(f)
+        simplify(f)
+        gvn(f)
+        simplify(f)
+        for b in f.blocks:
+            for i in b.instructions:
+                i.parent = b
+        return f
     if bodies is not None:
         rec_ok = {id(i) for b in f.blocks for i in b.instructions if i.opname == "call"} \
             if os.environ.get("APSI_X64_RECINL", "1") != "0" else None

@@ -589,8 +589,9 @@ class FnGen:
             return
         if n == "Function":                                   # one of the module's functions: its address
             lab = self.internal.get(id(v))
-            if lab is None:
-                raise Unsupported("function pointer")
+            if lab is None:                                   # another object's function: through the GOT
+                self.a.load_sym_addr(r, v.name)
+                return
             self.a.b.append(0x48 | (4 if r & 8 else 0))
             self.a.b.extend([0x8D, 0x05 | ((r & 7) << 3)])   # lea r, [rip + label]
             self.a.rel32_to(lab)
@@ -748,6 +749,8 @@ class FnGen:
                     else:
                         bad.add(id(v))                        # its address escapes: stays in memory
         ok = sorted((c for k, c in cand.items() if k not in bad and c[1] > 0), key=lambda c: -c[1])
+        if getattr(self.fn, "_anx_returns_twice", False):
+            ok = []                                           # setjmp: every variable lives in memory
         ints = [c for c in ok if not _is_dbl(c[0].allocated_type)][:5]
         dbls = [c for c in ok if _is_dbl(c[0].allocated_type)][:8]
         self.preg = {id(c[0]): r for c, r in zip(ints, [RBX, 12, 13, 14, 15])}
@@ -1040,6 +1043,8 @@ class FnGen:
         self.inreg = {}
         self.xacross = set()
         callee = [r for r in (15, 14, 13, 12, RBX) if r not in set(self.preg.values())]
+        if getattr(self.fn, "_anx_returns_twice", False):
+            callee = []                                       # (longjmp restores them to their setjmp values)
         xfree = [x for x in range(15, 1, -1) if x not in set(self.xreg.values())]   # xmm2 - xmm15
         free = {"i": [11, 10, 9, 8, RDI, RSI], "x": xfree, "c": callee}
         active = []
@@ -1131,11 +1136,15 @@ class FnGen:
                         free[cls_of[e]].append(r)
             ps = into_phi.get(k, [])
             nuse = len(use_at.get(k, [])) - (1 if getattr(cand[k], "opname", None) == "phi" else 0)   # (a phi's own mark)
-            if len(ps) == 1 and nuse == 1 and id(ps[0]) in self.inreg and \
+            if len(ps) == 1 and nuse == 1 and id(ps[0]) in self.inreg and _COAL and \
                     id(ps[0]) in cls_of and (cls_of[id(ps[0])] == "x") == dbl and \
                     not ((k in across or k in bad) and cls_of[id(ps[0])] != "c") and \
                     self._phi_dead_after(ps[0], k, pos, blocks, live_in, live_out, use_at, start, end) and \
-                    not any(sh == id(ps[0]) and hi[x] >= lo[k] for x, sh in shared.items()):
+                    not any(sh == id(ps[0]) and hi[x] >= lo[k] for x, sh in shared.items()) and \
+                    id(ps[0]) not in shared and k not in shared.values():   # (no chains)
+                if os.environ.get("APSI_X64_DBGCOAL"):
+                    print("coal", self.fn.name, cand[k].opname, getattr(cand[k], "parent", None) and cand[k].parent.name,
+                          "->", ps[0].parent.name, self.inreg[id(ps[0])], lo[k], hi[k], lo[id(ps[0])], hi[id(ps[0])])
                 self.inreg[k] = self.inreg[id(ps[0])]
                 cls_of[k] = cls_of[id(ps[0])]
                 shared[k] = id(ps[0])
@@ -1157,7 +1166,8 @@ class FnGen:
                 self.inreg[k] = (free[kind].pop(), rk)
                 active.append(k)
             else:                                      # none free: the cheapest range to keep in memory gives
-                same = [e for e in active if cls_of[e] == kind]          # its register
+                owners = set(shared.values())                            # its register (not one that values
+                same = [e for e in active if cls_of[e] == kind and e not in owners]   # coalesced into still use)
                 low = min(same, key=lambda e: weight[e]) if same else None
                 if low is not None and weight[low] < weight[k]:
                     self.inreg[k] = self.inreg.pop(low)
@@ -1334,6 +1344,7 @@ class FnGen:
         self.plan_pool()
         self.plan_vector()
         self.retp = self.alloc(8)
+        self.va_save = self.alloc(176, 16) if getattr(fn, "_anx_variadic", False) and not self.win else None
         # callee-saved: xmm6 - xmm15 on Windows; xmm8 - xmm15 between Apsi's own functions on System V (callers
         # keep promoted variables there)
         used_x = set(self.xreg.values()) | {r for r, kind in self.inreg.values() if kind == "x"}
@@ -1353,7 +1364,8 @@ class FnGen:
                 if ins.opname == "call":
                     out = max(out, sum(_slot(x.type) for x in ins.args) + _slot(ins.type) + 16)
         self.outp = self.alloc(out) if out else 0
-        nargs = max([len(ins.args) for bb in fn.blocks for ins in bb.instructions if ins.opname == "call"] or [0])
+        nargs = max([sum(x.type.count if _tn(x.type) == "ArrayType" else 1 for x in ins.args)
+                     for bb in fn.blocks for ins in bb.instructions if ins.opname == "call"] or [0])
         bottom = 32 + 8 * max(0, nargs - 4)                 # Windows' 32-byte shadow space + stacked C arguments
         frame = (self.frame + bottom + 15) // 16 * 16
         self.rsp_off = -frame                               # rsp = rbp - frame (fixed for the whole body)
@@ -1375,6 +1387,15 @@ class FnGen:
             a.store(RBP, off, r)
         for x, off in self.xsave.items():
             a.raw_rm([0x0F, 0x11], x, RBP, off, w=False, pre=(0x66,))     # movupd [rbp+off], x
+        if getattr(fn, "_anx_variadic", False):          # va_start reads the argument registers from memory
+            if self.win:
+                for k, r in enumerate(INT_REGS_WIN):          # the caller's home area: rcx rdx r8 r9
+                    a.store(RBP, 16 + 8 * k, r)
+            else:
+                for k, r in enumerate(INT_REGS_SYSV):
+                    a.store(RBP, self.va_save + 8 * k, r)
+                for x in range(8):
+                    a.movsd_store(RBP, self.va_save + 48 + 16 * x, x)
         self.take_args()
         self.args_into_regs()
         lay = self.layout()
@@ -1564,6 +1585,11 @@ class FnGen:
                     a.load(RAX, RBP, self.slot(arg))
                     self.mask(RAX, t.width)
                     a.store(RBP, self.slot(arg), RAX)
+            elif _tn(t) == "ArrayType" and not self.win:         # System V memory class: words on the stack
+                n = t.count
+                off = 16 + 8 * nstack
+                nstack += n
+                self.copy_mem(RBP, off, RBP, self.slot(arg), 8 * n)
             else:
                 raise Unsupported("an exported function with a struct argument")
 
@@ -2679,6 +2705,16 @@ class FnGen:
                     self.dbl_into(0, v)
                 elif _scalar_int(t):
                     self.int_into(RAX, v)
+                elif _tn(t) == "LiteralStructType" and not self.win and len(t.elements) <= 2:
+                    if _tn(v) == "Constant":
+                        raise Unsupported("returning a constant struct")
+                    src = self.slot(v)
+                    ri, rx = [RAX, RDX], [0, 1]
+                    for k, et in enumerate(t.elements):
+                        if _is_dbl(et):
+                            a.movsd_load(rx.pop(0), RBP, src + 8 * k)
+                        else:
+                            a.load(ri.pop(0), RBP, src + 8 * k, 8)
                 else:
                     raise Unsupported("an exported function returning a struct")
             else:
@@ -2711,8 +2747,8 @@ class FnGen:
         if not (n.startswith("llvm.") and n.split(".")[1] in ("sadd", "ssub", "smul", "uadd", "usub", "umul",
                                                               "sqrt", "fabs", "lifetime", "assume")):
             self.spill_all()
-        if _tn(f) != "Function":
-            raise Unsupported("indirect call")
+        if _tn(f) != "Function":                              # through a pointer: the C convention
+            return self.c_call(None, list(ins.args), ins, target=f)
         name = f.name
         args = list(ins.args)
         if name.startswith("llvm."):
@@ -2737,14 +2773,19 @@ class FnGen:
             return
         self.c_call(name, args, ins)
 
-    def c_call(self, name, args, ins, label=None):
-        """a C function: arguments in registers by the platform's convention"""
+    def c_call(self, name, args, ins, label=None, target=None):
+        """a C function: arguments in registers by the platform's convention (target: a pointer to call)"""
         a = self.a
         ints = INT_REGS_WIN if self.win else INT_REGS_SYSV
         plan = []
         ni = nf = 0
         stack = []                                            # (rsp offset, value): arguments past the registers
+        mem = []                                              # (rsp offset, value, bytes): System V memory class
         for k, x in enumerate(args):
+            if _tn(x.type) == "ArrayType" and not self.win:
+                n = 8 * x.type.count
+                mem.append((8 * len(stack) + sum(m[2] for m in mem), x, n))
+                continue
             if not (_is_dbl(x.type) or _scalar_int(x.type)):
                 raise Unsupported("a C call with a struct argument")
             if self.win:
@@ -2754,16 +2795,21 @@ class FnGen:
                     plan.append(("x", k, x) if _is_dbl(x.type) else ("r", ints[k], x))
             elif _is_dbl(x.type):
                 if nf >= 8:
-                    stack.append((8 * len(stack), x))
+                    stack.append((8 * len(stack) + sum(m[2] for m in mem), x))
                 else:
                     plan.append(("x", nf, x))
                     nf += 1
             else:
                 if ni >= 6:
-                    stack.append((8 * len(stack), x))
+                    stack.append((8 * len(stack) + sum(m[2] for m in mem), x))
                 else:
                     plan.append(("r", ints[ni], x))
                     ni += 1
+        for off, x, n in mem:
+            if _tn(x) == "Constant":
+                self.copy_value_to(x, RBP, self.rsp_off + off, n)
+            else:
+                self.copy_mem(RBP, self.slot(x), RBP, self.rsp_off + off, n)
         for off, x in stack:
             if _is_dbl(x.type):
                 self.dbl_into(0, x)
@@ -2786,9 +2832,13 @@ class FnGen:
         if not self.win:
             for x, off in self.xcall.items():                 # xmm8-15 are not kept by System V C functions
                 a.movsd_store(RBP, off, x)
-            if label is None:
+            if label is None or getattr(getattr(getattr(ins, "callee", None), "function_type", None), "var_arg",
+                                        False):
                 a.mov_imm(RAX, nf)                            # al: vector registers used (varargs rule)
-        if label is not None:
+        if target is not None:
+            self.int_into(11, target)                         # r11: not an argument register in either convention
+            a.raw_rr([0xFF], 2, 11, w=False)                  # call r11
+        elif label is not None:
             a.call_label(label)
         else:
             a.call_sym(name)
@@ -2802,12 +2852,40 @@ class FnGen:
             if _is_int(t) and t.width == 32:
                 a.raw_rr([0x63], RAX, RAX)                    # movsxd rax, eax
             self.put_int(ins)
+        elif _tn(t) == "LiteralStructType" and not self.win:  # two eightbytes: rax / rdx, xmm0 / xmm1
+            d = self.slot(ins)
+            ri, rx = [RAX, RDX], [0, 1]
+            off = 0
+            for et in t.elements:
+                if _is_dbl(et):
+                    a.movsd_store(RBP, d + off, rx.pop(0))
+                else:
+                    a.store(RBP, d + off, ri.pop(0))
+                off += 8
         elif _tn(t) != "VoidType":
             raise Unsupported("a C call returning a struct")
 
     def intrinsic(self, ins, name, args):
         a = self.a
         base = name.split(".")[1]
+        if base == "va_start":
+            nint = sum(1 for x in self.fn.args if not _is_dbl(x.type))
+            nflt = sum(1 for x in self.fn.args if _is_dbl(x.type))
+            self.int_into(RAX, args[0])
+            if self.win:                                      # char *: past the named arguments
+                a.lea(RCX, RBP, 16 + 8 * len(self.fn.args))
+                a.store(RAX, 0, RCX)
+                return
+            stacked = max(0, nint - 6) + max(0, nflt - 8)
+            a.mov_imm(RCX, min(nint, 6) * 8)
+            a.store(RAX, 0, RCX, 4)
+            a.mov_imm(RCX, 48 + min(nflt, 8) * 16)
+            a.store(RAX, 4, RCX, 4)
+            a.lea(RCX, RBP, 16 + 8 * stacked)
+            a.store(RAX, 8, RCX)
+            a.lea(RCX, RBP, self.va_save)
+            a.store(RAX, 16, RCX)
+            return
         if base in ("sadd", "ssub", "smul", "uadd", "usub", "umul") and "with" in name:
             w = args[0].type.width
             if w != 64:
@@ -2904,13 +2982,17 @@ class FnGen:
 
 
 # --------------------------------------------------------------------------------------------- object files
+_COAL = __import__("os").environ.get("APSI_X64_COAL", "1") != "0"
+_BIG = int(__import__("os").environ.get("APSI_X64_BIG", "600"))     # instructions: above it, the quick passes
+
+
 def compile_module(module, exported, fmt="elf", avx=False):
     """bytes of an object file with the module's functions; `exported`: {function name: symbol} of the global
     symbols (the module's other functions are local)."""
     win = fmt == "coff"
-    for g in module.global_values:
-        if _tn(g) == "GlobalVariable" and g.name != "apsi_err":
-            raise Unsupported(f"global {g.name}")
+    data_globals = [g for g in module.global_values if _tn(g) == "GlobalVariable" and g.name != "apsi_err"]
+    if data_globals and fmt != "elf":
+        raise Unsupported(f"global {data_globals[0].name} (data in COFF objects: not yet)")
     asm = Asm()
     fns = [f for f in module.functions if f.blocks]
     labels = {id(f): f"F{id(f)}_@start" for f in fns}
@@ -2923,7 +3005,9 @@ def compile_module(module, exported, fmt="elf", avx=False):
         class _Bodies(dict):                           # the module's own functions, converted when inlined
             def __init__(self, fs):
                 super().__init__()
-                self.fs = {id(f): f for f in fs if f.linkage in ("internal", "private")}
+                self.fs = {id(f): f for f in fs if f.linkage in ("internal", "private")
+                           and not getattr(getattr(f, "function_type", None), "var_arg", False)
+                           and not _returns_twice(f)}             # (va_start and setjmp need their own frame)
 
             def __contains__(self, k):
                 if k in self.fs and not dict.__contains__(self, k):
@@ -2939,16 +3023,29 @@ def compile_module(module, exported, fmt="elf", avx=False):
     order = [f for f in fns if f.linkage not in ("internal", "private")] if opt else list(fns)
     done = {}
     addr_taken = set()
+    for gv in data_globals:                                   # functions whose address is in data: called from C
+        for _, tgt, _ in getattr(gv, "_anx_relocs", []):
+            if _tn(tgt) == "Function" and getattr(tgt, "blocks", None):
+                addr_taken.add(id(tgt))
+                if tgt not in order:
+                    order.append(tgt)
     k = 0
     cconv_guess = {id(f) for f in fns if f.linkage in ("internal", "private") and _regs_only(f, win)}
     while k < len(order):
         f = order[k]
         k += 1
-        g = optimize(convert(f), bodies) if opt else f          # inlining, mem2reg, folding, GVN, LICM
-        if opt and _os.environ.get("APSI_X64_PICK", "1") != "0":
+        rt = _returns_twice(f)                                  # setjmp: a second return sees memory as it is then
+        big = sum(len(b.instructions) for b in f.blocks) > _BIG
+        g = optimize(convert(f), bodies, quick=big) if opt and not rt else f   # inlining, mem2reg, folding, GVN, LICM
+        va = getattr(getattr(f, "function_type", None), "var_arg", False)
+        if opt and not rt and not big and not va and _os.environ.get("APSI_X64_PICK", "1") != "0":
             g = _pick(module, f, g, bodies, win, labels, avx, cconv_guess)
+        if rt:
+            g._anx_returns_twice = True
+        if va:
+            g._anx_variadic = True
         done[id(f)] = g
-        if opt:
+        if True:
             for b in g.blocks:
                 for i in b.instructions:
                     c = getattr(i, "callee", None) if i.opname == "call" else None
@@ -2959,7 +3056,8 @@ def compile_module(module, exported, fmt="elf", avx=False):
                             addr_taken.add(id(o))                 # (called from C: the C convention)
                             if id(o) not in done and o not in order:
                                 order.append(o)
-    cconv = set(addr_taken)
+    cconv = set(addr_taken) | {id(f) for f in order if getattr(getattr(f, "function_type", None), "var_arg", False)
+                               or f.linkage not in ("internal", "private")}   # (exported: the C convention)
     for f in order:
         if f.linkage in ("internal", "private") and _regs_only(f, win):
             cconv.add(id(f))                            # numbers in, a number out: registers both ways
@@ -2973,6 +3071,11 @@ def compile_module(module, exported, fmt="elf", avx=False):
             asm.b.append(0xCC)
     asm.finish()
     syms = {sym: starts[n] for n, sym in exported.items()}
+    if data_globals or any(f.linkage in ("internal", "private") and f.name in starts for f in fns):
+        if win:
+            raise Unsupported("data in COFF objects: not yet")
+        local_fns = {f.name: starts[f.name] for f in order if f.name in starts and f.name not in exported}
+        return _elf_full(bytes(asm.b), syms, local_fns, asm.relocs, _data_of(data_globals))
     if win:
         for pos, sym, kind in asm.relocs:                   # COFF: data by address (static link), not the GOT
             if kind == "gotpc":
@@ -3025,6 +3128,16 @@ def _pick(module, f, g, bodies, win, labels, avx, cconv):
     return best
 
 
+def _returns_twice(f):
+    for b in f.blocks:
+        for i in b.instructions:
+            if i.opname == "call":
+                c = getattr(i, "callee", None)
+                if c is not None and "returns_twice" in getattr(c, "attributes", ()):
+                    return True
+    return False
+
+
 def _regs_only(f, win):
     """every argument fits a register of the C convention and the result is a number (or nothing)"""
     t = f.function_type if hasattr(f, "function_type") else f.type.pointee
@@ -3040,6 +3153,142 @@ def _regs_only(f, win):
         else:
             return False
     return ni + nf <= 4 if win else (ni <= 6 and nf <= 8)
+
+
+def _data_of(globals_):
+    """[(name, bytes, align, writable, local, defined, relocs [(offset, symbol, addend)])]"""
+    out = []
+    for g in globals_:
+        local = g.linkage in ("internal", "private")
+        data = getattr(g, "_anx_data", None)
+        if data is None:
+            init = g.initializer
+            if init is None:
+                out.append((g.name, b"", 1, True, False, False, []))      # another object's variable
+                continue
+            c = init.constant
+            n = size_align(g.value_type)[0]
+            if c is None or str(init) == "zeroinitializer":
+                data = bytes(n)
+            elif isinstance(c, (bytes, bytearray)):
+                data = bytes(c)
+            elif isinstance(c, int) and _is_int(g.value_type):
+                data = (c & ((1 << (8 * n)) - 1)).to_bytes(n, "little")
+            else:
+                raise Unsupported(f"the initializer of {g.name}")
+        rel = [(off, tgt.name, add) for off, tgt, add in getattr(g, "_anx_relocs", [])]
+        out.append((g.name, bytes(data), max(getattr(g, "align", None) or 1, 1), not g.global_constant, local,
+                    True, rel))
+    return out
+
+
+def _elf_full(text, syms, local_fns, relocs, datas):
+    """an ELF object with .text, .data, .rodata, their relocations and symbols (local functions too, so that data
+    can point at them)"""
+    secs = {".data": bytearray(), ".rodata": bytearray()}
+    where = {}                                                # symbol -> (section, offset)
+    drel = {".data": [], ".rodata": []}
+    undefined = set()
+    for name, data, align, writable, local, defined, rel in datas:
+        if not defined:
+            undefined.add(name)
+            continue
+        sec = ".data" if writable or rel else ".rodata"
+        b = secs[sec]
+        while len(b) % align:
+            b.append(0)
+        where[name] = (sec, len(b), local, len(data))
+        for off, sym, add in rel:
+            drel[sec].append((len(b) + off, sym, add))
+        b.extend(data)
+    strtab = bytearray(b"\0")
+
+    def sname(n):
+        off = len(strtab)
+        strtab.extend(n.encode() + b"\0")
+        return off
+    # sections: 1 .text, 2 .rela.text, 3 .data, 4 .rela.data, 5 .rodata, 6 .rela.rodata, 7 .symtab, 8 .strtab,
+    # 9 .shstrtab, 10 .note.GNU-stack
+    secidx = {".text": 1, ".data": 3, ".rodata": 5}
+    symtab = bytearray(24)
+    index = {}
+    for sec in (".text", ".data", ".rodata"):
+        symtab += struct.pack("<IBBHQQ", 0, 3, 0, secidx[sec], 0, 0)              # STT_SECTION, local
+    for n, off in local_fns.items():                                              # local functions
+        index[n] = len(symtab) // 24
+        symtab += struct.pack("<IBBHQQ", sname(n), 0x02, 0, 1, off, 0)
+    for n, (sec, off, local, size) in where.items():
+        if local:
+            index[n] = len(symtab) // 24
+            symtab += struct.pack("<IBBHQQ", sname(n), 0x01, 0, secidx[sec], off, size)
+    nlocal = len(symtab) // 24
+    for n, off in syms.items():
+        index[n] = len(symtab) // 24
+        symtab += struct.pack("<IBBHQQ", sname(n), 0x12, 0, 1, off, 0)            # GLOBAL FUNC
+    for n, (sec, off, local, size) in where.items():
+        if not local:
+            index[n] = len(symtab) // 24
+            symtab += struct.pack("<IBBHQQ", sname(n), 0x11, 0, secidx[sec], off, size)   # GLOBAL OBJECT
+    refs = {s for _, s, _ in relocs} | {s for r in drel.values() for _, s, _ in r} | undefined
+    for n in sorted(refs):
+        if n not in index:
+            index[n] = len(symtab) // 24
+            symtab += struct.pack("<IBBHQQ", sname(n), 0x10, 0, 0, 0, 0)          # GLOBAL NOTYPE undefined
+    rtext = bytearray()
+    for pos, sname_, kind in relocs:
+        typ = 4 if kind == "call" else 9                       # R_X86_64_PLT32, R_X86_64_GOTPCREL
+        rtext += struct.pack("<QQq", pos, (index[sname_] << 32) | typ, -4)
+    rdata = {}
+    for sec in (".data", ".rodata"):
+        r = bytearray()
+        for pos, sym, add in drel[sec]:
+            r += struct.pack("<QQq", pos, (index[sym] << 32) | 1, add)            # R_X86_64_64
+        rdata[sec] = r
+    shstr = b"\0.text\0.rela.text\0.data\0.rela.data\0.rodata\0.rela.rodata\0.symtab\0.strtab\0.shstrtab\0" \
+            b".note.GNU-stack\0"
+
+    def nm(s):
+        return shstr.index(s.encode() + b"\0")
+    pos = 64
+    parts = []
+
+    def place(data, align):
+        nonlocal pos
+        pos = (pos + align - 1) // align * align
+        start = pos
+        parts.append((start, data))
+        pos += len(data)
+        return start
+    o_text = place(text, 16)
+    o_rtext = place(bytes(rtext), 8)
+    o_data = place(bytes(secs[".data"]), 16)
+    o_rdata = place(bytes(rdata[".data"]), 8)
+    o_ro = place(bytes(secs[".rodata"]), 16)
+    o_rro = place(bytes(rdata[".rodata"]), 8)
+    o_sym = place(bytes(symtab), 8)
+    o_str = place(bytes(strtab), 1)
+    o_shs = place(shstr, 1)
+    shoff = (pos + 7) // 8 * 8
+    sh = bytearray(64)
+    sh += struct.pack("<IIQQQQIIQQ", nm(".text"), 1, 6, 0, o_text, len(text), 0, 0, 16, 0)
+    sh += struct.pack("<IIQQQQIIQQ", nm(".rela.text"), 4, 0x40, 0, o_rtext, len(rtext), 7, 1, 8, 24)
+    sh += struct.pack("<IIQQQQIIQQ", nm(".data"), 1, 3, 0, o_data, len(secs[".data"]), 0, 0, 16, 0)
+    sh += struct.pack("<IIQQQQIIQQ", nm(".rela.data"), 4, 0x40, 0, o_rdata, len(rdata[".data"]), 7, 3, 8, 24)
+    sh += struct.pack("<IIQQQQIIQQ", nm(".rodata"), 1, 2, 0, o_ro, len(secs[".rodata"]), 0, 0, 16, 0)
+    sh += struct.pack("<IIQQQQIIQQ", nm(".rela.rodata"), 4, 0x40, 0, o_rro, len(rdata[".rodata"]), 7, 5, 8, 24)
+    sh += struct.pack("<IIQQQQIIQQ", nm(".symtab"), 2, 0, 0, o_sym, len(symtab), 8, nlocal, 8, 24)
+    sh += struct.pack("<IIQQQQIIQQ", nm(".strtab"), 3, 0, 0, o_str, len(strtab), 0, 0, 1, 0)
+    sh += struct.pack("<IIQQQQIIQQ", nm(".shstrtab"), 3, 0, 0, o_shs, len(shstr), 0, 0, 1, 0)
+    sh += struct.pack("<IIQQQQIIQQ", nm(".note.GNU-stack"), 1, 0, 0, o_shs, 0, 0, 0, 1, 0)
+    hdr = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)
+    hdr += struct.pack("<HHIQQQIHHHHHH", 1, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 11, 9)
+    out = bytearray(hdr)
+    for start, data in parts:
+        out.extend(b"\0" * (start - len(out)))
+        out.extend(data)
+    out.extend(b"\0" * (shoff - len(out)))
+    out.extend(sh)
+    return bytes(out)
 
 
 def _elf(text, syms, relocs):

@@ -111,10 +111,9 @@ class Gen:
         for p in ft.params:
             c = self.classify(p, abi)
             if c[0] == "indirect":
-                if abi == "sysv":
-                    raise CError(f"passing a {p.size}-byte struct by value (System V memory class) is not supported "
-                                 "by ANX C yet")
-                params.append(P8)
+                # System V memory class: the struct's words on the stack, as an [N x i64] argument (ANX's
+                # convention for them; LLVM would want a byval pointer)
+                params.append(ir.ArrayType(I64, (p.size + 7) // 8) if abi == "sysv" else P8)
             else:
                 params.extend(c[1])
         return ir.FunctionType(ret, params, var_arg=ft.variadic), sret
@@ -201,6 +200,9 @@ class Gen:
             g.linkage = "internal"
         if o.str_data is not None:
             g.global_constant = True
+        # for ANX's object writer: the bytes and the addresses in them (target global / function, addend)
+        g._anx_data = bytes(data)
+        g._anx_relocs = [(off, ptr._anx_target, getattr(ptr, "_anx_add", 0)) for off, ptr in relocs]
         self.gvars[o] = g
         return g
 
@@ -286,6 +288,8 @@ class Gen:
         p = g.bitcast(P8)
         if add:
             p = p.gep([ir.Constant(I64, add)])
+        p._anx_target = g
+        p._anx_add = add
         return p
 
     # ---- functions
@@ -312,7 +316,12 @@ class Gen:
             self.make_local(p, p in addressed)
         for p in o.params:
             c = self.classify(p.ty, abi)
-            if c[0] == "indirect":
+            if c[0] == "indirect" and abi == "sysv":
+                v = args.pop(0)
+                tmp = self.ab.alloca(v.type)
+                self.b.store(v, tmp)
+                self.copy(self.addr_of_local(p), self.b.bitcast(tmp, P8), p.ty.size)
+            elif c[0] == "indirect":
                 src = args.pop(0)
                 self.copy(self.addr_of_local(p), src, p.ty.size)
             elif p.ty.kind in ("struct", "union"):
@@ -997,7 +1006,17 @@ class Gen:
             v = self.expr(a)
             if pt.kind in ("struct", "union"):
                 c = self.classify(pt, abi)
-                if c[0] == "indirect":
+                if c[0] == "indirect" and abi == "sysv":
+                    at = ir.ArrayType(I64, (pt.size + 7) // 8)
+                    cp = v
+                    if pt.size % 8:                                      # (whole words read)
+                        slot = self.ab.alloca(ir.ArrayType(I8, at.count * 8))
+                        slot.align = 8
+                        cp = self.b.bitcast(slot, P8)
+                        self.zero(cp, (pt.size + 7) // 8 * 8)
+                        self.copy(cp, v, pt.size)
+                    args.append(self.b.load(self.b.bitcast(cp, at.as_pointer())))
+                elif c[0] == "indirect":
                     cp = self.tmp_mem(pt)
                     self.copy(cp, v, pt.size)
                     args.append(cp)
@@ -1032,6 +1051,50 @@ class Gen:
                     off += 8
             return mem
         return r
+
+    def va_arg(self, apn, ty):
+        """the next variadic argument: its address, read as ty (an aggregate's value is its address)"""
+        agg = ty.kind in ("struct", "union", "array")
+        if self.tgt.win:
+            slot = self.b.bitcast(self.lval(apn), P8.as_pointer())
+            cur = self.b.load(slot)
+            self.b.store(self.b.gep(cur, [ir.Constant(I64, 8)]), slot)
+            addr = cur
+            if agg and ty.size not in (1, 2, 4, 8):
+                addr = self.load_raw(cur, P8)                    # (passed by reference)
+        else:
+            ap = self.expr(apn)
+            c = self.classify(ty, "sysv")
+            if c[0] == "indirect" or (agg and len(c[1]) > 1):
+                if c[0] != "indirect":
+                    raise CError("va_arg of a 9- to 16-byte struct is not supported by ANX C yet")
+                ov = self.load_raw(self.ptr_add(ap, 8), P8)
+                n = (ty.size + 7) // 8 * 8
+                self.store_raw(self.b.gep(ov, [ir.Constant(I64, n)]), self.ptr_add(ap, 8), P8)
+                addr = ov
+            else:
+                fp = (c[1][0] in (F64, F32))
+                at, limit, step = (4, 160, 16) if fp else (0, 40, 8)
+                off = self.load_raw(self.ptr_add(ap, at), I32)
+                inreg = self.b.icmp_unsigned("<=", off, ir.Constant(I32, limit))
+                b_reg, b_mem, b_end = self.new_block("va_reg"), self.new_block("va_mem"), self.new_block("va_end")
+                self.b.cbranch(inreg, b_reg, b_mem)
+                self.b.position_at_end(b_reg)
+                rsa = self.load_raw(self.ptr_add(ap, 16), P8)
+                a1 = self.b.gep(rsa, [self.b.zext(off, I64)])
+                self.store_raw(self.b.add(off, ir.Constant(I32, step)), self.ptr_add(ap, at), I32)
+                self.b.branch(b_end)
+                self.b.position_at_end(b_mem)
+                ov = self.load_raw(self.ptr_add(ap, 8), P8)
+                self.store_raw(self.b.gep(ov, [ir.Constant(I64, 8)]), self.ptr_add(ap, 8), P8)
+                self.b.branch(b_end)
+                self.b.position_at_end(b_end)
+                addr = self.b.phi(P8)
+                addr.add_incoming(a1, b_reg)
+                addr.add_incoming(ov, b_mem)
+        if agg:
+            return addr
+        return self.load_raw(addr, ity(ty))
 
     def e_builtin(self, e):
         name = e.val
@@ -1096,9 +1159,21 @@ class Gen:
             f = intr(f"llvm.{name[10:]}.f64", F64, [F64])
             return self.b.call(f, [v])
         if name == "__builtin_va_start":
-            raise CError("variadic function definitions are not supported by ANX C yet (va_start)")
+            # the backend fills the va_list (System V: gp/fp offsets, overflow and register save areas; Windows:
+            # the address past the last named argument in the caller's home area)
+            ap = self.lval(a[0]) if self.tgt.win else self.expr(a[0])
+            self.b.call(intr("llvm.va_start", VOID, [P8]), [ap])
+            return ir.Constant(I32, 0)
         if name == "__builtin_va_end":
             return ir.Constant(I32, 0)
+        if name == "__builtin_va_copy":
+            if self.tgt.win:
+                self.b.store(self.load_raw(self.lval(a[1]), P8), self.b.bitcast(self.lval(a[0]), P8.as_pointer()))
+            else:
+                self.copy(self.expr(a[0]), self.expr(a[1]), 24)
+            return ir.Constant(I32, 0)
+        if name == "__builtin_va_arg":
+            return self.va_arg(a[0], e.ty)
         if name == "__builtin_frame_address":
             f = intr("llvm.frameaddress.p0i8", P8, [I32])
             return self.b.call(f, [ir.Constant(I32, 0)])
