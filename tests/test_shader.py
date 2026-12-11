@@ -95,28 +95,7 @@ def test_vulkan_ints_and_loops(vk):
         assert out[1][i] == (i * 7) // 3 - i % 4 + k                 # floor division and modulo as Apsi's
 
 
-@pytest.mark.skipif(CC is None or not os.path.exists("/usr/include/vulkan/vulkan_core.h"),
-                    reason="no Vulkan header")
-def test_vulkan_declarations_match_header(tmp_path):
-    src = open(os.path.join(RT, "apsi_vkdefs.h"), encoding="utf-8").read()
-    lines = []
-    for name, body, _ in re.findall(r"typedef struct (Vk\w+) \{(.*?)\}\s*(Vk\w+);", src, re.S):
-        fields = []
-        if name not in ("VkPhysicalDeviceLimits", "VkPhysicalDeviceSparseProperties"):
-            for decl in body.split(";"):
-                decl = re.sub(r"\[.*?\]", "", decl.strip())
-                if decl:
-                    fields += [re.findall(r"\w+", part)[-1] for part in decl.split(",")]
-        lines.append(f'printf("{name} %zu", sizeof({name}));' +
-                     "".join(f'printf(" %zu", offsetof({name}, {f}));' for f in fields) + 'printf("\\n");')
-    outs = []
-    for k, hdr in enumerate(("#include <vulkan/vulkan_core.h>", f'#include "{os.path.join(RT, "apsi_vkdefs.h")}"')):
-        c = tmp_path / f"c{k}.c"
-        c.write_text(f"{hdr}\n#include <stdio.h>\n#include <stddef.h>\nint main(void) {{\n" + "\n".join(lines) +
-                     "\nreturn 0;\n}\n")
-        subprocess.run([CC, "-o", str(tmp_path / f"c{k}"), str(c)], check=True)
-        outs.append(subprocess.run([str(tmp_path / f"c{k}")], capture_output=True, text=True).stdout)
-    assert outs[0] == outs[1]
+# (apsi_vkdefs.h against vulkan_core.h, platform structs included: tests/test_vulkan_defs.py)
 
 
 SCENE = open(os.path.join(HERE, "shader", "scene.apsi"), encoding="utf-8").read()
