@@ -1153,6 +1153,113 @@ def split_gep(f):
     return changed
 
 
+def tail_dup(f, limit=10):
+    """a small block B that several blocks jump to unconditionally (the join after an if / else in a loop), with
+    the blocks only it leads to, up to one exit H: each predecessor gets its own copy, so B's phis disappear (each
+    copy has its value) and the loop's own phi takes the values straight from each branch"""
+    changed = False
+    entry = f.blocks[0]
+    for b in list(f.blocks):
+        if b is entry or b not in f.blocks:
+            continue
+        preds = preds_map(f)
+        ps = preds[id(b)]
+        if not 2 <= len(ps) <= 4 or any(len(p.instructions[-1].operands) != 1 or p.instructions[-1].opname != "br"
+                                         for p in ps):
+            continue
+        region, work = [b], [b]
+        inr = {id(b)}
+        while work:
+            x = work.pop()
+            for sb in succs(x):
+                if id(sb) in inr or sb is b:
+                    continue
+                cold = any(i.opname == "store atomic" for i in sb.instructions)   # (an error exit: not copied)
+                if not cold and all(id(q) in inr for q in preds[id(sb)]):
+                    inr.add(id(sb))
+                    region.append(sb)
+                    work.append(sb)
+        if any(sb is b for x in region for sb in succs(x)):
+            continue                                  # a loop inside the region
+        exits = {id(sb): sb for x in region for sb in succs(x) if id(sb) not in inr}
+        with_phi = [e for e in exits.values() if e.instructions and e.instructions[0].opname == "phi"]
+        if len(with_phi) > 1:
+            continue                                  # (exits without phis, such as the error exit, are fine)
+        size = sum(1 for x in region for i in x.instructions if i.opname != "phi")
+        if size > limit or any(i.opname in ("alloca", "phi") and x is not b for x in region for i in x.instructions):
+            continue
+        h = with_phi[0] if with_phi else None
+        users = users_map(f)
+        ok = True
+        for x in region:
+            for i in x.instructions:
+                for u in users.get(id(i), []):
+                    if id(u.parent) in inr:
+                        continue
+                    if u.opname == "phi" and u.parent is h and all(blk is not None and (v is not i or id(blk) in inr)
+                                                                    for v, blk in u.incomings):
+                        continue
+                    ok = False
+        bphis = [i for i in b.instructions if i.opname == "phi"]
+        for q in bphis:
+            if sorted(id(blk) for _, blk in q.incomings) != sorted(id(p) for p in ps):
+                ok = False
+        if not ok:
+            continue
+        hadd = []
+        for n, p in enumerate(ps):
+            m = {}
+            for q in bphis:
+                m[id(q)] = next(v for v, blk in q.incomings if blk is p)
+            clones = []
+            for x in region:
+                c = Block(f"{x.name}.d{n}")
+                m[id(x)] = c
+                clones.append(c)
+            mp = lambda v: m.get(id(v), v)                # noqa: E731
+            pend = []
+            for x, c in zip(region, clones):
+                for i in x.instructions:
+                    if i.opname == "phi" and x is b:
+                        continue
+                    d = dict(i.__dict__)
+                    d.pop("parent", None)
+                    ni = Instr.__new__(Instr)
+                    ni.__dict__.update(d)
+                    ni.parent = c
+                    m[id(i)] = ni
+                    c.instructions.append(ni)
+                    pend.append((i, ni))
+            for i, ni in pend:
+                if i.opname == "phi":
+                    ni.incomings = [(mp(v), mp(blk)) for v, blk in i.incomings]
+                else:
+                    ni.operands = [mp(v) for v in i.operands]
+                if "idx" in i.__dict__:
+                    ni.idx = list(i.idx)
+            t = p.instructions[-1]
+            t.operands = [clones[0]]
+            if h is not None:
+                for q in h.instructions:
+                    if q.opname != "phi":
+                        break
+                    for v, blk in list(q.incomings):
+                        if id(blk) in inr:
+                            hadd.append((q, mp(v), mp(blk)))
+            at = f.blocks.index(p) + 1
+            f.blocks[at:at] = clones
+        if h is not None:
+            for q in h.instructions:
+                if q.opname == "phi":
+                    q.incomings = [(v, blk) for v, blk in q.incomings if id(blk) not in inr]
+            for q, v, blk in hadd:
+                q.incomings.append((v, blk))
+        for x in region:
+            f.blocks.remove(x)
+        changed = True
+    return changed
+
+
 def optimize(f, bodies=None):
     """the passes, in order; returns f (changed in place)"""
     if bodies is not None:
@@ -1169,6 +1276,8 @@ def optimize(f, bodies=None):
         d = iv_checks(f) if not os.environ.get("NOIV") else False
         if not (a or b or c or d):
             break
+    if os.environ.get("APSI_X64_TAILDUP", "1") != "0" and tail_dup(f):
+        simplify(f)
     simplify(f)
     for b in f.blocks:
         for i in b.instructions:

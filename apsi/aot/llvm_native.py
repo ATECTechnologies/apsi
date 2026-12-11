@@ -80,7 +80,21 @@ def _all(nodes):
 _INT_OPS = {"%", "//", "<<", ">>", "&", "|", "^"}
 
 
-def guess_kinds(fd, prog_body=()):
+WHY = {}                                         # function name -> why it has no machine code (survey)
+
+
+def _plain_value(fd, name):
+    """parameter `name` is used only as a value (in arithmetic, comparisons, calls' arguments, returned): never
+    indexed, iterated, called, given attributes, or rebound to something else"""
+    for n in _all(fd.body):
+        for sub, ctx in ((getattr(n, "obj", None), A.Attr), (getattr(n, "obj", None), A.Index),
+                         (getattr(n, "iter", None), A.For), (getattr(n, "func", None), A.Call)):
+            if isinstance(n, ctx) and isinstance(sub, A.Name) and sub.id == name:
+                return False
+    return True
+
+
+def guess_kinds(fd, prog_body=(), speculate=False):
     """The likely kinds ("i" Int, "f" Float) of a function's parameters that have no annotation, from how its body
     uses them (range(n), xs[n], n % 2, x * 1.5, ...) and from direct calls with number literals; None when some
     parameter gives no sign. Only a guess: the program checks the arguments' types at each call and runs the
@@ -167,6 +181,9 @@ def guess_kinds(fd, prog_body=()):
             out.append(None)
             continue
         v = votes[x]
+        if not v and speculate and _plain_value(fd, x):
+            out.append("?")                      # no sign: a Float first, an Int second (cgen: two variants)
+            continue
         if not v:
             return None
         if "L" in v or "M" in v or any(k[0] in "DW" for k in v):
@@ -277,7 +294,59 @@ def program_table(prog_body):
         if isinstance(st, A.FnDef) and (not st.decorators or native_options(st) is not None) \
                 and not st.shape_params and not st.is_async:
             table[st.name] = _TopFn(st, table)
+    table.update(_constants(prog_body, table))
     return table
+
+
+def _constants(prog_body, table):
+    """{name: number} of the program's top-level `let NAME = <number expression>` bound once, before the program
+    does anything else (so every call sees them): the machine code uses them as constants."""
+    import math
+    consts, bound = {}, {}
+    for n in _all(prog_body):
+        if isinstance(n, A.Let):
+            for t in n.targets:
+                if isinstance(t, str):
+                    bound[t] = bound.get(t, 0) + 1
+        elif isinstance(n, (A.Assign, A.AugAssign)):
+            for t in [n.target] + list(getattr(n, "more", None) or []):
+                if isinstance(t, A.Name):
+                    bound[t.id] = bound.get(t.id, 0) + 2
+        elif isinstance(n, A.For):
+            for t in n.targets:
+                if isinstance(t, str):
+                    bound[t] = bound.get(t, 0) + 2
+
+    def val(e):
+        if isinstance(e, A.Num) and e.unit is None and isinstance(e.value, (int, float)) and \
+                not isinstance(e.value, bool):
+            return e.value
+        if isinstance(e, A.Name) and e.id in consts:
+            return consts[e.id]
+        if isinstance(e, A.Name) and e.id in ("pi", "e", "tau") and e.id not in bound and e.id not in table:
+            return {"pi": math.pi, "e": math.e, "tau": math.tau}[e.id]
+        if isinstance(e, A.Unary) and e.op in ("-", "+"):
+            v = val(e.operand)
+            return None if v is None else (-v if e.op == "-" else v)
+        if isinstance(e, A.Binary) and e.op in ("+", "-", "*", "/"):
+            x, y = val(e.left), val(e.right)
+            if x is None or y is None or (e.op == "/" and y == 0):
+                return None
+            if e.op == "/":
+                return float(x) / float(y)
+            return x + y if e.op == "+" else x - y if e.op == "-" else x * y
+        return None
+    for st in prog_body:
+        if isinstance(st, A.FnDef) or type(st).__name__ in ("StructDef", "Use", "Import", "Declare"):
+            continue
+        if isinstance(st, A.Let) and not st.mutable and st.type is None and len(st.targets) == 1 and \
+                isinstance(st.targets[0], str) and bound.get(st.targets[0]) == 1:
+            v = val(st.value)
+            if v is not None and (isinstance(v, float) or -2 ** 63 <= v < 2 ** 63):
+                consts[st.targets[0]] = v
+                continue
+        break                                    # the program starts doing things: no constants after this
+    return {k: v for k, v in consts.items() if k not in table}
 
 
 def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
@@ -290,6 +359,8 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
         opts = {"fastfp": True}           # apsi run --fast: float sums may be reordered (SIMD), the last bits change
     if guess:
         opts = dict(opts, pyelems=True)   # its lists are Python lists: Python's rules for their items
+    if auto:
+        opts = dict(opts, fallback=True)  # errors (raise too) run the ordinary body instead
     kinds = _kinds(fd, guess)
     if kinds is None:
         return None
@@ -397,7 +468,8 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
         obj = emit_object(text, cache_dir, "native", module=m, rename={"apsi_direct_HASH": sym})
         return {"sym": sym, "kinds": kinds, "ret": {C.I64: "i", C.BOOL: "b", C.F64: "f", C.F32: "f",
                                                      C.NONE: "n"}[rt], "obj": obj, "names": list(mc.fn_names)}
-    except Exception:                            # noqa: BLE001 - Unsupported, no llvmlite, an LLVM error: the body
+    except Exception as e:                       # noqa: BLE001 - Unsupported, no llvmlite, an LLVM error: the body
+        WHY[fd.name] = f"{type(e).__name__}: {e}"
         return None
 
 
@@ -457,6 +529,21 @@ def target_id():
     return ("clang", c, None)
 
 
+_X64V = []
+
+
+def _x64_version():
+    """the back end's own source (x64.py, x64opt.py): a changed back end makes new objects (and new links)"""
+    if not _X64V:
+        h = hashlib.sha256()
+        d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "native")
+        for n in ("x64.py", "x64opt.py"):
+            with open(os.path.join(d, n), "rb") as fh:
+                h.update(fh.read())
+        _X64V.append("apsi-x64-" + h.hexdigest()[:16])
+    return _X64V[0]
+
+
 def emit_object(text, cache_dir, prefix, module=None, rename=None):
     """The object file of LLVM IR text (cached): with llvmlite's LLVM when installed, otherwise with the clang that
     builds the program (llvm-mingw on Windows, the system clang elsewhere), so llvmlite is not needed for builds."""
@@ -467,7 +554,7 @@ def emit_object(text, cache_dir, prefix, module=None, rename=None):
         from ..native import x64
         fmt = os.environ.get("APSI_X64_FORMAT") or ("coff" if os.name == "nt" else "elf")   # (tests: coff)
         avx = fmt == ("coff" if os.name == "nt" else "elf") and x64.has_avx()   # (made for this machine)
-        key = hashlib.sha256((text + "apsi-x64-1" + os.name + fmt + ("avx" if avx else "")).encode()
+        key = hashlib.sha256((text + _x64_version() + os.name + fmt + ("avx" if avx else "")).encode()
                              ).hexdigest()[:24]
         os.makedirs(cache_dir, exist_ok=True)
         obj = os.path.join(cache_dir, f"{prefix}-{key}.o")

@@ -1759,7 +1759,9 @@ if {done}:
             return
         nat = self.llvm_natives.get(id(s))
         if nat is not None:                  # @native: typed machine code (aot/llvm_native.py), this body otherwise
-            self.store(s.name, self.hold(f"a_builtin({cstr(s.name)}, {self.native_wrapper(s, nat)}, {t})"))
+            w = self.native_wrapper(s, nat)      # (a function object still: name, arity, defaults as the body's)
+            self.thunks.append(f"static A_CC AV {w}_f(AFunc *fn, int n, AV *a, ADict *kw) {{ return {w}(n, a, kw, fn->cells[0]->v); }}")
+            self.store(s.name, self.hold(f"a_func_fast({t}, {w}_f)"))
             return
         for d in reversed(s.decorators or []):
             dv = self.expr(d)
@@ -2848,17 +2850,29 @@ def compile_c(src, filename="<program>", sources_out=None):
             auto = not st.decorators and st.params and all(getattr(p, "type", None) is not None for p in st.params)
             guess = None
             if not explicit and not auto and os.environ.get("APSI_NATIVE_GUESS", "1") != "0":
-                guess = guess_kinds(st, prog.body)     # parameters without types: their likely types, checked per call
-                auto = guess is not None
+                guess = guess_kinds(st, prog.body, speculate=True)   # parameters without types: their likely
+                auto = guess is not None                                 # types, checked per call
+            spec = None
+            if guess is not None and "?" in guess:   # parameters with no sign: Floats, and a second variant Ints
+                spec = ["i" if x == "?" else x for x in guess]
+                guess = ["f" if x == "?" else x for x in guess]
             if explicit or auto:
                 # without @native the machine code is only a faster way to the same result: any error in it
                 # (an Int past 64 bits, an index) runs the ordinary body instead, which behaves as apsi run
                 nat = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=not explicit, table=table, guess=guess)
+                if spec is not None:
+                    alt = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=True,
+                                           table=table, guess=spec)
+                    if alt is not None and nat is None:
+                        nat = alt
+                    elif alt is not None:
+                        nat["alts"] = [alt]
+                        sources_out.append(alt["obj"])
                 if nat is not None and guess is not None and "L" in nat["kinds"]:
                     alt = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=True,
                                            table=table, guess=["K" if x == "L" else x for x in guess])
                     if alt is not None:       # the same lists holding Ints
-                        nat["alts"] = [alt]
+                        nat["alts"] = (nat.get("alts") or []) + [alt]
                         sources_out.append(alt["obj"])
                 if nat is not None:
                     nat["auto"] = not explicit

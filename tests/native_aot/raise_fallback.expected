@@ -1,0 +1,8 @@
+3.0
+ValueError negative: -2.0
+[2.0, 4.0, 60.0]
+OverflowError too big [4.0, 8.0, 120.0]
+285
+AssertionError n must not be negative
+3.0 -1.0
+8 1

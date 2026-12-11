@@ -162,6 +162,7 @@ A_CC AV a_range(int64_t a, int64_t b, int64_t step);
 A_CC AV a_slice(AV lo, AV hi, AV step);
 A_CC AV a_func(const char *name, AFnCode code, int ncells, int ndef);
 A_CC ACell *a_cell(AV v);
+A_CC AV a_func_fast(AV body, AFnCode code);
 A_CC AV a_class(const char *name, AV base, int is_struct, int nfields, const char **fields);
 A_CC AV a_builtin(const char *name, ABuiltinFn fn, AV self);
 A_CC void a_dict_set(ADict *d, AV k, AV v);

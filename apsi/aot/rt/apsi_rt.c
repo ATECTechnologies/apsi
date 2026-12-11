@@ -447,6 +447,17 @@ AV a_func(const char *name, AFnCode code, int ncells, int ndef) {
     for (int i = 0; i < ndef; i++) f->defaults[i] = A_NONE;
     return a_obj(f);
 }
+/* a function object like `body` (name, defaults, arity) whose calls go to `code` first: machine code for some
+   argument types, which calls `body` (kept in its one cell) for the others */
+AV a_func_fast(AV body, AFnCode code) {
+    AFunc *b = (AFunc *)body.o;
+    AV r = a_func(b->name, code, 1, b->ndef);
+    AFunc *f = (AFunc *)r.o;
+    for (int i = 0; i < b->ndef; i++) f->defaults[i] = b->defaults[i];
+    f->nreq = b->nreq;
+    f->cells[0] = a_cell(body);
+    return r;
+}
 ACell *a_cell(AV v) { ACell *c = (ACell *)a_alloc(sizeof(ACell), O_CELL); c->v = v; return c; }
 AV a_builtin(const char *name, ABuiltinFn fn, AV self) {
     ABuiltin *b = (ABuiltin *)a_alloc(sizeof(ABuiltin), O_BUILTIN);

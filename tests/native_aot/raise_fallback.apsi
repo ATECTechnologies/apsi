@@ -1,0 +1,57 @@
+# Functions with `raise` and `assert` get machine code too: when one fires, the ordinary body runs the call
+# again and raises the real exception (items the machine code set are put back first).
+fn check(x):
+    if x < 0.0:
+        raise ValueError(f"negative: {x}")
+    return x * 2.0
+
+fn scale(xs, k):
+    for i in range(len(xs)):
+        xs[i] = xs[i] * k
+        if xs[i] > 100.0:
+            raise OverflowError("too big")
+
+fn steps(n):
+    assert n >= 0, "n must not be negative"
+    var s = 0
+    for i in range(n):
+        s += i * i
+    return s
+
+print(check(1.5))
+try:
+    check(-2.0)
+except ValueError as e:
+    print("ValueError", e)
+var xs = [1.0, 2.0, 30.0]
+scale(xs, 2.0)
+print(xs)
+try:
+    scale(xs, 2.0)
+except OverflowError as e:
+    print("OverflowError", e, xs)
+print(steps(10))
+try:
+    steps(-1)
+except AssertionError as e:
+    print("AssertionError", e)
+
+fn safe_ratio(a, b):
+    try:
+        let r = a / b
+        return r * 2.0
+    except ZeroDivisionError:
+        return -1.0
+
+fn count_ok(n):
+    var ok = 0
+    for i in range(n):
+        try:
+            assert i % 7 != 3
+            ok += 1
+        except AssertionError:
+            ok -= 1
+    return ok
+
+print(safe_ratio(3.0, 2.0), safe_ratio(1.0, 0.0))
+print(count_ok(10), count_ok(1))

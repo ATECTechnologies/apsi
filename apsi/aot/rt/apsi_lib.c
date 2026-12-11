@@ -1879,6 +1879,7 @@ BI(lb_ckron);
 BI(lb_arity) {                                                /* required positional parameters of an Apsi function */
     (void)kw; (void)self; AV f = n ? a[0] : A_NONE; int d = n > 1 ? (int)a[1].i : -1;
     if (a_is(f, O_BOUND)) { AV g = ((ABound *)f.o)->fn; if (a_is(g, O_FUNC) && ((AFunc *)g.o)->nreq > 0) return a_int(((AFunc *)g.o)->nreq - 1); return a_int(d); }
+    if (a_is(f, O_BUILTIN) && a_is(((ABuiltin *)f.o)->self, O_FUNC)) f = ((ABuiltin *)f.o)->self;   /* machine code's wrapper: its body */
     if (a_is(f, O_FUNC) && ((AFunc *)f.o)->nreq >= 0) return a_int(((AFunc *)f.o)->nreq);
     return a_int(d);
 }

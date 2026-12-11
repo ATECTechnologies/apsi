@@ -1011,6 +1011,7 @@ class FnGen:
         # coalescing: a value whose only use is one phi's incoming, defined after the phi's last use, takes the
         # phi's register (the copy on the loop's back edge disappears)
         into_phi = {}
+        self._cand_of = cand
         for bb in blocks:
             for ins in bb.instructions:
                 if ins.opname == "phi" and id(ins) in cand:
@@ -1030,11 +1031,12 @@ class FnGen:
                     if not any(shared.get(x) == e and hi[x] >= lo[k] for x in shared):
                         free[cls_of[e]].append(r)
             ps = into_phi.get(k, [])
-            if len(ps) == 1 and len(use_at.get(k, [])) == 1 and id(ps[0]) in self.inreg and \
+            nuse = len(use_at.get(k, [])) - (1 if cand[k].opname == "phi" else 0)   # (a phi's own mark)
+            if len(ps) == 1 and nuse == 1 and id(ps[0]) in self.inreg and \
                     id(ps[0]) in cls_of and (cls_of[id(ps[0])] == "x") == dbl and \
                     not ((k in across or k in bad) and cls_of[id(ps[0])] != "c") and \
                     self._phi_dead_after(ps[0], k, pos, blocks, live_in, live_out, use_at, start, end) and \
-                    not any(sh == id(ps[0]) for sh in shared.values()):
+                    not any(sh == id(ps[0]) and hi[x] >= lo[k] for x, sh in shared.items()):
                 self.inreg[k] = self.inreg[id(ps[0])]
                 cls_of[k] = cls_of[id(ps[0])]
                 shared[k] = id(ps[0])
@@ -1066,7 +1068,10 @@ class FnGen:
                 break
         if db is None or pk in live_out[id(db)]:
             return False
-        if any(pos[k] <= u <= end[id(db)] for u in use_at.get(pk, [])):
+        # (read by k's own instruction: fine for the binary operations, which read their operands first)
+        own = getattr(self._cand_of.get(k), "opname", None) in ("add", "sub", "mul", "and", "or", "xor", "shl",
+                                                                 "lshr", "ashr")
+        if any((pos[k] < u if own else pos[k] <= u) and u <= end[id(db)] for u in use_at.get(pk, [])):
             return False                               # read later in k's own block
         for bb in blocks:
             if k in live_in[id(bb)] and pk in live_in[id(bb)]:
@@ -1526,6 +1531,12 @@ class FnGen:
                 a.alu("and", RCX, RDX)
                 a.alu("sub", RAX, RCX)
             return self.put_int(ins)
+        if w == 64 and op in ("shl", "lshr", "ashr") and c is not None and 0 <= c < 64:
+            d = self.dest(ins, "i")                         # in the result's own register
+            self.int_into(d, ins.operands[0])
+            if c:
+                a.shift_imm({"shl": "shl", "lshr": "shr", "ashr": "sar"}[op], d, c)
+            return self.put_int(ins, r=d)
         im = self.imm32(ins.operands[1]) if op in ("add", "sub", "and", "or", "xor") else None
         if im is not None and (w == 64 or op in ("and", "or", "xor") and 0 <= im):
             self.int_into(RAX, ins.operands[0])
@@ -2526,8 +2537,15 @@ class FnGen:
             D = RAX
             if id(ins) in self.ovf and self.ovf[id(ins)][2] is not None:
                 D = self.dest(self.ovf[id(ins)][2], "i")      # straight into the result's register
-            self.int_into(D, x)
-            if im is not None and base in ("sadd", "ssub", "smul"):
+            wx = self.where(x, "i")
+            if im is not None and base == "smul" and wx is not None and wx[0] == "reg":
+                a.raw_rr([0x69], D, wx[1])                    # imul d, x, imm32 (x stays)
+                a.b.extend(struct.pack("<i", im))
+            else:
+                self.int_into(D, x)
+            if im is not None and base == "smul" and wx is not None and wx[0] == "reg":
+                pass
+            elif im is not None and base in ("sadd", "ssub", "smul"):
                 if base == "smul":
                     a.raw_rr([0x69], D, D)                    # imul d, d, imm32
                     a.b.extend(struct.pack("<i", im))

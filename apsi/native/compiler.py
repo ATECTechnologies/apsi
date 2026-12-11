@@ -574,6 +574,9 @@ class FnEmitter:
         self.fastfp = getattr(spec, "fastfp", False)
         self.pyelems = getattr(spec, "pyelems", False)
         self.erased = bool(spec.resolver.options.get("erased"))   # called from unit-erased code: no units
+        # "fallback" (machine code made without @native): any error, `raise` included, leaves the machine code and
+        # the ordinary body runs the call again from the start (and raises the real exception)
+        self.fallback = bool(spec.resolver.options.get("fallback"))
         self.scopes = []
         self.proven = set()
         self.f = None
@@ -1149,9 +1152,26 @@ class FnEmitter:
             raise Unsupported("continue outside a loop", s)
         self.f.b.branch(self.f.loops[-1][0])
 
+    def s_Try(self, s):
+        """with "fallback" (and no `finally`): the body, then the `else` part. Any error in them leaves the machine
+        code, and the ordinary body runs the call from the start, where the handlers catch it."""
+        if not self.fallback or s.final_body or s.star:
+            raise Unsupported("'try' statements", s)
+        self.block(s.body)
+        if s.else_body and (self.dry or not self.f.b.block.is_terminated):
+            self.block(s.else_body)
+
+    def s_Raise(self, s):
+        if not self.fallback:
+            raise Unsupported("'raise' statements", s)
+        self.fail(E_ASSERT, s)                            # (the ordinary body raises the exception itself)
+
     def s_Assert(self, s):
         c = self.truth(self.expr(s.cond), s.cond)
         idx = None
+        if self.fallback:
+            self.check(c, E_ASSERT, s)                    # (the ordinary body gives the message)
+            return
         if isinstance(s.msg, A.Str):
             idx = len(self.mc.assert_msgs)
             self.mc.assert_msgs.append(s.msg.value)
