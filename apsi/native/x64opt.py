@@ -437,6 +437,13 @@ def _fold(i):
     if op == "fadd" and isinstance(i.operands[1], Constant) and i.operands[1].constant == 0.0 and \
             _nonneg(i.operands[0]):
         return i.operands[0]                          # (+ 0.0 only turns -0.0 into 0.0; there is none)
+    if op == "sitofp" and _tn(t) == "DoubleType":
+        c = const_int(i.operands[0])
+        if c is not None:
+            w = i.operands[0].type.width
+            if c >= 1 << (w - 1):
+                c -= 1 << w                           # (signed)
+            return Constant(t, float(c))              # (exact below 2^53; above, Python rounds as the cpu does)
     if op in ("fmul", "fadd", "fsub", "fdiv"):        # identities exact for every double (-0.0, inf, NaN too)
         a_, b_ = i.operands
         cb = b_.constant if isinstance(b_, Constant) and isinstance(b_.constant, float) else None
@@ -652,6 +659,53 @@ def phi_sccs(f):
                 p.parent.instructions.remove(p)
             changed = True
     return changed
+
+
+def known_conditions(f):
+    """a branch on a condition that a dominating branch already tested: on the path through that branch's true
+    (false) edge the condition is known, so the second branch becomes a jump (the native compiler tests an index
+    once per use: x[i] read and then set)"""
+    idom, rpo = dominators(f)
+    preds = preds_map(f)
+    changed = False
+    for b in rpo:
+        t = b.instructions[-1] if b.instructions else None
+        if t is None or t.opname != "br" or len(t.operands) != 3:
+            continue
+        c = t.operands[0]
+        if not isinstance(c, Instr):
+            continue
+        d, child = idom[id(b)], b
+        val = None
+        while d is not None and val is None:
+            dt = d.instructions[-1] if d.instructions else None
+            if dt is not None and dt.opname == "br" and len(dt.operands) == 3 and dt.operands[0] is c and \
+                    dt.operands[1] is not dt.operands[2]:
+                # which edge of d leads to b: the successor on the dominator path, entered only from d
+                for k, tgt in ((1, dt.operands[1]), (0, dt.operands[2])):
+                    if _dominates_via(idom, tgt, b) and len(preds[id(tgt)]) == 1:
+                        val = k
+                        break
+                break
+            child, d = d, idom[id(d)]
+        if val is None:
+            continue
+        keep, drop = (t.operands[1], t.operands[2]) if val else (t.operands[2], t.operands[1])
+        t.operands = [keep]
+        if drop is not keep:
+            for p in drop.instructions:
+                if p.opname == "phi":
+                    p.incomings = [(v, blk) for v, blk in p.incomings if blk is not b]
+        changed = True
+    return changed
+
+
+def _dominates_via(idom, a, b):
+    while b is not None:
+        if b is a:
+            return True
+        b = idom[id(b)]
+    return False
 
 
 def simplify(f):
@@ -936,10 +990,15 @@ def licm(f):
     preds = preds_map(f)
     changed = False
     loops = []
+    by_header = {}
     for b in rpo:
         for s in succs(b):
             if id(s) in index and dominates(s, b):    # back edge b -> s: s is a loop header
-                body = {id(s), id(b)}
+                if id(s) not in by_header:          # (every back edge of one header: one loop)
+                    by_header[id(s)] = (s, {id(s)})
+                    loops.append(by_header[id(s)])
+                body = by_header[id(s)][1]
+                body.add(id(b))
                 work = [b]
                 while work:
                     x = work.pop()
@@ -949,7 +1008,6 @@ def licm(f):
                         if id(p) not in body and id(p) in index:
                             body.add(id(p))
                             work.append(p)
-                loops.append((s, body))
     # innermost first (smaller bodies first)
     loops.sort(key=lambda lb: len(lb[1]))
     for header, body in loops:
@@ -1099,6 +1157,45 @@ def iv_checks(f):
 _INL = [0]
 
 
+def _ret_undef(r):
+    v = r.operands[0] if r.operands else None
+    return v is not None and isinstance(v, Constant) and v.constant is UNDEF
+
+
+def _err_check(cont):
+    """(error block, ok block) when cont is only the test of apsi_err after a call:
+    [gep apsi_err 0 0;] load; icmp ne 0; br"""
+    ins = cont.instructions
+    k = 0
+    if k < len(ins) and ins[k].opname == "getelementptr":
+        k += 1
+    if len(ins) != k + 3:
+        return None
+    ld, cmp, br = ins[k], ins[k + 1], ins[k + 2]
+    if ld.opname != "load" or cmp.opname != "icmp" or br.opname != "br" or len(br.operands) != 3:
+        return None
+    ptr = ld.operands[0]
+    if isinstance(ptr, Instr) and ptr.opname == "getelementptr":
+        if ptr.parent is cont and ptr is not ins[0]:
+            return None
+        base, rest = ptr.operands[0], ptr.operands[1:]
+        if not all(const_int(x) == 0 for x in rest):
+            return None
+    else:
+        base = ptr
+    if getattr(base, "name", "") != "apsi_err":
+        return None
+    if cmp.operands[0] is not ld or const_int(cmp.operands[1]) != 0 or br.operands[0] is not cmp:
+        return None
+    if ins[0].opname == "getelementptr" and ins[0] is not ptr:
+        return None
+    if cmp.op == "ne":
+        return br.operands[1], br.operands[2]
+    if cmp.op == "eq":
+        return br.operands[2], br.operands[1]
+    return None
+
+
 def inline(f, bodies, limit=400):
     """calls of the module's own functions (`bodies`: {id(llvmlite function): Func}) replaced by their body"""
     changed = False
@@ -1128,6 +1225,34 @@ def inline(f, bodies, limit=400):
                 jump = Instr("br", [entry], None)
                 jump.parent = b
                 b.instructions = b.instructions[:k] + [jump]
+                chk = _err_check(cont)
+                normal = [(rb, r) for rb, r in rets if not _ret_undef(r)]
+                if chk is not None and len(normal) <= 1:
+                    # the caller's "apsi_err set?" test after the call: the callee's error returns go straight to
+                    # the caller's error path, its normal return straight on (apsi_err is 0 there)
+                    err_b, ok_b = chk
+                    for rb, r in rets:
+                        dst = err_b if _ret_undef(r) else ok_b
+                        j = Instr("br", [dst], None)
+                        j.parent = rb
+                        rb.instructions[-1] = j
+                    for tgt, srcs in ((ok_b, [rb for rb, _ in normal]), (err_b, [rb for rb, r in rets if _ret_undef(r)])):
+                        for p in tgt.instructions:
+                            if p.opname != "phi":
+                                break
+                            vals = [v for v, blk in p.incomings if blk is cont]
+                            p.incomings = [(v, blk) for v, blk in p.incomings if blk is not cont] + \
+                                [(vals[0], sb) for sb in srcs if vals]
+                    result = None
+                    if _tn(call.type) != "VoidType":
+                        result = normal[0][1].operands[0] if normal else Constant(call.type, UNDEF)
+                    blocks = blocks                        # (cont is left out: nothing jumps to it)
+                    at = f.blocks.index(b) + 1
+                    f.blocks[at:at] = blocks
+                    if result is not None:
+                        replace_all(f, call, result)
+                    changed = done = True
+                    break
                 result = None
                 if _tn(call.type) != "VoidType" and rets:
                     if len(rets) == 1:
@@ -1574,17 +1699,23 @@ def optimize(f, bodies=None):
     if bodies is not None:
         while inline(f, bodies):
             pass
+    skip = set(os.environ.get("APSI_X64_SKIP", "").split(","))     # (passes left out: for finding a pass's fault)
     simplify(f)
     mem2reg(f)
     simplify(f)
-    if split_logic(f):
+    if "split_logic" not in skip and split_logic(f):
         simplify(f)
-    split_gep(f)
+    if "known_conditions" not in skip and known_conditions(f):
+        simplify(f)
+    if "split_gep" not in skip:
+        split_gep(f)
     for _ in range(4):
         a = simplify(f)
-        b = gvn(f)
-        c = licm(f)
-        d = iv_checks(f) if not os.environ.get("NOIV") else False
+        b = gvn(f) if "gvn" not in skip else False
+        c = licm(f) if "licm" not in skip else False
+        d = iv_checks(f) if "iv_checks" not in skip else False
+        if "known_conditions" not in skip and known_conditions(f):
+            d = True
         if not (a or b or c or d):
             break
     if os.environ.get("APSI_X64_IFCONV", "1") != "0" and if_convert(f):

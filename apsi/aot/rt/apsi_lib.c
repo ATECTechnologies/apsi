@@ -889,6 +889,37 @@ static void out_done(Conn *c) {
     if (c->outcap > 65536) { free(c->out); c->out = NULL; c->outcap = 0; }
     c->outl = c->outpos = 0;
 }
+/* Lingering close: the write side is shut first and what the peer still sends is read and dropped for up to
+   2 s, so a last frame (an HTTP/2 GOAWAY, an error response) is not destroyed by the TCP reset that closing
+   a socket with unread input causes. */
+#define LINGER_MAX 512
+static struct { sock_t fd; double until; } lg[LINGER_MAX];
+static int lg_n;
+static int linger_drain(sock_t fd) {                /* 1 when the peer has closed or the socket failed */
+    char buf[16384];
+    for (int k = 0; k < 64; k++) {
+        int r = (int)recv(fd, buf, sizeof buf, 0);
+        if (r > 0) continue;
+        if (r == 0) return 1;
+        return SOCK_WOULDBLOCK(sock_err()) ? 0 : 1;
+    }
+    return 0;
+}
+static void linger_close(sock_t fd, double now) {
+#ifdef _WIN32
+    shutdown(fd, SD_SEND);
+#else
+    shutdown(fd, SHUT_WR);
+#endif
+    if (linger_drain(fd) || lg_n == LINGER_MAX) { sock_close(fd); return; }
+    lg[lg_n].fd = fd; lg[lg_n].until = now + 2.0; lg_n++;
+}
+static void linger_tick(double now) {
+    for (int k = 0; k < lg_n; k++)
+        if (now > lg[k].until || linger_drain(lg[k].fd)) { sock_close(lg[k].fd); lg[k] = lg[--lg_n]; k--; }
+}
+static void linger_all(void) { for (int k = 0; k < lg_n; k++) sock_close(lg[k].fd); lg_n = 0; }
+
 static void respond_raw(Conn *c, int status, const char *ctype, const char *body, size_t bl, int close_after, const char *extra) {
     char h[512]; int k = snprintf(h, sizeof h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%sConnection: %s\r\n\r\n",
         status, reason(status), ctype, bl, extra ? extra : "", close_after ? "close" : "keep-alive");
@@ -1369,10 +1400,12 @@ BI(lb_http_serve) {
                 if (c->ws && c->ws_open) { c->ws_open = 0; ws_event(&S, "close", c, a_int(1006)); c = &srv_cs[i]; }
                 if (c->h2) h2_free(c);
                 if (S.per_ip > 0 && !peer_local(c->peer)) peer_count(c->peer, -1);
-                if (c->tls) srv_tls_free(c->tls); sock_close(c->fd); conn_park(c); free(c->frag); srv_cs[i] = srv_cs[--srv_nc]; i--; }
+                if (c->tls) srv_tls_free(c->tls); linger_close(c->fd, t); conn_park(c); free(c->frag); srv_cs[i] = srv_cs[--srv_nc]; i--; }
         }
+        linger_tick(t);
         a_gc_safe();
     }
+    linger_all();
     sock_close(L); free(srv_cs); srv_cs = NULL; srv_nc = 0; free(pf);
 #ifndef _WIN32
     if (is_child) { fflush(stdout); fflush(stderr); _exit(0); }        /* a copy ends here: the program goes on once */

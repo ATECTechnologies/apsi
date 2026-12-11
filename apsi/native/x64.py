@@ -193,7 +193,7 @@ class Asm:
         self.b.extend(ops)
         self.b.append(0xC0 | ((reg & 7) << 3) | (rm & 7))
 
-    # memory operand [base + disp32] (base is never rsp / r12)
+    # memory operand [base + disp32]
     def _rm(self, ops, reg, base, disp, w=True, pre=(), force_rex=False):
         """memory operand [base + disp32], or [b + i*scale + disp32] when base is (b, i, scale)"""
         if isinstance(base, tuple):
@@ -209,14 +209,14 @@ class Asm:
             self.b.append({1: 0, 2: 1, 4: 2, 8: 3}[sc] << 6 | (i & 7) << 3 | (b & 7))
             self.b.extend(struct.pack("<i", disp))
             return
-        if (base & 7) == 4:
-            raise Unsupported("rsp base")
         self.b.extend(pre)
         rex = 0x40 | (8 if w else 0) | (4 if reg & 8 else 0) | (1 if base & 8 else 0)
         if rex != 0x40 or force_rex:
             self.b.append(rex)
         self.b.extend(ops)
         self.b.append(0x80 | ((reg & 7) << 3) | (base & 7))
+        if (base & 7) == 4:
+            self.b.append(0x24)                           # (rsp / r12 as the base: a SIB byte with no index)
         self.b.extend(struct.pack("<i", disp))
 
     # loads and stores
@@ -325,8 +325,6 @@ class Asm:
             X, B = mem[1] >> 3, mem[0] >> 3
         else:
             B = mem[0] >> 3
-            if (mem[0] & 7) == 4:
-                raise Unsupported("rsp base")
         R = reg >> 3
         self.b.append(0xC4)
         self.b.append(((R ^ 1) << 7) | ((X ^ 1) << 6) | ((B ^ 1) << 5) | mmmmm)
@@ -343,6 +341,8 @@ class Asm:
             self.b.extend(struct.pack("<i", disp))
         else:
             self.b.append(0x80 | ((reg & 7) << 3) | (mem[0] & 7))
+            if (mem[0] & 7) == 4:
+                self.b.append(0x24)                       # (rsp / r12 as the base: a SIB byte with no index)
             self.b.extend(struct.pack("<i", mem[1]))
         if imm is not None:
             self.b.append(imm & 255)
@@ -732,10 +732,18 @@ class FnGen:
         self.addr = {}                  # id(value) -> rbp offset of the memory it points to
         self.fused = set()              # comparisons emitted by their branch
         self.testand = {}               # icmp (and x, imm), 0 -> (x, imm): test x, imm
+        self.selfuse = set()            # icmps emitted by their select (cmp + cmov)
         for bb in self.fn.blocks:
             ins_list = bb.instructions
             for ins in ins_list:
                 self.fold(ins)
+            for ins in ins_list:                              # select on an icmp of its block: cmp, then cmov
+                if ins.opname == "select" and _scalar_int(ins.type):
+                    c = ins.operands[0]
+                    if getattr(c, "opname", None) == "icmp" and getattr(c, "parent", None) is bb and \
+                            self.uses.get(id(c), 0) == 1 and id(c) not in self.k:
+                        self.fused.add(id(c))
+                        self.selfuse.add(id(c))
             term = ins_list[-1] if ins_list else None
             if term is not None and term.opname == "br" and len(term.operands) == 3:
                 c = term.operands[0]
@@ -1295,9 +1303,18 @@ class FnGen:
         a.label(self.lab + "@start")
         a.e(0x55)
         a.mov_rr(RBP, RSP)
-        a.e(0x56, 0x57, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57)   # rsi rdi rbx r12 r13 r14 r15
         a.raw_rr([0x81], 5, RSP)
-        a.b.extend(struct.pack("<i", frame - 56))
+        a.b.extend(struct.pack("<i", frame))
+        # the callee-saved registers this function writes (rdi / rsi only on Windows, where they are callee-saved),
+        # kept at [rbp-8] ... [rbp-56]: a short function saves none
+        used = set(self.preg.values()) | {r for r, kind in self.inreg.values() if kind != "x"}
+        if self.vec:
+            used |= {RBX, 12, 13, 14, 15}                     # (vector loops take free registers as scratch)
+        self.saved = [(r, off) for r, off in ((RSI, -8), (RDI, -16), (RBX, -24), (12, -32), (13, -40), (14, -48),
+                                               (15, -56))
+                      if (r in (RSI, RDI) and self.win) or (r not in (RSI, RDI) and r in used)]
+        for r, off in self.saved:
+            a.store(RBP, off, r)
         for x, off in self.xsave.items():
             a.raw_rm([0x0F, 0x11], x, RBP, off, w=False, pre=(0x66,))     # movupd [rbp+off], x
         self.take_args()
@@ -1325,9 +1342,10 @@ class FnGen:
         a.label(self.lab + "@exit")
         for x, off in self.xsave.items():
             a.raw_rm([0x0F, 0x10], x, RBP, off, w=False, pre=(0x66,))     # movupd x, [rbp+off]
-        a.lea(RSP, RBP, -56)
-        a.e(0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B)  # pop r15 r14 r13 r12 rbx
-        a.e(0x5F, 0x5E, 0x5D)                               # pop rdi; pop rsi; pop rbp
+        for r, off in self.saved:
+            a.load(r, RBP, off)
+        a.mov_rr(RSP, RBP)
+        a.e(0x5D)                                           # pop rbp
         a.ret()
 
     def layout(self):
@@ -1829,6 +1847,24 @@ class FnGen:
     def op_select(self, ins, bb):
         a = self.a
         cond, x, y = ins.operands
+        if _scalar_int(ins.type) and id(cond) in self.selfuse:
+            D = self.dest(ins, "i")
+            locs = [self.where(v, "i") for v in cond.operands]
+            if D in (RAX, RCX, RDX) or any(w is not None and w[0] == "reg" and w[1] == D for w in locs):
+                D = None
+            if D is not None:
+                self.int_into(RDX, x)
+                self.int_into(D, y)
+                self.compare(cond.operands[0], cond.operands[1], cond.op)
+                a.cmov(CC[ICC[cond.op]], D, RDX)
+                return self.put_int(ins, r=D)
+            self.compare(cond.operands[0], cond.operands[1], cond.op)
+            a.setcc(CC[ICC[cond.op]], RDX)                  # (the condition kept, then the values loaded)
+            self.int_into(RCX, y)
+            self.int_into(RAX, x)
+            a.alu("test", RDX, RDX)
+            a.cmov(CC["e"], RAX, RCX)
+            return self.put_int(ins, clean=True)
         if _scalar_int(ins.type):
             self.int_into(RCX, y)
             self.int_into(RAX, x)

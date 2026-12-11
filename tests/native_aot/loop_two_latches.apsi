@@ -1,0 +1,24 @@
+# Nested loops with two versions of an inner loop (each with its own back edge to the outer loop): loop-invariant
+# code motion must treat every back edge of a loop as part of it (Apsi's x86-64 back end).
+@native
+fn sim(steps: Int, nb: Int) -> Float:
+    let x = zeros(5)
+    let v = zeros(5)
+    for i in 0..nb:
+        x[i] = i * 1.5 + 0.25
+        v[i] = 0.1 * i
+    for s in 0..steps:
+        for i in 0..nb:
+            for j in i + 1..nb:
+                let d = x[i] - x[j]
+                let mag = 0.01 / (d * d + 1.0)
+                v[i] -= d * mag
+                v[j] += d * mag
+        for i in 0..nb:
+            x[i] += 0.01 * v[i]
+    var e = 0.0
+    for i in 0..nb:
+        e += x[i] * (i + 1) + v[i]
+    return e
+
+print(sim(0, 5), sim(1, 5), sim(2, 5), sim(3, 2), sim(5, 3))
