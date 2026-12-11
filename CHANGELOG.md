@@ -3,6 +3,10 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- `use netgame` (docs/NETGAME.md): UDP game networking in both engines: hybrid X25519 + ML-KEM-512 handshake with an
+  optional key, every packet sealed with ChaCha20-Poly1305 with replay protection, cookies against spoofing and
+  amplification, unreliable and reliable ordered messages of any size (tested with 30 % and 50 % packet loss),
+  delta compression, round-trip time and loss per player.
 - `gfx.window`: native windows (X11, Win32) with keyboard and mouse input, presented through a Vulkan swap chain
   (resizes, vsync or lowest-latency modes, sRGB); both engines, checked by screenshots under Xvfb
   (tests/test_gfx_window.py). Not run on Windows yet; no macOS window yet.

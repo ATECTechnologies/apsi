@@ -1,0 +1,45 @@
+use netgame
+
+# a server and a client in one program (two endpoints), over the loopback
+let server = netgame.host(0, max_players=4, key="our secret", game="test")
+let port = server.port()
+let client = netgame.connect("127.0.0.1", port, key="our secret", game="test")
+var done = false
+var got = []
+var server_saw = []
+var steps = 0
+let big = bytes(list(range(256)) * 300)
+let t0 = clock()
+while not done and clock() - t0 < 30s:
+    steps += 1
+    for ev in server.update():
+        if ev[0] == "connect":
+            server_saw.append("connect")
+        elif ev[0] == "message":
+            if ev[3]:
+                got.append(ev[2])
+                server.send(ev[1], b"echo " + ev[2][:10], reliable=true)
+            else:
+                server_saw.append("state")
+    for ev in client.update():
+        if ev[0] == "connect":
+            for i in range(50):
+                client.send(0, f"hello {i}".encode(), reliable=true)
+            client.send(0, big, reliable=true)
+            client.send(0, b"position 1 2 3", reliable=false)
+        elif ev[0] == "message" and ev[2] == b"echo " + big[:10]:
+            done = true
+print("server saw", server_saw[0], "in order", got[:50] == [f"hello {i}".encode() for i in range(50)], "big", got[50] == big)
+print("players", server.players(), "client connected", client.connected())
+let st = client.stats()
+print("stats", st["rtt_ms"] >= 0.0, st["sent"] > 77000)
+# delta: a 10 000-byte state where 3 bytes changed
+var a = bytearray(10000)
+var b = bytearray(10000)
+b[10] = 7
+b[5000] = 1
+b[9999] = 255
+let d = netgame.delta(bytes(a), bytes(b))
+print("delta bytes", len(d), "back", netgame.undelta(bytes(a), d) == bytes(b))
+client.close()
+server.close()

@@ -3135,6 +3135,8 @@ static const TEnt tensor_overrides[] = {
 #include "apsi_crypto.c"
 #include "apsi_pqc.c"
 #include "apsi_pqclib.c"
+#include "apsi_netgame.c"
+#include "apsi_netglue.c"
 #include "apsi_linalg.c"
 #include "apsi_lib.c"
 #include "apsi_frame.c"
@@ -3153,6 +3155,7 @@ ABuiltinFn a_tensor_builtin(const char *name, int override_only) {
     if (override_only) return NULL;
     if (name[0] == '_' && name[1] == '_') for (const TEnt *e = lib_builtins; e->name; e++) if (!strcmp(e->name, name)) return e->fn;
     if (name[0] == '_' && name[1] == '_') for (const TEnt *e = gfx_builtins; e->name; e++) if (!strcmp(e->name, name)) return e->fn;
+    if (name[0] == '_' && name[1] == '_') for (const TEnt *e = ng_builtins; e->name; e++) if (!strcmp(e->name, name)) return e->fn;
     for (const TEnt *e = lib_globals; e->name; e++) if (!strcmp(e->name, name)) return e->fn;
     for (const TEnt *e = tensor_builtins; e->name; e++) if (!strcmp(e->name, name)) return e->fn;
     return NULL;

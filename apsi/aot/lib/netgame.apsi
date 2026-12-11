@@ -1,0 +1,45 @@
+# use netgame in compiled programs (as apsi/netgame.py; the protocol: apsi_netgame.c)
+
+class Endpoint:
+    fn __init__(self, server, host, port, max_players, key, game):
+        self.server = server
+        self.id = __ng_open(server, host, port, max_players, key, str(game))
+
+    fn update(self) = __ng_update(self.id) if self.id > 0 else []
+
+    fn send(self, peer, data, reliable=true):
+        __ng_send(self.id, peer, data, reliable)
+
+    fn players(self):
+        var out = []
+        for p in range(256 if self.server else 1):
+            if __ng_info(self.id, "connected", p):
+                out.append(p)
+        return out
+
+    fn broadcast(self, data, reliable=true, skip=none):
+        for p in self.players():
+            if p != skip:
+                self.send(p, data, reliable)
+
+    fn connected(self, peer=0) = __ng_info(self.id, "connected", peer)
+
+    fn stats(self, peer=0):
+        let s = __ng_info(self.id, "stats", peer)
+        return {"rtt_ms": s[0], "loss": s[1], "sent": s[2], "received": s[3]}
+
+    fn kick(self, peer):
+        __ng_info(self.id, "kick", peer)
+
+    fn port(self) = __ng_info(self.id, "port", 0)
+
+    fn close(self):
+        if self.id > 0:
+            __ng_info(self.id, "close", 0)
+        self.id = 0
+
+
+fn host(port, max_players=32, key=none, game="apsi", address="") = Endpoint(true, address, port, max_players, key, game)
+fn connect(host_, port, key=none, game="apsi") = Endpoint(false, host_, port, 1, key, game)
+fn delta(base, current) = __ng_delta(base, current, false)
+fn undelta(base, d) = __ng_delta(base, d, true)

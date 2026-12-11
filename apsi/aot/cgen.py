@@ -37,8 +37,9 @@ def _builtin_names():
     lsrc = open(os.path.join(_RT, "apsi_lib.c"), encoding="utf-8").read()
     names |= set(re.findall(r'\{"(__[A-Za-z_0-9]+)", lb_[A-Za-z_0-9]+\}', lsrc))
     names |= set(re.findall(r'\{"([A-Za-z_0-9]+)", lg_[A-Za-z_0-9]+\}', lsrc))
-    gsrc = open(os.path.join(_RT, "apsi_gfxglue.c"), encoding="utf-8").read()
-    names |= set(re.findall(r'\{"(__[A-Za-z_0-9]+)", lb_[A-Za-z_0-9]+\}', gsrc))
+    for glue in ("apsi_gfxglue.c", "apsi_netglue.c"):
+        gsrc = open(os.path.join(_RT, glue), encoding="utf-8").read()
+        names |= set(re.findall(r'\{"(__[A-Za-z_0-9]+)", lb_[A-Za-z_0-9]+\}', gsrc))
     exc = re.search(r"a_exc_names\[A_NEXC\] = \{(.*?)\};", src, re.S).group(1)
     names |= set(re.findall(r'"([A-Za-z]+)"', exc))
     return names | {"cload", "ptr_f64", "ptr_f32", "ptr_i64", "ptr_i32", "ptr_u8", "ptr_void", "void", "cstr", "u8",

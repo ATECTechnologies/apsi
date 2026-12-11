@@ -1,0 +1,14 @@
+use netgame
+
+let server = netgame.host(0, key="right", game="test")
+let client = netgame.connect("127.0.0.1", server.port(), key="wrong", game="test")
+var events = []
+let t0 = clock()
+var steps = 0
+while steps < 3000:
+    steps += 1
+    for ev in server.update():
+        events.append("server " + ev[0])
+    for ev in client.update():
+        events.append("client " + ev[0])
+print("events", events, "connected", client.connected())
