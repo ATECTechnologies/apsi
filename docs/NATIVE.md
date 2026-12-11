@@ -667,16 +667,25 @@ by the clang that compiles the program (Apsi's LLVM IR builder is pure Python, b
 `APSI_NATIVE_OBJ=clang` chooses that way even when `llvmlite` is installed. Tested with llvmlite blocked: the
 converted 5-task benchmark ran in 0.110 s (0.100 s with llvmlite's LLVM), same results.
 
-Apsi also has its own x86-64 back end (`apsi/native/x64.py`, optimizer in `apsi/native/x64opt.py`): it turns
-the same LLVM IR into an object file (ELF on Linux, COFF on Windows) in Python, with no LLVM at all. It is used when
-neither llvmlite nor clang is there, or with `APSI_NATIVE_OBJ=apsi`. Before making code it optimizes the IR:
+Apsi has its own x86-64 back end (`apsi/native/x64.py`, optimizer in `apsi/native/x64opt.py`). It turns the
+same LLVM IR into an object file (ELF on Linux, COFF on Windows) in Python, with no LLVM at all.
+
+It is the default on x86-64 processors. LLVM is the second choice, which a user can pick for one run with
+`APSI_NATIVE_OBJ=llvm` (llvmlite's LLVM, or clang without it) or `APSI_NATIVE_OBJ=clang`, or for a whole project:
+
+```toml
+[build]
+backend = "llvm"
+```
+
+On other processors (ARM) LLVM is used. Before making code it optimizes the IR:
 inlining, mem2reg (SSA), constant folding, dead code (mark and sweep), jump threading, value numbering, loop-invariant
 code motion, overflow checks a counting loop cannot fail, Python's `x % 2**k` / `x // 2**k` as masks and shifts.
 The code generator allocates registers over whole functions (linear scan with loop-depth spill weights, phi
 coalescing, callee-saved registers for values that live across calls), folds list indexing into addressing modes,
 turns overflow checks into `jo`, lays error paths out of the hot path, and runs map loops (`d[j] = f(a[j-1], b[j],
 ...)`) two elements at a time with SSE2 after a run-time overlap check. Nothing reorders floating-point arithmetic:
-results are bit for bit those of the LLVM build. `parallel for` loops keep LLVM or the ordinary body. The
+results are bit for bit those of the LLVM build. `parallel for` loops are made by it too. The
 converted 5-task benchmark (n-body, Mandelbrot, Jacobi, Van der Pol, Collatz) took 0.110 s with it and 0.096 s
 with LLVM (2-core VM); n-body, Mandelbrot and Van der Pol are within 10 % of LLVM, Jacobi is 0.006 s against
 0.004 s (LLVM uses 4-wide AVX). Tested: the native test programs and random integer and float programs (with

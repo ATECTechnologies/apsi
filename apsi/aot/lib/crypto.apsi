@@ -32,3 +32,12 @@ fn b64encode(text) = __b64enc(_b(text), false)
 fn b64decode(text) = __b64dec(_b(text))
 
 fn b64url_encode(text) = __b64enc(_b(text), true)
+
+# authenticated encryption (ChaCha20-Poly1305, RFC 8439): the same tokens as apsi run --python
+fn encrypt(data, key, aad="") = __encrypt(data, key, _b(aad))
+
+fn decrypt(token, key, aad="") = __decrypt(str(token), key, _b(aad))
+
+fn new_key() = __new_key()
+
+fn key_from_password(password, salt, n=32768, r=8, p=1) = __key_from_password(str(password), _b(salt), int(n), int(r), int(p))

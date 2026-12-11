@@ -1945,7 +1945,7 @@ BI(lb_disk_free) {
 
 static const TEnt lib_builtins[] = {
     {"__hash", lb_hash}, {"__pbkdf2", lb_pbkdf2}, {"__hmac", lb_hmac}, {"__b64enc", lb_b64enc}, {"__b64dec", lb_b64dec}, {"__crc32", lb_crc32},
-    {"__secure_eq", lb_secure_eq}, {"__random_bytes", lb_random_bytes}, {"__secure_randint", lb_secure_randint},
+    {"__secure_eq", lb_secure_eq}, {"__encrypt", lb_encrypt}, {"__decrypt", lb_decrypt}, {"__new_key", lb_new_key}, {"__key_from_password", lb_key_from_password}, {"__random_bytes", lb_random_bytes}, {"__secure_randint", lb_secure_randint},
     {"__password_hash", lb_password_hash}, {"__password_verify", lb_password_verify},
     {"__la", lb_la}, {"__fft", lb_fft}, {"__special", lb_special}, {"__conv2d", lb_conv2d}, {"__maxpool2d", lb_maxpool2d},
     {"__time", lb_time}, {"__sleep", lb_sleep}, {"__fs", lb_fs}, {"__st_load", lb_st_load}, {"__st_save", lb_st_save},

@@ -71,6 +71,14 @@ def _report(err, source, filename):
         print(_red(err.format(source, filename)), file=sys.stderr)
 
 
+def _backend():
+    try:
+        from .aot.llvm_native import backend_choice
+        return backend_choice()
+    except Exception:                                         # noqa: BLE001
+        return os.environ.get("APSI_NATIVE_OBJ", "")
+
+
 def _project_defaults(args):
     """Fill --profile / --allow-* from apsi.toml [run] when the command line does not set them."""
     if getattr(args, "_project_applied", False):
@@ -172,7 +180,7 @@ def _aot_wanted(args):
 def _aot_key(args, entry, perms):
     import hashlib
     from . import __version__
-    h = hashlib.sha256(f"{__version__}|{perms}|{entry}|{os.environ.get('APSI_FRONTEND', 'python')}|{os.environ.get('APSI_NATIVE_FAST', '0')}|{os.environ.get('APSI_NATIVE_OBJ', '')}".encode())
+    h = hashlib.sha256(f"{__version__}|{perms}|{entry}|{os.environ.get('APSI_FRONTEND', 'python')}|{os.environ.get('APSI_NATIVE_FAST', '0')}|{_backend()}".encode())
     pkg = os.path.dirname(os.path.abspath(__file__))
     for root, dirs, files in [w for d in ("aot", "selfhost", "native") for w in os.walk(os.path.join(pkg, d))]:
         # a changed runtime or compiler (the Python one or the self-hosted one): rebuild

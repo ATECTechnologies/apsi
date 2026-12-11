@@ -204,6 +204,35 @@ is turned off.
 | 7. Resource limits | memory exhaustion and runaway programs | `--max-memory`, `--timeout` |
 | 8. Integrity | a modified runtime or installer | `apsi verify`, installer SHA-256 check |
 
+## 0. Encrypting data: `crypto.encrypt` / `crypto.decrypt`
+
+```apsi
+use crypto
+let key = crypto.new_key()                          # keep it secret (an environment variable, a vault)
+let token = crypto.encrypt("card on file: 4111…", key, aad="user-42")
+print(crypto.decrypt(token, key, aad="user-42"))    # the text again
+```
+
+- **Algorithm:** ChaCha20-Poly1305 (RFC 8439), the authenticated cipher of TLS 1.3 and WireGuard.
+  - A token cannot be read without the key.
+  - A changed token does not open.
+  - A token opened with a different `aad` does not open either. `aad` binds the data to, for example, the user it
+    belongs to, so a token copied to another user's row is refused.
+- **Nonces:** every token has its own 12-byte random nonce, so encrypting the same text twice gives two different
+  tokens.
+- **Data types:** `encrypt` takes Str or bytes, and `decrypt` gives back the same kind.
+- **Keys:**
+  - `crypto.new_key()` makes a random 256-bit key.
+  - `crypto.key_from_password(password, salt)` derives one with scrypt (memory-hard, n = 2^15). Keep a random salt
+    (`crypto.random_token()`) next to the data.
+- **Errors:** a wrong key, a changed token and a changed `aad` give one error that does not say which of the three
+  it was.
+- **Token format:** `apsi1.` followed by Base64url of nonce, ciphertext and 16-byte tag.
+  - `apsi run --python` and the own runtime make and open the same tokens.
+  - The Python code is checked against the RFC's test vector and the `cryptography` package.
+  - The own runtime's C code is checked against the Python code: each opens the other's tokens
+    (`tests/test_crypto_aead.py`).
+
 ## 1. Permissions and profiles
 
 ```

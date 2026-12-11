@@ -534,11 +534,32 @@ def _clang():
     return (cc, v.splitlines()[0] if v else "") if "clang" in v.lower() else None
 
 
+def backend_choice():
+    """The back end that makes machine code: APSI_NATIVE_OBJ, else apsi.toml [build] backend, else "apsi" (Apsi's
+    own, on x86-64). "llvm" (llvmlite's LLVM, then clang) and "clang" are the second choice a user can pick; on other
+    processors (ARM) LLVM is used, as Apsi's own back end makes x86-64 code only."""
+    w = os.environ.get("APSI_NATIVE_OBJ", "").strip().lower()
+    if not w:
+        try:
+            from ..project import load_project
+            _root, cfg = load_project()
+            w = str(((cfg or {}).get("build", {}) if isinstance(cfg, dict) else {}).get("backend", "")).lower()
+        except BaseException:                    # noqa: BLE001 - no project: the default
+            w = ""
+    if w in ("", "auto", "apsi", "own"):
+        import platform
+        if platform.machine().lower() in ("x86_64", "amd64"):
+            return "apsi"
+        return "llvm"
+    return "clang" if w == "clang" else "llvm"
+
+
 def target_id():
-    """What an object's code depends on besides its IR: the LLVM that makes it and the processor."""
-    if os.environ.get("APSI_NATIVE_OBJ", "") == "apsi":
+    """What an object's code depends on besides its IR: the back end that makes it and the processor."""
+    choice = backend_choice()
+    if choice == "apsi":
         return ("apsi", ("apsi-x64", "1"), None)
-    if os.environ.get("APSI_NATIVE_OBJ", "") != "clang":
+    if choice != "clang":
         try:
             from ..native import engine as E
             eng = E.engine()

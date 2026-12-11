@@ -3,6 +3,14 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- Apsi's own x86-64 back end is the default way to make machine code. LLVM is the second choice: set
+  `APSI_NATIVE_OBJ=llvm` / `clang`, or `[build] backend = "llvm"` in apsi.toml. It is also used on ARM.
+  `tests/test_native_aot.py` passes with both back ends.
+- `crypto.encrypt` / `crypto.decrypt`: authenticated encryption (ChaCha20-Poly1305, RFC 8439) of Str or bytes, with
+  `aad`.
+  - `crypto.new_key()` makes a key, and `crypto.key_from_password()` derives one with scrypt.
+  - The host and the own runtime use the same token format, and each opens the other's tokens.
+  - The host's code is checked against the RFC's test vector and against the `cryptography` package.
 - More code becomes machine code in own-runtime builds:
   - tensor parameters (read and written);
   - lists the function sets in place;

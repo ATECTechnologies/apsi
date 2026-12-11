@@ -128,8 +128,6 @@ def compile_loop(loop, table, cache_dir):
         fd = A.FnDef(f"__ploop_{L}", [], params, None, body, False, [], False, line=L, col=Col)
         from .llvm_native import emit_object, target_id
         tid = target_id()
-        if tid[0] == "apsi":
-            return None                     # parallel loops need threads: not in Apsi's own back end yet
         triple = tid[1] if tid[0] == "llvmlite" else tid[1][1]
         variants = []
         objs = []
@@ -174,8 +172,13 @@ def compile_loop(loop, table, cache_dir):
                 continue
             tag = hashlib.sha256((text + triple).encode()).hexdigest()[:20]
             sym = f"apsi_ploop_{tag}"
-            text = text.replace("apsi_ploop_HASH", sym)
-            obj = emit_object(text, cache_dir, "ploop")
+            try:
+                if tid[0] == "apsi":                # (Apsi's own back end reads the module itself)
+                    obj = emit_object(text, cache_dir, "ploop", module=m, rename={"apsi_ploop_HASH": sym})
+                else:
+                    obj = emit_object(text.replace("apsi_ploop_HASH", sym), cache_dir, "ploop")
+            except Exception:                       # noqa: BLE001 - this variant cannot be made
+                continue
             code = "".join(({"f8": "D", "f4": "S"}[el] + str(nd)) if k == "a" else ("F" if nm == red else k)
                            for (k, nd), nm in zip(kinds, order))   # F: the total must already be a Float
             variants.append((sym, code))

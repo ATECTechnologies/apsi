@@ -609,15 +609,19 @@ Available everywhere without `use`. Grouped by first letter; the signature shows
 
 Load a module with `use NAME` (all its names) or `use NAME as n` (then `n.member`).
 
-### `use crypto` — 11 names
+### `use crypto` — 15 names
 
 | Name | What it is |
 |---|---|
 | `b64decode(text)` | function |
 | `b64encode(text)` | function |
+| `decrypt(token, key, aad="")` | What `encrypt` was given (Str or bytes); an error when the key, the token or the aad differs. |
+| `encrypt(data, key, aad="")` | Authenticated encryption (ChaCha20-Poly1305, RFC 8439) of Str or bytes into a text token. |
 | `hash(data, algo='sha256')` | function |
 | `hmac_sign(key, message, algo='sha256')` | function |
 | `hmac_verify(key, message, signature, algo='sha256')` | function |
+| `key_from_password(password, salt, n=32768, r=8, p=1)` | A 256-bit key from a password and a salt (scrypt). |
+| `new_key()` | A new random 256-bit key, as 43 characters of Base64url. |
 | `password_hash(password, n=16384, r=8, p=1)` | Salted password hash to store in a database. |
 | `password_verify(password, stored)` | function |
 | `random_hex(nbytes=32)` | function |

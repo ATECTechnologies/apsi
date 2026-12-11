@@ -138,8 +138,170 @@ def b64decode(text):
     return base64.b64decode(_bytes(text)).decode("utf-8", "replace")
 
 
+# ------------------------------------------------------------------------------ authenticated encryption
+# ChaCha20-Poly1305 (RFC 8439), the AEAD of TLS 1.3 and WireGuard. The native runtime has the same code in C
+# (apsi/aot/rt/apsi_crypto.c); both are checked against the RFC's test vectors and against each other.
+# A token is "apsi1." + Base64url(nonce (12 random bytes) || ciphertext || tag (16 bytes)); the first byte of the
+# plaintext says whether it was Str (0) or bytes (1), so decrypt gives back what was encrypted.
+_M32 = 0xFFFFFFFF
+TOKEN_PREFIX = "apsi1."
+
+
+def _rotl(v, c):
+    return ((v << c) & _M32) | (v >> (32 - c))
+
+
+def _chacha_block(key, counter, nonce):
+    import struct
+    st = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574, *struct.unpack("<8I", key), counter & _M32,
+          *struct.unpack("<3I", nonce)]
+    x = list(st)
+
+    def qr(a, b, c, d):
+        x[a] = (x[a] + x[b]) & _M32; x[d] = _rotl(x[d] ^ x[a], 16)
+        x[c] = (x[c] + x[d]) & _M32; x[b] = _rotl(x[b] ^ x[c], 12)
+        x[a] = (x[a] + x[b]) & _M32; x[d] = _rotl(x[d] ^ x[a], 8)
+        x[c] = (x[c] + x[d]) & _M32; x[b] = _rotl(x[b] ^ x[c], 7)
+    for _ in range(10):
+        qr(0, 4, 8, 12); qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15)
+        qr(0, 5, 10, 15); qr(1, 6, 11, 12); qr(2, 7, 8, 13); qr(3, 4, 9, 14)
+    return struct.pack("<16I", *[(a + b) & _M32 for a, b in zip(x, st)])
+
+
+def _chacha_xor(key, counter, nonce, data):
+    out = bytearray(len(data))
+    for i in range(0, len(data), 64):
+        ks = _chacha_block(key, counter + i // 64, nonce)
+        chunk = data[i:i + 64]
+        out[i:i + len(chunk)] = bytes(a ^ b for a, b in zip(chunk, ks))
+    return bytes(out)
+
+
+def _poly1305(key, msg):
+    r = int.from_bytes(key[:16], "little") & 0x0ffffffc0ffffffc0ffffffc0fffffff
+    s = int.from_bytes(key[16:32], "little")
+    p = (1 << 130) - 5
+    acc = 0
+    for i in range(0, len(msg), 16):
+        n = int.from_bytes(msg[i:i + 16] + b"\x01", "little")
+        acc = (acc + n) * r % p
+    return ((acc + s) & ((1 << 128) - 1)).to_bytes(16, "little")
+
+
+def _pad16(n):
+    return b"\0" * (-n % 16)
+
+
+def _aead_mac(otk, aad, ct):
+    import struct
+    return _poly1305(otk, aad + _pad16(len(aad)) + ct + _pad16(len(ct)) + struct.pack("<QQ", len(aad), len(ct)))
+
+
+def _fast_aead():
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+        return ChaCha20Poly1305
+    except Exception:                                          # noqa: BLE001 - not installed: the code above
+        return None
+
+
+def aead_seal(key, nonce, plaintext, aad=b""):
+    """ChaCha20-Poly1305: ciphertext || tag"""
+    f = _fast_aead()
+    if f is not None:
+        return f(key).encrypt(nonce, plaintext, aad)
+    ct = _chacha_xor(key, 1, nonce, plaintext)
+    return ct + _aead_mac(_chacha_block(key, 0, nonce)[:32], aad, ct)
+
+
+def aead_open(key, nonce, sealed, aad=b""):
+    """the plaintext, or None when the tag does not match (wrong key, changed data or aad)"""
+    if len(sealed) < 16:
+        return None
+    f = _fast_aead()
+    if f is not None:
+        try:
+            return f(key).decrypt(nonce, sealed, aad)
+        except Exception:                                      # noqa: BLE001 - InvalidTag
+            return None
+    ct, tag = sealed[:-16], sealed[-16:]
+    if not hmac.compare_digest(_aead_mac(_chacha_block(key, 0, nonce)[:32], aad, ct), tag):
+        return None
+    return _chacha_xor(key, 1, nonce, ct)
+
+
+def _ub64(t):
+    t = str(t)
+    return base64.urlsafe_b64decode(t + "=" * (-len(t) % 4))
+
+
+def _key(key, what):
+    if isinstance(key, (bytes, bytearray)) and len(key) == 32:
+        return bytes(key)
+    try:
+        k = _ub64(key) if isinstance(key, str) else None
+    except (ValueError, TypeError):
+        k = None
+    if k is None or len(k) != 32:
+        raise RuntimeErr(f"{what}: the key must be 32 bytes, or the text crypto.new_key() / "
+                         "crypto.key_from_password() gives (43 characters of Base64url)")
+    return k
+
+
+def new_key():
+    """A new random 256-bit key, as text (43 characters of Base64url): keep it secret, e.g. in an environment
+    variable."""
+    return base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
+
+
+def key_from_password(password, salt, n=2 ** 15, r=8, p=1):
+    """A 256-bit key from a password and a salt (scrypt, memory-hard): the same password and salt give the same key.
+    Use a random salt per user or per file (crypto.random_token()) and keep it next to the data."""
+    if not str(salt):
+        raise RuntimeErr("key_from_password: give a salt (crypto.random_token() makes one); keep it with the data")
+    dk = hashlib.scrypt(_bytes(password), salt=_bytes(salt), n=int(n), r=int(r), p=int(p), dklen=32,
+                        maxmem=256 * 1024 * 1024)
+    return base64.urlsafe_b64encode(dk).decode().rstrip("=")
+
+
+def encrypt(data, key, aad=""):
+    """Authenticated encryption (ChaCha20-Poly1305): a text token that only the same key opens. Anyone can see the
+    token's length, but not its content; a changed token, or a changed aad, fails to decrypt. aad: text bound to the
+    token without being encrypted (e.g. the user id the data belongs to), given again to decrypt."""
+    k = _key(key, "encrypt")
+    if isinstance(data, str):
+        body = b"\0" + data.encode("utf-8")
+    elif isinstance(data, (bytes, bytearray)):
+        body = b"\1" + bytes(data)
+    else:
+        raise RuntimeErr("encrypt takes Str or bytes")
+    nonce = secrets.token_bytes(12)
+    sealed = aead_seal(k, nonce, body, _bytes(aad))
+    return TOKEN_PREFIX + base64.urlsafe_b64encode(nonce + sealed).decode().rstrip("=")
+
+
+def decrypt(token, key, aad=""):
+    """What encrypt() was given (Str or bytes). Fails when the key is not the one that made the token, or the
+    token or the aad was changed (they cannot be told apart, by design)."""
+    k = _key(key, "decrypt")
+    t = str(token)
+    if not t.startswith(TOKEN_PREFIX):
+        raise RuntimeErr("decrypt: not a token made by crypto.encrypt (it starts with 'apsi1.')")
+    try:
+        raw = _ub64(t[len(TOKEN_PREFIX):])
+    except (ValueError, TypeError):
+        raw = b""
+    if len(raw) < 12 + 16 + 1:
+        raise RuntimeErr("decrypt: the token is cut short or is not Base64url")
+    body = aead_open(k, raw[:12], raw[12:], _bytes(aad))
+    if body is None:
+        raise RuntimeErr("decrypt: the token does not open with this key (a different key, or the token or the "
+                         "aad was changed)")
+    return body[1:].decode("utf-8") if body[:1] == b"\0" else body[1:]
+
+
 def module():
-    return {"hash": hash, "hmac_sign": hmac_sign, "hmac_verify": hmac_verify,
+    return {"encrypt": encrypt, "decrypt": decrypt, "new_key": new_key, "key_from_password": key_from_password,"hash": hash, "hmac_sign": hmac_sign, "hmac_verify": hmac_verify,
             "secure_equal": secure_equal, "random_token": random_token,
             "random_hex": random_bytes_hex, "secure_randint": secure_randint,
             "password_hash": password_hash, "password_verify": password_verify,
