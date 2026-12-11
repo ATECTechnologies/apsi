@@ -1,0 +1,6 @@
+1222 2470 1172
+secret message
+refused: pqc.open: the token does not open with this key (another key, or the token or the aad was changed)
+4627 true false
+true
+pqc.keypair: 2048-bit security does not exist for post-quantum keys: the highest NIST level is 256 bits (level 5: ML-KEM-1024, ML-DSA-87); seal adds a second, unrelated cipher on top

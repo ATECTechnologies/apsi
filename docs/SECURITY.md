@@ -233,6 +233,74 @@ print(crypto.decrypt(token, key, aad="user-42"))    # the text again
   - The own runtime's C code is checked against the Python code: each opens the other's tokens
     (`tests/test_crypto_aead.py`).
 
+## 0b. Post-quantum cryptography: `use pqc`
+
+Keys that a quantum computer will not break, from the NIST standards, in Apsi's own C code (the same in compiled
+programs and `apsi run --python`):
+
+```
+use pqc
+let (public, secret) = pqc.keypair(3)                 # give `public` to senders, keep `secret`
+let token = pqc.seal(public, "card 4111 ...", aad="user 7")
+pqc.open(secret, token, aad="user 7")                 # "card 4111 ..."
+
+let (pk, sk) = pqc.sign_keypair(3)
+let sig = pqc.sign(sk, "pay 10 to bob", context="bank")
+pqc.verify(pk, "pay 10 to bob", sig, context="bank")  # true
+
+let (ek, dk) = pqc.kem_keypair(5)                     # ML-KEM alone
+let (shared, ct) = pqc.encapsulate(ek)
+pqc.decapsulate(dk, ct) == shared                     # true
+```
+
+**Levels.** 1, 3 or 5 (or 128, 192, 256 bits of security): ML-KEM-512 / 768 / 1024 and ML-DSA-44 / 65 / 87.
+These are the standards' parameter sets; other sizes do not exist for these algorithms. Below 128 bits is
+breakable and refused; above 256 bits there is no standardized parameter set, and Apsi refuses the request with a
+message rather than inventing one.
+
+**`seal` is layered.**
+- The key exchange runs X25519 and ML-KEM together, and the message keys come from both. They stay secret while
+  either one holds: X25519 against a quantum computer would fall, and ML-KEM against a future flaw.
+- The data is encrypted with Ascon-AEAD128 (NIST SP 800-232, a permutation design) inside ChaCha20-Poly1305 (an ARX
+  design). Opening needs both, and both are bound to the header and to `aad`.
+- Every token has fresh keys. Any changed byte, a different key or a different `aad` is refused with one and the same
+  message.
+
+**Signatures** are hedged: fresh randomness each time, with the FIPS 204 fallback to deterministic signing.
+`context` (up to 255 bytes) binds a signature to its use.
+
+**What was checked.** Every function was tested against the standards' known-answer vectors, and the layered
+format was tested for tampering (`tests/test_pqc.py`):
+
+| Algorithm | Checked against | Result |
+|---|---|---|
+| ML-KEM | NIST ACVP: key generation, encapsulation, decapsulation, both key checks | 240 / 240 |
+| ML-DSA | NIST ACVP: key generation 75, signing 270, verification 135 (pure, internal and external-mu interfaces) | 480 / 480 |
+| X25519 | RFC 7748, and 200 random exchanges against `cryptography` | all |
+| Ascon-AEAD128 | the Ascon team's KAT | 1089 / 1089 |
+| ChaCha20-Poly1305 | `cryptography` | all |
+
+Pre-hash ML-DSA (HashML-DSA) is not implemented.
+
+**Design.**
+- Secret-dependent work has no branches and no secret-indexed memory, and the implicit rejection is a masked copy.
+  This is checked by reading the code; no timing analysis tool has been run.
+- Keys, nonces and shared secrets are wiped after use.
+
+Speed on this machine (2-core VM, one core, microseconds per operation, best of 3):
+
+| Parameter set | key pair | encapsulate / sign | decapsulate / verify |
+|---|---|---|---|
+| ML-KEM-512 | 49.5 | 55.1 | 72.3 |
+| ML-KEM-768 | 75.6 | 84.6 | 109.1 |
+| ML-KEM-1024 | 113.8 | 123.7 | 150.6 |
+| ML-DSA-44 | 129.4 | 484.8 | 140.6 |
+| ML-DSA-65 | 241.0 | 914.3 | 229.8 |
+| ML-DSA-87 | 369.5 | 1015.3 | 376.9 |
+
+These are portable C. There is no AVX2 version yet, and the code has not been compared with other implementations
+on this machine.
+
 ## 1. Permissions and profiles
 
 ```

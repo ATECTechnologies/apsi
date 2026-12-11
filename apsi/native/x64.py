@@ -1777,10 +1777,15 @@ class FnGen:
             self.sext(RAX, st.width)
             return self.put_int(ins)
         if op == "sitofp" and _is_dbl(dt):
-            self.int_into(RAX, src)
-            self.sext(RAX, st.width)
-            a.cvtsi2sd(0, RAX)
-            self.put_dbl(ins)
+            w = self.where(src, "i") if st.width == 64 else None
+            r = w[1] if w is not None and w[0] == "reg" else None
+            if r is None:
+                self.int_into(RAX, src)
+                self.sext(RAX, st.width)
+                r = RAX
+            d = self.dest(ins, "x")
+            a.cvtsi2sd(d, r)
+            self.put_dbl(ins, d)
             return
         if op == "fptosi" and _is_dbl(st):
             self.dbl_into(0, src)
@@ -2065,9 +2070,13 @@ class FnGen:
         if id(ptr) in self.agep and (_scalar_int(t) or _is_dbl(t)) and not atomic:
             # the value first (it may use rcx / rdx), then the address
             if _is_dbl(t):
-                self.dbl_into(1, val)
+                w = self.where(val, "x") if (hasattr(val, "opname") or _tn(val) == "Argument") else None
+                src = w[1] if w is not None and w[0] == "reg" and w[1] not in (0, 1) else None
+                if src is None:
+                    self.dbl_into(1, val)
+                    src = 1
                 base, disp = self.ptr_base(ptr, scalar=True)
-                a.movsd_store(base, disp, 1)
+                a.movsd_store(base, disp, src)                # (straight from the value's register)
             else:
                 self.int_into(RAX, val)
                 base, disp = self.ptr_base(ptr, scalar=True)
@@ -2779,6 +2788,12 @@ class FnGen:
                 if D == RCX:
                     D = RAX
             wx = self.where(x, "i")
+            wy = self.where(y, "i") if im is None else None
+            if wy is not None and wy[0] == "reg" and wy[1] == D and base in ("sadd", "smul") and \
+                    not (wx is not None and wx[0] == "reg" and wx[1] == D):
+                x, y, wx, wy = y, x, wy, wx                  # d already holds an operand: it becomes the first
+            if wy is not None and wy[0] == "reg" and wy[1] == D:
+                wy = None                                     # (y would be overwritten: through rcx)
             if im is not None and base == "smul" and wx is not None and wx[0] == "reg":
                 a.raw_rr([0x69], D, wx[1])                    # imul d, x, imm32 (x stays)
                 a.b.extend(struct.pack("<i", im))
@@ -2793,13 +2808,16 @@ class FnGen:
                 else:
                     a.alu_imm("add" if base == "sadd" else "sub", D, im)
             else:
-                self.int_into(RCX, y)
+                ry = wy[1] if wy is not None and wy[0] == "reg" else None
+                if ry is None:
+                    self.int_into(RCX, y)
+                    ry = RCX
                 if base in ("sadd", "uadd"):
-                    a.alu("add", D, RCX)
+                    a.alu("add", D, ry)
                 elif base in ("ssub", "usub"):
-                    a.alu("sub", D, RCX)
+                    a.alu("sub", D, ry)
                 elif base == "smul":
-                    a.imul(D, RCX)
+                    a.imul(D, ry)
                 else:
                     raise Unsupported(name)
             if id(ins) in self.ovf:                           # jo straight to the failure block

@@ -470,6 +470,7 @@ class Interpreter:
                 self.globals.vars.setdefault(k, v)
         self.globals.vars["einsum"] = sci.einsum
         self.modules["crypto"] = crypto.module()
+        self.modules.lazy("pqc", lambda: __import__("apsi.pqc", fromlist=["module"]).module())
         from . import hp as _hp
         self.modules["hp"] = _hp.module()
         self.modules.lazy("rt", lambda: __import__("apsi.rt", fromlist=["module"]).module(self))

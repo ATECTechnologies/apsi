@@ -1,0 +1,1005 @@
+/* Post-quantum cryptography for Apsi: ML-KEM (FIPS 203) key encapsulation and ML-DSA (FIPS 204) signatures, all
+   parameter sets (ML-KEM-512 / 768 / 1024, ML-DSA-44 / 65 / 87), written from the standards and checked against
+   NIST's ACVP vectors (tests/test_pqc.py). Self-contained (its own Keccak), constant-time in the secret paths: no
+   branch or memory index depends on a secret; the decapsulation's implicit rejection is a masked copy.
+
+   The *_internal functions take the randomness as arguments (the standards' deterministic cores, for the test
+   vectors); the library wraps them with the system's secure random generator. */
+#include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
+
+/* ------------------------------------------------------------------------------------------------ Keccak */
+#define PQ_ROL(x, n) (((x) << (n)) | ((x) >> (64 - (n))))
+static const uint64_t pq_rc[24] = {
+    0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL, 0x000000000000808bULL,
+    0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL, 0x000000000000008aULL, 0x0000000000000088ULL,
+    0x0000000080008009ULL, 0x000000008000000aULL, 0x000000008000808bULL, 0x800000000000008bULL, 0x8000000000008089ULL,
+    0x8000000000008003ULL, 0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
+    0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL};
+static void pq_keccak(uint64_t *A) {            /* Keccak-f[1600], rounds unrolled by lane (no index arithmetic) */
+    uint64_t a0 = A[0], a1 = A[1], a2 = A[2], a3 = A[3], a4 = A[4], a5 = A[5], a6 = A[6], a7 = A[7], a8 = A[8],
+             a9 = A[9], a10 = A[10], a11 = A[11], a12 = A[12], a13 = A[13], a14 = A[14], a15 = A[15], a16 = A[16],
+             a17 = A[17], a18 = A[18], a19 = A[19], a20 = A[20], a21 = A[21], a22 = A[22], a23 = A[23], a24 = A[24];
+    for (int r = 0; r < 24; r++) {
+        uint64_t c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20, c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21, c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22,
+                 c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23, c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
+        uint64_t d0 = c4 ^ PQ_ROL(c1, 1), d1 = c0 ^ PQ_ROL(c2, 1), d2 = c1 ^ PQ_ROL(c3, 1), d3 = c2 ^ PQ_ROL(c4, 1),
+                 d4 = c3 ^ PQ_ROL(c0, 1);
+        uint64_t b0 = a0 ^ d0, b1 = PQ_ROL(a6 ^ d1, 44), b2 = PQ_ROL(a12 ^ d2, 43), b3 = PQ_ROL(a18 ^ d3, 21),
+                 b4 = PQ_ROL(a24 ^ d4, 14), b5 = PQ_ROL(a3 ^ d3, 28), b6 = PQ_ROL(a9 ^ d4, 20), b7 = PQ_ROL(a10 ^ d0, 3),
+                 b8 = PQ_ROL(a16 ^ d1, 45), b9 = PQ_ROL(a22 ^ d2, 61), b10 = PQ_ROL(a1 ^ d1, 1), b11 = PQ_ROL(a7 ^ d2, 6),
+                 b12 = PQ_ROL(a13 ^ d3, 25), b13 = PQ_ROL(a19 ^ d4, 8), b14 = PQ_ROL(a20 ^ d0, 18),
+                 b15 = PQ_ROL(a4 ^ d4, 27), b16 = PQ_ROL(a5 ^ d0, 36), b17 = PQ_ROL(a11 ^ d1, 10),
+                 b18 = PQ_ROL(a17 ^ d2, 15), b19 = PQ_ROL(a23 ^ d3, 56), b20 = PQ_ROL(a2 ^ d2, 62),
+                 b21 = PQ_ROL(a8 ^ d3, 55), b22 = PQ_ROL(a14 ^ d4, 39), b23 = PQ_ROL(a15 ^ d0, 41),
+                 b24 = PQ_ROL(a21 ^ d1, 2);
+        a0 = b0 ^ (~b1 & b2) ^ pq_rc[r]; a1 = b1 ^ (~b2 & b3); a2 = b2 ^ (~b3 & b4); a3 = b3 ^ (~b4 & b0); a4 = b4 ^ (~b0 & b1);
+        a5 = b5 ^ (~b6 & b7); a6 = b6 ^ (~b7 & b8); a7 = b7 ^ (~b8 & b9); a8 = b8 ^ (~b9 & b5); a9 = b9 ^ (~b5 & b6);
+        a10 = b10 ^ (~b11 & b12); a11 = b11 ^ (~b12 & b13); a12 = b12 ^ (~b13 & b14); a13 = b13 ^ (~b14 & b10); a14 = b14 ^ (~b10 & b11);
+        a15 = b15 ^ (~b16 & b17); a16 = b16 ^ (~b17 & b18); a17 = b17 ^ (~b18 & b19); a18 = b18 ^ (~b19 & b15); a19 = b19 ^ (~b15 & b16);
+        a20 = b20 ^ (~b21 & b22); a21 = b21 ^ (~b22 & b23); a22 = b22 ^ (~b23 & b24); a23 = b23 ^ (~b24 & b20); a24 = b24 ^ (~b20 & b21);
+    }
+    A[0] = a0; A[1] = a1; A[2] = a2; A[3] = a3; A[4] = a4; A[5] = a5; A[6] = a6; A[7] = a7; A[8] = a8; A[9] = a9;
+    A[10] = a10; A[11] = a11; A[12] = a12; A[13] = a13; A[14] = a14; A[15] = a15; A[16] = a16; A[17] = a17;
+    A[18] = a18; A[19] = a19; A[20] = a20; A[21] = a21; A[22] = a22; A[23] = a23; A[24] = a24;
+}
+typedef struct { uint64_t s[25]; int rate, pos; } PqSponge;   /* absorb, then squeeze (pos: bytes used of the block) */
+static void sp_init(PqSponge *k, int rate) { memset(k, 0, sizeof *k); k->rate = rate; }
+static void sp_absorb(PqSponge *k, const uint8_t *p, size_t n) {
+    while (n--) {
+        k->s[k->pos / 8] ^= (uint64_t)*p++ << (8 * (k->pos % 8));
+        if (++k->pos == k->rate) { pq_keccak(k->s); k->pos = 0; }
+    }
+}
+static void sp_finish(PqSponge *k, uint8_t pad) {
+    k->s[k->pos / 8] ^= (uint64_t)pad << (8 * (k->pos % 8));
+    k->s[(k->rate - 1) / 8] ^= 0x80ULL << (8 * ((k->rate - 1) % 8));
+    pq_keccak(k->s);
+    k->pos = 0;
+}
+static void sp_squeeze(PqSponge *k, uint8_t *out, size_t n) {
+    while (n--) {
+        if (k->pos == k->rate) { pq_keccak(k->s); k->pos = 0; }
+        *out++ = (uint8_t)(k->s[k->pos / 8] >> (8 * (k->pos % 8)));
+        k->pos++;
+    }
+}
+/* SHA3-256 / SHA3-512 / SHAKE-128 / SHAKE-256 of up to three pieces */
+static void pq_hash(int kind, uint8_t *out, size_t outlen, const uint8_t *a, size_t na, const uint8_t *b, size_t nb,
+                    const uint8_t *c, size_t nc) {
+    PqSponge k;
+    int rate = kind == 256 ? 136 : kind == 512 ? 72 : kind == 128 ? 168 : 136;      /* 256 / 512 SHA3; 128 / -256 SHAKE */
+    sp_init(&k, rate);
+    if (na) sp_absorb(&k, a, na);
+    if (nb) sp_absorb(&k, b, nb);
+    if (nc) sp_absorb(&k, c, nc);
+    sp_finish(&k, (kind == 256 || kind == 512) ? 0x06 : 0x1F);
+    sp_squeeze(&k, out, outlen);
+}
+#define SHA3_256(o, a, na, b, nb) pq_hash(256, o, 32, a, na, b, nb, NULL, 0)
+#define SHA3_512(o, a, na, b, nb) pq_hash(512, o, 64, a, na, b, nb, NULL, 0)
+#define SHAKE256(o, no, a, na, b, nb) pq_hash(-256, o, no, a, na, b, nb, NULL, 0)
+
+/* ------------------------------------------------------------------------------------------------ ML-KEM */
+#define KQ 3329
+typedef struct { int16_t c[256]; } KPoly;
+static int16_t kzeta[128], kgamma[128];
+static int kready;
+
+static int16_t kpow(int b, int e) { int r = 1; while (e--) r = r * b % KQ; return (int16_t)r; }
+static int brv7(int i) { int r = 0; for (int k = 0; k < 7; k++) r |= ((i >> k) & 1) << (6 - k); return r; }
+static void k_init(void) {
+    if (kready) return;
+    for (int i = 0; i < 128; i++) { kzeta[i] = kpow(17, brv7(i)); kgamma[i] = kpow(17, 2 * brv7(i) + 1); }
+    kready = 1;
+}
+static int16_t kmodq(int32_t x) {                      /* constant time: x in [-2^24, 2^24] */
+    int32_t r = x % KQ;
+    r += (r >> 31) & KQ;
+    return (int16_t)r;
+}
+static void k_ntt(KPoly *f) {
+    int i = 1;
+    for (int len = 128; len >= 2; len >>= 1)
+        for (int st = 0; st < 256; st += 2 * len) {
+            int32_t z = kzeta[i++];
+            for (int j = st; j < st + len; j++) {
+                int16_t t = kmodq(z * f->c[j + len]);
+                f->c[j + len] = kmodq(f->c[j] - t);
+                f->c[j] = kmodq(f->c[j] + t);
+            }
+        }
+}
+static void k_intt(KPoly *f) {
+    int i = 127;
+    for (int len = 2; len <= 128; len <<= 1)
+        for (int st = 0; st < 256; st += 2 * len) {
+            int32_t z = kzeta[i--];
+            for (int j = st; j < st + len; j++) {
+                int16_t t = f->c[j];
+                f->c[j] = kmodq(t + f->c[j + len]);
+                f->c[j + len] = kmodq(z * (f->c[j + len] - t));
+            }
+        }
+    for (int j = 0; j < 256; j++) f->c[j] = kmodq(f->c[j] * 3303);
+}
+static void k_mul_acc(KPoly *r, const KPoly *a, const KPoly *b) {      /* r += a * b in the NTT domain */
+    for (int i = 0; i < 128; i++) {
+        int32_t a0 = a->c[2 * i], a1 = a->c[2 * i + 1], b0 = b->c[2 * i], b1 = b->c[2 * i + 1];
+        int32_t c0 = kmodq(a0 * b0 + kmodq(a1 * b1) * kgamma[i]);
+        int32_t c1 = kmodq(a0 * b1 + a1 * b0);
+        r->c[2 * i] = kmodq(r->c[2 * i] + c0);
+        r->c[2 * i + 1] = kmodq(r->c[2 * i + 1] + c1);
+    }
+}
+static void k_sample_ntt(KPoly *a, const uint8_t rho[32], uint8_t j, uint8_t i) {
+    PqSponge k;
+    uint8_t ij[2] = {j, i}, b[3];
+    sp_init(&k, 168);
+    sp_absorb(&k, rho, 32);
+    sp_absorb(&k, ij, 2);
+    sp_finish(&k, 0x1F);
+    int n = 0;
+    while (n < 256) {
+        sp_squeeze(&k, b, 3);
+        int d1 = b[0] + 256 * (b[1] & 15), d2 = (b[1] >> 4) + 16 * b[2];
+        if (d1 < KQ) a->c[n++] = (int16_t)d1;
+        if (d2 < KQ && n < 256) a->c[n++] = (int16_t)d2;
+    }
+}
+static void k_cbd(KPoly *f, int eta, const uint8_t s[32], uint8_t nonce) {
+    uint8_t buf[192];
+    SHAKE256(buf, 64 * (size_t)eta, s, 32, &nonce, 1);
+    for (int i = 0; i < 256; i++) {
+        int x = 0, y = 0;
+        for (int j = 0; j < eta; j++) {
+            int bx = 2 * i * eta + j, by = 2 * i * eta + eta + j;
+            x += (buf[bx / 8] >> (bx % 8)) & 1;
+            y += (buf[by / 8] >> (by % 8)) & 1;
+        }
+        f->c[i] = kmodq(x - y);
+    }
+}
+static void k_encode(uint8_t *out, const KPoly *f, int d) {           /* ByteEncode_d */
+    uint32_t acc = 0; int bits = 0, o = 0;
+    for (int i = 0; i < 256; i++) {
+        acc |= (uint32_t)(f->c[i] & ((1 << d) - 1)) << bits;
+        bits += d;
+        while (bits >= 8) { out[o++] = (uint8_t)acc; acc >>= 8; bits -= 8; }
+    }
+}
+static void k_decode(KPoly *f, const uint8_t *in, int d) {            /* ByteDecode_d (d = 12: mod q) */
+    uint32_t acc = 0; int bits = 0, o = 0;
+    for (int i = 0; i < 256; i++) {
+        while (bits < d) { acc |= (uint32_t)in[o++] << bits; bits += 8; }
+        int v = (int)(acc & ((1u << d) - 1));
+        acc >>= d; bits -= d;
+        f->c[i] = (int16_t)(d == 12 ? v % KQ : v);
+    }
+}
+static void k_compress(KPoly *f, int d) {
+    for (int i = 0; i < 256; i++)
+        f->c[i] = (int16_t)(((((uint32_t)f->c[i] << d) + KQ / 2) / KQ) & ((1u << d) - 1));
+}
+static void k_decompress(KPoly *f, int d) {
+    for (int i = 0; i < 256; i++) f->c[i] = (int16_t)(((uint32_t)f->c[i] * KQ + (1u << (d - 1))) >> d);
+}
+
+typedef struct { int k, eta1, du, dv; } KParams;
+static int k_params(int k, KParams *p) {
+    if (k != 2 && k != 3 && k != 4) return 0;
+    p->k = k; p->eta1 = k == 2 ? 3 : 2; p->du = k == 4 ? 11 : 10; p->dv = k == 4 ? 5 : 4;
+    return 1;
+}
+size_t apsi_mlkem_sizes(int k, int which) {           /* 0: encapsulation key, 1: decapsulation key, 2: ciphertext */
+    KParams p;
+    if (!k_params(k, &p)) return 0;
+    return which == 0 ? 384u * k + 32 : which == 1 ? 768u * k + 96 : 32u * (p.du * k + p.dv);
+}
+
+static void kpke_encrypt(const KParams *p, const uint8_t *ek, const uint8_t m[32], const uint8_t r[32], uint8_t *c) {
+    int k = p->k;
+    KPoly t[4], y[4], u[4], v, e, mu;
+    const uint8_t *rho = ek + 384 * k;
+    for (int i = 0; i < k; i++) k_decode(&t[i], ek + 384 * i, 12);
+    uint8_t n = 0;
+    for (int i = 0; i < k; i++) { k_cbd(&y[i], p->eta1, r, n++); k_ntt(&y[i]); }
+    for (int i = 0; i < k; i++) {                        /* u = NTT^-1(A^T y) + e1 */
+        memset(&u[i], 0, sizeof u[i]);
+        for (int j = 0; j < k; j++) { KPoly a; k_sample_ntt(&a, rho, (uint8_t)i, (uint8_t)j); k_mul_acc(&u[i], &a, &y[j]); }
+    }
+    for (int i = 0; i < k; i++) {
+        k_intt(&u[i]);
+        k_cbd(&e, 2, r, n++);
+        for (int j = 0; j < 256; j++) u[i].c[j] = kmodq(u[i].c[j] + e.c[j]);
+    }
+    memset(&v, 0, sizeof v);
+    for (int i = 0; i < k; i++) k_mul_acc(&v, &t[i], &y[i]);
+    k_intt(&v);
+    k_cbd(&e, 2, r, n++);
+    k_decode(&mu, m, 1);
+    k_decompress(&mu, 1);
+    for (int j = 0; j < 256; j++) v.c[j] = kmodq(v.c[j] + e.c[j] + mu.c[j]);
+    for (int i = 0; i < k; i++) { k_compress(&u[i], p->du); k_encode(c + 32 * p->du * i, &u[i], p->du); }
+    k_compress(&v, p->dv);
+    k_encode(c + 32 * p->du * k, &v, p->dv);
+}
+
+int apsi_mlkem_keygen_internal(int k, const uint8_t d[32], const uint8_t z[32], uint8_t *ek, uint8_t *dk) {
+    KParams p;
+    if (!k_params(k, &p)) return -1;
+    k_init();
+    uint8_t g[64], kb = (uint8_t)k;
+    SHA3_512(g, d, 32, &kb, 1);
+    const uint8_t *rho = g, *sigma = g + 32;
+    KPoly s[4], e, t;
+    uint8_t n = 0;
+    for (int i = 0; i < k; i++) { k_cbd(&s[i], p.eta1, sigma, n++); k_ntt(&s[i]); }
+    for (int i = 0; i < k; i++) {
+        memset(&t, 0, sizeof t);
+        for (int j = 0; j < k; j++) { KPoly a; k_sample_ntt(&a, rho, (uint8_t)j, (uint8_t)i); k_mul_acc(&t, &a, &s[j]); }
+        k_cbd(&e, p.eta1, sigma, (uint8_t)(k + i));
+        k_ntt(&e);
+        for (int j = 0; j < 256; j++) t.c[j] = kmodq(t.c[j] + e.c[j]);
+        k_encode(ek + 384 * i, &t, 12);
+    }
+    (void)n;
+    memcpy(ek + 384 * k, rho, 32);
+    for (int i = 0; i < k; i++) k_encode(dk + 384 * i, &s[i], 12);
+    memcpy(dk + 384 * k, ek, 384 * k + 32);
+    SHA3_256(dk + 768 * k + 32, ek, 384 * k + 32, NULL, 0);
+    memcpy(dk + 768 * k + 64, z, 32);
+    memset(s, 0, sizeof s); memset(g, 0, sizeof g);
+    return 0;
+}
+
+static int k_ek_ok(int k, const uint8_t *ek) {        /* the modulus check of FIPS 203 7.2 */
+    for (int i = 0; i < k; i++) {
+        KPoly f; uint8_t b[384];
+        k_decode(&f, ek + 384 * i, 12);
+        k_encode(b, &f, 12);
+        if (memcmp(b, ek + 384 * i, 384)) return 0;
+    }
+    return 1;
+}
+
+int apsi_mlkem_encaps_internal(int k, const uint8_t *ek, const uint8_t m[32], uint8_t K[32], uint8_t *c) {
+    KParams p;
+    if (!k_params(k, &p)) return -1;
+    k_init();
+    if (!k_ek_ok(k, ek)) return -2;
+    uint8_t h[32], g[64];
+    SHA3_256(h, ek, 384 * k + 32, NULL, 0);
+    SHA3_512(g, m, 32, h, 32);
+    kpke_encrypt(&p, ek, m, g + 32, c);
+    memcpy(K, g, 32);
+    memset(g, 0, sizeof g);
+    return 0;
+}
+
+int apsi_mlkem_decaps(int k, const uint8_t *dk, const uint8_t *c, uint8_t K[32]) {
+    KParams p;
+    if (!k_params(k, &p)) return -1;
+    k_init();
+    const uint8_t *ek = dk + 384 * k, *h = dk + 768 * k + 32, *z = dk + 768 * k + 64;
+    uint8_t hc[32];
+    SHA3_256(hc, ek, 384 * k + 32, NULL, 0);
+    if (memcmp(hc, h, 32)) return -2;                  /* the hash check of FIPS 203 7.3 (public data) */
+    /* m' = Decrypt(dk_pke, c) */
+    KPoly s, u[4], v, w;
+    for (int i = 0; i < k; i++) { k_decode(&u[i], c + 32 * p.du * i, p.du); k_decompress(&u[i], p.du); k_ntt(&u[i]); }
+    k_decode(&v, c + 32 * p.du * k, p.dv);
+    k_decompress(&v, p.dv);
+    memset(&w, 0, sizeof w);
+    for (int i = 0; i < k; i++) { k_decode(&s, dk + 384 * i, 12); k_mul_acc(&w, &s, &u[i]); }
+    k_intt(&w);
+    for (int j = 0; j < 256; j++) w.c[j] = kmodq(v.c[j] - w.c[j]);
+    k_compress(&w, 1);
+    uint8_t m[32], g[64], kbar[32];
+    k_encode(m, &w, 1);
+    SHA3_512(g, m, 32, h, 32);
+    SHAKE256(kbar, 32, z, 32, c, 32u * (p.du * k + p.dv));
+    size_t clen = 32u * (p.du * k + p.dv);
+    uint8_t c2[1600];
+    kpke_encrypt(&p, ek, m, g + 32, c2);
+    uint8_t diff = 0;
+    for (size_t i = 0; i < clen; i++) diff |= c[i] ^ c2[i];
+    uint8_t mask = (uint8_t)(-(int)((diff | (uint8_t)-diff) >> 7));   /* 0xFF when the ciphertexts differ */
+    for (int i = 0; i < 32; i++) K[i] = (uint8_t)((g[i] & ~mask) | (kbar[i] & mask));
+    memset(&s, 0, sizeof s); memset(m, 0, sizeof m); memset(g, 0, sizeof g); memset(&w, 0, sizeof w);
+    return 0;
+}
+
+/* ------------------------------------------------------------------------------------------------ ML-DSA */
+#define DQ 8380417
+#define DD 13
+typedef struct { int32_t c[256]; } DPoly;
+typedef struct { int k, l, eta, tau, beta, gamma1, gamma2, omega, lambda; } DParams;
+static int32_t dzeta[256];
+static int dready;
+
+static int d_params(int set, DParams *p) {
+    if (set == 44) { DParams q = {4, 4, 2, 39, 78, 1 << 17, (DQ - 1) / 88, 80, 128}; *p = q; return 1; }
+    if (set == 65) { DParams q = {6, 5, 4, 49, 196, 1 << 19, (DQ - 1) / 32, 55, 192}; *p = q; return 1; }
+    if (set == 87) { DParams q = {8, 7, 2, 60, 120, 1 << 19, (DQ - 1) / 32, 75, 256}; *p = q; return 1; }
+    return 0;
+}
+static int32_t dmod(int64_t x) { int32_t r = (int32_t)(x % DQ); r += (r >> 31) & DQ; return r; }   /* [0, q) */
+static int brv8(int i) { int r = 0; for (int k = 0; k < 8; k++) r |= ((i >> k) & 1) << (7 - k); return r; }
+static void d_init(void) {
+    if (dready) return;
+    for (int i = 0; i < 256; i++) {
+        int64_t r = 1; for (int e = brv8(i); e > 0; e--) r = r * 1753 % DQ;
+        dzeta[i] = (int32_t)r;
+    }
+    dready = 1;
+}
+static void d_ntt(DPoly *w) {
+    int m = 0;
+    for (int len = 128; len >= 1; len >>= 1)
+        for (int st = 0; st < 256; st += 2 * len) {
+            int64_t z = dzeta[++m];
+            for (int j = st; j < st + len; j++) {
+                int32_t t = dmod(z * w->c[j + len]);
+                w->c[j + len] = dmod((int64_t)w->c[j] - t);
+                w->c[j] = dmod((int64_t)w->c[j] + t);
+            }
+        }
+}
+static void d_intt(DPoly *w) {
+    int m = 256;
+    for (int len = 1; len < 256; len <<= 1)
+        for (int st = 0; st < 256; st += 2 * len) {
+            int64_t z = DQ - dzeta[--m];
+            for (int j = st; j < st + len; j++) {
+                int32_t t = w->c[j];
+                w->c[j] = dmod((int64_t)t + w->c[j + len]);
+                w->c[j + len] = dmod(z * ((int64_t)t - w->c[j + len] + DQ));
+            }
+        }
+    for (int j = 0; j < 256; j++) w->c[j] = dmod((int64_t)w->c[j] * 8347681);
+}
+static void d_pmul(DPoly *r, const DPoly *a, const DPoly *b) { for (int i = 0; i < 256; i++) r->c[i] = dmod((int64_t)a->c[i] * b->c[i]); }
+static void d_add(DPoly *r, const DPoly *a, const DPoly *b) { for (int i = 0; i < 256; i++) r->c[i] = dmod((int64_t)a->c[i] + b->c[i]); }
+static void d_sub(DPoly *r, const DPoly *a, const DPoly *b) { for (int i = 0; i < 256; i++) r->c[i] = dmod((int64_t)a->c[i] - b->c[i]); }
+static int32_t centered(int32_t r, int32_t alpha) {   /* r mod± alpha, r in [0, q) or any */
+    int32_t x = r % alpha; if (x < 0) x += alpha;
+    if (x > alpha / 2) x -= alpha;
+    return x;
+}
+static int32_t d_center(int32_t r) { return r > (DQ - 1) / 2 ? r - DQ : r; }    /* [0, q) -> (-q/2, q/2] */
+
+static void d_rej_ntt(DPoly *a, const uint8_t rho[32], uint8_t s, uint8_t r) {
+    PqSponge k; uint8_t b[3], sr[2] = {s, r};
+    sp_init(&k, 168); sp_absorb(&k, rho, 32); sp_absorb(&k, sr, 2); sp_finish(&k, 0x1F);
+    int n = 0;
+    while (n < 256) {
+        sp_squeeze(&k, b, 3);
+        int32_t z = b[0] | (b[1] << 8) | ((b[2] & 127) << 16);
+        if (z < DQ) a->c[n++] = z;
+    }
+}
+static void d_rej_bounded(DPoly *a, const uint8_t rho[64], uint16_t idx, int eta) {
+    PqSponge k; uint8_t b, ib[2] = {(uint8_t)idx, (uint8_t)(idx >> 8)};
+    sp_init(&k, 136); sp_absorb(&k, rho, 64); sp_absorb(&k, ib, 2); sp_finish(&k, 0x1F);
+    int n = 0;
+    while (n < 256) {
+        sp_squeeze(&k, &b, 1);
+        int z[2] = {b & 15, b >> 4};
+        for (int t = 0; t < 2 && n < 256; t++) {
+            if (eta == 2 && z[t] < 15) a->c[n++] = dmod(2 - z[t] % 5);
+            else if (eta == 4 && z[t] < 9) a->c[n++] = dmod(4 - z[t]);
+        }
+    }
+}
+/* packing: n values of `bits` bits, value = b - w (BitPack) or w (SimpleBitPack: b = 0, sign +) */
+static void d_pack(uint8_t *out, const DPoly *w, int bits, int32_t b, int neg) {
+    uint64_t acc = 0; int nb = 0, o = 0;
+    for (int i = 0; i < 256; i++) {
+        int32_t v = neg ? b - d_center(w->c[i]) : w->c[i];
+        acc |= (uint64_t)(uint32_t)v << nb; nb += bits;
+        while (nb >= 8) { out[o++] = (uint8_t)acc; acc >>= 8; nb -= 8; }
+    }
+}
+static void d_unpack(DPoly *w, const uint8_t *in, int bits, int32_t b, int neg) {
+    uint64_t acc = 0; int nb = 0, o = 0;
+    for (int i = 0; i < 256; i++) {
+        while (nb < bits) { acc |= (uint64_t)in[o++] << nb; nb += 8; }
+        int32_t v = (int32_t)(acc & ((1ULL << bits) - 1)); acc >>= bits; nb -= bits;
+        w->c[i] = neg ? dmod((int64_t)b - v) : v;
+    }
+}
+static int bitlen(int32_t x) { int n = 0; while (x) { n++; x >>= 1; } return n; }
+
+size_t apsi_mldsa_sizes(int set, int which) {         /* 0 public key, 1 secret key, 2 signature */
+    DParams p;
+    if (!d_params(set, &p)) return 0;
+    int eb = bitlen(2 * p.eta), gb = 1 + bitlen(p.gamma1 - 1);
+    if (which == 0) return 32 + 320u * p.k;
+    if (which == 1) return 128 + 32u * ((p.k + p.l) * eb) + 416u * p.k;
+    return (size_t)p.lambda / 4 + 32u * p.l * gb + p.omega + p.k;
+}
+
+static void d_power2round(int32_t r, int32_t *r1, int32_t *r0) {
+    int32_t x = centered(r, 1 << DD);
+    *r0 = x; *r1 = (r - x) >> DD;
+}
+static void d_decompose(const DParams *p, int32_t r, int32_t *r1, int32_t *r0) {
+    int32_t x = centered(r, 2 * p->gamma2);
+    if (r - x == DQ - 1) { *r1 = 0; *r0 = x - 1; }
+    else { *r1 = (r - x) / (2 * p->gamma2); *r0 = x; }
+}
+static int32_t d_usehint(const DParams *p, int h, int32_t r) {
+    int32_t m = (DQ - 1) / (2 * p->gamma2), r1, r0;
+    d_decompose(p, r, &r1, &r0);
+    if (h && r0 > 0) return (r1 + 1) % m;
+    if (h && r0 <= 0) return (r1 - 1 + m) % m;
+    return r1;
+}
+static void d_expand_a(const DParams *p, DPoly *A, const uint8_t rho[32]) {
+    for (int r = 0; r < p->k; r++) for (int s = 0; s < p->l; s++) d_rej_ntt(&A[r * p->l + s], rho, (uint8_t)s, (uint8_t)r);
+}
+static void d_sample_in_ball(const DParams *p, DPoly *c, const uint8_t *ct) {
+    PqSponge k; uint8_t s[8], j;
+    sp_init(&k, 136); sp_absorb(&k, ct, (size_t)p->lambda / 4); sp_finish(&k, 0x1F);
+    sp_squeeze(&k, s, 8);
+    uint64_t h = 0; for (int i = 0; i < 8; i++) h |= (uint64_t)s[i] << (8 * i);
+    memset(c, 0, sizeof *c);
+    for (int i = 256 - p->tau; i < 256; i++) {
+        do sp_squeeze(&k, &j, 1); while (j > i);
+        c->c[i] = c->c[j];
+        c->c[j] = (h >> (i + p->tau - 256)) & 1 ? DQ - 1 : 1;
+    }
+}
+static void d_w1_encode(const DParams *p, uint8_t *out, const DPoly *w1) {
+    int bits = p->gamma2 == (DQ - 1) / 88 ? 6 : 4;
+    for (int i = 0; i < p->k; i++) d_pack(out + 32 * bits * i, &w1[i], bits, 0, 0);
+}
+
+int apsi_mldsa_keygen_internal(int set, const uint8_t xi[32], uint8_t *pk, uint8_t *sk) {
+    DParams p;
+    if (!d_params(set, &p)) return -1;
+    d_init();
+    int k = p.k, l = p.l, eb = bitlen(2 * p.eta);
+    uint8_t seed[128], kl[2] = {(uint8_t)k, (uint8_t)l};
+    SHAKE256(seed, 128, xi, 32, kl, 2);
+    const uint8_t *rho = seed, *rhop = seed + 32, *K = seed + 96;
+    DPoly A[56], s1[7], s1h[7], s2[8], t, t1, t0;
+    d_expand_a(&p, A, rho);
+    for (int r = 0; r < l; r++) { d_rej_bounded(&s1[r], rhop, (uint16_t)r, p.eta); s1h[r] = s1[r]; d_ntt(&s1h[r]); }
+    for (int r = 0; r < k; r++) d_rej_bounded(&s2[r], rhop, (uint16_t)(r + l), p.eta);
+    memcpy(pk, rho, 32);
+    uint8_t *t0out = sk + 128 + 32 * ((k + l) * eb);
+    for (int r = 0; r < k; r++) {
+        DPoly acc, tmp; memset(&acc, 0, sizeof acc);
+        for (int s = 0; s < l; s++) { d_pmul(&tmp, &A[r * l + s], &s1h[s]); d_add(&acc, &acc, &tmp); }
+        d_intt(&acc);
+        d_add(&t, &acc, &s2[r]);
+        for (int i = 0; i < 256; i++) d_power2round(t.c[i], &t1.c[i], &t0.c[i]);
+        d_pack(pk + 32 + 320 * r, &t1, 10, 0, 0);
+        for (int i = 0; i < 256; i++) t0.c[i] = dmod(t0.c[i]);
+        d_pack(t0out + 416 * r, &t0, 13, 1 << (DD - 1), 1);
+    }
+    memcpy(sk, rho, 32);
+    memcpy(sk + 32, K, 32);
+    SHAKE256(sk + 64, 64, pk, 32 + 320u * k, NULL, 0);
+    for (int r = 0; r < l; r++) d_pack(sk + 128 + 32 * eb * r, &s1[r], eb, p.eta, 1);
+    for (int r = 0; r < k; r++) d_pack(sk + 128 + 32 * eb * (l + r), &s2[r], eb, p.eta, 1);
+    memset(seed, 0, sizeof seed); memset(s1, 0, sizeof s1); memset(s2, 0, sizeof s2); memset(s1h, 0, sizeof s1h);
+    return 0;
+}
+
+/* mu = H(tr || M', 64); M' = message (internal), or 0 || len(ctx) || ctx || message (pure ML-DSA) */
+static int d_mu(const uint8_t tr[64], const uint8_t *msg, size_t mlen, int external, const uint8_t *ctx, size_t clen,
+                uint8_t mu[64]);
+int apsi_mldsa_mu(int set, const uint8_t *pk, const uint8_t *msg, size_t mlen, int external, const uint8_t *ctx,
+                  size_t clen, uint8_t mu[64]) {
+    DParams p;
+    if (!d_params(set, &p) || clen > 255) return -1;
+    uint8_t tr[64];
+    SHAKE256(tr, 64, pk, 32 + 320u * p.k, NULL, 0);
+    return d_mu(tr, msg, mlen, external, ctx, clen, mu);
+}
+/* the same from the secret key (its bytes 64..127 are tr = H(pk)) */
+int apsi_mldsa_mu_sk(int set, const uint8_t *sk, const uint8_t *msg, size_t mlen, int external, const uint8_t *ctx,
+                     size_t clen, uint8_t mu[64]) {
+    DParams p;
+    if (!d_params(set, &p) || clen > 255) return -1;
+    return d_mu(sk + 64, msg, mlen, external, ctx, clen, mu);
+}
+static int d_mu(const uint8_t tr[64], const uint8_t *msg, size_t mlen, int external, const uint8_t *ctx, size_t clen,
+                uint8_t mu[64]) {
+    PqSponge k;
+    sp_init(&k, 136);
+    sp_absorb(&k, tr, 64);
+    if (external) { uint8_t h[2] = {0, (uint8_t)clen}; sp_absorb(&k, h, 2); if (clen) sp_absorb(&k, ctx, clen); }
+    if (mlen) sp_absorb(&k, msg, mlen);
+    sp_finish(&k, 0x1F);
+    sp_squeeze(&k, mu, 64);
+    return 0;
+}
+
+int apsi_mldsa_sign_mu(int set, const uint8_t *sk, const uint8_t mu[64], const uint8_t rnd[32], uint8_t *sig) {
+    DParams p;
+    if (!d_params(set, &p)) return -1;
+    d_init();
+    int k = p.k, l = p.l, eb = bitlen(2 * p.eta), gb = 1 + bitlen(p.gamma1 - 1);
+    const uint8_t *rho = sk, *K = sk + 32;
+    DPoly A[56], s1[7], s2[8], t0[8], y[7], yh[7], w[8], w1[8], c, z[7], cs2, ct0, h[8];
+    for (int r = 0; r < l; r++) { d_unpack(&s1[r], sk + 128 + 32 * eb * r, eb, p.eta, 1); d_ntt(&s1[r]); }
+    for (int r = 0; r < k; r++) { d_unpack(&s2[r], sk + 128 + 32 * eb * (l + r), eb, p.eta, 1); d_ntt(&s2[r]); }
+    for (int r = 0; r < k; r++) { d_unpack(&t0[r], sk + 128 + 32 * eb * (k + l) + 416 * r, 13, 1 << (DD - 1), 1); d_ntt(&t0[r]); }
+    d_expand_a(&p, A, rho);
+    uint8_t rhopp[64];
+    pq_hash(-256, rhopp, 64, K, 32, rnd, 32, mu, 64);
+    uint8_t w1b[8 * 32 * 6], ct[64];
+    for (int kappa = 0; kappa < 65536 * 4; kappa += l) {
+        for (int r = 0; r < l; r++) {                        /* ExpandMask */
+            uint8_t buf[32 * 20], ib[2] = {(uint8_t)(kappa + r), (uint8_t)((kappa + r) >> 8)};
+            SHAKE256(buf, 32u * gb, rhopp, 64, ib, 2);
+            d_unpack(&y[r], buf, gb, p.gamma1, 1);
+            yh[r] = y[r]; d_ntt(&yh[r]);
+        }
+        for (int r = 0; r < k; r++) {
+            DPoly tmp; memset(&w[r], 0, sizeof w[r]);
+            for (int s = 0; s < l; s++) { d_pmul(&tmp, &A[r * l + s], &yh[s]); d_add(&w[r], &w[r], &tmp); }
+            d_intt(&w[r]);
+            for (int i = 0; i < 256; i++) { int32_t r0; d_decompose(&p, w[r].c[i], &w1[r].c[i], &r0); }
+        }
+        d_w1_encode(&p, w1b, w1);
+        int wl = (p.gamma2 == (DQ - 1) / 88 ? 6 : 4) * 32 * k;
+        pq_hash(-256, ct, (size_t)p.lambda / 4, mu, 64, w1b, (size_t)wl, NULL, 0);
+        d_sample_in_ball(&p, &c, ct);
+        d_ntt(&c);
+        int ok = 1;
+        for (int r = 0; r < l && ok; r++) {
+            DPoly cs1; d_pmul(&cs1, &c, &s1[r]); d_intt(&cs1);
+            d_add(&z[r], &y[r], &cs1);
+            for (int i = 0; i < 256; i++) { int32_t v = d_center(z[r].c[i]); if (v >= p.gamma1 - p.beta || -v >= p.gamma1 - p.beta) ok = 0; }
+        }
+        int ones = 0;
+        for (int r = 0; r < k && ok; r++) {
+            d_pmul(&cs2, &c, &s2[r]); d_intt(&cs2);
+            DPoly wcs; d_sub(&wcs, &w[r], &cs2);
+            for (int i = 0; i < 256; i++) {
+                int32_t r1, r0; d_decompose(&p, wcs.c[i], &r1, &r0);
+                if (r0 >= p.gamma2 - p.beta || -r0 >= p.gamma2 - p.beta) ok = 0;
+            }
+            d_pmul(&ct0, &c, &t0[r]); d_intt(&ct0);
+            for (int i = 0; i < 256; i++) {
+                int32_t v = d_center(ct0.c[i]); if (v >= p.gamma2 || -v >= p.gamma2) ok = 0;
+                /* MakeHint(-ct0, w - cs2 + ct0) */
+                int32_t rr = dmod((int64_t)wcs.c[i] + ct0.c[i]), a1, a0, b1, b0;
+                d_decompose(&p, rr, &a1, &a0);
+                d_decompose(&p, dmod((int64_t)rr - ct0.c[i]), &b1, &b0);
+                h[r].c[i] = a1 != b1; ones += h[r].c[i];
+            }
+        }
+        if (!ok || ones > p.omega) continue;
+        memcpy(sig, ct, (size_t)p.lambda / 4);
+        uint8_t *zo = sig + p.lambda / 4;
+        for (int r = 0; r < l; r++) d_pack(zo + 32 * gb * r, &z[r], gb, p.gamma1, 1);
+        uint8_t *ho = zo + 32 * gb * l;
+        memset(ho, 0, (size_t)p.omega + k);
+        int idx = 0;
+        for (int r = 0; r < k; r++) {
+            for (int i = 0; i < 256; i++) if (h[r].c[i]) ho[idx++] = (uint8_t)i;
+            ho[p.omega + r] = (uint8_t)idx;
+        }
+        memset(s1, 0, sizeof s1); memset(s2, 0, sizeof s2); memset(y, 0, sizeof y); memset(rhopp, 0, sizeof rhopp);
+        return 0;
+    }
+    return -3;
+}
+
+int apsi_mldsa_verify_mu(int set, const uint8_t *pk, const uint8_t mu[64], const uint8_t *sig, size_t siglen) {
+    DParams p;
+    if (!d_params(set, &p)) return -1;
+    if (siglen != apsi_mldsa_sizes(set, 2)) return 0;
+    d_init();
+    int k = p.k, l = p.l, gb = 1 + bitlen(p.gamma1 - 1);
+    DPoly A[56], t1[8], z[7], c, h[8], w1[8];
+    const uint8_t *ct = sig, *zo = sig + p.lambda / 4, *ho = zo + 32 * gb * l;
+    int idx = 0;                                          /* HintBitUnpack, with its malformation checks */
+    for (int r = 0; r < k; r++) {
+        memset(&h[r], 0, sizeof h[r]);
+        int end = ho[p.omega + r];
+        if (end < idx || end > p.omega) return 0;
+        int first = idx;
+        while (idx < end) {
+            if (idx > first && ho[idx - 1] >= ho[idx]) return 0;
+            h[r].c[ho[idx]] = 1; idx++;
+        }
+    }
+    for (int i = idx; i < p.omega; i++) if (ho[i]) return 0;
+    for (int r = 0; r < l; r++) {
+        d_unpack(&z[r], zo + 32 * gb * r, gb, p.gamma1, 1);
+        for (int i = 0; i < 256; i++) { int32_t v = d_center(z[r].c[i]); if (v >= p.gamma1 - p.beta || -v >= p.gamma1 - p.beta) return 0; }
+        d_ntt(&z[r]);
+    }
+    for (int r = 0; r < k; r++) {
+        d_unpack(&t1[r], pk + 32 + 320 * r, 10, 0, 0);
+        for (int i = 0; i < 256; i++) t1[r].c[i] = dmod((int64_t)t1[r].c[i] << DD);
+        d_ntt(&t1[r]);
+    }
+    d_expand_a(&p, A, pk);
+    d_sample_in_ball(&p, &c, ct);
+    d_ntt(&c);
+    for (int r = 0; r < k; r++) {
+        DPoly acc, tmp; memset(&acc, 0, sizeof acc);
+        for (int s = 0; s < l; s++) { d_pmul(&tmp, &A[r * l + s], &z[s]); d_add(&acc, &acc, &tmp); }
+        d_pmul(&tmp, &c, &t1[r]); d_sub(&acc, &acc, &tmp);
+        d_intt(&acc);
+        for (int i = 0; i < 256; i++) w1[r].c[i] = d_usehint(&p, h[r].c[i], acc.c[i]);
+    }
+    uint8_t w1b[8 * 32 * 6], ct2[64];
+    d_w1_encode(&p, w1b, w1);
+    int wl = (p.gamma2 == (DQ - 1) / 88 ? 6 : 4) * 32 * k;
+    pq_hash(-256, ct2, (size_t)p.lambda / 4, mu, 64, w1b, (size_t)wl, NULL, 0);
+    return memcmp(ct, ct2, (size_t)p.lambda / 4) == 0;
+}
+
+/* ------------------------------------------------------------------------------------------------ Ascon-AEAD128
+   (NIST SP 800-232): the second, independent cipher of Apsi's layered encryption (a permutation design next to
+   ChaCha20's ARX). Checked against the Ascon team's KAT (tests/pqc). */
+static uint64_t as_ror(uint64_t x, int n) { return x >> n | x << (-n & 63); }
+static void as_round(uint64_t *x, uint8_t c) {
+    uint64_t t[5];
+    x[2] ^= c;
+    x[0] ^= x[4]; x[4] ^= x[3]; x[2] ^= x[1];
+    for (int i = 0; i < 5; i++) t[i] = x[i] ^ (~x[(i + 1) % 5] & x[(i + 2) % 5]);
+    t[1] ^= t[0]; t[0] ^= t[4]; t[3] ^= t[2]; t[2] = ~t[2];
+    x[0] = t[0] ^ as_ror(t[0], 19) ^ as_ror(t[0], 28);
+    x[1] = t[1] ^ as_ror(t[1], 61) ^ as_ror(t[1], 39);
+    x[2] = t[2] ^ as_ror(t[2], 1) ^ as_ror(t[2], 6);
+    x[3] = t[3] ^ as_ror(t[3], 10) ^ as_ror(t[3], 17);
+    x[4] = t[4] ^ as_ror(t[4], 7) ^ as_ror(t[4], 41);
+}
+static void as_p(uint64_t *x, int rounds) { for (int r = 12 - rounds; r < 12; r++) as_round(x, (uint8_t)(((15 - r) << 4) | r)); }
+static uint64_t as_load(const uint8_t *b, size_t n) { uint64_t x = 0; for (size_t i = 0; i < n; i++) x |= (uint64_t)b[i] << (8 * i); return x; }
+static void as_store(uint8_t *b, uint64_t x, size_t n) { for (size_t i = 0; i < n; i++) b[i] = (uint8_t)(x >> (8 * i)); }
+static uint64_t as_clear(uint64_t x, size_t n) { for (size_t i = 0; i < n; i++) x &= ~(0xFFULL << (8 * i)); return x; }
+#define AS_IV (1ULL | (12ULL << 16) | (8ULL << 20) | (128ULL << 24) | (16ULL << 40))
+static void as_start(uint64_t *x, const uint8_t k[16], const uint8_t n[16], const uint8_t *ad, size_t adlen) {
+    uint64_t K0 = as_load(k, 8), K1 = as_load(k + 8, 8);
+    x[0] = AS_IV; x[1] = K0; x[2] = K1; x[3] = as_load(n, 8); x[4] = as_load(n + 8, 8);
+    as_p(x, 12);
+    x[3] ^= K0; x[4] ^= K1;
+    if (adlen) {
+        while (adlen >= 16) { x[0] ^= as_load(ad, 8); x[1] ^= as_load(ad + 8, 8); as_p(x, 8); ad += 16; adlen -= 16; }
+        if (adlen >= 8) { x[0] ^= as_load(ad, 8); x[1] ^= as_load(ad + 8, adlen - 8); x[1] ^= 1ULL << (8 * (adlen - 8)); }
+        else { x[0] ^= as_load(ad, adlen); x[0] ^= 1ULL << (8 * adlen); }
+        as_p(x, 8);
+    }
+    x[4] ^= 0x80ULL << 56;
+}
+static void as_finish(uint64_t *x, const uint8_t k[16], uint8_t tag[16]) {
+    uint64_t K0 = as_load(k, 8), K1 = as_load(k + 8, 8);
+    x[2] ^= K0; x[3] ^= K1;
+    as_p(x, 12);
+    x[3] ^= K0; x[4] ^= K1;
+    as_store(tag, x[3], 8); as_store(tag + 8, x[4], 8);
+}
+void apsi_ascon_encrypt(const uint8_t k[16], const uint8_t n[16], const uint8_t *ad, size_t adlen, const uint8_t *m,
+                        size_t mlen, uint8_t *c, uint8_t tag[16]) {
+    uint64_t x[5];
+    as_start(x, k, n, ad, adlen);
+    while (mlen >= 16) {
+        x[0] ^= as_load(m, 8); x[1] ^= as_load(m + 8, 8);
+        as_store(c, x[0], 8); as_store(c + 8, x[1], 8);
+        as_p(x, 8); m += 16; c += 16; mlen -= 16;
+    }
+    if (mlen >= 8) {
+        x[0] ^= as_load(m, 8); x[1] ^= as_load(m + 8, mlen - 8);
+        as_store(c, x[0], 8); as_store(c + 8, x[1], mlen - 8);
+        x[1] ^= 1ULL << (8 * (mlen - 8));
+    } else {
+        x[0] ^= as_load(m, mlen); as_store(c, x[0], mlen);
+        x[0] ^= 1ULL << (8 * mlen);
+    }
+    as_finish(x, k, tag);
+}
+/* 0 when the tag matches (m filled), -1 otherwise (m zeroed) */
+int apsi_ascon_decrypt(const uint8_t k[16], const uint8_t n[16], const uint8_t *ad, size_t adlen, const uint8_t *c,
+                       size_t clen, const uint8_t tag[16], uint8_t *m) {
+    uint64_t x[5];
+    uint8_t *m0 = m; size_t n0 = clen;
+    as_start(x, k, n, ad, adlen);
+    while (clen >= 16) {
+        uint64_t c0 = as_load(c, 8), c1 = as_load(c + 8, 8);
+        as_store(m, x[0] ^ c0, 8); as_store(m + 8, x[1] ^ c1, 8);
+        x[0] = c0; x[1] = c1;
+        as_p(x, 8); m += 16; c += 16; clen -= 16;
+    }
+    if (clen >= 8) {
+        uint64_t c0 = as_load(c, 8), c1 = as_load(c + 8, clen - 8);
+        as_store(m, x[0] ^ c0, 8); as_store(m + 8, x[1] ^ c1, clen - 8);
+        x[0] = c0; x[1] = as_clear(x[1], clen - 8) | c1;
+        x[1] ^= 1ULL << (8 * (clen - 8));
+    } else {
+        uint64_t c0 = as_load(c, clen);
+        as_store(m, x[0] ^ c0, clen);
+        x[0] = as_clear(x[0], clen) | c0;
+        x[0] ^= 1ULL << (8 * clen);
+    }
+    uint8_t t2[16], d = 0;
+    as_finish(x, k, t2);
+    for (int i = 0; i < 16; i++) d |= t2[i] ^ tag[i];
+    if (d) { memset(m0, 0, n0); return -1; }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------------------------------ X25519 (RFC 7748)
+   The classical half of the hybrid key exchange: field arithmetic in 16 limbs of 16 bits, a constant-time
+   Montgomery ladder (conditional swaps by masks, no secret branch). */
+typedef int64_t gf25[16];
+static void car25519(gf25 o) {
+    for (int i = 0; i < 16; i++) {
+        o[i] += (int64_t)1 << 16;
+        int64_t c = o[i] >> 16;
+        o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15);
+        o[i] -= c * ((int64_t)1 << 16);
+    }
+}
+static void sel25519(gf25 p, gf25 q, int b) {
+    int64_t c = ~(int64_t)(b - 1);
+    for (int i = 0; i < 16; i++) { int64_t t = c & (p[i] ^ q[i]); p[i] ^= t; q[i] ^= t; }
+}
+static void pack25519(uint8_t *o, const gf25 n) {
+    gf25 m, t;
+    for (int i = 0; i < 16; i++) t[i] = n[i];
+    car25519(t); car25519(t); car25519(t);
+    for (int j = 0; j < 2; j++) {
+        m[0] = t[0] - 0xffed;
+        for (int i = 1; i < 15; i++) { m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1); m[i - 1] &= 0xffff; }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+        int b = (int)((m[15] >> 16) & 1);
+        m[14] &= 0xffff;
+        sel25519(t, m, 1 - b);
+    }
+    for (int i = 0; i < 16; i++) { o[2 * i] = (uint8_t)(t[i] & 0xff); o[2 * i + 1] = (uint8_t)(t[i] >> 8); }
+}
+static void unpack25519(gf25 o, const uint8_t *n) {
+    for (int i = 0; i < 16; i++) o[i] = n[2 * i] + ((int64_t)n[2 * i + 1] << 8);
+    o[15] &= 0x7fff;
+}
+static void fA(gf25 o, const gf25 a, const gf25 b) { for (int i = 0; i < 16; i++) o[i] = a[i] + b[i]; }
+static void fZ(gf25 o, const gf25 a, const gf25 b) { for (int i = 0; i < 16; i++) o[i] = a[i] - b[i]; }
+static void fM(gf25 o, const gf25 a, const gf25 b) {
+    int64_t t[31] = {0};
+    for (int i = 0; i < 16; i++) for (int j = 0; j < 16; j++) t[i + j] += a[i] * b[j];
+    for (int i = 0; i < 15; i++) t[i] += 38 * t[i + 16];
+    for (int i = 0; i < 16; i++) o[i] = t[i];
+    car25519(o); car25519(o);
+}
+static void finv(gf25 o, const gf25 i) {
+    gf25 c;
+    for (int a = 0; a < 16; a++) c[a] = i[a];
+    for (int a = 253; a >= 0; a--) { fM(c, c, c); if (a != 2 && a != 4) fM(c, c, i); }
+    for (int a = 0; a < 16; a++) o[a] = c[a];
+}
+/* out = scalar * point (32 bytes each, little-endian u-coordinates); 0, or -1 for the all-zero result
+   (a low-order point: refused, as RFC 7748 allows) */
+int apsi_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
+    static const gf25 k121665 = {0xDB41, 1};
+    uint8_t z[32];
+    gf25 x, a, b, c, d, e, f;
+    memcpy(z, scalar, 32);
+    z[31] = (uint8_t)((z[31] & 127) | 64); z[0] &= 248;
+    unpack25519(x, point);
+    for (int i = 0; i < 16; i++) { b[i] = x[i]; a[i] = c[i] = d[i] = 0; }
+    a[0] = d[0] = 1;
+    for (int i = 254; i >= 0; i--) {
+        int r = (z[i >> 3] >> (i & 7)) & 1;
+        sel25519(a, b, r); sel25519(c, d, r);
+        fA(e, a, c); fZ(a, a, c); fA(c, b, d); fZ(b, b, d);
+        fM(d, e, e); fM(f, a, a); fM(a, c, a); fM(c, b, e);
+        fA(e, a, c); fZ(a, a, c); fM(b, a, a); fZ(c, d, f);
+        fM(a, c, k121665); fA(a, a, d); fM(c, c, a); fM(a, d, f);
+        fM(d, b, x); fM(b, e, e);
+        sel25519(a, b, r); sel25519(c, d, r);
+    }
+    finv(c, c); fM(a, a, c);
+    pack25519(out, a);
+    memset(z, 0, sizeof z);
+    uint8_t acc = 0;
+    for (int i = 0; i < 32; i++) acc |= out[i];
+    return acc ? 0 : -1;
+}
+
+/* ------------------------------------------------------------------------------------------------ ChaCha20-Poly1305
+   (RFC 8439), for the outer layer of seal (this file stands alone: the Python side loads it as a library). */
+static uint32_t cc_rol(uint32_t v, int c) { return (v << c) | (v >> (32 - c)); }
+static uint32_t cc_le32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
+static void cc_block(const uint8_t key[32], uint32_t ctr, const uint8_t nonce[12], uint8_t out[64]) {
+    uint32_t s[16], x[16];
+    s[0] = 0x61707865; s[1] = 0x3320646e; s[2] = 0x79622d32; s[3] = 0x6b206574;
+    for (int i = 0; i < 8; i++) s[4 + i] = cc_le32(key + 4 * i);
+    s[12] = ctr; s[13] = cc_le32(nonce); s[14] = cc_le32(nonce + 4); s[15] = cc_le32(nonce + 8);
+    memcpy(x, s, sizeof s);
+#define QR(a, b, c, d) x[a] += x[b]; x[d] = cc_rol(x[d] ^ x[a], 16); x[c] += x[d]; x[b] = cc_rol(x[b] ^ x[c], 12); \
+    x[a] += x[b]; x[d] = cc_rol(x[d] ^ x[a], 8); x[c] += x[d]; x[b] = cc_rol(x[b] ^ x[c], 7);
+    for (int i = 0; i < 10; i++) { QR(0, 4, 8, 12) QR(1, 5, 9, 13) QR(2, 6, 10, 14) QR(3, 7, 11, 15)
+                                   QR(0, 5, 10, 15) QR(1, 6, 11, 12) QR(2, 7, 8, 13) QR(3, 4, 9, 14) }
+#undef QR
+    for (int i = 0; i < 16; i++) { uint32_t v = x[i] + s[i]; out[4 * i] = (uint8_t)v; out[4 * i + 1] = (uint8_t)(v >> 8);
+                                   out[4 * i + 2] = (uint8_t)(v >> 16); out[4 * i + 3] = (uint8_t)(v >> 24); }
+}
+static void cc_xor(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *in, uint8_t *out, size_t n) {
+    uint8_t ks[64];
+    for (size_t i = 0; i < n; i += 64) {
+        cc_block(key, (uint32_t)(1 + i / 64), nonce, ks);
+        for (size_t j = 0; j < 64 && i + j < n; j++) out[i + j] = in[i + j] ^ ks[j];
+    }
+}
+typedef struct { uint32_t r[5], h[5], pad[4]; } PqPoly;
+static void pp_init(PqPoly *p, const uint8_t k[32]) {
+    p->r[0] = cc_le32(k) & 0x3ffffff; p->r[1] = (cc_le32(k + 3) >> 2) & 0x3ffff03;
+    p->r[2] = (cc_le32(k + 6) >> 4) & 0x3ffc0ff; p->r[3] = (cc_le32(k + 9) >> 6) & 0x3f03fff;
+    p->r[4] = (cc_le32(k + 12) >> 8) & 0x00fffff;
+    memset(p->h, 0, sizeof p->h);
+    for (int i = 0; i < 4; i++) p->pad[i] = cc_le32(k + 16 + 4 * i);
+}
+static void pp_block(PqPoly *p, const uint8_t *m, uint32_t hibit) {
+    uint32_t r0 = p->r[0], r1 = p->r[1], r2 = p->r[2], r3 = p->r[3], r4 = p->r[4];
+    uint32_t s1 = r1 * 5, s2 = r2 * 5, s3 = r3 * 5, s4 = r4 * 5;
+    uint32_t h0 = p->h[0], h1 = p->h[1], h2 = p->h[2], h3 = p->h[3], h4 = p->h[4];
+    h0 += cc_le32(m) & 0x3ffffff; h1 += (cc_le32(m + 3) >> 2) & 0x3ffffff; h2 += (cc_le32(m + 6) >> 4) & 0x3ffffff;
+    h3 += (cc_le32(m + 9) >> 6) & 0x3ffffff; h4 += (cc_le32(m + 12) >> 8) | hibit;
+    uint64_t d0 = (uint64_t)h0 * r0 + (uint64_t)h1 * s4 + (uint64_t)h2 * s3 + (uint64_t)h3 * s2 + (uint64_t)h4 * s1;
+    uint64_t d1 = (uint64_t)h0 * r1 + (uint64_t)h1 * r0 + (uint64_t)h2 * s4 + (uint64_t)h3 * s3 + (uint64_t)h4 * s2;
+    uint64_t d2 = (uint64_t)h0 * r2 + (uint64_t)h1 * r1 + (uint64_t)h2 * r0 + (uint64_t)h3 * s4 + (uint64_t)h4 * s3;
+    uint64_t d3 = (uint64_t)h0 * r3 + (uint64_t)h1 * r2 + (uint64_t)h2 * r1 + (uint64_t)h3 * r0 + (uint64_t)h4 * s4;
+    uint64_t d4 = (uint64_t)h0 * r4 + (uint64_t)h1 * r3 + (uint64_t)h2 * r2 + (uint64_t)h3 * r1 + (uint64_t)h4 * r0;
+    uint32_t c = (uint32_t)(d0 >> 26); h0 = (uint32_t)d0 & 0x3ffffff;
+    d1 += c; c = (uint32_t)(d1 >> 26); h1 = (uint32_t)d1 & 0x3ffffff;
+    d2 += c; c = (uint32_t)(d2 >> 26); h2 = (uint32_t)d2 & 0x3ffffff;
+    d3 += c; c = (uint32_t)(d3 >> 26); h3 = (uint32_t)d3 & 0x3ffffff;
+    d4 += c; c = (uint32_t)(d4 >> 26); h4 = (uint32_t)d4 & 0x3ffffff;
+    h0 += c * 5; c = h0 >> 26; h0 &= 0x3ffffff; h1 += c;
+    p->h[0] = h0; p->h[1] = h1; p->h[2] = h2; p->h[3] = h3; p->h[4] = h4;
+}
+static void pp_padded(PqPoly *p, const uint8_t *m, size_t n) {
+    while (n >= 16) { pp_block(p, m, 1u << 24); m += 16; n -= 16; }
+    if (n) { uint8_t b[16] = {0}; memcpy(b, m, n); pp_block(p, b, 1u << 24); }
+}
+static void pp_finish(PqPoly *p, uint8_t tag[16]) {
+    uint32_t h0 = p->h[0], h1 = p->h[1], h2 = p->h[2], h3 = p->h[3], h4 = p->h[4], c;
+    c = h1 >> 26; h1 &= 0x3ffffff; h2 += c; c = h2 >> 26; h2 &= 0x3ffffff; h3 += c; c = h3 >> 26; h3 &= 0x3ffffff;
+    h4 += c; c = h4 >> 26; h4 &= 0x3ffffff; h0 += c * 5; c = h0 >> 26; h0 &= 0x3ffffff; h1 += c;
+    uint32_t g0 = h0 + 5; c = g0 >> 26; g0 &= 0x3ffffff; uint32_t g1 = h1 + c; c = g1 >> 26; g1 &= 0x3ffffff;
+    uint32_t g2 = h2 + c; c = g2 >> 26; g2 &= 0x3ffffff; uint32_t g3 = h3 + c; c = g3 >> 26; g3 &= 0x3ffffff;
+    uint32_t g4 = h4 + c - (1u << 26);
+    uint32_t mask = (g4 >> 31) - 1;
+    h0 = (h0 & ~mask) | (g0 & mask); h1 = (h1 & ~mask) | (g1 & mask); h2 = (h2 & ~mask) | (g2 & mask);
+    h3 = (h3 & ~mask) | (g3 & mask); h4 = (h4 & ~mask) | (g4 & mask);
+    h0 = h0 | (h1 << 26); h1 = (h1 >> 6) | (h2 << 20); h2 = (h2 >> 12) | (h3 << 14); h3 = (h3 >> 18) | (h4 << 8);
+    uint64_t f = (uint64_t)h0 + p->pad[0]; uint32_t o[4];
+    o[0] = (uint32_t)f; f = (uint64_t)h1 + p->pad[1] + (f >> 32); o[1] = (uint32_t)f;
+    f = (uint64_t)h2 + p->pad[2] + (f >> 32); o[2] = (uint32_t)f; f = (uint64_t)h3 + p->pad[3] + (f >> 32); o[3] = (uint32_t)f;
+    for (int i = 0; i < 4; i++) { tag[4 * i] = (uint8_t)o[i]; tag[4 * i + 1] = (uint8_t)(o[i] >> 8);
+                                  tag[4 * i + 2] = (uint8_t)(o[i] >> 16); tag[4 * i + 3] = (uint8_t)(o[i] >> 24); }
+}
+static void cc_tag(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *ad, size_t an, const uint8_t *ct,
+                   size_t n, uint8_t tag[16]) {
+    uint8_t otk[64], lens[16]; PqPoly p;
+    cc_block(key, 0, nonce, otk);
+    pp_init(&p, otk);
+    pp_padded(&p, ad, an); pp_padded(&p, ct, n);
+    for (int i = 0; i < 8; i++) { lens[i] = (uint8_t)((uint64_t)an >> (8 * i)); lens[8 + i] = (uint8_t)((uint64_t)n >> (8 * i)); }
+    pp_block(&p, lens, 1u << 24);
+    pp_finish(&p, tag);
+    memset(otk, 0, sizeof otk);
+}
+void apsi_chacha_seal(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *ad, size_t an,
+                      const uint8_t *m, size_t n, uint8_t *c, uint8_t tag[16]) {
+    cc_xor(key, nonce, m, c, n);
+    cc_tag(key, nonce, ad, an, c, n, tag);
+}
+int apsi_chacha_open(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *ad, size_t an,
+                     const uint8_t *c, size_t n, const uint8_t tag[16], uint8_t *m) {
+    uint8_t t2[16], d = 0;
+    cc_tag(key, nonce, ad, an, c, n, t2);
+    for (int i = 0; i < 16; i++) d |= t2[i] ^ tag[i];
+    if (d) return -1;
+    cc_xor(key, nonce, c, m, n);
+    return 0;
+}
+
+/* ------------------------------------------------------------------------------------------------ seal / open
+   Apsi's layered public-key encryption (format "APQ1"):
+     key exchange: X25519 and ML-KEM (512 / 768 / 1024 by level 1 / 3 / 5) together: the keys stay secret while
+       either one holds (classical or quantum attacker);
+     keys: SHAKE256("apsi seal v1" || level || x25519 secret || ML-KEM secret || ephemeral public key || ML-KEM
+       ciphertext || SHA3-256(recipient public key)) -> 32 bytes for ChaCha20-Poly1305, 16 for Ascon-AEAD128;
+     data: Ascon-AEAD128 inside, ChaCha20-Poly1305 outside (two unrelated designs: both must fail), each bound to the
+       header and the caller's associated data. Every message has fresh keys (zero nonces are then safe).
+   public key  = "APQK" 1 level | X25519 public (32) | ML-KEM encapsulation key
+   secret key  = "APQS" 1 level | X25519 secret (32) | ML-KEM decapsulation key | SHA3-256(public key)
+   token       = "APQ1" level | ephemeral X25519 public (32) | ML-KEM ciphertext | outer ciphertext | outer tag (16),
+                 where the outer plaintext is the inner ciphertext || inner tag (16). */
+static int lvl_k(int level) { return level == 1 ? 2 : level == 3 ? 3 : level == 5 ? 4 : 0; }
+size_t apsi_seal_sizes(int level, int which) {        /* 0 public key, 1 secret key, 2 token overhead */
+    int k = lvl_k(level);
+    if (!k) return 0;
+    if (which == 0) return 6 + 32 + apsi_mlkem_sizes(k, 0);
+    if (which == 1) return 6 + 32 + apsi_mlkem_sizes(k, 1) + 32;
+    return 5 + 32 + apsi_mlkem_sizes(k, 2) + 16 + 16;
+}
+/* rnd: 96 random bytes (d, z of ML-KEM, then the X25519 secret) */
+int apsi_seal_keypair(int level, const uint8_t rnd[96], uint8_t *pub, uint8_t *sec) {
+    int k = lvl_k(level);
+    if (!k) return -1;
+    size_t ek = apsi_mlkem_sizes(k, 0), dk = apsi_mlkem_sizes(k, 1);
+    static const uint8_t nine[32] = {9};
+    memcpy(pub, "APQK", 4); pub[4] = 1; pub[5] = (uint8_t)level;
+    memcpy(sec, "APQS", 4); sec[4] = 1; sec[5] = (uint8_t)level;
+    memcpy(sec + 6, rnd + 64, 32);
+    if (apsi_x25519(pub + 6, sec + 6, nine)) return -1;
+    apsi_mlkem_keygen_internal(k, rnd, rnd + 32, pub + 38, sec + 38);
+    SHA3_256(sec + 38 + dk, pub, 38 + ek, NULL, 0);
+    return 0;
+}
+static void seal_keys(int level, const uint8_t *ssx, const uint8_t *ssk, const uint8_t *eph, const uint8_t *ct,
+                      size_t ctlen, const uint8_t *pubhash, uint8_t keys[48]) {
+    PqSponge s; uint8_t lv = (uint8_t)level;
+    sp_init(&s, 136);
+    sp_absorb(&s, (const uint8_t *)"apsi seal v1", 12); sp_absorb(&s, &lv, 1);
+    sp_absorb(&s, ssx, 32); sp_absorb(&s, ssk, 32); sp_absorb(&s, eph, 32); sp_absorb(&s, ct, ctlen);
+    sp_absorb(&s, pubhash, 32);
+    sp_finish(&s, 0x1F);
+    sp_squeeze(&s, keys, 48);
+}
+/* rnd: 64 random bytes (the ephemeral X25519 secret, the ML-KEM message); out: apsi_seal_sizes(level, 2) + mlen */
+int apsi_seal(const uint8_t *pub, size_t publen, const uint8_t rnd[64], const uint8_t *ad, size_t adlen,
+              const uint8_t *m, size_t mlen, uint8_t *out) {
+    if (publen < 6 || memcmp(pub, "APQK", 4) || pub[4] != 1) return -1;
+    int level = pub[5], k = lvl_k(level);
+    if (!k || publen != apsi_seal_sizes(level, 0)) return -1;
+    size_t ctlen = apsi_mlkem_sizes(k, 2);
+    static const uint8_t nine[32] = {9};
+    uint8_t ssx[32], ssk[32], keys[48], pubhash[32], zero[16] = {0};
+    memcpy(out, "APQ1", 4); out[4] = (uint8_t)level;
+    if (apsi_x25519(out + 5, rnd, nine)) return -1;
+    if (apsi_x25519(ssx, rnd, pub + 6)) return -2;      /* a low-order X25519 key: refused */
+    if (apsi_mlkem_encaps_internal(k, pub + 38, rnd + 32, ssk, out + 37)) return -2;
+    SHA3_256(pubhash, pub, publen, NULL, 0);
+    seal_keys(level, ssx, ssk, out + 5, out + 37, ctlen, pubhash, keys);
+    size_t hdr = 37 + ctlen;
+    /* associated data of both layers: the header, then the caller's */
+    size_t an = hdr + adlen;
+    uint8_t *aad = (uint8_t *)malloc(an ? an : 1);
+    if (!aad) return -3;
+    memcpy(aad, out, hdr); if (adlen) memcpy(aad + hdr, ad, adlen);
+    uint8_t *inner = (uint8_t *)malloc(mlen + 16);
+    if (!inner) { free(aad); return -3; }
+    apsi_ascon_encrypt(keys + 32, zero, aad, an, m, mlen, inner, inner + mlen);
+    apsi_chacha_seal(keys, zero, aad, an, inner, mlen + 16, out + hdr, out + hdr + mlen + 16);
+    memset(inner, 0, mlen + 16); free(inner); free(aad);
+    memset(ssx, 0, 32); memset(ssk, 0, 32); memset(keys, 0, 48);
+    return 0;
+}
+/* m: tokenlen - apsi_seal_sizes(level, 2) bytes; 0, -1 malformed, -4 does not open (wrong key or changed) */
+int apsi_open(const uint8_t *sec, size_t seclen, const uint8_t *tok, size_t toklen, const uint8_t *ad, size_t adlen,
+              uint8_t *m) {
+    if (seclen < 6 || memcmp(sec, "APQS", 4) || sec[4] != 1) return -1;
+    int level = sec[5], k = lvl_k(level);
+    if (!k || seclen != apsi_seal_sizes(level, 1)) return -1;
+    if (toklen < apsi_seal_sizes(level, 2) || memcmp(tok, "APQ1", 4) || tok[4] != level) return -1;
+    size_t ctlen = apsi_mlkem_sizes(k, 2), dk = apsi_mlkem_sizes(k, 1), hdr = 37 + ctlen;
+    size_t mlen = toklen - apsi_seal_sizes(level, 2);
+    uint8_t ssx[32], ssk[32], keys[48], zero[16] = {0};
+    if (apsi_x25519(ssx, sec + 6, tok + 5)) return -4;
+    if (apsi_mlkem_decaps(k, sec + 38, tok + 37, ssk)) return -1;
+    seal_keys(level, ssx, ssk, tok + 5, tok + 37, ctlen, sec + 38 + dk, keys);
+    size_t an = hdr + adlen;
+    uint8_t *aad = (uint8_t *)malloc(an ? an : 1), *inner = (uint8_t *)malloc(mlen + 16);
+    if (!aad || !inner) { free(aad); free(inner); return -3; }
+    memcpy(aad, tok, hdr); if (adlen) memcpy(aad + hdr, ad, adlen);
+    int r = apsi_chacha_open(keys, zero, aad, an, tok + hdr, mlen + 16, tok + hdr + mlen + 16, inner);
+    if (r == 0) r = apsi_ascon_decrypt(keys + 32, zero, aad, an, inner, mlen, inner + mlen, m);
+    memset(inner, 0, mlen + 16); free(inner); free(aad);
+    memset(ssx, 0, 32); memset(ssk, 0, 32); memset(keys, 0, 48);
+    return r ? -4 : 0;
+}

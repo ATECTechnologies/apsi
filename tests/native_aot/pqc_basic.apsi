@@ -1,0 +1,20 @@
+# use pqc: layered seal / open, ML-DSA signatures, ML-KEM (the same C code in compiled programs and --python)
+use pqc
+let (pub, sec) = pqc.keypair(3)
+let tok = pqc.seal(pub, "secret message", aad="id 7")
+print(len(pub), len(sec), len(tok))
+print(pqc.open(sec, tok, aad="id 7"))
+try:
+    pqc.open(sec, tok, aad="id 8")
+except RuntimeError as e:
+    print("refused:", e)
+let (pk, sk) = pqc.sign_keypair(5)
+let sig = pqc.sign(sk, "pay 10 to bob", context="bank")
+print(len(sig), pqc.verify(pk, "pay 10 to bob", sig, context="bank"), pqc.verify(pk, "pay 99 to bob", sig, context="bank"))
+let (ek, dk) = pqc.kem_keypair(1)
+let (ss, ct) = pqc.encapsulate(ek)
+print(ss == pqc.decapsulate(dk, ct))
+try:
+    pqc.keypair(2048)
+except RuntimeError as e:
+    print(e)

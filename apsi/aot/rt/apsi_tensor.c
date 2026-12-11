@@ -3133,6 +3133,8 @@ static const TEnt tensor_overrides[] = {
     {"isnan", tb_t_isnan}, {"isfinite", tb_t_isfinite}, {"sum", tb_sum_bi}, {"max", tb_max_bi}, {"min", tb_min_bi},
     {NULL, NULL}};
 #include "apsi_crypto.c"
+#include "apsi_pqc.c"
+#include "apsi_pqclib.c"
 #include "apsi_linalg.c"
 #include "apsi_lib.c"
 #include "apsi_frame.c"

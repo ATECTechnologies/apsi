@@ -3,6 +3,9 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- `use pqc` (docs/SECURITY.md 0b): ML-KEM (FIPS 203) and ML-DSA (FIPS 204) at levels 1 / 3 / 5, and layered
+  seal / open (X25519 + ML-KEM key exchange; Ascon-AEAD128 inside ChaCha20-Poly1305), in Apsi's own C, checked against
+  NIST's ACVP vectors (720 ML-KEM / ML-DSA cases), RFC 7748 and the Ascon KAT.
 - GPU code in Apsi (docs/SHADERS.md): `@kernel`, `@vertex` and `@fragment` functions compiled by Apsi itself to
   SPIR-V (Vulkan, every vendor) and GLSL 4.50 (OpenGL), with a lighting library written in the same language (PBR,
   PCF / PCSS soft shadows, ACES / Reinhard HDR tone mapping, sRGB, normal maps, fog). Kernels run through Vulkan

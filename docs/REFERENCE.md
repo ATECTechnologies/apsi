@@ -605,7 +605,7 @@ Available everywhere without `use`. Grouped by first letter; the signature shows
 | `zeros_like(x)` | zeros with the shape of another tensor |
 | `zip(*xs)` | pairs items of several lists |
 
-## Standard modules (43)
+## Standard modules (44)
 
 Load a module with `use NAME` (all its names) or `use NAME as n` (then `n.member`).
 
@@ -628,6 +628,20 @@ Load a module with `use NAME` (all its names) or `use NAME as n` (then `n.member
 | `random_token(nbytes=32)` | function |
 | `secure_equal(a, b)` | Constant-time comparison (prevents timing attacks). |
 | `secure_randint(lo, hi)` | Uniform integer in [lo, hi) from the OS CSPRNG. |
+
+### `use pqc` — 9 names (post-quantum; docs/SECURITY.md section 0b)
+
+| Name | What it is |
+|---|---|
+| `keypair(level=3)` | (public, secret) bytes for `seal` / `open`; level 1, 3, 5 (or 128, 192, 256 bits). |
+| `seal(public, data, aad="")` | Str or bytes encrypted for the secret key's holder: X25519 + ML-KEM, then Ascon-AEAD128 inside ChaCha20-Poly1305. |
+| `open(secret, token, aad="")` | What `seal` was given; an error when the key, the token or the aad differs. |
+| `kem_keypair(level=3)` | ML-KEM-512 / 768 / 1024 (encapsulation key, decapsulation key). |
+| `encapsulate(public)` | (shared secret, ciphertext). |
+| `decapsulate(secret, ciphertext)` | The shared secret. |
+| `sign_keypair(level=3)` | ML-DSA-44 / 65 / 87 (public key, secret key). |
+| `sign(secret, message, context="")` | A hedged ML-DSA signature. |
+| `verify(public, message, signature, context="")` | `true` when the signature is valid. |
 
 ### `use data` — 28 names
 
