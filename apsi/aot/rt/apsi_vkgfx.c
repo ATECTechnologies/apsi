@@ -118,7 +118,7 @@ static int spv_vertex_inputs(const uint32_t *w, size_t nwords, uint32_t *comps, 
 #define GFX_NO_DEPTH 16     /* no depth test or write (2D in drawing order) */
 typedef struct { uint64_t hv, hf; size_t nv, nf; uint32_t vfloats; int nres; int kinds[32]; int cull, color;
                  VkShaderModule vm, fm; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkRenderPass rp;
-                 VkPipeline pipe; VkDescriptorPool dpool; } GPipe;
+                 VkPipeline pipe; VkDescriptorPool dpool; VkFramebuffer fb; uint64_t fb_gen; } GPipe;
 static GPipe gfx_pipes[64];
 static int gfx_npipes;
 
@@ -300,6 +300,27 @@ static void gfx_layout(VkImage img, VkFlags aspect, int32_t from, int32_t to, Vk
     vkCmdPipelineBarrier(gfx_cbuf, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
+/* ---- the render targets (float color, depth), kept while draws keep their size */
+static GImg gfx_rt_color, gfx_rt_depth;
+static uint32_t gfx_rt_w, gfx_rt_h;
+static uint64_t gfx_rt_gen;
+
+static int gfx_targets(uint32_t w, uint32_t h) {
+    if (gfx_rt_color.img && gfx_rt_w == w && gfx_rt_h == h) return 1;
+    gimg_free(&gfx_rt_color); gimg_free(&gfx_rt_depth);
+    gfx_rt_gen++;
+    gfx_rt_w = gfx_rt_h = 0;
+    if (!gimg_new(w, h, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                  VK_IMAGE_ASPECT_COLOR_BIT, &gfx_rt_color) ||
+        !gimg_new(w, h, gfx_depth_fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                  VK_IMAGE_ASPECT_DEPTH_BIT, &gfx_rt_depth)) {
+        gimg_free(&gfx_rt_color); gimg_free(&gfx_rt_depth);
+        return 0;
+    }
+    gfx_rt_w = w; gfx_rt_h = h;
+    return 1;
+}
+
 /* ---- textures kept on the card (handles): uploaded once, or a draw's color / depth kept without a trip to the
    processor. Rows are stored bottom-up so that v points up (v = 0 is the bottom row), as clip-space y does. */
 typedef struct { GImg im; uint32_t w, h; int fmt; int used; } GTex;
@@ -445,16 +466,20 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
                           VK_IMAGE_ASPECT_COLOR_BIT, &tex[i])) goto done;
         }
     }
-    if (g->color && !gimg_new(w, h, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                              VK_IMAGE_ASPECT_COLOR_BIT, &color)) goto done;
-    if (!gimg_new(w, h, gfx_depth_fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                  VK_IMAGE_ASPECT_DEPTH_BIT, &depth)) goto done;
-    VkImageView views[2];
-    uint32_t nview = 0;
-    if (g->color) views[nview++] = color.view;
-    views[nview++] = depth.view;
-    VkFramebufferCreateInfo fci = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, g->rp, nview, views, w, h, 1};
-    if (vkCreateFramebuffer(vk_dev, &fci, NULL, &fb) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: framebuffer"); goto done; }
+    /* the render targets and the framebuffer are kept while the size stays the same (a game's frames) */
+    if (!gfx_targets(w, h)) goto done;
+    color = gfx_rt_color; depth = gfx_rt_depth;
+    if (g->fb && g->fb_gen != gfx_rt_gen) { vkDestroyFramebuffer(vk_dev, g->fb, NULL); g->fb = 0; }
+    if (!g->fb) {
+        VkImageView views[2];
+        uint32_t nview = 0;
+        if (g->color) views[nview++] = color.view;
+        views[nview++] = depth.view;
+        VkFramebufferCreateInfo fci = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, g->rp, nview, views, w, h, 1};
+        if (vkCreateFramebuffer(vk_dev, &fci, NULL, &g->fb) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: framebuffer"); goto done; }
+        g->fb_gen = gfx_rt_gen;
+    }
+    fb = g->fb;
     size_t dsize = (size_t)w * h * (gfx_depth_fmt == VK_FORMAT_D16_UNORM ? 2 : 4);
     if (color_out && !vbuf_get((size_t)w * h * 16, 2, &cb)) goto done;
     if (depth_out && !vbuf_get(dsize, 2, &db)) goto done;
@@ -567,8 +592,7 @@ done:
     if (ck && ck != cb) ck->busy = 0;
     if (dk && dk != db) dk->busy = 0;
     if (set) vkFreeDescriptorSets(vk_dev, g->dpool, 1, &set);
-    if (fb) vkDestroyFramebuffer(vk_dev, fb, NULL);
-    gimg_free(&color); gimg_free(&depth);
+    (void)fb;
     for (int i = 0; i < nres; i++) { gimg_free(&tex[i]); if (ub[i]) ub[i]->busy = 0; if (tb[i]) tb[i]->busy = 0; }
     if (vb) vb->busy = 0;
     if (cb) cb->busy = 0;
