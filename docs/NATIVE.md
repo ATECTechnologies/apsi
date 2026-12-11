@@ -667,16 +667,38 @@ by the clang that compiles the program (Apsi's LLVM IR builder is pure Python, b
 `APSI_NATIVE_OBJ=clang` chooses that way even when `llvmlite` is installed. Tested with llvmlite blocked: the
 converted 5-task benchmark ran in 0.110 s (0.100 s with llvmlite's LLVM), same results.
 
-Apsi has its own x86-64 back end (`apsi/native/x64.py`, optimizer in `apsi/native/x64opt.py`). It turns the
-same LLVM IR into an object file (ELF on Linux, COFF on Windows) in Python, with no LLVM at all.
+### ANX: Apsi Native eXecution
 
-It is the default on x86-64 processors. LLVM is the second choice, which a user can pick for one run with
-`APSI_NATIVE_OBJ=llvm` (llvmlite's LLVM, or clang without it) or `APSI_NATIVE_OBJ=clang`, or for a whole project:
+ANX is Apsi's own back end and runtime for machine code (`apsi/native/x64.py`, optimizer in
+`apsi/native/x64opt.py`, runtime in `apsi/aot/rt`). It turns the same LLVM IR into an object file (ELF on Linux,
+COFF on Windows) in Python, with no LLVM at all.
+
+It is the default on x86-64 processors (`backend = "anx"`; `"apsi"` is the same). LLVM is the second choice, which
+a user can pick for one run with `APSI_NATIVE_OBJ=llvm` (llvmlite's LLVM, or clang without it) or
+`APSI_NATIVE_OBJ=clang`, or for a whole project:
 
 ```toml
 [build]
-backend = "llvm"
+backend = "llvm"      # or "anx" (the default), "clang"
 ```
+
+Optimizations added in 3.07.2:
+
+- Memory: a pointer's object is found through its address arithmetic; two different fresh objects (lists,
+  arrays, locals) never overlap. A load from memory that no store in a loop can reach is read once in front of the
+  loop, when the read provably stays inside its object (the index's range comes from the branches above it); a
+  load of an address read or written just before is replaced by that value.
+- Ranges: `x + C` / `x - C` drop their overflow test when the branches above bound `x` (fib's `n - 1` after
+  `n < 2` was false); `i >= 0` is known for counters that start at 0 and go up; `i <s n` with `i >= 0` makes
+  the index test `i <u n` known; a sum with a positive term is never 0.0 (no division-by-zero test).
+- `x / 2.0^k` is `x * 2.0^-k` (the same bits, a multiply instead of a divide).
+- Calls: functions whose arguments and result are numbers take them in registers; a small recursive function's
+  own calls are opened once (half the calls of fib); arguments, call results and values over calls get registers
+  (xmm8-xmm15 for floats, kept by Apsi's functions and saved around C calls).
+- Pass choice per function: passes do not add up (one that helps a function can slow another), so each optional
+  pass that changed a function (if-conversion, tail duplication, load motion, constants in registers) is left out
+  in turn, and the version with the cheapest estimated loops (machine code per block, 8 times more per loop
+  level) is kept. `APSI_X64_PICK=0` turns this off.
 
 On other processors (ARM) LLVM is used. Before making code it optimizes the IR:
 inlining, mem2reg (SSA), constant folding, dead code (mark and sweep), jump threading, value numbering, loop-invariant

@@ -3,6 +3,10 @@
 ## 3.07.2 — (in development)
 
 ### Added
+- ANX (Apsi Native eXecution): the name of Apsi's own back end and runtime. `[build] backend = "anx"` (or
+  `"apsi"`) picks it; it is the default on x86-64. New in it: memory-aware load motion and merging, range-based
+  removal of overflow and index tests, number arguments in registers, one-level opening of small recursive
+  functions, and a per-function choice among pass variants (NATIVE.md, "ANX").
 - Apsi's own x86-64 back end is the default way to make machine code. LLVM is the second choice: set
   `APSI_NATIVE_OBJ=llvm` / `clang`, or `[build] backend = "llvm"` in apsi.toml. It is also used on ARM.
   `tests/test_native_aot.py` passes with both back ends.

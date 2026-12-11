@@ -439,12 +439,16 @@ class Asm:
 
     def sse(self, op, dst, src):                    # addsd subsd mulsd divsd sqrtsd
         code = {"add": 0x58, "mul": 0x59, "sub": 0x5C, "div": 0x5E, "sqrt": 0x51, "min": 0x5D, "max": 0x5F}[op]
+        if op == "sqrt" and dst != src and os.environ.get("APSI_X64_XZ", "1") == "1":
+            self._rr([0x0F, 0x57], dst, dst, w=False, pre=(0x66,))   # (sqrtsd keeps dst's upper half: no wait)
         self._rr([0x0F, code], dst, src, w=False, pre=(0xF2,))
 
     def ucomisd(self, a, b):
         self._rr([0x0F, 0x2E], a, b, w=False, pre=(0x66,))
 
     def cvtsi2sd(self, x, r):
+        if os.environ.get("APSI_X64_XZ", "1") == "1":
+            self._rr([0x0F, 0x57], x, x, w=False, pre=(0x66,))     # xorpd x, x: no wait on x's old value
         self._rr([0x0F, 0x2A], x, r, pre=(0xF2,))
 
     def cvttsd2si(self, r, x):
@@ -672,6 +676,10 @@ class FnGen:
             self.a.store(base, disp, RCX, size)
             return
         if _is_dbl(t):
+            w = self.where(v, "x") if (hasattr(v, "opname") or _tn(v) == "Argument") else None
+            if w is not None and w[0] == "reg":
+                self.a.movsd_store(base, disp, w[1])
+                return
             self.dbl_into(1, v)
             self.a.movsd_store(base, disp, 1)
             return
@@ -934,12 +942,18 @@ class FnGen:
         for bb in blocks:
             for ins in bb.instructions:
                 t = ins.type
-                if not (_scalar_int(t) or _is_dbl(t)) or ins.opname in ("call", "alloca"):
+                if not (_scalar_int(t) or _is_dbl(t)) or ins.opname == "alloca":
+                    continue
+                if ins.opname == "call" and not self._call_result_in_reg(ins):
                     continue
                 if id(ins) in self.k or id(ins) in self.addr or id(ins) in self.fused or id(ins) in self.agep or \
                         id(ins) in self.addfold:
                     continue
                 cand[id(ins)] = ins
+        for arg in self.fn.args:                       # an argument: live from the entry
+            if (_scalar_int(arg.type) or _is_dbl(arg.type)) and id(arg) not in self.k:
+                cand[id(arg)] = arg
+                pos[id(arg)] = 0
         succ = {}
         for bb in blocks:
             term = bb.instructions[-1] if bb.instructions else None
@@ -972,7 +986,7 @@ class FnGen:
                         use_at.setdefault(id(v), []).append(at)
                         if id(v) not in defined:
                             gen[id(bb)].add(id(v))
-                        if ins.opname == "call":
+                        if ins.opname == "call" and not self._pure_intrinsic(ins):
                             bad.add(id(v))
                 defined.add(id(ins))
         live_in = {id(bb): set() for bb in blocks}
@@ -1009,6 +1023,7 @@ class FnGen:
                             hi[id(ins)] = max(hi[id(ins)], end[id(pb)])
                     use_at.setdefault(id(ins), []).append(pos[id(ins)])
         self.inreg = {}
+        self.xacross = set()
         callee = [r for r in (15, 14, 13, 12, RBX) if r not in set(self.preg.values())]
         xfree = [x for x in range(15, 1, -1) if x not in set(self.xreg.values())]   # xmm2 - xmm15
         free = {"i": [11, 10, 9, 8, RDI, RSI], "x": xfree, "c": callee}
@@ -1075,7 +1090,24 @@ class FnGen:
         for k in sorted((k for k in cand if k in use_at), key=lambda k: lo[k]):
             dbl = _is_dbl(cand[k].type)
             if (k in across or k in bad) and dbl:
-                continue                               # (no callee-saved xmm registers on System V)
+                # kept over a call: xmm8-15 (xmm6-15 on Windows), which the module's own functions keep, and
+                # which are saved around C calls on System V
+                for e in list(active):
+                    if hi[e] < lo[k]:
+                        active.remove(e)
+                        r, _ = self.inreg[e]
+                        if not any(shared.get(x) == e and hi[x] >= lo[k] for x in shared):
+                            free[cls_of[e]].append(r)
+                okx = [x for x in free["x"] if x >= (6 if self.win else 8)] if os.environ.get("APSI_X64_XAC", "1") == "1" else []
+                if not okx:
+                    continue
+                x = okx[-1]
+                free["x"].remove(x)
+                self.inreg[k] = (x, "x")
+                self.xacross.add(x)
+                cls_of[k] = "x"
+                active.append(k)
+                continue
             for e in list(active):
                 if hi[e] < lo[k]:
                     active.remove(e)
@@ -1083,7 +1115,7 @@ class FnGen:
                     if not any(shared.get(x) == e and hi[x] >= lo[k] for x in shared):
                         free[cls_of[e]].append(r)
             ps = into_phi.get(k, [])
-            nuse = len(use_at.get(k, [])) - (1 if cand[k].opname == "phi" else 0)   # (a phi's own mark)
+            nuse = len(use_at.get(k, [])) - (1 if getattr(cand[k], "opname", None) == "phi" else 0)   # (a phi's own mark)
             if len(ps) == 1 and nuse == 1 and id(ps[0]) in self.inreg and \
                     id(ps[0]) in cls_of and (cls_of[id(ps[0])] == "x") == dbl and \
                     not ((k in across or k in bad) and cls_of[id(ps[0])] != "c") and \
@@ -1095,6 +1127,15 @@ class FnGen:
                 continue
             # live across a call, or a call's argument: a callee-saved register (rbx r12-r15)
             kind = "c" if (k in across or k in bad) else ("x" if dbl else "i")
+            ck = cand[k]
+            if kind == "c" and getattr(ck, "opname", None) == "getelementptr" and \
+                    _tn(ck.operands[0]) == "GlobalVariable" and all(_tn(x) == "Constant" for x in ck.operands[1:]):
+                continue                               # a global's address: cheaper to make again than to keep
+            if kind == "c" and k not in across and not dbl and any(r in (10, 11) for r in free["i"]):
+                kind = "i"                             # only a call's argument, dead after it: r10 / r11 (no
+                r = [r for r in free["i"] if r in (10, 11)][-1]          # argument register, no save)
+                free["i"].remove(r)
+                free["i"].append(r)
             cls_of[k] = kind
             rk = "x" if kind == "x" else "i"
             if free[kind]:
@@ -1283,7 +1324,8 @@ class FnGen:
         used_x = set(self.xreg.values()) | {r for r, kind in self.inreg.values() if kind == "x"}
         keep = range(6, 16) if self.win else range(8, 16)
         self.xsave = {x: self.alloc(16, 16) for x in sorted(used_x) if x in keep}
-        self.xcall = {x: self.alloc(8) for x in sorted(set(self.xreg.values()))}        # around C calls (System V)
+        self.xcall = {x: self.alloc(8) for x in sorted(set(self.xreg.values()) | self.xacross)}   # around C calls
+        # (System V)
         self.phitmp = {}
         for bb in fn.blocks:
             for ins in bb.instructions:
@@ -1319,7 +1361,9 @@ class FnGen:
         for x, off in self.xsave.items():
             a.raw_rm([0x0F, 0x11], x, RBP, off, w=False, pre=(0x66,))     # movupd [rbp+off], x
         self.take_args()
+        self.args_into_regs()
         lay = self.layout()
+        self.block_at = []                                  # (code offset, block) as laid out
         npred = {}
         for bb in lay:
             t = bb.instructions[-1] if bb.instructions else None
@@ -1337,10 +1381,12 @@ class FnGen:
             if any(at.get(p, -1) >= n for p in only) and not falls:   # a loop's head: 16-byte aligned
                 a.align16()
             a.label(self.lab + "B" + bb.name, keep=keep)
+            self.block_at.append((len(a.b), id(bb)))
             for i, ins in enumerate(bb.instructions):
                 self.ins(ins, bb)
                 self.release(i)
         a.label(self.lab + "@exit")
+        self.block_at.append((len(a.b), None))
         for x, off in self.xsave.items():
             a.raw_rm([0x0F, 0x10], x, RBP, off, w=False, pre=(0x66,))     # movupd x, [rbp+off]
         for r, off in self.saved:
@@ -1409,8 +1455,40 @@ class FnGen:
                 order.insert(order.index(latches[0]) + 1, h)
         return order + [b for b in blocks if id(b) in cold]
 
+    def _call_result_in_reg(self, ins):
+        """a call whose result comes back in rax / xmm0 (C functions and the module's register-convention ones)"""
+        f = ins.callee
+        if _tn(f) != "Function":
+            return False
+        n = f.name
+        if n.startswith("llvm."):
+            return self._pure_intrinsic(ins) and _is_dbl(ins.type)
+        if id(f) in self.internal and id(f) not in self.cconv:
+            return False
+        return _is_dbl(ins.type) or (_scalar_int(ins.type) and not (_is_int(ins.type) and ins.type.width == 32))
+
+    @staticmethod
+    def _pure_intrinsic(ins):
+        """llvm.sqrt / llvm.fabs on a double: done inline, no call"""
+        f = ins.callee
+        n = f.name if _tn(f) == "Function" else ""
+        return n.startswith("llvm.") and n.split(".")[1:2] in (["sqrt"], ["fabs"]) and _is_dbl(ins.type)
+
+    def _arg_regs(self):
+        return set(INT_REGS_WIN[:4] if self.win else INT_REGS_SYSV[:6]) | {RAX}
+
+    def args_into_regs(self):
+        for arg in self.fn.args:
+            if id(arg) in self.inreg and id(arg) not in self.direct_args:
+                r, kind = self.inreg[id(arg)]
+                if kind == "x":
+                    self.a.movsd_load(r, RBP, self.slot(arg))
+                else:
+                    self.a.load(r, RBP, self.slot(arg))
+
     def take_args(self):
         a = self.a
+        self.direct_args = set()
         if not self.exported:                                # rdi: the arguments, rsi: where the result goes
             a.store(RBP, self.retp, RSI)
             off = 0
@@ -1460,6 +1538,12 @@ class FnGen:
                         r = ints[ni]
                         ni += 1
                 # rsi / rdi were pushed: their values are still in the registers (we have not changed them)
+                tgt = self.inreg.get(id(arg))
+                if tgt is not None and tgt[1] == "i" and tgt[0] not in self._arg_regs() and \
+                        not (_is_int(t) and t.width < 64):
+                    a.mov_rr(tgt[0], r)                   # straight into its register (not another argument's)
+                    self.direct_args.add(id(arg))
+                    continue
                 a.store(RBP, self.slot(arg), r)
                 if _is_int(t) and t.width < 64:
                     a.load(RAX, RBP, self.slot(arg))
@@ -1921,6 +2005,9 @@ class FnGen:
                 self.a.lea(RDX, (b, i, scale), disp)
                 return RDX, 0
             return (b, i, scale), disp
+        w = self.where(p, "i") if (hasattr(p, "opname") or _tn(p) == "Argument") else None
+        if w is not None and w[0] == "reg" and w[1] not in (RAX, RCX):
+            return w[1], 0                                    # (rax / rcx: the value's scratch registers)
         self.int_into(RDX, p)
         return RDX, 0
 
@@ -2022,13 +2109,20 @@ class FnGen:
                 step = size_align(cur)[0]
             if _tn(idx) == "Constant":
                 off = int(idx.constant) * step
-                if off:
+                if off and -(1 << 31) <= off < (1 << 31):
+                    a.alu_imm("add", RAX, off)
+                elif off:
                     a.mov_imm(RCX, off)
                     a.alu("add", RAX, RCX)
             else:
                 self.int_into(RCX, idx)
                 self.sext(RCX, idx.type.width)
-                if step != 1:
+                if step in (1, 2, 4, 8):
+                    a.lea(RAX, (RAX, RCX, step), 0)            # rax + rcx * step
+                    continue
+                if step > 0 and step & (step - 1) == 0:
+                    a.shift_imm("shl", RCX, step.bit_length() - 1)
+                else:
                     a.mov_imm(RDX, step)
                     a.imul(RCX, RDX)
                 a.alu("add", RAX, RCX)
@@ -2658,7 +2752,7 @@ class FnGen:
                 a.movsd_load(x, RBP, off)
         t = ins.type
         if _is_dbl(t):
-            a.movsd_store(RBP, self.slot(ins), 0)
+            self.put_dbl(ins, 0)
         elif _scalar_int(t):
             if _is_int(t) and t.width == 32:
                 a.raw_rr([0x63], RAX, RAX)                    # movsxd rax, eax
@@ -2730,9 +2824,14 @@ class FnGen:
             a.store(RBP, d + 8, RCX, 1)
             return
         if base == "sqrt" and _is_dbl(ins.type):
-            self.dbl_into(1, args[0])
-            a.sse("sqrt", 0, 1)
-            self.put_dbl(ins)
+            w = self.where(args[0], "x")
+            src = w[1] if w is not None and w[0] == "reg" else None
+            if src is None:
+                self.dbl_into(1, args[0])
+                src = 1
+            d = self.dest(ins, "x")
+            a.sse("sqrt", d, src)
+            self.put_dbl(ins, d)
             return
         if base == "fabs" and _is_dbl(ins.type):
             self.dbl_into(0, args[0])
@@ -2787,10 +2886,13 @@ def compile_module(module, exported, fmt="elf", avx=False):
     done = {}
     addr_taken = set()
     k = 0
+    cconv_guess = {id(f) for f in fns if f.linkage in ("internal", "private") and _regs_only(f, win)}
     while k < len(order):
         f = order[k]
         k += 1
         g = optimize(convert(f), bodies) if opt else f          # inlining, mem2reg, folding, GVN, LICM
+        if opt and _os.environ.get("APSI_X64_PICK", "1") != "0":
+            g = _pick(module, f, g, bodies, win, labels, avx, cconv_guess)
         done[id(f)] = g
         if opt:
             for b in g.blocks:
@@ -2823,6 +2925,50 @@ def compile_module(module, exported, fmt="elf", avx=False):
                 asm.b[pos - 2] = 0x8D                         # mov r,[rip+x] -> lea r,[rip+x]
         return _coff(bytes(asm.b), syms, asm.relocs)
     return _elf(bytes(asm.b), syms, asm.relocs)
+
+
+def _cost(module, f, g, win, labels, avx, cconv):
+    """an estimate of g's running time: the machine code of each block (bytes: spills and reloads show as
+    longer code), 8 times more for each loop around it; None when it cannot be compiled"""
+    from .x64opt import loop_depths
+    depth = loop_depths(g)
+    lk = g.linkage
+    if id(f) in cconv:
+        g.linkage = "external"
+    try:
+        fg = FnGen(module, g, Asm(), win, labels, lab=f"T{id(g)}_", avx=avx, cconv=cconv)
+        fg.gen()
+    except Exception:                                         # noqa: BLE001 - this version cannot be used
+        return None
+    finally:
+        g.linkage = lk
+    total = 0.0
+    at = fg.block_at
+    for n in range(len(at) - 1):
+        off, b = at[n]
+        total += (at[n + 1][0] - off) * 8.0 ** min(depth.get(b, 0), 5)
+    return total
+
+
+def _pick(module, f, g, bodies, win, labels, avx, cconv):
+    """passes help one function and hurt another (their effects do not add up): with each optional pass that
+    changed g left out in turn, the version with the cheapest estimated loops is kept (ties: all passes)"""
+    from .x64opt import convert, loop_depths, optimize
+    tried = sorted(getattr(g, "optional_done", ()))
+    if not tried or not any(loop_depths(g).values()):
+        return g
+    best, best_cost = g, _cost(module, f, g, win, labels, avx, cconv)
+    if best_cost is None:
+        return g
+    for p in tried:
+        try:
+            h = optimize(convert(f), bodies, skip_extra={p})
+        except Exception:                                     # noqa: BLE001
+            continue
+        c = _cost(module, f, h, win, labels, avx, cconv)
+        if c is not None and c < best_cost * 0.97:            # (clearly cheaper only)
+            best, best_cost = h, c
+    return best
 
 
 def _regs_only(f, win):

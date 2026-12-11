@@ -420,6 +420,8 @@ def _nonneg(v, depth=0):
         return False
     if v.opname == "fmul" and v.operands[0] is v.operands[1]:
         return True
+    if v.opname == "sitofp" and _int_nonneg(v.operands[0]):
+        return True
     if v.opname in ("fadd", "fmul", "fdiv"):
         return _nonneg(v.operands[0], depth + 1) and _nonneg(v.operands[1], depth + 1)
     if v.opname == "call" and getattr(v.callee, "name", "") in ("llvm.sqrt.f64", "llvm.fabs.f64"):
@@ -427,10 +429,31 @@ def _nonneg(v, depth=0):
     return False
 
 
+def _has_term(a, b, op, depth=0):
+    """a is b, or an `op` (and / or) chain with b among its terms: a op b == a"""
+    if a is b:
+        return True
+    if depth > 12 or not isinstance(a, Instr) or a.opname != op:
+        return False
+    return _has_term(a.operands[0], b, op, depth + 1) or _has_term(a.operands[1], b, op, depth + 1)
+
+
 def _fold(i):
     """a constant or an existing value equal to instruction i, or None"""
     op = i.opname
     t = i.type
+    if op == "fcmp" and i.op in ("oeq", "une") and isinstance(i.operands[1], Constant) and \
+            i.operands[1].constant == 0.0 and _fpos(i.operands[0]):
+        return mk_int(t, 0 if i.op == "oeq" else 1)   # (a sum with a positive term is never 0.0)
+    if op == "icmp" and i.op in ("sge", "slt") and const_int(i.operands[1]) == 0 and \
+            _tn(i.operands[0].type) == "IntType" and _int_nonneg(i.operands[0]):
+        return mk_int(t, 1 if i.op == "sge" else 0)   # a counter going up from >= 0 (2^63 steps: never wraps)
+    if op in ("and", "or"):                           # x & x == x, (x & y) & y == x & y (or the same)
+        x, y = i.operands
+        if _has_term(x, y, op):
+            return x
+        if _has_term(y, x, op):
+            return y
     if op == "fcmp" and i.op == "oeq" and isinstance(i.operands[1], Constant) and \
             i.operands[1].constant == float("-inf") and _nonneg(i.operands[0]):
         return mk_int(t, 0)                           # (a sum of squares is never -inf)
@@ -456,6 +479,12 @@ def _fold(i):
             return a_
         if op == "fmul" and ca == 1.0:
             return b_
+        if op == "fdiv" and cb is not None and cb != 0.0 and _m.isfinite(cb) and abs(_m.frexp(cb)[0]) == 0.5:
+            r = 1.0 / cb                              # x / 2^k == x * 2^-k exactly (one rounding of the same
+            if r != 0.0 and _m.isfinite(r) and r * cb == 1.0:     # real number), and a multiply is ~4x faster
+                i.opname = "fmul"
+                i.operands = [a_, Constant(b_.type, r)]
+                return None
         if op == "fadd" and cb == 0.0 and cb is not None and _m.copysign(1.0, cb) < 0:
             return a_
         if op == "fadd" and ca == 0.0 and ca is not None and _m.copysign(1.0, ca) < 0:
@@ -679,14 +708,18 @@ def known_conditions(f):
         val = None
         while d is not None and val is None:
             dt = d.instructions[-1] if d.instructions else None
-            if dt is not None and dt.opname == "br" and len(dt.operands) == 3 and dt.operands[0] is c and \
+            if dt is not None and dt.opname == "br" and len(dt.operands) == 3 and \
+                    (dt.operands[0] is c or _implies(dt.operands[0], c)) and \
                     dt.operands[1] is not dt.operands[2]:
                 # which edge of d leads to b: the successor on the dominator path, entered only from d
+                same = dt.operands[0] is c
                 for k, tgt in ((1, dt.operands[1]), (0, dt.operands[2])):
                     if _dominates_via(idom, tgt, b) and len(preds[id(tgt)]) == 1:
-                        val = k
+                        if same or k == 1:            # (an implication: only from its true edge)
+                            val = k
                         break
-                break
+                if val is not None or same:
+                    break
             child, d = d, idom[id(d)]
         if val is None:
             continue
@@ -698,6 +731,19 @@ def known_conditions(f):
                     p.incomings = [(v, blk) for v, blk in p.incomings if blk is not b]
         changed = True
     return changed
+
+
+def _implies(a, c):
+    """a true makes c true: x <s y with x >= 0 gives x <u y (an index test after the loop's own test)"""
+    if not (isinstance(a, Instr) and isinstance(c, Instr) and a.opname == "icmp" and c.opname == "icmp"):
+        return False
+    if a.operands[0] is not c.operands[0] or a.operands[1] is not c.operands[1]:
+        return False
+    if a.op == "slt" and c.op == "ult":
+        return _int_nonneg(a.operands[0])
+    if a.op == "slt" and c.op == "sle" or a.op == "ult" and c.op == "ule":
+        return True
+    return False
 
 
 def _dominates_via(idom, a, b):
@@ -1046,6 +1092,330 @@ def licm(f):
     return changed
 
 
+# ------------------------------------------------------------------------------------------- memory: loads
+# Which memory a pointer reaches: the object it is derived from (getelementptr / bitcast chains). Two pointers
+# into two different fresh objects (calloc / malloc results, allocas, globals) never reach the same bytes; any
+# other pair may. A call (other than the pure llvm intrinsics) may write any memory.
+_FRESH_CALLS = {"calloc", "malloc", "apsi_alloc"}
+
+
+def _root(p):
+    for _ in range(64):
+        if isinstance(p, Instr) and p.opname in ("getelementptr", "bitcast"):
+            p = p.operands[0]
+            continue
+        break
+    return p
+
+
+def _fresh(r):
+    if isinstance(r, Instr):
+        if r.opname == "alloca":
+            return True
+        if r.opname == "call" and getattr(r.callee, "name", "") in _FRESH_CALLS:
+            return True
+        return False
+    return _tn(r) == "GlobalVariable"
+
+
+def _may_alias(p, q):
+    rp, rq = _root(p), _root(q)
+    if rp is rq:
+        return True
+    return not (_fresh(rp) and _fresh(rq))
+
+
+def _clobbers_all(i):
+    """an instruction that may write memory we cannot name"""
+    if i.opname == "call":
+        return not is_pure(i)
+    return i.opname not in PURE and i.opname not in ("load", "load atomic", "store", "store atomic", "br", "ret",
+                                                     "alloca", "unreachable", "switch")
+
+
+def _byte_offset(p):
+    """(root, constant byte offset, [(index value, scale)]) of a pointer, or None"""
+    from .x64 import size_align
+    const, terms = 0, []
+    for _ in range(64):
+        if isinstance(p, Instr) and p.opname == "bitcast":
+            p = p.operands[0]
+            continue
+        if isinstance(p, Instr) and p.opname == "getelementptr":
+            if len(p.operands) != 2:
+                return None
+            step = size_align(p.source_etype)[0]
+            idx = p.operands[1]
+            c = const_int(idx)
+            if c is not None:
+                const += sx(c, idx.type.width) * step
+            else:
+                terms.append((idx, step))
+            p = p.operands[0]
+            continue
+        return p, const, terms
+    return None
+
+
+def _int_nonneg(v, depth=0, seen=None):
+    """an integer value that is never negative: constants >= 0, and phis of such values and of themselves plus
+    a constant >= 0 (a counter going up from a value >= 0)"""
+    seen = seen if seen is not None else set()
+    c = const_int(v)
+    if c is not None:
+        return sx(c, v.type.width) >= 0 if _tn(v.type) == "IntType" else False
+    if not isinstance(v, Instr) or depth > 8:
+        return False
+    if v.opname == "phi":
+        if id(v) in seen:
+            return True
+        seen.add(id(v))
+        return all(_int_nonneg(x, depth + 1, seen) for x, _ in v.incomings)
+    if v.opname == "add" and id(v) not in seen:
+        a, b = v.operands
+        cb = const_int(b)
+        return cb is not None and sx(cb, b.type.width) >= 0 and _int_nonneg(a, depth + 1, seen)
+    if v.opname == "extractvalue" and list(v.__dict__.get("idx") or []) == [0]:
+        # the sum / product of an overflow-tested operation (the native code tests the flag right after it and
+        # leaves on overflow, so where the value is used it is exact)
+        c = v.operands[0]
+        n = getattr(getattr(c, "callee", None), "name", "") if isinstance(c, Instr) else ""
+        if n in ("llvm.sadd.with.overflow.i64", "llvm.smul.with.overflow.i64"):
+            return _int_nonneg(c.operands[0], depth + 1, seen) and _int_nonneg(c.operands[1], depth + 1, seen)
+    if v.opname == "mul":
+        return False                                  # (a plain mul may wrap)
+    return False
+
+
+def _fpos(v, depth=0):
+    """a double that is > 0 or NaN (never 0.0, never negative)"""
+    if isinstance(v, Constant):
+        return isinstance(v.constant, float) and v.constant > 0
+    if not isinstance(v, Instr) or depth > 8:
+        return False
+    if v.opname == "fadd":
+        a, b = v.operands
+        return (_fpos(a, depth + 1) and _nonneg(b)) or (_nonneg(a) and _fpos(b, depth + 1))
+    return False
+
+
+def _upper_bound(v, at, idom, preds):
+    """the largest value v can have where block at runs, from a dominating 'v < C' branch taken; or None"""
+    d, child = idom[id(at)], at
+    while d is not None:
+        t = d.instructions[-1] if d.instructions else None
+        if t is not None and t.opname == "br" and len(t.operands) == 3:
+            c = t.operands[0]
+            if isinstance(c, Instr) and c.opname == "icmp" and c.operands[0] is v and c.op in ("slt", "sle") and \
+                    const_int(c.operands[1]) is not None and t.operands[1] is not t.operands[2]:
+                tgt = t.operands[1]
+                if _dominates_via(idom, tgt, at) and len(preds[id(tgt)]) == 1:
+                    k = sx(const_int(c.operands[1]), c.operands[1].type.width)
+                    return k - 1 if c.op == "slt" else k
+        child, d = d, idom[id(d)]
+    return None
+
+
+def _deref(p, nbytes, at, idom, preds):
+    """reading nbytes at p, from block at, stays inside the object p points into (so the read can be done
+    early, before the code that would have tested the index)"""
+    bo = _byte_offset(p)
+    if bo is None:
+        return False
+    root, const, terms = bo
+    if not (isinstance(root, Instr) and root.opname == "call" and getattr(root.callee, "name", "") == "calloc"):
+        return False
+    n, size = (const_int(x) for x in root.operands[:2])
+    if n is None or size is None:
+        return False
+    total = n * size
+    lo = hi = const
+    for v, scale in terms:
+        if scale <= 0 or not _int_nonneg(v):
+            return False
+        ub = _upper_bound(v, at, idom, preds)
+        if ub is None:
+            return False
+        hi += ub * scale
+    return lo >= 0 and hi + nbytes <= total
+
+
+def load_licm(f):
+    """a load in a loop from an address set outside it, of memory no store in the loop can reach and no call is
+    made in the loop, is read once in front of the loop (when the read cannot leave its object)"""
+    from .x64 import size_align
+    idom, rpo = dominators(f)
+    index = {id(b): k for k, b in enumerate(rpo)}
+    preds = preds_map(f)
+    loops, by_header = [], {}
+    for b in rpo:
+        for s in succs(b):
+            if id(s) in index and _dominates_via(idom, s, b):
+                if id(s) not in by_header:
+                    by_header[id(s)] = (s, {id(s)})
+                    loops.append(by_header[id(s)])
+                body = by_header[id(s)][1]
+                body.add(id(b))
+                work = [b]
+                while work:
+                    x = work.pop()
+                    if x is s:
+                        continue
+                    for p in preds[id(x)]:
+                        if id(p) not in body and id(p) in index:
+                            body.add(id(p))
+                            work.append(p)
+    loops.sort(key=lambda lb: len(lb[1]))
+    changed = False
+    for header, body in loops:
+        outside = [p for p in preds[id(header)] if id(p) not in body]
+        if len(outside) != 1:
+            continue
+        pre = outside[0]
+        t = pre.instructions[-1] if pre.instructions else None
+        if t is None or t.opname != "br" or len(t.operands) != 1:
+            continue
+        blocks = [x for x in f.blocks if id(x) in body]
+        if any(_clobbers_all(i) for x in blocks for i in x.instructions):
+            continue
+        writes = [i.operands[1] for x in blocks for i in x.instructions if i.opname in ("store", "store atomic")]
+        defined_in = {id(i) for x in blocks for i in x.instructions}
+        for x in blocks:
+            for i in list(x.instructions):
+                if i.opname != "load":
+                    continue
+                p = i.operands[0]
+                if id(p) in defined_in or any(_may_alias(p, w) for w in writes):
+                    continue
+                if not _deref(p, size_align(i.type)[0], pre, idom, preds):
+                    continue
+                x.instructions.remove(i)
+                pre.instructions.insert(len(pre.instructions) - 1, i)
+                i.parent = pre
+                defined_in.discard(id(i))
+                changed = True
+    return changed
+
+
+def load_gvn(f):
+    """a load of an address read or written before it on every path (the dominator tree, through blocks with one
+    predecessor), with no store that may reach it and no call in between, takes that value"""
+    idom, rpo = dominators(f)
+    preds = preds_map(f)
+    children = {id(b): [] for b in rpo}
+    for b in rpo[1:]:
+        children[id(idom[id(b)])].append(b)
+    users = users_map(f)
+    changed = False
+    stack = [(f.blocks[0], {})]
+    while stack:
+        b, avail = stack.pop()
+        if len(preds[id(b)]) != 1 or idom[id(b)] is not preds[id(b)][0]:
+            avail = {}
+        avail = dict(avail)
+        for i in list(b.instructions):
+            op = i.opname
+            if op == "load":
+                k = (id(i.operands[0]), str(i.type))
+                if k in avail:
+                    replace_all(f, i, avail[k], users)
+                    b.instructions.remove(i)
+                    changed = True
+                else:
+                    avail[k] = i
+            elif op in ("store", "store atomic"):
+                v, p = i.operands
+                avail = {k: x for k, x in avail.items() if not _may_alias(_ptr_of[k[0]], p)} if avail else {}
+                if op == "store":
+                    avail[(id(p), str(v.type))] = v
+                _ptr_of[id(p)] = p
+            elif _clobbers_all(i) or op == "load atomic":
+                avail = {}
+            if op == "load":
+                _ptr_of[id(i.operands[0])] = i.operands[0]
+        for c in children[id(b)]:
+            stack.append((c, avail))
+    _ptr_of.clear()
+    return changed
+
+
+_ptr_of = {}
+
+
+def _bounds(v, at, idom, preds):
+    """(lowest, highest) value v can have where block at runs, from the dominating branches on 'v <op> C'"""
+    lo, hi = -(1 << 63), (1 << 63) - 1
+    d = idom[id(at)]
+    while d is not None:
+        t = d.instructions[-1] if d.instructions else None
+        if t is not None and t.opname == "br" and len(t.operands) == 3 and t.operands[1] is not t.operands[2]:
+            c = t.operands[0]
+            if isinstance(c, Instr) and c.opname == "icmp" and c.operands[0] is v and \
+                    const_int(c.operands[1]) is not None and c.op in ("slt", "sle", "sgt", "sge", "eq"):
+                k = sx(const_int(c.operands[1]), c.operands[1].type.width)
+                for taken, tgt in ((True, t.operands[1]), (False, t.operands[2])):
+                    if _dominates_via(idom, tgt, at) and len(preds[id(tgt)]) == 1:
+                        op = c.op if taken else {"slt": "sge", "sle": "sgt", "sgt": "sle", "sge": "slt",
+                                                 "eq": None}[c.op]
+                        if op == "slt":
+                            hi = min(hi, k - 1)
+                        elif op == "sle":
+                            hi = min(hi, k)
+                        elif op == "sgt":
+                            lo = max(lo, k + 1)
+                        elif op == "sge":
+                            lo = max(lo, k)
+                        elif op == "eq":
+                            lo, hi = max(lo, k), min(hi, k)
+        d = idom[id(d)]
+    return lo, hi
+
+
+def no_overflow(f):
+    """x + C / x - C with a range for x (from the branches above) that keeps the result in 64 bits: the overflow
+    test is false"""
+    idom, rpo = dominators(f)
+    preds = preds_map(f)
+    changed = False
+    safe = set()
+    for b in rpo:
+        for i in b.instructions:
+            if i.opname != "extractvalue" or list(i.__dict__.get("idx") or getattr(i, "indices", []) or []) != [1]:
+                continue
+            c = i.operands[0]
+            if not (isinstance(c, Instr) and c.opname == "call"):
+                continue
+            n = getattr(c.callee, "name", "")
+            if n not in ("llvm.sadd.with.overflow.i64", "llvm.ssub.with.overflow.i64"):
+                continue
+            x, y = c.operands[:2]
+            k = const_int(y)
+            if k is None:
+                x, y = y, x
+                k = const_int(y)
+                if k is None or n.startswith("llvm.ssub"):
+                    continue
+            k = sx(k, 64)
+            if n.startswith("llvm.ssub"):
+                k = -k
+            lo, hi = _bounds(x, c.parent if getattr(c, "parent", None) is not None else b, idom, preds)
+            if _int_nonneg(x):
+                lo = max(lo, 0)
+            if -(1 << 63) <= lo + k and hi + k <= (1 << 63) - 1:
+                replace_all(f, i, mk_int(i.type, 0))
+                safe.add(id(c))
+                changed = True
+    if safe:                                          # the sum itself: a plain add / sub
+        for b in f.blocks:
+            for i in b.instructions:
+                if i.opname == "extractvalue" and id(i.operands[0]) in safe and \
+                        list(i.__dict__.get("idx") or []) == [0]:
+                    c = i.operands[0]
+                    i.opname = "add" if c.callee.name.startswith("llvm.sadd") else "sub"
+                    i.operands = list(c.operands[:2])
+                    i.__dict__.pop("idx", None)
+    return changed
+
 def _clone_into(f, callee, args, tag):
     """copies of callee's blocks (arguments replaced by `args`); returns (blocks, entry, rets)"""
     m = {id(a): v for a, v in zip(callee.args, args)}
@@ -1196,8 +1566,10 @@ def _err_check(cont):
     return None
 
 
-def inline(f, bodies, limit=400):
-    """calls of the module's own functions (`bodies`: {id(llvmlite function): Func}) replaced by their body"""
+def inline(f, bodies, limit=400, rec_ok=None):
+    """calls of the module's own functions (`bodies`: {id(llvmlite function): Func}) replaced by their body; a
+    small recursive function's own calls (rec_ok: the calls f had at first) are opened once, so half the calls
+    of a recursion are left (fib: 2 calls do the work of 6)"""
     changed = False
     for _ in range(3):
         done = False
@@ -1210,7 +1582,10 @@ def inline(f, bodies, limit=400):
                     continue
                 if any(i.opname == "call" and i.callee is call.callee for x in callee.blocks
                        for i in x.instructions):
-                    continue                          # (recursive)
+                    if rec_ok is None or id(call) not in rec_ok or \
+                            sum(len(x.instructions) for x in callee.blocks) > 160:
+                        continue                      # (recursive)
+                    rec_ok.discard(id(call))
                 _INL[0] += 1
                 n = _INL[0]
                 blocks, entry, rets = _clone_into(f, callee, call.operands, f"in{n}")
@@ -1694,12 +2069,15 @@ def hoist_consts(f):
     return bool(made)
 
 
-def optimize(f, bodies=None):
+def optimize(f, bodies=None, skip_extra=None):
     """the passes, in order; returns f (changed in place)"""
     if bodies is not None:
-        while inline(f, bodies):
+        rec_ok = {id(i) for b in f.blocks for i in b.instructions if i.opname == "call"} \
+            if os.environ.get("APSI_X64_RECINL", "1") != "0" else None
+        while inline(f, bodies, rec_ok=rec_ok):
             pass
-    skip = set(os.environ.get("APSI_X64_SKIP", "").split(","))     # (passes left out: for finding a pass's fault)
+    skip = set(os.environ.get("APSI_X64_SKIP", "").split(",")) | set(skip_extra or ())   # (passes left out)
+    f.optional_done = set()                           # the optional passes that changed something
     simplify(f)
     mem2reg(f)
     simplify(f)
@@ -1714,19 +2092,54 @@ def optimize(f, bodies=None):
         b = gvn(f) if "gvn" not in skip else False
         c = licm(f) if "licm" not in skip else False
         d = iv_checks(f) if "iv_checks" not in skip else False
+        if "no_overflow" not in skip and no_overflow(f):
+            d = True
+        if "load_gvn" not in skip and load_gvn(f):
+            d = True
+        if "load_licm" not in skip and load_licm(f):
+            f.optional_done.add("load_licm")
+            d = True
         if "known_conditions" not in skip and known_conditions(f):
             d = True
         if not (a or b or c or d):
             break
-    if os.environ.get("APSI_X64_IFCONV", "1") != "0" and if_convert(f):
+    if os.environ.get("APSI_X64_IFCONV", "1") != "0" and "if_convert" not in skip and \
+            if_convert(f, limit=12 if os.environ.get("APSI_X64_IFCK", "0") == "1" else 6,
+                       checks_ok=os.environ.get("APSI_X64_IFCK", "0") == "1"):
+        f.optional_done.add("if_convert")
         simplify(f)
         gvn(f)
-    if os.environ.get("APSI_X64_TAILDUP", "1") != "0" and tail_dup(f):
+    if os.environ.get("APSI_X64_TAILDUP", "1") != "0" and "tail_dup" not in skip and tail_dup(f):
+        f.optional_done.add("tail_dup")
         simplify(f)
     simplify(f)
-    if os.environ.get("APSI_X64_HOISTC", "1") != "0":
-        hoist_consts(f)
+    if os.environ.get("APSI_X64_HOISTC", "1") != "0" and "hoist_consts" not in skip and hoist_consts(f):
+        f.optional_done.add("hoist_consts")
     for b in f.blocks:
         for i in b.instructions:
             i.parent = b
     return f
+
+
+def loop_depths(f):
+    """{id(block): how many loops it is in}"""
+    idom, rpo = dominators(f)
+    preds = preds_map(f)
+    depth = {id(b): 0 for b in f.blocks}
+    index = {id(b) for b in rpo}
+    heads = {}
+    for b in rpo:
+        for s_ in succs(b):
+            if id(s_) in index and _dominates_via(idom, s_, b):
+                body = heads.setdefault(id(s_), {id(s_)})
+                work = [b]
+                while work:
+                    x = work.pop()
+                    if id(x) in body:
+                        continue
+                    body.add(id(x))
+                    work.extend(p for p in preds[id(x)] if id(p) in index)
+    for body in heads.values():
+        for k in body:
+            depth[k] = depth.get(k, 0) + 1
+    return depth

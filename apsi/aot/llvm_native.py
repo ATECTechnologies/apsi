@@ -535,8 +535,8 @@ def _clang():
 
 
 def backend_choice():
-    """The back end that makes machine code: APSI_NATIVE_OBJ, else apsi.toml [build] backend, else "apsi" (Apsi's
-    own, on x86-64). "llvm" (llvmlite's LLVM, then clang) and "clang" are the second choice a user can pick; on other
+    """The back end that makes machine code: APSI_NATIVE_OBJ, else apsi.toml [build] backend, else ANX (Apsi Native
+    eXecution, Apsi's own; named "anx", or "apsi" as before; on x86-64). "llvm" (llvmlite's LLVM, then clang) and "clang" are the second choice a user can pick; on other
     processors (ARM) LLVM is used, as Apsi's own back end makes x86-64 code only."""
     w = os.environ.get("APSI_NATIVE_OBJ", "").strip().lower()
     if not w:
@@ -546,7 +546,7 @@ def backend_choice():
             w = str(((cfg or {}).get("build", {}) if isinstance(cfg, dict) else {}).get("backend", "")).lower()
         except BaseException:                    # noqa: BLE001 - no project: the default
             w = ""
-    if w in ("", "auto", "apsi", "own"):
+    if w in ("", "auto", "anx", "apsi", "own"):              # ANX (Apsi Native eXecution): Apsi's own back end
         import platform
         if platform.machine().lower() in ("x86_64", "amd64"):
             return "apsi"

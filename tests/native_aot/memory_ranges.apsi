@@ -1,0 +1,54 @@
+# Loads moved in front of loops, repeated loads merged, and overflow tests dropped where a branch bounds the value
+# (Apsi's x86-64 back end): the results and the errors must stay exactly the same.
+@native
+fn pairs(nb: Int) -> Float:
+    let x = zeros(5)
+    let m = zeros(5)
+    let v = zeros(5)
+    for i in 0..5:
+        x[i] = i * 0.5 + 1.0
+        m[i] = 1.0 + i
+    for s in 0..3:
+        for i in 0..nb:
+            for j in i + 1..nb:
+                let d = x[i] - x[j]
+                v[i] -= d * m[j]
+                v[j] += d * m[i]
+                v[i] += m[j] * 0.5
+    var e = 0.0
+    for i in 0..5:
+        e += v[i] * (i + 1)
+    return e
+
+@native
+fn outside(n: Int, k: Int) -> Float:
+    let a = zeros(3)
+    var s = 0.0
+    for i in 0..n:
+        for j in 0..2:
+            s += a[k] + j
+    return s
+
+@native
+fn near_top(n: Int) -> Int:
+    if n >= 2:
+        return n + 9223372036854775805
+    return n - 1
+
+@native
+fn count_down(n: Int) -> Int:
+    if n < 2:
+        return n
+    return count_down(n - 1) + count_down(n - 2)
+
+print(pairs(5), pairs(3), pairs(0))
+print(outside(0, 7), outside(3, 1))
+print(near_top(1), near_top(2), count_down(20))
+try:
+    print(outside(2, 7))
+except RuntimeError as e:
+    print("index error")
+try:
+    print(near_top(3))
+except Exception as e:
+    print("overflow")
