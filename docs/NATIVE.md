@@ -256,6 +256,21 @@ More shapes of code get machine code the same way:
   which raises the real exception or runs the handler.
 - **Top-level number constants** (`let G = 9.81`, `let H = G / 2`, bound once before the program starts its work)
   are constants in the machine code.
+- **Independent loops run on all cores.** Some top-level loops of a function become `parallel for` on their own.
+  A loop qualifies when each iteration only:
+  - sets its own locals,
+  - sets items `[i]` of arrays the function made itself,
+  - adds to Int totals it never reads.
+
+  The loop must also contain an inner loop. Int additions give the same total in any order, so the results are
+  those of the plain loop.
+
+  The first chunks run in the calling thread. Only when they take more than 30 µs is the rest handed to the
+  pool, so a short loop never pays for waking threads.
+
+  Loops that add Floats, read a total or set an outer variable stay sequential. `APSI_AUTO_PARALLEL=0` turns
+  this off. The Mandelbrot loop of the converted benchmark took 6.9 ms with LLVM's single-threaded code and
+  3.9–4.3 ms in parallel, on 2 cores.
 
 `apsi run --fast` (or `APSI_NATIVE_FAST=1`, `@native("fastfp")` on one function) lets that machine code reorder
 float additions and multiplications: a sum is kept in several parts at once with SIMD and fused multiply-adds,

@@ -567,8 +567,14 @@ class FnGen:
         if n == "GlobalVariable":
             self.a.load_sym_addr(r, v.name)
             return
-        if n == "Function":
-            raise Unsupported("function pointer")
+        if n == "Function":                                   # one of the module's functions: its address
+            lab = self.internal.get(id(v))
+            if lab is None:
+                raise Unsupported("function pointer")
+            self.a.b.append(0x48 | (4 if r & 8 else 0))
+            self.a.b.extend([0x8D, 0x05 | ((r & 7) << 3)])   # lea r, [rip + label]
+            self.a.rel32_to(lab)
+            return
         self._value(v)
         self.a.load(r, RBP, self.slot(v), 8)
 
@@ -1147,7 +1153,7 @@ class FnGen:
                        for j in range(i + 1, last)):
                     continue
                 p = ins.operands[0]
-                if self.known_addr(p) is None and not (id(p) in self.inreg or hasattr(p, "opname")
+                if self.known_addr(p) is None and not (id(p) in getattr(self, "inreg", {}) or hasattr(p, "opname")
                                                         or _tn(p) == "Argument"):
                     continue
                 self.lazy.add(id(ins))
@@ -2736,6 +2742,7 @@ def compile_module(module, exported, fmt="elf", avx=False):
     # only what the exported functions still call after inlining is compiled
     order = [f for f in fns if f.linkage not in ("internal", "private")] if opt else list(fns)
     done = {}
+    addr_taken = set()
     k = 0
     while k < len(order):
         f = order[k]
@@ -2748,9 +2755,16 @@ def compile_module(module, exported, fmt="elf", avx=False):
                     c = getattr(i, "callee", None) if i.opname == "call" else None
                     if c is not None and getattr(c, "blocks", None) and id(c) not in done and c not in order:
                         order.append(c)
+                    for o in i.operands:                      # a function passed by address (parallel chunks)
+                        if _tn(o) == "Function" and getattr(o, "blocks", None):
+                            addr_taken.add(id(o))                 # (called from C: the C convention)
+                            if id(o) not in done and o not in order:
+                                order.append(o)
     for f in order:
         starts[f.name] = len(asm.b)
         g = done[id(f)]
+        if id(f) in addr_taken:
+            g.linkage = "external"
         FnGen(module, g, asm, win, labels, lab=f"F{id(f)}_", avx=avx).gen()
         while len(asm.b) % 16:
             asm.b.append(0xCC)

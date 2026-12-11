@@ -352,6 +352,17 @@ def _constants(prog_body, table):
 
 
 def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
+    """(see _compile_function) with loops made parallel where that changes no result (auto_parallel); when that
+    version cannot be made, the sequential one"""
+    if auto and os.environ.get("APSI_AUTO_PARALLEL", "1") != "0":
+        made = []
+        r = _compile_function(fd, cache_dir, auto, table, guess, par=made)
+        if r is not None or not made:
+            return r
+    return _compile_function(fd, cache_dir, auto, table, guess)
+
+
+def _compile_function(fd, cache_dir, auto=False, table=None, guess=None, par=None):
     """{"sym", "kinds", "ret", "obj", "errors"} for a top-level @native function, or None (keeps the ordinary body).
     guess: kinds for parameters without an annotation (guess_kinds)."""
     opts = {} if auto else native_options(fd)
@@ -386,6 +397,10 @@ def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
         low = lower(fd)
         if getattr(low, "shape_params", None):
             return None
+        if par is not None:
+            from ..native.lower import auto_parallel
+            if auto_parallel(low):
+                par.append(True)
         mc = C.ModuleCtx(dict(opts))
         # "L": a list of floats, read in place: (address of the first item's number, length); the runtime's values
         # are 16 bytes (tag, number), so the numbers are 2 doubles apart

@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -383,8 +384,31 @@ static void natpar_task(void *p, int64_t id) {
     int64_t extra = id < q->rem ? id : q->rem, a = q->lo + id * q->base + extra, b = a + q->base + (id < q->rem);
     q->fn(q->ctx, a, b, id);
 }
+static int64_t par_now_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return (int64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
+#else
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+#endif
+}
+typedef struct { NatPar *q; int64_t off; } NatOff;
+static void natoff_task(void *p, int64_t id) { NatOff *o = (NatOff *)p; natpar_task(o->q, id + o->off); }
+/* The first chunks run in the calling thread; when they have taken more than 30 µs, the rest go to the pool. A
+   short loop (a few µs of work) so never pays for waking threads, and the chunks are the same either way, so the
+   results are too. */
 void apsi_parallel(void *chunk, void *ctx, int64_t lo, int64_t hi, int64_t n) {
     if (n <= 0) return;
     NatPar q = {(void (*)(void *, int64_t, int64_t, int64_t))chunk, ctx, lo, (hi - lo) / n, (hi - lo) % n};
+    int64_t k = 0;
+    if (a_threads() > 1) {
+        int64_t t0 = par_now_ns();
+        while (k < n) {
+            natpar_task(&q, k++);
+            if (par_now_ns() - t0 > 30000) break;
+        }
+        if (k < n) { NatOff o = {&q, k}; a_parallel(natoff_task, &o, n - k); }
+        return;
+    }
     a_parallel(natpar_task, &q, n);
 }

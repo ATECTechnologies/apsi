@@ -1,0 +1,45 @@
+# Loops whose iterations are independent (own locals, items [i] of arrays the function made, Int totals) run on
+# several threads in machine code; the results are those of the plain loop. Loops that read a total, set an
+# outer variable or add Floats stay sequential.
+fn mandel(size, max_iter):
+    var total = 0
+    for py in range(size):
+        var cy = -1.5 + 3.0 * py / size
+        for px in range(size):
+            var cx = -2.0 + 3.0 * px / size
+            var zx = 0.0
+            var zy = 0.0
+            var it = 0
+            while it < max_iter and zx * zx + zy * zy <= 4.0:
+                (zx, zy) = (zx * zx - zy * zy + cx, 2.0 * zx * zy + cy)
+                it += 1
+            total += it
+    return total
+
+fn rows(n):
+    let out = [0.0] * n
+    for i in range(n):
+        var s = 0.0
+        for j in range(n):
+            s += (i * j % 7) * 0.5
+        out[i] = s
+    var t = 0.0
+    for v in out:
+        t += v
+    return t
+
+fn floats(n):
+    var s = 0.0
+    for i in range(n):
+        for j in range(3):
+            s += i * 0.1 + j
+    return s
+
+fn reads_total(n):
+    var c = 0
+    for i in range(n):
+        for j in range(2):
+            c += c % 3 + j
+    return c
+
+print(mandel(120, 80), mandel(7, 5), rows(300), floats(1000), reads_total(30))

@@ -44,6 +44,12 @@
   - sums of squares known non-negative, so `** 0.5` drops its `-inf` test;
   - loop constants kept in registers.
 
+  - functions passed by address (parallel chunks) are built with the C calling convention.
+
+  Independent top-level loops now run on all cores. The Mandelbrot task on 2 cores: 6.9 ms with LLVM's
+  single-threaded code, 3.9–4.3 ms in parallel, the same result. `tests/native_aot/auto_parallel.apsi` checks
+  1 and 2 threads against `apsi run --python`.
+
   The 5-task benchmark, minimum of 25 interleaved runs: x64 87.4 ms, LLVM 86.6 ms (nbody 9.2 / 8.9, mandelbrot
   7.2 / 6.9, jacobi 3.4 / 3.2, vanderpol 16.1 / 16.1, collatz 51.5 / 51.5).
 - Apsi's own x86-64 back end (`apsi/native/x64.py`, `x64opt.py`): LLVM IR to ELF / COFF object files in Python,

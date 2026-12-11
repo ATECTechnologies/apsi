@@ -480,3 +480,134 @@ def write_back(lst, arr):
         return
     for i in range(arr.shape[0]):
         write_back(lst[i], arr[i])
+
+
+# ------------------------------------------------------------------------------------------- automatic parallel loops
+_PAR_CALLS = {"sqrt", "abs", "min", "max", "len", "float", "int", "range", "exp", "log", "sin", "cos", "tan", "floor",
+              "ceil", "atan2", "hypot", "pow"}
+
+
+def _names_in(node):
+    return [n for n in _walk_all(node) if isinstance(n, A.Name)]
+
+
+def _declared(body):
+    out = set()
+    for n in _walk_all(body):
+        if isinstance(n, A.Let):
+            out.update(t for t in n.targets if isinstance(t, str))
+        elif isinstance(n, A.For):
+            out.update(t for t in n.targets if isinstance(t, str))
+        elif isinstance(n, (A.ListComp, A.SetComp, A.DictComp, A.GenExp)):
+            out.update(t for t in n.targets if isinstance(t, str))
+    return out
+
+
+def _par_ok(loop, ints, made_here):
+    """the loop's iterations are independent: each one sets only its own locals, items [i] of arrays the function
+    made, and adds to Int totals it never reads, so running them on several threads gives the same results (Int
+    additions in any order, and the same items)"""
+    if loop.parallel or loop.else_body or loop.is_async or len(loop.targets) != 1 or \
+            not isinstance(loop.targets[0], str):
+        return False
+    it = loop.iter
+    if not (isinstance(it, A.Call) and isinstance(it.func, A.Name) and it.func.id == "range" and not it.kwargs
+            and 1 <= len(it.args) <= 2 or isinstance(it, A.Range) and not it.inclusive):
+        return False
+    iv = loop.targets[0]
+    body = loop.body
+    if not any(isinstance(n, (A.For, A.While)) for n in _walk_all(body)):
+        return False                                  # (too little work per iteration to share out)
+    for n in _walk_all(body):
+        if isinstance(n, (A.Return, A.Yield, A.YieldExpr, A.Try, A.Raise, A.FnDef, A.Lambda, A.Await, A.Global,
+                          A.With, A.Assert)):
+            return False
+        if isinstance(n, A.Call) and not (isinstance(n.func, A.Name) and n.func.id in _PAR_CALLS):
+            return False
+    # break / continue only inside inner loops
+    def loose(stmts, inner):
+        for st in stmts:
+            if isinstance(st, (A.Break, A.Continue)) and not inner:
+                return True
+            if isinstance(st, (A.For, A.While)):
+                if loose(st.body, True):
+                    return True
+            elif isinstance(st, A.If):
+                if any(loose(b, inner) for _, b in st.branches) or (st.else_body and loose(st.else_body, inner)):
+                    return True
+        return False
+    if loose(body, False):
+        return False
+    local = _declared(body)
+    totals = {}
+    for n in _walk_all(body):
+        if isinstance(n, (A.Assign, A.AugAssign)):
+            ts = [n.target] + list(getattr(n, "more", None) or [])
+            flat = []
+            for t in ts:
+                flat.extend(t.items if isinstance(t, A.TupleLit) else [t])
+            for t in flat:
+                if isinstance(t, A.Name):
+                    if t.id in local and t.id != iv:
+                        continue
+                    if isinstance(n, A.AugAssign) and n.op in ("+", "-") and t.id in ints and t.id != iv:
+                        totals[t.id] = totals.get(t.id, 0) + 1
+                        continue
+                    return False
+                if isinstance(t, A.Index) and isinstance(t.obj, A.Name) and isinstance(t.index, A.Name) and \
+                        t.index.id == iv and t.obj.id in made_here and t.obj.id not in local:
+                    arr = t.obj.id
+                    # every use of the array in the loop: its item [i]
+                    for m in _walk_all(body):
+                        if isinstance(m, A.Index) and isinstance(m.obj, A.Name) and m.obj.id == arr and \
+                                not (isinstance(m.index, A.Name) and m.index.id == iv):
+                            return False
+                    uses = [m for m in _names_in(body) if m.id == arr]
+                    idx = [m for m in _walk_all(body) if isinstance(m, A.Index) and isinstance(m.obj, A.Name)
+                           and m.obj.id == arr]
+                    if len(uses) != len(idx):
+                        return False
+                    continue
+                return False
+    for name, k in totals.items():                   # a total is never read inside the loop
+        if sum(1 for m in _names_in(body) if m.id == name) != k:
+            return False
+    return True
+
+
+def auto_parallel(fd):
+    """marks the outermost loops whose iterations are independent (_par_ok) as `parallel for`; True when any"""
+    if not isinstance(fd.body, list):
+        return False
+    ints = _int_names(fd.body)
+    made_here = set()                                 # arrays the function makes itself (no other name for them)
+    for n in _walk_all(fd.body):
+        if isinstance(n, A.Let) and len(n.targets) == 1 and isinstance(n.targets[0], str) and \
+                isinstance(n.value, (A.ListComp, A.Call, A.Binary, A.ListLit)):
+            v = n.value
+            fresh = isinstance(v, A.ListComp) or isinstance(v, A.ListLit) or \
+                isinstance(v, A.Call) and isinstance(v.func, A.Name) and v.func.id in ("zeros", "ones", "full") or \
+                isinstance(v, A.Binary) and v.op == "*" and isinstance(v.left, A.ListLit)
+            if fresh:
+                made_here.add(n.targets[0])
+    for n in _walk_all(fd.body):                      # (bound again to something else: not certain)
+        if isinstance(n, A.Assign):
+            for t in [n.target] + list(n.more or []):
+                for x in (t.items if isinstance(t, A.TupleLit) else [t]):
+                    if isinstance(x, A.Name):
+                        made_here.discard(x.id)
+    done = [False]
+
+    def visit(stmts):                                 # (loops not inside another loop: one dispatch per call)
+        for st in stmts:
+            if isinstance(st, A.For) and _par_ok(st, ints, made_here):
+                st.parallel = True
+                done[0] = True
+                continue
+            if isinstance(st, A.If):
+                for _, b in st.branches:
+                    visit(b)
+                if st.else_body:
+                    visit(st.else_body)
+    visit(fd.body)
+    return done[0]
