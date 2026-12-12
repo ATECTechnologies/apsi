@@ -21,7 +21,11 @@ let DTYPE_NAMES = {"f16", "f32", "f64", "i32", "i64", "bool", "bf16", "fp8_e4m3"
 let PY_ANNOTATIONS = {"set", "frozenset", "bytes", "bytearray", "object", "complex", "Set", "Callable", "Optional",
                       "Union", "Iterable", "Iterator", "Sequence", "Mapping", "type", "Type"}
 let PLAIN_TYPES = {"Bool", "Str", "List", "Tuple", "Dict", "Any", "Fn", "Record", "None", "Range", "Module", "Exact",
-                   "Uncertain", "Traced", "Set", "Bytes"}
+                   "Uncertain", "Traced", "Set", "Bytes",
+                   # GPU code (apsi/shader): checked by the shader compiler
+                   "Buffer", "Uniform", "Texture", "Vec2", "Vec3", "Vec4", "IVec2", "IVec3", "IVec4", "Mat2", "Mat3",
+                   "Mat4", "UInt", "Float64", "Float32", "Int32"}
+let SHADER_DECOS = {"kernel", "vertex", "fragment"}
 let NUM_TYPES = {"Float", "Number", "Real", "Int", "f64", "f32", "f16", "bf16"}
 let DIMLESS_FNS = {"exp", "log", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
                    "sigmoid", "softmax", "log_softmax", "gelu", "softplus"}
@@ -95,7 +99,7 @@ fn lookup(name, sc, node):
                 known.add(k)
             s = s["parent"]
         let lits = {"True": "true", "False": "false", "None": "none", "null": "none", "nil": "none", "NULL": "none",
-                    "undefined": "none", "this": "self"}
+                    "nul": "none", "Null": "none", "nullptr": "none", "undefined": "none", "this": "self"}
         var hint = ""
         if name in lits:
             hint = f" (Apsi writes '{lits[name]}')"
@@ -363,7 +367,24 @@ fn make_sig(s, sc):
             sig["varkw"] = true
     return sig
 
+fn is_shader(s):
+    for d in F(s, 6) ?? []:
+        var n = none
+        if K(d, "Call") and K(F(d, 0), "Name"):
+            n = F(F(d, 0), 0)
+        elif K(d, "Name"):
+            n = F(d, 0)
+        if n in SHADER_DECOS:
+            return true
+    return false
+
 fn c_fndef(s, sc, top):
+    if is_shader(s):                                  # GPU code: the shader compiler checks it; called as
+        var sig = Sig(F(s, 0), [], none)              # kernel(grid, args...)
+        sig["varargs"] = true
+        sig["varkw"] = true
+        decl(sc, F(s, 0), Info(none, C_pyc, sig, "fn"), s)
+        return
     for d in F(s, 6):
         infer(d, sc)
     var sig = make_sig(s, sc)

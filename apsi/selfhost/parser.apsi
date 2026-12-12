@@ -318,6 +318,8 @@ fn expect_op(v, ctx=""):
         let prev = P_t[P_i - 1] if P_i > 0 else none
         if v == ":" and tok[0] == "OP" and tok[1] == "=":
             error(f"expected ':'{ctx}, found '=' (to compare two values write ==)")
+        if v == ":" and ctx == " to start a block" and tok[0] == "OP" and tok[1] == "{":
+            error("expected ':' to start a block, found '{' (Apsi blocks are a ':' and an indented body, as in Python, not braces)")
         if v in (")", "]", "}") and prev != none and tok[2] > prev[2]:
             let opener = {")": "(", "]": "[", "}": "{"}[v]
             let pv = str(prev[1] ?? "")

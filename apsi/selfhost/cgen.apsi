@@ -1793,9 +1793,29 @@ fn hold(v):
     emit(f"{t} = {v};")
     return t
 
+fn is_bump(t, v, more):
+    if more != none and len(more) > 0:
+        return false
+    if not (K(t, "Index") and K(F(t, 0), "Name") and K(F(t, 1), "Name") and K(v, "Binary") and F(v, 0) == "+"):
+        return false
+    let c = F(v, 1)
+    if not (K(c, "Call") and K(F(c, 0), "Attr") and F(F(c, 0), 1) == "get" and K(F(F(c, 0), 0), "Name")):
+        return false
+    if F(F(F(c, 0), 0), 0) != F(F(t, 0), 0) or len(F(c, 1)) != 2 or len(F(c, 2) ?? []) > 0:
+        return false
+    let a = F(c, 1)
+    return K(a[0], "Name") and F(a[0], 0) == F(F(t, 1), 0) and KS(a[1], {"Num", "Str"}) and KS(F(v, 2), {"Num", "Name", "Str"})
+
 fn s_assign(s):
     let target = F(s, 0)
     let value = F(s, 1)
+    if is_bump(target, value, F(s, 2)):                # d[k] = d.get(k, c) + r (counting): one look-up of k
+        let d = hold(load(F(F(target, 0), 0)))
+        let k = hold(load(F(F(target, 1), 0)))
+        let c = hold(expr(F(F(value, 1), 1)[1]))
+        let r = hold(expr(F(value, 2)))
+        emit(f"a_dict_bump({d}, {k}, {c}, {r}, {k_str('get')});")
+        return
     let targets = [target] + list(F(s, 2) ?? [])
     if len(targets) == 1 and K(target, "TupleLit") and K(value, "TupleLit") and len(F(target, 0)) == len(F(value, 0)) and not has_spread(F(target, 0)) and not has_spread(F(value, 0)):
         assign_many(F(target, 0), value)
@@ -2902,6 +2922,9 @@ fn e_call_inner(e):
     let args = F(e, 1)
     let kwargs = F(e, 2)
     let fid = F(f, 0) if K(f, "Name") else none
+    if (fid == "str" or fid == "len") and len(args) == 1 and len(kwargs ?? []) == 0 and not K(args[0], "Spread") and where_(fid)[0] == "builtin":
+        let x = hold(expr(args[0]))                   # the built-in itself: common kinds without the call
+        return hold(f"a_{fid}1({x}, {k_builtin(fid)})")
     if fid != none and (fid == "pyimport" or fid == "pyfrom" or fid == "pystar") and not (fid in G_mod_scope["bound_set"]) and len(args) >= 1 and K(args[0], "Str") and F(args[0], 0) in PY_NATIVE and ((fid == "pyimport" and len(args) == 1) or (fid == "pyfrom" and len(args) == 2 and K(args[1], "Str")) or (fid == "pystar" and all([K(x, "Str") for x in args[1:]]))):
         let modname = F(args[0], 0)
         let r = resolve_use(mk0("Use", [modname, none, none, true]))

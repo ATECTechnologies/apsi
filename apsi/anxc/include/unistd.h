@@ -15,6 +15,7 @@
 #define _SC_NPROCESSORS_ONLN 84
 #define _SC_PAGESIZE 30
 #define _SC_PHYS_PAGES 85
+#define _SC_AVPHYS_PAGES 86
 #endif
 #define _SC_PAGE_SIZE _SC_PAGESIZE
 ssize_t read(int, void *, size_t); ssize_t write(int, const void *, size_t); int close(int); off_t lseek(int, off_t, int);

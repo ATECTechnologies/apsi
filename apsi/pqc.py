@@ -40,7 +40,11 @@ def _load():
     ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
     path = os.path.join(d, f"apsi_pqc-{tag}{ext}")
     if not os.path.exists(path):
-        cc = os.environ.get("APSI_CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        try:                                                  # the compiler apsi build uses (APSI_CC, Apsi's
+            from .aot.toolchain import find                   # own toolchain, then the system's)
+            cc = find()
+        except Exception:                                     # noqa: BLE001 - none: the message below
+            cc = None
         if cc is None:
             raise RuntimeErr("pqc: a C compiler is needed once to build the post-quantum code (or use a compiled "
                              "program: apsi build)")

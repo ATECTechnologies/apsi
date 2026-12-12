@@ -9,7 +9,11 @@ long long strtoll(const char *, char **, int); unsigned long long strtoull(const
 double strtod(const char *, char **); float strtof(const char *, char **);
 void qsort(void *, size_t, size_t, int (*)(const void *, const void *)); int abs(int); long labs(long);
 long long llabs(long long); int system(const char *); int rand(void); void srand(unsigned);
-char *realpath(const char *, char *); int mkstemp(char *); int putenv(char *);
+char *realpath(const char *, char *); int getloadavg(double *, int); void *aligned_alloc(size_t, size_t);
+int posix_memalign(void **, size_t, size_t); char *mkdtemp(char *); long random(void); void srandom(unsigned);
+void *bsearch(const void *, const void *, size_t, size_t, int (*)(const void *, const void *)); double drand48(void);
+typedef struct { int quot, rem; } div_t; typedef struct { long quot, rem; } ldiv_t; div_t div(int, int); ldiv_t ldiv(long, long);
+int mblen(const char *, size_t); void quick_exit(int) __attribute__((noreturn)); int mkstemp(char *); int putenv(char *);
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
 #define RAND_MAX 2147483647

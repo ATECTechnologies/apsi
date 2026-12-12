@@ -29,7 +29,10 @@ size_t fwrite(const void *, size_t, size_t, FILE *); size_t fread(void *, size_t
 FILE *fopen(const char *, const char *); int fclose(FILE *); int fseek(FILE *, long, int); long ftell(FILE *);
 int feof(FILE *); int ferror(FILE *); int remove(const char *); int rename(const char *, const char *);
 void perror(const char *); int setvbuf(FILE *, char *, int, size_t); FILE *fdopen(int, const char *);
-int fileno(FILE *); FILE *popen(const char *, const char *); int pclose(FILE *); void rewind(FILE *);
+int fileno(FILE *); FILE *open_memstream(char **, size_t *); int fscanf(FILE *, const char *, ...);
+int vsprintf(char *, const char *, va_list); int scanf(const char *, ...); int ungetc(int, FILE *); FILE *tmpfile(void);
+FILE *freopen(const char *, const char *, FILE *); int fgetpos(FILE *, void *); char *tmpnam(char *); void setbuf(FILE *, char *);
+int dprintf(int, const char *, ...); ssize_t getline(char **, size_t *, FILE *); FILE *popen(const char *, const char *); int pclose(FILE *); void rewind(FILE *);
 #define _IOFBF 0
 #define _IOLBF 1
 #define _IONBF 2

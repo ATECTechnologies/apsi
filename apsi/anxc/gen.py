@@ -168,6 +168,7 @@ class Gen:
             g = ir.GlobalVariable(self.m, ir.ArrayType(I8, size), name=o.name)
             g.linkage = "external"
             g.align = max(o.align, 1)
+            g._anx_tls = o.tls
             self.gvars[o] = g
             return g
         data = bytearray(size)
@@ -202,6 +203,7 @@ class Gen:
             g.global_constant = True
         # for ANX's object writer: the bytes and the addresses in them (target global / function, addend)
         g._anx_data = bytes(data)
+        g._anx_tls = o.tls
         g._anx_relocs = [(off, ptr._anx_target, getattr(ptr, "_anx_add", 0)) for off, ptr in relocs]
         self.gvars[o] = g
         return g
@@ -639,6 +641,8 @@ class Gen:
         if e.op in ("eq", "ne", "lt", "le", "gt", "ge"):
             return self.compare(e)
         v = self.expr(e)
+        if e.ty is not None and e.ty.is_cplx():
+            return self.b.trunc(self.cconvert(v, e.ty, self.tgt.make("bool")), I1)
         if isinstance(v.type, ir.IntType):
             return self.b.icmp_unsigned("!=", v, ir.Constant(v.type, 0))
         if isinstance(v.type, (ir.DoubleType, ir.FloatType)):
@@ -780,6 +784,11 @@ class Gen:
             self.b.store(r, self.locals[e.a.val][1])
             return r
         p = self.lval(e.a)
+        if e.ty.is_cplx() or e.ty.is_vec():                   # (an aggregate: its address)
+            self.tmpref_value = p
+            r = self.convert(self.expr(e.c), e.c.ty, e.ty)
+            self.copy(p, r, e.ty.size)
+            return p
         bf = e.a.op == "member" and e.a.mem[4] is not None
         self.tmpref_value = self.load_bitfield(p, e.a.mem) if bf else self.load_raw(p, ity(e.ty))
         r = self.convert(self.expr(e.c), e.c.ty, e.ty)
@@ -820,7 +829,101 @@ class Gen:
             return ir.Constant(I32, 0)
         return self.convert(self.expr(e.a), e.a.ty, e.ty)
 
+    # ---- _Complex: values are addresses of {re, im} (like structs); arithmetic part by part
+    def cparts(self, p, ty):
+        t = ity(ty.base)
+        return self.load_raw(p, t), self.load_raw(self.ptr_add(p, ty.base.size), t)
+
+    def cmake(self, re, im, ty):
+        p = self.tmp_mem(ty)
+        t = ity(ty.base)
+        self.store_raw(re, p, t)
+        self.store_raw(im, self.ptr_add(p, ty.base.size), t)
+        return p
+
+    # ---- vectors (GCC's vector_size): aggregates, lane by lane
+    def e_vaddr(self, e):
+        return self.expr(e.a)
+
+    def vlanes(self, ty):
+        return ty.length, ity(ty.base), ty.base.size
+
+    def vconvert(self, v, src, dst):
+        n, t, sz = self.vlanes(dst)
+        out = self.tmp_mem(dst)
+        x = self.convert(v, src, dst.base)
+        for k in range(n):
+            self.store_raw(x, self.ptr_add(out, k * sz), t)
+        return out
+
+    def varith(self, op, a, b, ty):
+        n, t, sz = self.vlanes(ty)
+        out = self.tmp_mem(ty)
+        for k in range(n):
+            x = self.load_raw(self.ptr_add(a, k * sz), t)
+            y = self.load_raw(self.ptr_add(b, k * sz), t)
+            self.store_raw(self.arith(op, x, y, ty.base), self.ptr_add(out, k * sz), t)
+        return out
+
+    def cconvert(self, v, src, dst):
+        if dst.is_cplx():
+            if src.is_cplx():
+                re, im = self.cparts(v, src)
+                return self.cmake(self.convert(re, src.base, dst.base), self.convert(im, src.base, dst.base), dst)
+            return self.cmake(self.convert(v, src, dst.base), ir.Constant(ity(dst.base), 0.0), dst)
+        re, im = self.cparts(v, src)                          # complex to real: the real part (bool: either)
+        if dst.kind == "bool":
+            z = ir.Constant(re.type, 0.0)
+            c = self.b.or_(self.b.fcmp_unordered("!=", re, z), self.b.fcmp_unordered("!=", im, z))
+            return self.b.zext(c, I8)
+        return self.convert(re, src.base, dst)
+
+    def carith(self, op, a, b, ty):
+        b_ = self.b
+        ar, ai = self.cparts(a, ty)
+        br, bi = self.cparts(b, ty)
+        if op == "add":
+            return self.cmake(b_.fadd(ar, br), b_.fadd(ai, bi), ty)
+        if op == "sub":
+            return self.cmake(b_.fsub(ar, br), b_.fsub(ai, bi), ty)
+        if op == "mul":                                       # (ac - bd) + (ad + bc)i
+            return self.cmake(b_.fsub(b_.fmul(ar, br), b_.fmul(ai, bi)),
+                              b_.fadd(b_.fmul(ar, bi), b_.fmul(ai, br)), ty)
+        if op == "div":                                       # Smith's algorithm (as libgcc's __divdc3)
+            t = ar.type
+            fabs = self.m.globals.get(f"llvm.fabs.f{t.width if hasattr(t, 'width') else 64}")
+            name = "llvm.fabs.f64" if isinstance(t, ir.DoubleType) else "llvm.fabs.f32"
+            fabs = self.m.globals.get(name) or ir.Function(self.m, ir.FunctionType(t, [t]), name=name)
+            small_c = b_.fcmp_ordered("<", b_.call(fabs, [br]), b_.call(fabs, [bi]))
+            out = self.tmp_mem(ty)
+            l1, l2, end = self.new_block("cdiv_d"), self.new_block("cdiv_c"), self.new_block("cdiv_end")
+            b_.cbranch(small_c, l1, l2)
+            b_.position_at_end(l1)                            # |c| < |d|
+            ratio = b_.fdiv(br, bi)
+            den = b_.fadd(b_.fmul(br, ratio), bi)
+            x = b_.fdiv(b_.fadd(b_.fmul(ar, ratio), ai), den)
+            y = b_.fdiv(b_.fsub(b_.fmul(ai, ratio), ar), den)
+            self.store_raw(x, out, t)
+            self.store_raw(y, self.ptr_add(out, ty.base.size), t)
+            b_.branch(end)
+            b_.position_at_end(l2)
+            ratio = b_.fdiv(bi, br)
+            den = b_.fadd(b_.fmul(bi, ratio), br)
+            x = b_.fdiv(b_.fadd(b_.fmul(ai, ratio), ar), den)
+            y = b_.fdiv(b_.fsub(ai, b_.fmul(ar, ratio)), den)
+            self.store_raw(x, out, t)
+            self.store_raw(y, self.ptr_add(out, ty.base.size), t)
+            b_.branch(end)
+            b_.position_at_end(end)
+            return out
+        raise CError(f"operator {op} on complex numbers")
+
     def convert(self, v, src, dst):
+        if dst.is_vec() and src is not dst and src.is_num():
+            return self.vconvert(v, src, dst)
+        if (dst.is_cplx() or src.is_cplx()) and dst is not src and dst.kind != "void" and \
+                (src.is_num() or src.is_cplx()) and (dst.is_num() or dst.is_cplx()):
+            return self.cconvert(v, src, dst)
         if dst.kind in ("struct", "union", "array"):
             return v
         t = ity(dst)
@@ -853,6 +956,9 @@ class Gen:
 
     def e_neg(self, e):
         v = self.expr(e.a)
+        if e.ty.is_cplx():
+            re, im = self.cparts(v, e.ty)
+            return self.cmake(self.b.fneg(re), self.b.fneg(im), e.ty)
         if e.ty.is_flt():
             return self.b.fneg(v)
         return self.b.sub(ir.Constant(v.type, 0), v)
@@ -865,6 +971,10 @@ class Gen:
         return self.b.zext(self.b.not_(self.truth(e.a)), I32)
 
     def arith(self, op, a, b, ty):
+        if ty.is_vec():
+            return self.varith(op, a, b, ty)
+        if ty.is_cplx():
+            return self.carith(op, a, b, ty)
         f = ty.is_flt()
         if op == "add":
             return self.b.fadd(a, b) if f else self.b.add(a, b)
@@ -914,6 +1024,12 @@ class Gen:
     def compare(self, e):
         a, b = self.expr(e.a), self.expr(e.b)
         op = {"eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}[e.op]
+        if e.a.ty.is_cplx():
+            ar, ai = self.cparts(a, e.a.ty)
+            br, bi = self.cparts(b, e.b.ty)
+            if op == "==":
+                return self.b.and_(self.b.fcmp_ordered("==", ar, br), self.b.fcmp_ordered("==", ai, bi))
+            return self.b.or_(self.b.fcmp_unordered("!=", ar, br), self.b.fcmp_unordered("!=", ai, bi))
         if isinstance(a.type, (ir.DoubleType, ir.FloatType)):
             return self.b.fcmp_ordered(op, a, b) if op != "!=" else self.b.fcmp_unordered(op, a, b)
         if isinstance(a.type, ir.PointerType):
@@ -1252,6 +1368,24 @@ class Gen:
         if name == "__builtin_alloca":
             sz = self.int_cast(self.expr(a[0]), I64, False)
             return self.b.alloca(I8, sz)
+        if name == "__builtin_anx_cpuid":                        # (ANX x64 only: cpuid into four words)
+            f = intr("llvm.anx.cpuid", VOID, [I32, I32, P8])
+            self.b.call(f, [self.int_cast(self.expr(a[0]), I32, False), self.int_cast(self.expr(a[1]), I32, False),
+                            self.b.bitcast(self.expr(a[2]), P8)])
+            return ir.Constant(I32, 0)
+        if name == "__builtin_anx_xgetbv":
+            f = intr("llvm.anx.xgetbv", I64, [I32])
+            return self.b.call(f, [self.int_cast(self.expr(a[0]), I32, False)])
+        if name in ("__builtin_creal", "__builtin_cimag", "__builtin_crealf", "__builtin_cimagf"):
+            z = self.expr(a[0])
+            if not a[0].ty.is_cplx():
+                return self.convert(z, a[0].ty, e.ty) if "creal" in name else ir.Constant(ity(e.ty), 0.0)
+            re, im = self.cparts(z, a[0].ty)
+            return re if "creal" in name else im
+        if name in ("__builtin_conj", "__builtin_conjf"):
+            z = self.expr(a[0])
+            re, im = self.cparts(z, a[0].ty)
+            return self.cmake(re, self.b.fneg(im), a[0].ty)
         if name.startswith("__atomic_") or name.startswith("__sync_"):
             return self.atomic(name, a, e)
         if name == "__builtin_signbit":

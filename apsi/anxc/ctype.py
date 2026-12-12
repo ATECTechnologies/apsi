@@ -33,7 +33,7 @@ class CType:
 
     # ---- classification
     def is_int(self):
-        return self.kind in ("bool", "char", "short", "int", "long", "llong", "enum")
+        return self.kind in ("bool", "char", "short", "int", "long", "llong", "int128", "enum")
 
     def is_flt(self):
         return self.kind in ("float", "double", "ldouble")
@@ -46,6 +46,12 @@ class CType:
 
     def is_scalar(self):
         return self.is_num() or self.kind == "ptr"
+
+    def is_vec(self):
+        return self.kind == "struct" and self.tag == "__vector"
+
+    def is_cplx(self):
+        return self.kind == "struct" and self.tag == "__complex"
 
     def is_agg(self):
         return self.kind in ("struct", "union", "array")
@@ -61,13 +67,42 @@ class Target:
         self.char_unsigned = arch == "aarch64" and not self.win and os_name != "macos"
 
     def make(self, kind, unsigned=False):
-        sizes = {"void": 1, "bool": 1, "char": 1, "short": 2, "int": 4, "long": self.long_size, "llong": 8,
+        sizes = {"void": 1, "bool": 1, "char": 1, "short": 2, "int": 4, "long": self.long_size, "llong": 8, "int128": 16,
                  "float": 4, "double": 8, "ldouble": 8, "enum": 4}
         t = CType(kind, sizes[kind], sizes[kind] if kind != "void" else 1, unsigned)
         return t
 
     def ptr(self, base):
         return CType("ptr", 8, 8, True, base)
+
+    def vector(self, base, nbytes, align=None):
+        """GCC's vector_size(n): n / sizeof(base) lanes; an aggregate here, done lane by lane"""
+        key = (base.kind, base.unsigned, nbytes, align)
+        if not hasattr(self, "_vec"):
+            self._vec = {}
+        if key not in self._vec:
+            t = CType("struct")
+            t.tag = "__vector"
+            layout(t, [("__v", self.array(base, nbytes // base.size), None)])
+            t.base = base
+            t.length = nbytes // base.size
+            if align:
+                t.align = align
+            self._vec[key] = t
+        return self._vec[key]
+
+    def complex(self, base):
+        """_Complex: a struct {base re, im} marked by its tag (C99 says it has that layout and passing)"""
+        key = base.kind
+        if not hasattr(self, "_cplx"):
+            self._cplx = {}
+        if key not in self._cplx:
+            t = CType("struct")
+            t.tag = "__complex"
+            layout(t, [("__re", base, None), ("__im", base, None)])
+            t.base = base
+            self._cplx[key] = t
+        return self._cplx[key]
 
     def array(self, base, n):
         t = CType("array", (base.size * n) if n is not None else 0, base.align, False, base)

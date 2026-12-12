@@ -74,7 +74,13 @@ class Instr:
     # the named views of the operands, as llvmlite.ir has them
     @property
     def args(self):
+        if getattr(self, "indirect", False):                  # (the called pointer is the last operand)
+            return self.operands[:-1]
         return self.operands
+
+    @property
+    def target(self):
+        return self.operands[-1] if getattr(self, "indirect", False) else self.callee
 
     @property
     def aggregate(self):
@@ -170,6 +176,10 @@ def convert(fn):
             ni.operands = []
         elif ins.opname == "call":
             ni.operands = [val(a) for a in ins.args]
+            if _tn(ins.callee) != "Function":                 # a call through a pointer: the pointer is a use
+                ni.operands.append(val(ins.callee))
+                ni.indirect = True
+                ni.callee = ni.operands[-1]
         elif ins.opname in ("ret", "ret void"):
             rv = ins.return_value if hasattr(ins, "return_value") else (ins.operands[0] if ins.operands else None)
             ni.operands = [val(rv)] if rv is not None else []
@@ -180,18 +190,37 @@ def convert(fn):
 
 # ------------------------------------------------------------------------------------------------- utilities
 def succs(b):
-    t = b.instructions[-1] if b.instructions else None
-    if t is None or t.opname != "br":
+    ins = b.instructions
+    if not ins:
         return []
-    return [o for o in t.operands if isinstance(o, Block)]
+    t = ins[-1]
+    if t.opname != "br":
+        return []
+    ops = t.operands
+    if len(ops) == 1:
+        return [ops[0]]
+    if len(ops) == 3:                                         # (cond, then, else)
+        return [ops[1], ops[2]]
+    return [o for o in ops if isinstance(o, Block)]
 
 
 def preds_map(f):
     p = {id(b): [] for b in f.blocks}
     for b in f.blocks:
-        for s in succs(b):
-            if b not in p[id(s)]:
-                p[id(s)].append(b)
+        ins = b.instructions
+        if not ins or ins[-1].opname != "br":
+            continue
+        ops = ins[-1].operands
+        if len(ops) == 1:
+            p[id(ops[0])].append(b)
+        elif len(ops) == 3:
+            p[id(ops[1])].append(b)
+            if ops[2] is not ops[1]:
+                p[id(ops[2])].append(b)
+        else:
+            for s in succs(b):
+                if b not in p[id(s)]:
+                    p[id(s)].append(b)
     return p
 
 
@@ -201,10 +230,17 @@ def operands_of(i):
 
 def users_map(f):
     u = {}
+    get = u.get
     for b in f.blocks:
         for i in b.instructions:
-            for v in operands_of(i):
-                u.setdefault(id(v), []).append(i)
+            ops = [v for v, _ in i.incomings] if i.opname == "phi" else i.operands
+            for v in ops:
+                k = id(v)
+                lst = get(k)
+                if lst is None:
+                    u[k] = [i]
+                else:
+                    lst.append(i)
     return u
 
 
@@ -958,8 +994,12 @@ def merge_blocks(f):
             for p in x.instructions:
                 if p.opname == "phi":
                     p.incomings = [(v, b if blk is s else blk) for v, blk in p.incomings]
+            px = preds[id(x)]                             # (the predecessors, kept up to date)
+            preds[id(x)] = [b if q is s else q for q in px]
+            if preds[id(x)].count(b) > 1:
+                preds[id(x)] = list(dict.fromkeys(preds[id(x)]))
         f.blocks.remove(s)
-        preds = preds_map(f)
+        del preds[id(s)]
         changed = True
     # empty blocks (just `br X`): their predecessors jump to X directly when X's phis allow it
     for b in list(f.blocks):
@@ -1754,10 +1794,12 @@ def tail_dup(f, limit=10):
     copy has its value) and the loop's own phi takes the values straight from each branch"""
     changed = False
     entry = f.blocks[0]
+    preds = None
     for b in list(f.blocks):
         if b is entry or b not in f.blocks:
             continue
-        preds = preds_map(f)
+        if preds is None:                                 # (again only after a change)
+            preds = preds_map(f)
         ps = preds[id(b)]
         if not 2 <= len(ps) <= 4 or any(len(p.instructions[-1].operands) != 1 or p.instructions[-1].opname != "br"
                                          for p in ps):
@@ -1852,6 +1894,7 @@ def tail_dup(f, limit=10):
         for x in region:
             f.blocks.remove(x)
         changed = True
+        preds = None
     return changed
 
 

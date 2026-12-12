@@ -181,7 +181,7 @@ static void bn_from_digits(BN *a, const char *s, int64_t len) {
 }
 static char *bn_text(const BN *a, int64_t *len) {               /* decimal digits, "0" for zero; malloc'd */
     if (!a->n) { char *s = (char *)malloc(2); s[0] = '0'; s[1] = 0; *len = 1; return s; }
-    char *s = (char *)malloc((size_t)a->n * 9 + 2); int k = snprintf(s, 12, "%u", a->d[a->n - 1]);
+    char *s = (char *)malloc((size_t)a->n * 9 + 12); int k = snprintf(s, 12, "%u", a->d[a->n - 1]);
     for (int64_t i = a->n - 2; i >= 0; i--) k += snprintf(s + k, 10, "%09u", a->d[i]);
     *len = k; return s;
 }

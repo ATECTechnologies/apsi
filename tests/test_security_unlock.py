@@ -10,7 +10,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def apsi(tmp_path, *args, stdin=None):
-    env = dict(os.environ, HOME=str(tmp_path), APSI_HOME=str(tmp_path / ".apsi"), PYTHONPATH=ROOT,
+    env = dict(os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path), APSI_HOME=str(tmp_path / ".apsi"),
+               PYTHONPATH=ROOT,
                APSI_SCAN="off", NO_COLOR="1")
     return subprocess.run([sys.executable, "-m", "apsi", *args], cwd=ROOT, env=env, capture_output=True,
                           text=True, input=stdin, timeout=300)
@@ -21,7 +22,7 @@ def secret(tmp_path):
     (tmp_path / ".ssh").mkdir()
     (tmp_path / ".ssh" / "id_test").write_text("KEY\n")
     prog = tmp_path / "read_key.apsi"
-    prog.write_text(f'print(read_text("{tmp_path / ".ssh" / "id_test"}"))\n')
+    prog.write_text(f'print(read_text("{(tmp_path / ".ssh" / "id_test").as_posix()}"))\n')   # (no \\ escapes)
     return prog
 
 

@@ -25,11 +25,12 @@ class N:
 class Obj:
     """a variable or function"""
     __slots__ = ("name", "ty", "local", "static", "extern", "init", "is_def", "body", "params", "locals",
-                 "inline", "noreturn", "returns_twice", "str_data", "used", "align", "va_obj", "tok")
+                 "inline", "noreturn", "returns_twice", "str_data", "used", "align", "va_obj", "tok", "tls")
 
     def __init__(self, name, ty, local=False):
         self.name, self.ty, self.local = name, ty, local
         self.static = self.extern = self.inline = self.noreturn = self.returns_twice = False
+        self.tls = False
         self.init = None
         self.is_def = False
         self.body = None
@@ -145,6 +146,8 @@ class Parser:
         self.pos = 0
         self.tgt = tgt
         self.scopes = [({}, {})]                             # (names, tags)
+        self.declare("__int128_t", ("typedef", tgt.make("int128")))
+        self.declare("__uint128_t", ("typedef", tgt.make("int128", True)))
         self.globals = []                                    # Obj in order
         self.fn = None                                       # the function being parsed
         self.pp_mode = False
@@ -221,7 +224,7 @@ class Parser:
                    "struct", "union", "enum", "typedef", "static", "extern", "inline", "const", "volatile",
                    "restrict", "register", "auto", "_Thread_local", "__thread", "_Noreturn", "_Alignas",
                    "__attribute__", "__restrict", "__restrict__", "__inline", "__inline__", "__extension__",
-                   "_Atomic", "__declspec", "__cdecl", "__stdcall", "__int64", "__signed__", "__volatile__",
+                   "_Atomic", "__declspec", "__cdecl", "__stdcall", "__int64", "__signed__", "__volatile__", "__int128", "_Complex", "__complex__",
                    "__const", "typeof", "__typeof__"}
 
     def is_typename(self, k=0):
@@ -232,6 +235,13 @@ class Parser:
             return True
         x = self.lookup(t[1])
         return isinstance(x, tuple) and x[0] == "typedef"
+
+    def vector_attr(self, ty, attrs):
+        vs = [a[1] for a in attrs if isinstance(a, tuple) and a[0] == "vector_size"]
+        if not vs or not ty.is_num():
+            return ty
+        al = [a[1] for a in attrs if isinstance(a, tuple) and a[0] == "aligned"]
+        return self.tgt.vector(ty, vs[0], al[0] if al else None)
 
     def attributes(self, attrs):
         while True:
@@ -250,9 +260,9 @@ class Parser:
                     elif t[0] == "id":
                         nm = t[1].strip("_")
                         attrs.add(nm)
-                        if nm == "aligned" and self.at("("):
+                        if nm in ("aligned", "vector_size") and self.at("("):
                             self.next()
-                            attrs.add(("aligned", self.eval(self.conditional())))
+                            attrs.add((nm, self.eval(self.conditional())))
                             self.expect(")")
                 self.expect(")")
             elif self.accept("__declspec"):
@@ -315,9 +325,9 @@ class Parser:
                 self.expect(")")
                 continue
             if w in ("void", "_Bool", "char", "short", "int", "long", "float", "double", "signed", "unsigned",
-                     "__signed__", "__int64"):
+                     "__signed__", "__int64", "__int128", "_Complex", "__complex__"):
                 self.next()
-                w = {"__signed__": "signed", "__int64": "llong_"}.get(w, w)
+                w = {"__signed__": "signed", "__int64": "llong_", "__complex__": "_Complex"}.get(w, w)
                 cnt[w] = cnt.get(w, 0) + 1
                 continue
             if ty is None and not cnt:
@@ -337,10 +347,14 @@ class Parser:
                 ty = self.tgt.make("char", u or ("signed" not in cnt and self.tgt.char_unsigned))
             elif "short" in cnt:
                 ty = self.tgt.make("short", u)
+            elif "_Complex" in cnt:
+                ty = self.tgt.complex(self.t_float if "float" in cnt else self.tgt.make("double"))
             elif "float" in cnt:
                 ty = self.t_float
             elif "double" in cnt:
                 ty = self.tgt.make("double")
+            elif "__int128" in cnt:
+                ty = self.tgt.make("int128", u)
             elif cnt.get("long", 0) >= 2 or "llong_" in cnt:
                 ty = self.tgt.make("llong", u)
             elif "long" in cnt:
@@ -478,6 +492,7 @@ class Parser:
             for a in attrs:
                 if a in ("sysv_abi", "ms_abi"):
                     ty.abi = a
+        ty = self.vector_attr(ty, attrs)
         return ty, name
 
     def _looks_like_params(self):
@@ -574,6 +589,7 @@ class Parser:
                 dattrs = set(attrs)
                 ty, name = self.declarator(base)
                 self.attributes(dattrs)
+                ty = self.vector_attr(ty, dattrs)
                 if "typedef" in st:
                     self.declare(name, ("typedef", ty))
                 elif ty.kind == "func":
@@ -643,6 +659,7 @@ class Parser:
         elif o.ty.kind == "array" and o.ty.length is None:
             o.ty = ty
         o.static = o.static or "static" in st
+        o.tls = o.tls or "thread" in st
         o.extern = "extern" in st and not o.is_def
         for a in attrs:
             if isinstance(a, tuple) and a[0] == "aligned":
@@ -824,6 +841,7 @@ class Parser:
         while True:
             ty, name = self.declarator(base)
             self.attributes(attrs)
+            ty = self.vector_attr(ty, attrs)
             if "typedef" in st:
                 self.declare(name, ("typedef", ty))
             elif ty.kind == "func":
@@ -1118,7 +1136,7 @@ class Parser:
             self.expect(":")
             b = self.conditional()
             a, b = self.decay(a), self.decay(b)
-            if a.ty.is_num() and b.ty.is_num():
+            if (a.ty.is_num() or a.ty.is_cplx()) and (b.ty.is_num() or b.ty.is_cplx()):
                 ty = self.common(a.ty, b.ty)
                 a, b = self.conv(a, ty), self.conv(b, ty)
             elif a.ty.kind == "ptr" and b.ty.kind != "ptr":
@@ -1302,6 +1320,8 @@ class Parser:
                 self.next()
                 i = self.expr()
                 self.expect("]")
+                if e.ty is not None and e.ty.is_vec():            # a vector's lane: through its address
+                    e = N("vaddr", self.tgt.ptr(e.ty.base), e, tok=t)
                 p = self.binary_typed("add", e, i, t)
                 if p.ty.kind != "ptr":
                     self.err("subscript of a non-pointer", t)
@@ -1369,7 +1389,8 @@ class Parser:
                 "__sync_fetch_and_add", "__sync_fetch_and_sub", "__sync_add_and_fetch", "__sync_sub_and_fetch",
                 "__sync_bool_compare_and_swap", "__sync_val_compare_and_swap", "__sync_lock_test_and_set",
                 "__sync_lock_release", "__sync_fetch_and_or", "__sync_fetch_and_and"}
-    _BUILTINS = {"__builtin_expect", "__builtin_unreachable", "__builtin_trap", "__builtin_clz", "__builtin_clzl",
+    _BUILTINS = {"__builtin_anx_cpuid", "__builtin_anx_xgetbv", "__builtin_creal", "__builtin_cimag", "__builtin_conj", "__builtin_crealf", "__builtin_cimagf",
+                 "__builtin_conjf", "__builtin_expect", "__builtin_unreachable", "__builtin_trap", "__builtin_clz", "__builtin_clzl",
                  "__builtin_clzll", "__builtin_ctz", "__builtin_ctzl", "__builtin_ctzll", "__builtin_popcount",
                  "__builtin_popcountl", "__builtin_popcountll", "__builtin_bswap16", "__builtin_bswap32",
                  "__builtin_bswap64", "__builtin_add_overflow", "__builtin_sub_overflow", "__builtin_mul_overflow",
@@ -1410,6 +1431,16 @@ class Parser:
                "__builtin_memmove": self.tgt.ptr(self.t_void)}.get(name, self.t_void)
         if name == "__builtin_va_arg":
             ret = args[1].ty
+        if name in ("__builtin_creal", "__builtin_cimag", "__builtin_crealf", "__builtin_cimagf"):
+            z = self.decay(args[0])
+            ret = z.ty.base if z.ty.is_cplx() else z.ty
+        if name in ("__builtin_conj", "__builtin_conjf"):
+            z = self.decay(args[0])
+            ret = z.ty if z.ty.is_cplx() else self.tgt.complex(self.tgt.make("double"))
+            if not z.ty.is_cplx():
+                args = [self.conv(z, ret)]
+        if name == "__builtin_anx_xgetbv":
+            ret = self.t_ullong
         if name in self._ATOMICS:
             if name in ("__atomic_thread_fence", "__sync_synchronize", "__atomic_signal_fence", "__atomic_store_n",
                         "__atomic_store", "__atomic_load", "__atomic_exchange"):
@@ -1489,10 +1520,17 @@ class Parser:
             if s in self._BUILTINS or s in self._ATOMICS:
                 return N("builtin", None, val=s, tok=t)
             x = self.lookup(s)
+            if x is None and s.startswith("__builtin_") and isinstance(self.lookup(s[10:]), Obj):
+                x = self.lookup(s[10:])                       # __builtin_rint: the library's rint
+            if x is None and s in ("__builtin_cpu_init", "__builtin_cpu_supports"):
+                x = Obj("__anx_cpu_init" if s.endswith("init") else "__anx_cpu_supports",
+                        self.tgt.func(self.t_int, [self.tgt.ptr(self.t_char)] if s.endswith("supports") else []))
             if x is None:
                 if self.pp_mode:
                     return self.num(0, self.t_int)
                 if self.at("("):                              # an undeclared function: int f()
+                    if s not in getattr(self, "implicit", []):
+                        self.implicit = getattr(self, "implicit", []) + [s]
                     o = Obj(s, self.tgt.func(self.t_int, [], True))
                     self.globals.append(o)
                     self.scopes[0][0][s] = o
@@ -1518,7 +1556,7 @@ class Parser:
 
     def rank(self, ty):
         return {"bool": 0, "char": 1, "short": 2, "enum": 3, "int": 3, "long": 4 if ty.size == 8 else 3.5,
-                "llong": 5}[ty.kind]
+                "llong": 5, "int128": 6}[ty.kind]
 
     def promote(self, e):
         e = self.decay(e)
@@ -1527,6 +1565,13 @@ class Parser:
         return e
 
     def common(self, a, b):
+        if a.is_vec() or b.is_vec():                          # a vector with a scalar: the vector's type
+            return a if a.is_vec() else b
+        if a.is_cplx() or b.is_cplx():                        # complex with anything arithmetic: complex
+            ra = a.base if a.is_cplx() else a
+            rb = b.base if b.is_cplx() else b
+            r = self.common(ra, rb)
+            return self.tgt.complex(r if r.is_flt() else self.tgt.make("double"))
         if a.kind == "ptr":
             return a
         if b.kind == "ptr":
@@ -1548,6 +1593,11 @@ class Parser:
         e = self.decay(e) if ty.kind != "array" else e
         if e.ty is ty:
             return e
+        if e.ty is not None and ty.is_vec() and e.ty is not ty and e.ty.is_num():
+            return N("cast", ty, e, tok=e.tok)                # a scalar to every lane
+        if e.ty is not None and (ty.is_cplx() or e.ty.is_cplx()) and ty.kind != "void" and \
+                (e.ty.is_num() or e.ty.is_cplx()) and (ty.is_num() or ty.is_cplx()):
+            return N("cast", ty, e, tok=e.tok)                # complex <-> real / complex of another precision
         if ty.kind in ("struct", "union", "array", "void"):
             return e
         if e.ty is not None and e.ty.kind == ty.kind and e.ty.size == ty.size and e.ty.unsigned == ty.unsigned \

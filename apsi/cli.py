@@ -329,6 +329,7 @@ def _run_aot(args):
         from .security import parse_seconds
         secs = parse_seconds(limit)
     p = subprocess.Popen([exe] + list(args.args or []), env=env)
+    _tie_to_this_process(p)
     try:
         import time as _time
         end = None if secs is None else _time.monotonic() + secs
@@ -357,6 +358,48 @@ def _run_aot(args):
             sys.stderr.write("\napsi: interrupted (Ctrl-C)\n")
             sys.stderr.flush()
         return 130
+
+
+_JOB = None
+
+
+def _tie_to_this_process(p):
+    """Windows: the program ends when apsi run ends, however it ends (a killed apsi run leaves no program behind
+    holding its port and console): a job object that kills what it holds when its last handle closes. POSIX: the
+    program stays in apsi run's process group and gets its signals."""
+    global _JOB
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.OpenProcess.restype = wintypes.HANDLE
+        if _JOB is None:
+            job = k32.CreateJobObjectW(None, None)
+
+            class _Basic(ctypes.Structure):
+                _fields_ = [("a", ctypes.c_int64), ("b", ctypes.c_int64), ("LimitFlags", wintypes.DWORD),
+                            ("MinimumWorkingSetSize", ctypes.c_size_t), ("MaximumWorkingSetSize", ctypes.c_size_t),
+                            ("ActiveProcessLimit", wintypes.DWORD), ("Affinity", ctypes.c_size_t),
+                            ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
+
+            class _Ext(ctypes.Structure):
+                _fields_ = [("Basic", _Basic), ("Io", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+                            ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                            ("PeakJobMemoryUsed", ctypes.c_size_t)]
+            info = _Ext()
+            info.Basic.LimitFlags = 0x2000                         # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(wintypes.HANDLE(job), 9, ctypes.byref(info), ctypes.sizeof(info)):
+                return
+            _JOB = job
+        h = k32.OpenProcess(0x0101, False, p.pid)                  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        if h:
+            k32.AssignProcessToJobObject(wintypes.HANDLE(_JOB), wintypes.HANDLE(h))
+            k32.CloseHandle(wintypes.HANDLE(h))
+    except Exception:                                              # noqa: BLE001 - the program still runs
+        pass
 
 
 def _aot_full(argv):
@@ -987,7 +1030,12 @@ def cmd_security(args):
             if not sys.stdin.isatty():
                 print("apsi security unlock: confirm with --yes (no terminal to ask)", file=sys.stderr)
                 return 2
-            if input("type yes to lift these: ").strip().lower() != "yes":
+            try:
+                answer = input("type yes to lift these: ")
+            except EOFError:                                  # (Windows: a console with nothing to read)
+                print("apsi security unlock: confirm with --yes (no terminal to ask)", file=sys.stderr)
+                return 2
+            if answer.strip().lower() != "yes":
                 print("nothing changed")
                 return 1
         set_unlocked(names, True, seconds)

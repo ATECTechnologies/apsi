@@ -34,4 +34,7 @@ def compile_file(path, target=None, include_dirs=(), defines=None):
     toks = pp.run(path)
     p = Parser(toks, tgt)
     objs = p.program()
+    if getattr(p, "implicit", None):                          # undeclared functions (int f()): a missing header
+        import sys
+        print(f"anxc: {path}: undeclared functions: {' '.join(p.implicit)}", file=sys.stderr)
     return Gen(tgt).program(objs)

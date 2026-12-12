@@ -2939,7 +2939,8 @@ def compile_c(src, filename="<program>", sources_out=None):
     prog = _own_parse(src)
     g = CGen(filename, src)
     g.py_needed = []
-    g.vk_shaders = _gpu_shaders(prog)
+    # GPU functions: their SPIR-V with the other machine-code paths (a build); without it, ordinary compiled code
+    g.vk_shaders = _gpu_shaders(prog) if sources_out is not None else {}
     if sources_out is not None and os.environ.get("APSI_NATIVE_LLVM", "1") != "0":
         from .llvm_native import compile_function, guess_kinds, native_options, program_table
         from ..compile_cache import cache_dir
