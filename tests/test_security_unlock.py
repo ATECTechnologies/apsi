@@ -42,8 +42,10 @@ def test_status_list_and_unknown(tmp_path):
 
 def test_unlock_lock_cycle(tmp_path, secret):
     denied = apsi(tmp_path, "run", "--allow-read", str(secret))
-    assert denied.returncode != 0 and "apsi security unlock secrets" in denied.stderr
-    r = apsi(tmp_path, "security", "unlock", "secrets", "--yes")
+    assert denied.returncode != 0 and "apsi security unlock secrets --force" in denied.stderr
+    r = apsi(tmp_path, "security", "unlock", "secrets", "--yes")      # a [--force] one: refused without it
+    assert r.returncode == 2 and "--force" in r.stderr
+    r = apsi(tmp_path, "security", "unlock", "secrets", "--yes", "--force")
     assert r.returncode == 0
     ok = apsi(tmp_path, "run", "--allow-read", str(secret))
     assert ok.returncode == 0 and "KEY" in ok.stdout and "restrictions lifted: secrets" in ok.stderr
@@ -69,7 +71,11 @@ def test_expiry_and_all(tmp_path):
     r = apsi(tmp_path, "security", "unlock", "all", "--for", "1h", "--yes")
     assert r.returncode == 0
     st = apsi(tmp_path, "security", "status")
-    assert st.stdout.count("lifted") >= 12 and "s more" in st.stdout
+    assert st.stdout.count("lifted") >= 8 and "s more" in st.stdout
+    assert " secrets " not in st.stdout and " protected " not in st.stdout     # [--force] ones stay in place
+    r = apsi(tmp_path, "security", "unlock", "all", "--yes", "--force")
+    st = apsi(tmp_path, "security", "status")
+    assert " secrets " in st.stdout and " sandbox " in st.stdout
 
 
 def test_settings_stay_closed(tmp_path):

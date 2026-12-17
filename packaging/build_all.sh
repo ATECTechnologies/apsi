@@ -53,8 +53,8 @@ Version: $V
 Section: devel
 Priority: optional
 Architecture: all
-Depends: python3 (>= 3.12), python3-numpy (>= 1:1.26)
-Recommends: python3-llvmlite
+Depends: python3 (>= 3.11)
+Recommends: python3-numpy (>= 1:1.26)
 Suggests: code
 Installed-Size: $SIZE
 Maintainer: Apsi maintainers <apsi@localhost>

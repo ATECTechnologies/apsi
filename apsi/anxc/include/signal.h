@@ -31,7 +31,12 @@ int pthread_sigmask(int, const sigset_t *, sigset_t *); int sigaltstack(const st
 #define SIGQUIT 3
 #define SIGILL 4
 #define SIGTRAP 5
+#ifdef _WIN32
+#define SIGABRT 22
+#define SIGBREAK 21
+#else
 #define SIGABRT 6
+#endif
 #define SIGFPE 8
 #define SIGKILL 9
 #define SIGSEGV 11

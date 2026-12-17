@@ -1,7 +1,9 @@
 #pragma once
 #include <sys/types.h>
 typedef struct __anx_DIR DIR;
-#ifdef __APPLE__
+#ifdef _WIN32
+struct dirent { char d_name[260]; unsigned char d_type; };       /* (anx_support.c, over FindFirstFileA) */
+#elif defined(__APPLE__)
 struct dirent { unsigned long long d_ino; unsigned long long d_seekoff; unsigned short d_reclen; unsigned short d_namlen;
                 unsigned char d_type; char d_name[1024]; };
 #else

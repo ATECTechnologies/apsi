@@ -9,3 +9,9 @@ char *strstr(const char *, const char *); char *strdup(const char *); size_t str
 size_t strcspn(const char *, const char *); char *strtok(char *, const char *); char *strerror(int);
 int strcasecmp(const char *, const char *); int strncasecmp(const char *, const char *, size_t);
 char *strpbrk(const char *, const char *); size_t strnlen(const char *, size_t);
+#ifdef _WIN32
+int _stricmp(const char *, const char *); int _strnicmp(const char *, const char *, size_t); char *_strdup(const char *);
+#define strdup _strdup
+#define strcasecmp _stricmp
+#define strncasecmp _strnicmp
+#endif

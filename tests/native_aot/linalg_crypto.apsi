@@ -3,7 +3,7 @@ use crypto
 let a = tensor([[4.0, 1.0, 2.0], [1.0, 3.0, 0.5], [2.0, 0.5, 5.0]])
 let b = tensor([1.0, 2.0, 3.0])
 print(solve(a, b))
-print(inv(a) @ a)
+print(norm(inv(a) @ a - eye(3)) < 1e-12)   # (the last bits depend on fused multiply-adds)
 let w, v = eigh(a)
 print(w)
 print(norm(a @ v - v * w) < 1e-10)

@@ -1706,7 +1706,7 @@ def compile_module(module, exported, optimize=True):
                 c = getattr(i, "callee", None) if i.opname == "call" else None
                 if c is not None and getattr(c, "blocks", None) and id(c) not in done and c not in order:
                     order.append(c)
-                for o in i.operands:
+                for o in ([v for v, _ in i.incomings] if i.opname == "phi" else i.operands):
                     if _tn(o) == "Function" and getattr(o, "blocks", None):
                         addr_taken.add(id(o))
                         if id(o) not in done and o not in order:

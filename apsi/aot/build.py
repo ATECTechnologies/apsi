@@ -103,12 +103,14 @@ PERM_BITS = {"fs": 1, "net": 2, "env": 4, "ffi": 8}
 
 def perms_of_args(args):
     """The permissions an `apsi build --native` command line gives the program by default (as apsi run would):
-    files unless --sandbox; --allow-net / --allow-env / --allow-ffi / --allow-all add theirs. Whoever runs the program
+    files and the network unless --sandbox (or the strict profile); --allow-net / --allow-env / --allow-ffi / --allow-all add theirs. Whoever runs the program
     can add more with the same flags."""
     bits = 0 if getattr(args, "sandbox", False) else 1
+    if bits and getattr(args, "profile", None) not in ("strict", "sandbox"):
+        bits |= 2                                     # (the internet is open by default, as on the Python host)
     if getattr(args, "allow_all", False) or getattr(args, "profile", None) == "developer":
         return 15
-    for name, bit in (("allow_net", 2), ("allow_env", 4), ("allow_ffi", 8)):
+    for name, bit in (("allow_net", 2 | 16), ("allow_env", 4), ("allow_ffi", 8)):   # (16: the local network too)
         if getattr(args, name, None):
             bits |= bit
     return bits
@@ -223,6 +225,40 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
         f.write(c)
     if keep_c:
         shutil.copy(cfile, os.path.splitext(out)[0] + ".c")
+    # the default: Apsi's own tools only (ANX C, ANX x64, ANX's linker); APSI_BACKEND=c chooses the C compiler
+    backend = (os.environ.get("APSI_BACKEND") or "anx").lower()
+    if backend == "anx" and not os.environ.get("APSI_GPU_EMU_BUILD"):
+        from . import anx_build as AB
+        why = AB.supported(target)
+        if why is None:
+            import hashlib
+            t0 = _t.perf_counter()
+            try:
+                rt_objs = AB.runtime_objects(_cache_root(), LAST_REPORT)
+                key = hashlib.sha256(c.encode() + opt.encode() + "|".join(rt_objs).encode() + b"".join(
+                    open(x, "rb").read() for x in extra if os.path.isfile(x))).hexdigest()[:24]
+                cached = os.path.join(_cache_root(), "programs", "anx-" + key)
+                if os.path.isfile(cached):
+                    shutil.copy2(cached, out)
+                    LAST_REPORT.append(("program and link (ANX)", "from the cache", _t.perf_counter() - t0))
+                else:
+                    units = None if extra or c.count("\n") < 2500 else split_c(c, max(2, min(16, os.cpu_count() or 2)))
+                    AB.build_exe(cfile, out, extra, _cache_root(), LAST_REPORT, units, quick=opt != "-O3")
+                    LAST_REPORT.append(("program and link (ANX)", "rebuilt", _t.perf_counter() - t0))
+                    _keep(out, cached)
+                shutil.rmtree(work, ignore_errors=True)
+                return out
+            except AB.AnxUnsupported as e:
+                why = str(e)
+        if os.environ.get("APSI_BACKEND"):              # ANX asked for by name: no other compiler instead
+            shutil.rmtree(work, ignore_errors=True)
+            raise NativeError(f"ANX cannot build this: {why}")
+        try:
+            find_cc()
+        except NativeError:
+            shutil.rmtree(work, ignore_errors=True)
+            raise NativeError(f"ANX cannot build this: {why} (and there is no C compiler to use instead)")
+        LAST_REPORT.append((f"ANX: {why[:300]}; the C compiler instead", "note", 0.0))
     cc = find_cc()
     cross_gcc = None
     if target and not os.environ.get("APSI_CC"):

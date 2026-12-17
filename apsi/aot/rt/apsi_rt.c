@@ -3702,6 +3702,10 @@ static A_CC AV b_round(int n, AV *a, ADict *kw, AV self) {
         if (2 * r > m || (2 * r == m && (q & 1))) q += 1;
         return a_int(q * m);
     }
+    if (a_is(a[0], O_QTY) && QTY(a[0])->tv.t == T_NONE) {      /* a quantity: its value (in SI units) rounded, the unit kept */
+        double v = QTY(a[0])->v;
+        return a_qty(n < 2 || a[1].t == T_NONE ? nearbyint(v) : apsi_round_digits(v, a[1].i), QTY(a[0])->dim, NULL, 1);
+    }
     double x = fval(a[0]);
     if (n < 2 || a[1].t == T_NONE) { double r = nearbyint(x); return a_int((int64_t)r); }
     return a_float(apsi_round_digits(x, a[1].i));
@@ -4427,12 +4431,12 @@ static A_CC AV exc_init_code(AFunc *f, int n, AV *args, ADict *kw) {
 int a_argc = 0; char **a_argv = NULL;
 /* ---- permissions, as apsi run grants them: files by default; --allow-net / --allow-env / --allow-ffi / --allow-all
    on the command line (or given to apsi build --native) for the rest. The flags are not passed on to args(). */
-int a_perm = A_PERM_FS;
+int a_perm = A_PERM_FS | A_PERM_NET;      /* files and the internet, as the default profile */
 static const char *perm_names[] = {"fs", "net", "env", "ffi", "python"};
 static int perm_flag(const char *f) {
     static const struct { const char *name; int bits; } m[] = {
-        {"--allow-read", A_PERM_FS}, {"--allow-write", A_PERM_FS}, {"--allow-net", A_PERM_NET}, {"--allow-env", A_PERM_ENV},
-        {"--allow-ffi", A_PERM_FFI}, {"--allow-python", 0}, {"--allow-all", A_PERM_ALL}, {"--trust", 0}};
+        {"--allow-read", A_PERM_FS}, {"--allow-write", A_PERM_FS}, {"--allow-net", A_PERM_NET | A_PERM_LAN}, {"--allow-env", A_PERM_ENV},
+        {"--allow-ffi", A_PERM_FFI}, {"--allow-python", 0}, {"--allow-all", A_PERM_ALL | A_PERM_LAN}, {"--trust", 0}};
     for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) {
         size_t k = strlen(m[i].name);
         if (!strncmp(f, m[i].name, k) && (f[k] == 0 || f[k] == '=')) return m[i].bits | 0x100;
@@ -4969,12 +4973,12 @@ const char *a_fs_path(const char *path, int mode, const char *what) {
     if ((mode & 2) && pol.guard) destructive(full, what);
     if (mode & 2) for (int i = 0; i < pol.nprot; i++) if (within(full, pol.prot[i])) {
         pol_record("denied-write", full);
-        a_error("PermissionError", "%s: '%s' is a protected location (Apsi settings, the runtime, system folders, shell start-up files); programs can never write there unless you run apsi security unlock protected (Apsi's own settings stay closed even then)", what, path);
+        a_error("PermissionError", "%s: '%s' is a protected location (Apsi settings, the runtime, system folders, shell start-up files); programs can never write there unless you run apsi security unlock protected --force (Apsi's own settings stay closed even then)", what, path);
     }
     if ((mode & 1) && pol.read.all) for (int i = 0; i < pol.nsecret; i++) if (within(full, pol.secret[i])) {
         pol_record("denied-read", full);
         char dir[8192]; snprintf(dir, sizeof dir, "%s", full); char *cut = strrchr(dir, A_SEP); if (cut && cut != dir) *cut = 0;
-        a_error("PermissionError", "%s: '%s' holds credentials or browser data; allow it explicitly with --allow-read=%s; or lift it for every run: apsi security unlock secrets", what, path, dir);
+        a_error("PermissionError", "%s: '%s' holds credentials or browser data; allow it explicitly with --allow-read=%s; or lift it for every run: apsi security unlock secrets --force", what, path, dir);
     }
     return full;
 }
@@ -5013,6 +5017,9 @@ void a_net_check(const char *host, int64_t port, const char *what) {
 }
 /* security.resolve_checked: an address a wildcard grant must not reach (metadata, link-local; private under strict) */
 void a_net_ip_check(const char *host, const char *ip, int linklocal, int priv, const char *what) {
+    if (!pol.on && (linklocal || priv) && (a_perm & A_PERM_NET) && !(a_perm & A_PERM_LAN) && (a_perm & A_PERM_ALL) != A_PERM_ALL)
+        a_error("PermissionError", "%s: '%s' resolves to %s, an address of the local network; run with --allow-net to reach it",
+                what ? what : "network access", host, ip);       /* (the default: the internet, not the local network) */
     if (!pol.on || (!linklocal && !priv)) return;
     int explicit_ = 0;
     if (!pol.net.all) for (int i = 0; i < pol.net.n && !explicit_; i++) {
@@ -5021,7 +5028,7 @@ void a_net_ip_check(const char *host, const char *ip, int linklocal, int priv, c
     }
     if (!what) what = "network access";
     char d[600]; snprintf(d, sizeof d, "%s -> %s", host, ip);
-    if (linklocal && !explicit_ && !pol.netopen) { pol_record("denied-net", d); a_error("PermissionError", "%s: '%s' resolves to %s (link-local/metadata); this address is blocked unless the host is listed exactly in --allow-net; or lift it for every run: apsi security unlock net-guard", what, host, ip); }
+    if (linklocal && !explicit_ && !pol.netopen) { pol_record("denied-net", d); a_error("PermissionError", "%s: '%s' resolves to %s (link-local/metadata); this address is blocked unless the host is listed exactly in --allow-net; or lift it for every run: apsi security unlock net-guard --force", what, host, ip); }
     if (priv && !explicit_ && pol.net.all && pol.priv) { pol_record("denied-net", d); a_error("PermissionError", "%s: '%s' resolves to private address %s; list it in --allow-net to reach internal services; or lift it for every run: apsi security unlock private-net", what, host, ip); }
 }
 /* security.check_env */

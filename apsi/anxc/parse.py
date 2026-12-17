@@ -855,6 +855,10 @@ class Parser:
                 o.static = "static" in st
                 o.extern = "extern" in st
                 o.is_def = "extern" not in st
+                o.tls = "thread" in st                     # (static _Thread_local: one per thread)
+                for a in attrs:
+                    if isinstance(a, tuple) and a[0] == "aligned":
+                        o.align = max(o.align, a[1])
                 if self.accept("="):
                     o.init = self.initializer(ty)
                     o.ty = o.init.ty if o.init.ty is not None else ty
@@ -1389,7 +1393,7 @@ class Parser:
                 "__sync_fetch_and_add", "__sync_fetch_and_sub", "__sync_add_and_fetch", "__sync_sub_and_fetch",
                 "__sync_bool_compare_and_swap", "__sync_val_compare_and_swap", "__sync_lock_test_and_set",
                 "__sync_lock_release", "__sync_fetch_and_or", "__sync_fetch_and_and"}
-    _BUILTINS = {"__builtin_anx_cpuid", "__builtin_anx_xgetbv", "__builtin_creal", "__builtin_cimag", "__builtin_conj", "__builtin_crealf", "__builtin_cimagf",
+    _BUILTINS = {"__builtin_anx_cpuid", "__builtin_anx_gemmk", "__builtin_anx_vdot", "__builtin_anx_xgetbv", "__builtin_anx_readgs", "__builtin_creal", "__builtin_cimag", "__builtin_conj", "__builtin_crealf", "__builtin_cimagf",
                  "__builtin_conjf", "__builtin_expect", "__builtin_unreachable", "__builtin_trap", "__builtin_clz", "__builtin_clzl",
                  "__builtin_clzll", "__builtin_ctz", "__builtin_ctzl", "__builtin_ctzll", "__builtin_popcount",
                  "__builtin_popcountl", "__builtin_popcountll", "__builtin_bswap16", "__builtin_bswap32",
@@ -1439,7 +1443,7 @@ class Parser:
             ret = z.ty if z.ty.is_cplx() else self.tgt.complex(self.tgt.make("double"))
             if not z.ty.is_cplx():
                 args = [self.conv(z, ret)]
-        if name == "__builtin_anx_xgetbv":
+        if name in ("__builtin_anx_xgetbv", "__builtin_anx_readgs"):
             ret = self.t_ullong
         if name in self._ATOMICS:
             if name in ("__atomic_thread_fence", "__sync_synchronize", "__atomic_signal_fence", "__atomic_store_n",
@@ -1472,6 +1476,9 @@ class Parser:
         if k == "num":
             v, ty = parse_num(s, self.tgt)
             return self.num(v, ty)
+        if k == "chr" and s[0] in "LuU":                      # a wide character: its code point
+            q = s.index("'")
+            return self.num(ord(unescape(s[q + 1:-1]).decode("utf-8", "replace")[0]), self.t_int)
         if k == "chr":
             q = s.index("'")
             b = unescape(s[q + 1:-1])
@@ -1479,6 +1486,16 @@ class Parser:
             if len(b) == 1 and v > 127 and not self.t_char.unsigned:
                 v -= 256
             return self.num(v, self.t_int)
+        if k == "str" and s[0] in "LuU" and not s.startswith("u8"):   # a wide string: UTF-16 (Windows, u) or UTF-32 units
+            self.pos -= 1
+            text = self.string_literal_bytes().decode("utf-8", "replace")
+            wide = 2 if (s[0] == "u" or (s[0] == "L" and self.tgt.win)) else 4
+            data = (text + "\0").encode("utf-16-le" if wide == 2 else "utf-32-le")
+            if self.pp_mode:
+                return self.num(0, self.t_int)
+            o = self.string_obj(data)
+            o.ty = self.tgt.array(self.tgt.make("short" if wide == 2 else "int", True), len(data) // wide)
+            return N("var", o.ty, tok=t, val=o)
         if k == "str":
             self.pos -= 1
             data = self.string_literal_bytes() + b"\0"

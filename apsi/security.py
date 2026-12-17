@@ -12,7 +12,8 @@ Permissions (deny by default except what the profile grants):
 Profiles (default from ~/.apsi/config.json, override with --profile):
   sandbox   : nothing at all
   strict    : read/write only inside the program's own folder
-  standard  : read/write files anywhere (default, matches earlier releases)
+  standard  : read/write files anywhere and reach the internet (default; private and loopback addresses
+              need --allow-net=HOST)
   developer : everything (same as --allow-all)
 """
 import hashlib
@@ -93,6 +94,8 @@ class Policy:
             return cls.from_set({"fs", "net", "env", "python", "ffi"})
         p.read = ALL
         p.write = ALL
+        p.net = ALL                  # the internet is open by default; the local network is not
+        p.block_private = True
         return p
 
     def describe(self):
@@ -225,7 +228,7 @@ def check_path(interp, path, mode, what="file access"):
         _record(interp, "denied-write", full)
         raise PermissionErr(f"{what}: '{path}' is a protected location (Apsi settings, the runtime, "
                             f"system folders, shell start-up files); programs can never write there unless you run "
-                            f"apsi security unlock protected (Apsi's own settings stay closed even then)")
+                            f"apsi security unlock protected --force (Apsi's own settings stay closed even then)")
     if mode in ("read", "rw") and pol.read is ALL and _within(full, secret_read_roots()):
         _record(interp, "denied-read", full)
         raise PermissionErr(f"{what}: '{path}' holds credentials or browser data; allow it explicitly "
@@ -240,7 +243,7 @@ def audit_on():
 
 
 def _hint(name):
-    return f"; or lift it for every run: apsi security unlock {name}"
+    return f"; or lift it for every run: apsi security unlock {name}" + (" --force" if name in FORCE_ONLY else "")
 
 
 def _record(interp, kind, detail):
@@ -434,7 +437,11 @@ UNLOCKS = {
                         "a runaway or hostile program can damage many files before it is noticed"),
     "scan": ("the static threat scan before a run no longer blocks (it still reports)",
              "known-dangerous code runs"),
+    "sandbox": ("what is lifted also reaches runs started with --sandbox",
+                "a program you meant to run sealed gets the lifted rights"),
 }
+# lifted only when named with --force: `unlock all` leaves them in place
+FORCE_ONLY = ("secrets", "protected", "net-guard", "overwrite-guard", "sandbox")
 UNLOCK_FILE = "unlock.json"
 
 
@@ -466,14 +473,28 @@ def _security_log(line):
         fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line + "\n")
 
 
-def set_unlocked(ids, on, seconds=None):
-    """lift (on) or restore the restrictions ids ("all" for every one); returns the new state"""
-    import json
-    import time
-    ids = list(UNLOCKS) if "all" in ids else ids
+def unlock_names(ids, on=True, force=False):
+    """the restrictions `ids` name: "all" is every one when locking, and when lifting every one but FORCE_ONLY
+    (those only with force); naming a FORCE_ONLY one without force is refused"""
+    if "all" in ids:
+        if not on or force:
+            return list(UNLOCKS)
+        return [i for i in UNLOCKS if i not in FORCE_ONLY]
     bad = [i for i in ids if i not in UNLOCKS]
     if bad:
         raise PermissionErr(f"unknown restriction {', '.join(bad)}; the names are: {', '.join(UNLOCKS)}, all")
+    hard = [i for i in ids if i in FORCE_ONLY]
+    if on and hard and not force:
+        raise PermissionErr(f"{', '.join(hard)}: lifted only on direct request: apsi security unlock "
+                            f"{' '.join(hard)} --force")
+    return list(dict.fromkeys(ids))
+
+
+def set_unlocked(ids, on, seconds=None, force=False):
+    """lift (on) or restore the restrictions ids ("all": see unlock_names); returns the new state"""
+    import json
+    import time
+    ids = unlock_names(ids, on, force)
     cur = unlocked()
     until = time.time() + seconds if seconds else None
     for i in ids:
@@ -488,22 +509,24 @@ def set_unlocked(ids, on, seconds=None):
     os.replace(tmp, unlock_path())
     _security_log(("unlock " if on else "lock ") + ",".join(ids) +
                   (f" for {int(seconds)} s" if on and seconds else "") + f" (user {_who()}, pid {os.getpid()})")
+    return cur
 
 
 def _who():
     try:
         import getpass
         return getpass.getuser()
-    except Exception:
+    except Exception:                                         # noqa: BLE001
         return "?"
-    return cur
 
 
 def apply_unlocks(pol, sandboxed=False):
     """the lifted restrictions on a run's policy (not under --sandbox: a sandbox stays a sandbox)"""
     u = unlocked()
+    if sandboxed and "sandbox" not in u:
+        u = {}
     pol.unlocked = sorted(u)
-    if sandboxed or not u:
+    if not u:
         return pol
     for name in ("read", "write", "net", "env"):
         if name in u:
@@ -622,6 +645,8 @@ def policy_from_args(args, program_path=None):
     apply("read", getattr(args, "allow_read", None))
     apply("write", getattr(args, "allow_write", None))
     apply("net", getattr(args, "allow_net", None))
+    if getattr(args, "allow_net", None) is not None and name != "strict":
+        pol.block_private = False                     # (--allow-net asked: the local network too, as before)
     apply("env", getattr(args, "allow_env", None))
     ap = getattr(args, "allow_python", None)
     if ap:

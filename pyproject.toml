@@ -7,13 +7,17 @@ name = "apsi"
 version = "3.07.2"
 description = "Apsi: a programming language for AI, physics and servers, compiled to native machine code — units, shapes, autodiff, low-precision formats, data pipelines and a hardened web server built in"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 license = "LicenseRef-Apsi-License-2.0"
 license-files = ["LICENSE"]
 authors = [{name = "ATEC"}]
-dependencies = ["numpy>=1.26", "llvmlite>=0.43; sys_platform != \"darwin\" or platform_machine != \"x86_64\"", "ml_dtypes>=0.5", "pyreadline3>=3.4; sys_platform == \"win32\""]
+# Apsi's own tool chain (apsi run, apsi build --native: ANX) needs nothing else. The Python host (apsi run --python,
+# the REPL's arithmetic on tensors) computes with NumPy: the "host" extra. LLVM is a choice: the "llvm" extra.
+dependencies = ["pyreadline3>=3.4; sys_platform == \"win32\""]
 
 [project.optional-dependencies]
+host = ["numpy>=1.26", "ml_dtypes>=0.5"]
+llvm = ["llvmlite>=0.43"]
 gpu = ["cupy-cuda12x"]
 torch = ["torch"]
 web = ["uvloop; sys_platform != \"win32\""]
@@ -29,3 +33,4 @@ apsi = ["MANIFEST.json", "ptx/*.ptx.gz", "csrc/*", "selfhost/*.apsi"]
 "apsi._vendor.llvmlite_ir" = ["LICENSE", "README.txt"]
 "apsi.aot" = ["prelude.apsi", "rt/*.c", "rt/*.h", "lib/*.apsi", "lib/*/*.apsi"]
 "apsi.shader" = ["lib/*.apsi"]
+"apsi.anxc" = ["include/*.h", "include/*/*.h", "support/*.c"]

@@ -43,6 +43,16 @@ class Format:
     def __init__(self, name, bits, kind, **kw):
         self.name, self.bits, self.kind = name, bits, kind
         self.__dict__.update(kw)
+
+    def __getattr__(self, k):                      # the tables and the largest value: made at first use (NumPy)
+        if k in ("max", "table", "sorted_codes", "sorted_vals") and not self.__dict__.get("_made"):
+            self.__dict__["_made"] = True
+            self._make()
+            return getattr(self, k)
+        raise AttributeError(k)
+
+    def _make(self):
+        kind = self.kind
         if kind == "minifloat":
             self.table = _minifloat_values(self.exp_bits, self.man_bits, self.bias,
                                            self.finite_only, self.nan_top)

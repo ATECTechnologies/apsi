@@ -22,8 +22,9 @@ def predefined(tgt):
          "__BYTE_ORDER__": 1234, "__ORDER_LITTLE_ENDIAN__": 1234, "__ORDER_BIG_ENDIAN__": 4321,
          "__clang__": 1 if tgt.win else None, "__ATOMIC_RELAXED": 0, "__ATOMIC_CONSUME": 1, "__ATOMIC_ACQUIRE": 2,
          "__ATOMIC_RELEASE": 3, "__ATOMIC_ACQ_REL": 4, "__ATOMIC_SEQ_CST": 5, "__SIZEOF_INT128__": 16,
-         "__GCC_ATOMIC_INT_LOCK_FREE": 2}
-    return {k: v for k, v in d.items() if v is not None}
+         "__GCC_ATOMIC_INT_LOCK_FREE": 2, "__stdcall": "", "__cdecl": "", "__fastcall": "", "__unaligned": "",
+         "__forceinline": "inline", "_MSC_EXTENSIONS": None}
+    return {k: v for k, v in d.items() if v is not None}  # ("": defined, empty)
 
 
 def compile_file(path, target=None, include_dirs=(), defines=None):

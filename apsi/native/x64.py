@@ -208,7 +208,7 @@ class Asm:
                 struct.pack_into("<i", self.b, pos, where[bits] - (pos + 4))
         for pos, lab in self.fix:
             if lab not in self.labels:
-                raise Unsupported(f"label {lab}")
+                raise Unsupported(f"label {lab}" + (f" (function {self.names[lab]})" if lab in getattr(self, "names", {}) else ""))
             struct.pack_into("<i", self.b, pos, self.labels[lab] - (pos + 4))
 
     # REX + opcode + ModRM for register-register (reg, rm)
@@ -232,19 +232,27 @@ class Asm:
             if rex != 0x40 or force_rex:
                 self.b.append(rex)
             self.b.extend(ops)
-            self.b.append(0x80 | ((reg & 7) << 3) | 4)
+            mod = 0x00 if disp == 0 and (b & 7) != 5 else (0x40 if -128 <= disp < 128 else 0x80)
+            self.b.append(mod | ((reg & 7) << 3) | 4)
             self.b.append({1: 0, 2: 1, 4: 2, 8: 3}[sc] << 6 | (i & 7) << 3 | (b & 7))
-            self.b.extend(struct.pack("<i", disp))
+            self._disp(mod, disp)
             return
         self.b.extend(pre)
         rex = 0x40 | (8 if w else 0) | (4 if reg & 8 else 0) | (1 if base & 8 else 0)
         if rex != 0x40 or force_rex:
             self.b.append(rex)
         self.b.extend(ops)
-        self.b.append(0x80 | ((reg & 7) << 3) | (base & 7))
+        mod = 0x00 if disp == 0 and (base & 7) != 5 else (0x40 if -128 <= disp < 128 else 0x80)
+        self.b.append(mod | ((reg & 7) << 3) | (base & 7))
         if (base & 7) == 4:
             self.b.append(0x24)                           # (rsp / r12 as the base: a SIB byte with no index)
-        self.b.extend(struct.pack("<i", disp))
+        self._disp(mod, disp)
+
+    def _disp(self, mod, disp):                      # the shortest displacement: none, 8 or 32 bits
+        if mod == 0x40:
+            self.b.append(disp & 0xFF)
+        elif mod == 0x80:
+            self.b.extend(struct.pack("<i", disp))
 
     # loads and stores
     def load(self, r, base, disp, size=8):          # zero-extending
@@ -357,7 +365,7 @@ class Asm:
     def movupd_store(self, base, disp, x):
         self._rm([0x0F, 0x11], x, base, disp, w=False, pre=(0x66,))
 
-    def vex(self, op, reg, vvvv, rm, L=1, mmmmm=1, mem=None, imm=None, pp=1):
+    def vex(self, op, reg, vvvv, rm, L=1, mmmmm=1, mem=None, imm=None, pp=1, W=0):
         """a VEX-encoded instruction (66 prefix, W0): reg in modrm.reg, rm a register or mem=(base, index, scale,
         disp) / (base, disp)"""
         X = B = 0
@@ -370,7 +378,7 @@ class Asm:
         R = reg >> 3
         self.b.append(0xC4)
         self.b.append(((R ^ 1) << 7) | ((X ^ 1) << 6) | ((B ^ 1) << 5) | mmmmm)
-        self.b.append((((~vvvv) & 15) << 3) | (L << 2) | pp)
+        self.b.append((W << 7) | (((~vvvv) & 15) << 3) | (L << 2) | pp)
         self.b.append(op)
         if mem is None:
             self.b.append(0xC0 | ((reg & 7) << 3) | (rm & 7))
@@ -563,6 +571,15 @@ Asm.pending = None
 Asm.flush = _flush
 Asm = _with_flush(Asm)
 
+def _is_vsqrt(v):
+    """a square root the vector loops compute (any other call is a value from outside the loop)"""
+    return getattr(v, "opname", None) == "call" and getattr(getattr(v, "callee", None), "name", "") == "llvm.sqrt.f64"
+
+
+# ANX's vector operations: they use rax, rcx, rdx and xmm0-1 (the kernels save what else they use)
+_VEC_INTR = ("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.", "llvm.anx.vzero.", "llvm.anx.gemmk.",
+             "llvm.anx.vmuladd.", "llvm.anx.vdot.")
+
 # condition codes
 CC = {"o": 0, "no": 1, "b": 2, "ae": 3, "e": 4, "ne": 5, "be": 6, "a": 7, "s": 8, "ns": 9, "p": 10, "np": 11,
       "l": 12, "ge": 13, "le": 14, "g": 15}
@@ -580,9 +597,10 @@ _CFUN = {"pow": "pow", "exp": "exp", "log": "log", "log10": "log10", "log2": "lo
 
 # -------------------------------------------------------------------------------------------------- functions
 class FnGen:
-    def __init__(self, mod, fn, asm, win, internal_names, lab=None, avx=False, cconv=None):
+    def __init__(self, mod, fn, asm, win, internal_names, lab=None, avx=False, cconv=None, fma=False):
         self.mod, self.fn, self.a, self.win = mod, fn, asm, win
         self.avx = avx
+        self.use_fma = fma
         self.internal = internal_names
         self.cconv = cconv if cconv is not None else set()   # module functions called with the C convention
         self.slots = {}            # id(value) -> rbp offset (negative)
@@ -644,6 +662,8 @@ class FnGen:
             if lab is None:                                   # another object's function: through the GOT
                 self.a.load_sym_addr(r, v.name)
                 return
+            if self.a.pending is not None:                    # (raw bytes next: a deferred store goes first)
+                self.a.flush()
             self.a.b.append(0x48 | (4 if r & 8 else 0))
             self.a.b.extend([0x8D, 0x05 | ((r & 7) << 3)])   # lea r, [rip + label]
             self.a.rel32_to(lab)
@@ -668,6 +688,15 @@ class FnGen:
             self.a.movss_store(base, disp, 0)
         else:
             self.a.movsd_store(base, disp, x)
+
+    def dbl_into_mem_or_spill(self, v):
+        """v's value in its slot: a value held in a register is written there (one not in a register is there
+        already, or in a deferred store that the next instruction writes first)"""
+        c = self.cached(v, "x")
+        if c is None and id(v) in self.inreg and self.inreg[id(v)][1] == "x":
+            c = self.inreg[id(v)][0]
+        if c is not None:
+            self.a.movsd_store(RBP, self.slot(v), c)
 
     def dbl_into(self, x, v):
         if _tn(v) == "Constant":
@@ -713,6 +742,14 @@ class FnGen:
         self.last = (len(self.a.b), id(ins), r, kind, getattr(self.a, "nlabels", 0))      # still in r for an instruction right after
 
     def put_dbl(self, ins, x=0):
+        self.hold(ins, x, "x")
+
+    def put_arith(self, ins, x, flt):
+        """an arithmetic result; a float's is rounded to float (and kept as that float's double)"""
+        if flt:
+            if self.a.pending is not None:
+                self.a.flush()
+            self.a.round_f32(x)
         self.hold(ins, x, "x")
 
     def cached(self, v, kind):
@@ -826,19 +863,19 @@ class FnGen:
                     if getattr(v, "opname", None) != "alloca":
                         continue
                     t = v.allocated_type
-                    if not ((_is_int(t) and t.width == 64) or _is_ptr(t) or _is_dbl(t)) or v.operands:
+                    if not ((_is_int(t) and t.width == 64) or _is_ptr(t) or _is_fp(t)) or v.operands:
                         continue
-                    if ins.opname in ("load", "load atomic") and k == 0:
+                    if ins.opname in ("load", "load atomic") and k == 0 and str(ins.type) == str(t):
                         cand.setdefault(id(v), [v, 0])[1] += 1
-                    elif ins.opname == "store" and k == 1:
+                    elif ins.opname == "store" and k == 1 and str(ins.operands[0].type) == str(t):
                         cand.setdefault(id(v), [v, 0])[1] += 1
                     else:
                         bad.add(id(v))                        # its address escapes: stays in memory
         ok = sorted((c for k, c in cand.items() if k not in bad and c[1] > 0), key=lambda c: -c[1])
         if getattr(self.fn, "_anx_returns_twice", False):
             ok = []                                           # setjmp: every variable lives in memory
-        ints = [c for c in ok if not _is_dbl(c[0].allocated_type)][:5]
-        dbls = [c for c in ok if _is_dbl(c[0].allocated_type)][:8]
+        ints = [c for c in ok if not _is_fp(c[0].allocated_type)][:5]
+        dbls = [c for c in ok if _is_fp(c[0].allocated_type)][:8]
         self.preg = {id(c[0]): r for c, r in zip(ints, [RBX, 12, 13, 14, 15])}
         self.xreg = {id(c[0]): x for c, x in zip(dbls, range(8, 16))}     # Float variables in xmm8 - xmm15
         self.k = {}                     # id(value) -> int constant (zero-extended to its width)
@@ -846,14 +883,34 @@ class FnGen:
         self.fused = set()              # comparisons emitted by their branch
         self.testand = {}               # icmp (and x, imm), 0 -> (x, imm): test x, imm
         self.selfuse = set()            # icmps emitted by their select (cmp + cmov)
+        self.fma = {}                   # id(fadd / fsub) -> (fmul, the other operand, form): one fused multiply-add
         for bb in self.fn.blocks:
             ins_list = bb.instructions
             for ins in ins_list:
                 self.fold(ins)
+            if self.use_fma:                                  # a * b right before + / - c, used once: one rounding
+                for k in range(len(ins_list) - 1):
+                    m, s_ = ins_list[k], ins_list[k + 1]
+                    if m.opname != "fmul" or not _is_dbl(m.type) or s_.opname not in ("fadd", "fsub") or \
+                            self.uses.get(id(m), 0) != 1 or any(_tn(o) == "Constant" for o in m.operands):
+                        continue
+                    x, y = s_.operands
+                    if s_.opname == "fadd" and y is m and x is not m:
+                        self.fma[id(s_)] = (m, x, 0xB9)           # vfmadd231sd: a*b + c
+                    elif s_.opname == "fadd" and x is m and y is not m:
+                        self.fma[id(s_)] = (m, y, 0xB9)
+                    elif s_.opname == "fsub" and x is m and y is not m:
+                        self.fma[id(s_)] = (m, y, 0xBB)           # vfmsub231sd: a*b - c
+                    elif s_.opname == "fsub" and y is m and x is not m:
+                        self.fma[id(s_)] = (m, x, 0xBD)           # vfnmadd231sd: c - a*b
+                    else:
+                        continue
+                    self.fused.add(id(m))
             for ins in ins_list:                              # select on an icmp of its block: cmp, then cmov
                 if ins.opname == "select" and _scalar_int(ins.type):
                     c = ins.operands[0]
                     if getattr(c, "opname", None) == "icmp" and getattr(c, "parent", None) is bb and \
+                            not _is_i128(c.operands[0].type) and \
                             self.uses.get(id(c), 0) == 1 and id(c) not in self.k:
                         self.fused.add(id(c))
                         self.selfuse.add(id(c))
@@ -863,6 +920,8 @@ class FnGen:
                 while True:
                     if id(c) in self.k or self.uses.get(id(c), 0) != 1 or getattr(c, "parent", None) is not bb:
                         break
+                    if c.opname == "icmp" and _is_i128(c.operands[0].type):
+                        break                                   # (a 128-bit compare makes its own 0 / 1)
                     if c.opname in ("icmp", "fcmp"):
                         self.fused.add(id(c))
                         if c.opname == "icmp" and c.op in ("eq", "ne") and self.const_of(c.operands[1]) == 0:
@@ -901,7 +960,7 @@ class FnGen:
                         (u.opname in ("load", "load atomic") and u.operands[0] is g) or
                         (u.opname == "store" and u.operands[1] is g and u.operands[0] is not g))
                         or not (_scalar_int(u.type if u.opname != "store" else u.operands[0].type)
-                                or _is_dbl(u.type if u.opname != "store" else u.operands[0].type))
+                                or _is_fp(u.type if u.opname != "store" else u.operands[0].type))
                         for u, b, kk in us):
                     continue
                 t = g.source_etype if hasattr(g, "source_etype") else g.pointer.type.pointee
@@ -963,7 +1022,7 @@ class FnGen:
                     continue
                 nm = c.callee.name.split(".")
                 if len(nm) < 3 or nm[0] != "llvm" or nm[1] not in ("sadd", "ssub", "smul") or nm[2] != "with" \
-                        or c.operands[0].type.width != 64:
+                        or _tn(c.operands[0].type) != "IntType" or c.operands[0].type.width != 64:
                     continue
                 rest = ins[k + 1:]
                 if not rest or rest[-1].opname != "br" or len(rest[-1].operands) != 3:
@@ -1041,13 +1100,14 @@ class FnGen:
         calls = [pos[id(i)] for bb in blocks for i in bb.instructions if _i128_call(i)]
         calls += [pos[id(i)] for bb in blocks for i in bb.instructions if i.opname == "call" and not (
             _tn(i.callee) == "Function" and i.callee.name.split(".")[0] == "llvm" and len(i.callee.name.split(".")) > 1
-            and i.callee.name.split(".")[1] in ("sadd", "ssub", "smul", "uadd", "usub", "umul", "sqrt", "fabs",
-                                                "lifetime", "assume"))]
+            and (i.callee.name.split(".")[1] in ("sadd", "ssub", "smul", "uadd", "usub", "umul", "sqrt", "fabs",
+                                                 "lifetime", "assume")
+                 or i.callee.name.startswith(_VEC_INTR)))]
         cand = {}
         for bb in blocks:
             for ins in bb.instructions:
                 t = ins.type
-                if not (_scalar_int(t) or _is_dbl(t)) or ins.opname == "alloca":
+                if not (_scalar_int(t) or _is_fp(t)) or ins.opname == "alloca":
                     continue
                 if ins.opname == "call" and not self._call_result_in_reg(ins):
                     continue
@@ -1056,7 +1116,7 @@ class FnGen:
                     continue
                 cand[id(ins)] = ins
         for arg in self.fn.args:                       # an argument: live from the entry
-            if (_scalar_int(arg.type) or _is_dbl(arg.type)) and id(arg) not in self.k:
+            if (_scalar_int(arg.type) or _is_fp(arg.type)) and id(arg) not in self.k:
                 cand[id(arg)] = arg
                 pos[id(arg)] = 0
         succ = {}
@@ -1195,7 +1255,7 @@ class FnGen:
         cls_of = {}
         shared = {}
         for k in sorted((k for k in cand if k in use_at), key=lambda k: lo[k]):
-            dbl = _is_dbl(cand[k].type)
+            dbl = _is_fp(cand[k].type)
             if (k in across or k in bad) and dbl:
                 # kept over a call: xmm8-15 (xmm6-15 on Windows), which the module's own functions keep, and
                 # which are saved around C calls on System V
@@ -1421,8 +1481,13 @@ class FnGen:
                     self.slot(ins)
                 if ins.opname == "icmp" and _is_i128(ins.operands[0].type):
                     self.slots[("tmp", id(ins))] = self.alloc(16, 16)
+                if _i128_call(ins):
+                    self.slots[("tmp", id(ins))] = self.alloc(48, 16)
                 if ins.opname == "call" and getattr(ins.callee, "name", "") == "llvm.anx.cpuid":
                     self.slots[("tmp", id(ins))] = self.alloc(32, 16)
+                if ins.opname == "call" and getattr(ins.callee, "name", "").startswith(("llvm.anx.gemmk.",
+                                                                                         "llvm.anx.vdot.")):
+                    self.slots[("tmp", id(ins))] = self.alloc(16 * 14, 16)
                 if ins.opname == "alloca":
                     if ins.operands:                          # a run-time size (C's VLAs, alloca()): below rsp
                         continue
@@ -1465,8 +1530,19 @@ class FnGen:
         a.label(self.lab + "@start")
         a.e(0x55)
         a.mov_rr(RBP, RSP)
-        a.raw_rr([0x81], 5, RSP)
-        a.b.extend(struct.pack("<i", frame))
+        if self.win and frame >= 4096:                        # Windows grows the stack one guard page at a time:
+            a.mov_imm(11, frame // 4096)                      # touch each page on the way down (as __chkstk)
+            top = len(a.b)
+            a.raw_rr([0x81], 5, RSP)                          # sub rsp, 4096
+            a.b.extend(struct.pack("<i", 4096))
+            a.b.extend([0x83, 0x0C, 0x24, 0x00])              # or dword [rsp], 0
+            a.b.extend([0x49, 0xFF, 0xCB])                    # dec r11
+            a.b.extend([0x75, (top - (len(a.b) + 2)) & 0xFF])  # jnz top
+            a.raw_rr([0x81], 5, RSP)
+            a.b.extend(struct.pack("<i", frame % 4096))
+        else:
+            a.raw_rr([0x81], 5, RSP)
+            a.b.extend(struct.pack("<i", frame))
         # the callee-saved registers this function writes (rdi / rsi only on Windows, where they are callee-saved),
         # kept at [rbp-8] ... [rbp-56]: a short function saves none
         used = set(self.preg.values()) | {r for r, kind in self.inreg.values() if kind != "x"}
@@ -1670,14 +1746,18 @@ class FnGen:
                         r = ints[ni]
                         ni += 1
                 # rsi / rdi were pushed: their values are still in the registers (we have not changed them)
+                if _is_int(t) and t.width == 32:
+                    a.raw_rr([0x8B], r, r, w=False)           # mov r32, r32: zero-extended in place
+                    clean = True
+                else:
+                    clean = not (_is_int(t) and t.width < 64)
                 tgt = self.inreg.get(id(arg))
-                if tgt is not None and tgt[1] == "i" and tgt[0] not in self._arg_regs() and \
-                        not (_is_int(t) and t.width < 64):
+                if tgt is not None and tgt[1] == "i" and tgt[0] not in self._arg_regs() and clean:
                     a.mov_rr(tgt[0], r)                   # straight into its register (not another argument's)
                     self.direct_args.add(id(arg))
                     continue
                 a.store(RBP, self.slot(arg), r)
-                if _is_int(t) and t.width < 64:
+                if not clean:
                     a.load(RAX, RBP, self.slot(arg))
                     self.mask(RAX, t.width)
                     a.store(RBP, self.slot(arg), RAX)
@@ -1698,7 +1778,7 @@ class FnGen:
                 nstack += n
                 self.copy_mem(RBP, off, RBP, self.slot(arg), 8 * n)
             else:
-                raise Unsupported("an exported function with a struct argument")
+                raise Unsupported(f"an exported function with a struct argument ({t})")
 
     # -------------------------------------------------------------------------------------- instructions
     def ins(self, ins, bb):
@@ -1715,15 +1795,25 @@ class FnGen:
             return m(ins, bb)
         if op in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "sdiv", "srem", "udiv", "urem"):
             return self.int_binop(ins)
-        if op in ("fadd", "fsub", "fmul", "fdiv") and _is_flt(ins.type):   # in double, then rounded (exact)
-            self.dbl_into(0, ins.operands[0])
-            self.dbl_into(1, ins.operands[1])
-            a.sse(op[1:], 0, 1)
-            a.round_f32(0)
+        if id(ins) in getattr(self, "fma", {}):
+            m, c, opc = self.fma[id(ins)]
+            self.dbl_into(0, c)
+            self.dbl_into(1, m.operands[0])
+            b = m.operands[1]
+            w = self.where(b, "x")
+            if w is not None and w[0] == "reg" and w[1] not in (0, 1):
+                r = w[1]
+                a.e(0xC4, 0xE2 if r < 8 else 0xC2, 0xF1, opc, 0xC0 | (r & 7))   # vfm...231sd xmm0, xmm1, r
+            else:
+                self.dbl_into_mem_or_spill(b)
+                a.e(0xC4, 0xE2, 0xF1, opc, 0x85)                                 # vfm...231sd xmm0, xmm1, [rbp+d]
+                a.b.extend(struct.pack("<i", self.slot(b)))
             return self.put_dbl(ins, 0)
         if op in ("fadd", "fsub", "fmul", "fdiv"):
-            if not _is_dbl(ins.type):
+            if not (_is_dbl(ins.type) or _is_flt(ins.type)):
                 raise Unsupported(f"{op} on {ins.type}")
+            flt = _is_flt(ins.type)                           # a float: in double, then rounded (one rounding:
+                                                              # double holds a float op's exact result to round)
             x, y = ins.operands
             wx, wy = self.where(x, "x"), self.where(y, "x")
             d = self.dest(ins, "x")
@@ -1750,7 +1840,7 @@ class FnGen:
                     t = 1 if rx != 1 else 0
                     self.dbl_into(t, y)
                     a.vscalar(op[1:], d, rx, t)
-                self.put_dbl(ins, d)
+                self.put_arith(ins, d, flt)
                 return
             if op in ("fadd", "fmul") and wy is not None and wy[0] == "reg" and wy[1] == d and \
                     not (wx is not None and wx[0] == "reg" and wx[1] == d):
@@ -1773,7 +1863,7 @@ class FnGen:
                 t = 1 if d != 1 else 0
                 self.dbl_into(t, y)
                 a.sse(op[1:], d, t)
-            self.put_dbl(ins, d)
+            self.put_arith(ins, d, flt)
             return
         if op in ("zext", "sext", "trunc", "bitcast", "ptrtoint", "inttoptr", "sitofp", "fptosi", "uitofp",
                   "fptoui", "freeze"):
@@ -1845,6 +1935,14 @@ class FnGen:
             if wy is not None and wy[0] == "imm" and op != "mul":
                 if wy[1] != 0 or op in ("and",):
                     a.alu_imm(op, d, wy[1])
+            elif wy is not None and wy[0] == "imm":                 # x * constant: a shift, or imul d, d, imm32
+                c_ = wy[1]
+                if c_ > 0 and c_ & (c_ - 1) == 0:
+                    if c_ > 1:
+                        a.shift_imm("shl", d, c_.bit_length() - 1)
+                else:
+                    a.raw_rr([0x69], d, d)
+                    a.b.extend(struct.pack("<i", c_))
             elif wy is not None and wy[0] == "reg":
                 if op == "mul":
                     a.imul(d, wy[1])
@@ -1927,9 +2025,23 @@ class FnGen:
         st, dt = src.type, ins.type
         if op in ("zext", "trunc", "ptrtoint", "inttoptr") or (op in ("bitcast", "freeze") and _scalar_int(st)
                                                                 and _scalar_int(dt)):
-            self.int_into(RAX, src)
-            return self.put_int(ins)
+            d = self.dest(ins, "i")                           # (in the result's own register)
+            self.int_into(d, src)
+            return self.put_int(ins, r=d, clean=op == "zext")   # (a value is kept zero-extended: zext is a move)
         if op == "sext":
+            sw, dw = st.width, (dt.width if _is_int(dt) else 64)
+            w_ = self.where(src, "i") if sw in (8, 16, 32) else None
+            if w_ is not None and w_[0] in ("reg", "mem") and not (sw == 32 and dw < 64):
+                d = self.dest(ins, "i")                       # movsxd / movsx d, src: one instruction
+                code = {32: [0x63], 16: [0x0F, 0xBF], 8: [0x0F, 0xBE]}[sw]
+                wide = dw > 32
+                if w_[0] == "reg":
+                    a.raw_rr(code, d, w_[1], w=wide or sw == 8)
+                else:
+                    a.raw_rm(code, d, RBP, w_[1], w=wide)
+                if not wide and sw == 8 and dw == 32:
+                    a.raw_rr([0x8B], d, d, w=False)           # (REX.W was only for the byte register: clear the top)
+                return self.put_int(ins, r=d, clean=dw in (32, 64))
             self.int_into(RAX, src)
             self.sext(RAX, st.width)
             return self.put_int(ins)
@@ -2039,10 +2151,17 @@ class FnGen:
         self.a.store(RBP, d, lo)
         self.a.store(RBP, d + 8, hi)
 
+    def helper_ptrs(self, fn, slots, k):
+        """fn(&slot0, &slot1 ..., k): pointers into this frame and a number, in either convention"""
+        a = self.a
+        regs = INT_REGS_WIN if self.win else INT_REGS_SYSV
+        for r, off in zip(regs, slots):
+            a.lea(r, RBP, off)
+        a.mov_imm(regs[len(slots)], k)
+        self.helper_call(fn)
+
     def helper_call(self, fn):
         """a call of a C helper (arguments already in place): xmm8-15 saved around it on System V"""
-        if self.win:
-            raise Unsupported(f"{fn} on Windows")
         for x, off in self.xcall.items():
             self.a.movsd_store(RBP, off, x)
         self.a.call_sym(fn)
@@ -2120,16 +2239,18 @@ class FnGen:
             a.store(RBP, d, RAX)
             a.store(RBP, d + 8, RDX)
             return
-        if op in ("udiv", "urem", "sdiv", "srem"):            # the C helpers (libgcc / compiler-rt names)
-            fn = {"udiv": "__udivti3", "urem": "__umodti3", "sdiv": "__divti3", "srem": "__modti3"}[op]
+        if op in ("udiv", "urem", "sdiv", "srem"):            # anx_support.c, through memory (either convention)
+            t = self.slots[("tmp", id(ins))]
             self.spill_all()
+            self.i128_into(RAX, RDX, ins.operands[0])
+            a.store(RBP, t + 16, RAX)
+            a.store(RBP, t + 24, RDX)
             self.i128_into(RAX, RDX, ins.operands[1])
-            if self.win:
-                raise Unsupported("128-bit division on Windows")
-            a.mov_rr(RCX, RDX)
-            a.mov_rr(RDX, RAX)                                # rdx:rcx = divisor
-            self.i128_into(RDI, RSI, ins.operands[0])
-            self.helper_call(fn)
+            a.store(RBP, t + 32, RAX)
+            a.store(RBP, t + 40, RDX)
+            self.helper_ptrs("__anx_divmod128", [t, t + 16, t + 32], ["udiv", "urem", "sdiv", "srem"].index(op))
+            a.load(RAX, RBP, t, 8)
+            a.load(RDX, RBP, t + 8, 8)
             self.i128_put(ins, RAX, RDX)
             return
         if op in ("zext", "sext"):
@@ -2168,20 +2289,28 @@ class FnGen:
             a._rm([0x1B], RDX, RBP, tmp + 8)                  # sbb rdx, [y.hi]: the flags of x - y
             a.setcc(CC[{"ult": "b", "uge": "ae", "slt": "l", "sge": "ge"}[p]])
             return self.put_int(ins, clean=True)
-        if op in ("sitofp", "uitofp"):                        # through the C helpers
-            fn = ("__floattidf" if op == "sitofp" else "__floatuntidf") if _is_dbl(ins.type) else \
-                ("__floattisf" if op == "sitofp" else "__floatuntisf")
+        if op in ("sitofp", "uitofp"):                        # anx_support.c, through memory
+            t = self.slots[("tmp", id(ins))]
             self.spill_all()
-            self.i128_into(RDI, RSI, ins.operands[0])
-            self.helper_call(fn)
+            self.i128_into(RAX, RDX, ins.operands[0])
+            a.store(RBP, t + 16, RAX)
+            a.store(RBP, t + 24, RDX)
+            kind = (0 if op == "sitofp" else 1) + (2 if _is_flt(ins.type) else 0)
+            self.helper_ptrs("__anx_i128_conv", [t, t + 16], kind)
             if _is_flt(ins.type):
+                a.movss_load(0, RBP, t)
                 a.from_f32(0)
+            else:
+                a.movsd_load(0, RBP, t)
             return self.put_dbl(ins, 0)
         if op in ("fptosi", "fptoui"):
-            fn = "__fixdfti" if op == "fptosi" else "__fixunsdfti"
+            t = self.slots[("tmp", id(ins))]
             self.spill_all()
             self.dbl_into(0, ins.operands[0])
-            self.helper_call(fn)
+            a.movsd_store(RBP, t + 16, 0)
+            self.helper_ptrs("__anx_i128_conv", [t, t + 16], 4 if op == "fptosi" else 5)
+            a.load(RAX, RBP, t, 8)
+            a.load(RDX, RBP, t + 8, 8)
             return self.i128_put(ins, RAX, RDX)
         if op in ("select",):
             raise Unsupported("i128 select")
@@ -2200,12 +2329,15 @@ class FnGen:
         w = lhs.type.width if _is_int(lhs.type) else 64
         im = self.imm32(rhs)
         if w == 64:
-            wl, wr = self.where(lhs, "i"), self.where(rhs, "i")
+            wl = self.where(lhs, "i")
             if wl is not None and wl[0] == "reg":
                 L = wl[1]
             else:
                 self.int_into(RAX, lhs)
                 L = RAX
+            wr = self.where(rhs, "i")                         # (after lhs: a cached rhs in rax is gone now)
+            if wr is not None and wr[0] == "reg" and wr[1] == L and lhs is not rhs:
+                wr = None
             if wr is not None and wr[0] == "imm":
                 if wr[1] == 0:
                     a.alu("test", L, L)
@@ -2435,7 +2567,7 @@ class FnGen:
             self.hold(ins, x, "x")
             return
         t = ins.type
-        base, disp = self.ptr_base(ins.operands[0], scalar=_scalar_int(t) or _is_dbl(t))
+        base, disp = self.ptr_base(ins.operands[0], scalar=_scalar_int(t) or _is_fp(t))
         s, _ = size_align(t)
         if _scalar_int(t):
             d = self.dest(ins, "i")
@@ -2448,8 +2580,9 @@ class FnGen:
             a.movsd_load(d, base, disp)
             self.put_dbl(ins, d)
         elif _is_flt(t):
-            self.fmem_load(0, base, disp, t)
-            self.put_dbl(ins, 0)
+            d = self.dest(ins, "x")
+            self.fmem_load(d, base, disp, t)
+            self.put_dbl(ins, d)
         else:
             self.copy_mem(base, disp, RBP, self.slot(ins), s)
 
@@ -2468,16 +2601,19 @@ class FnGen:
         if x is not None:
             self.dbl_into(x, val)
             return
-        if id(ptr) in self.agep and (_scalar_int(t) or _is_dbl(t)) and not atomic:
+        if id(ptr) in self.agep and (_scalar_int(t) or _is_fp(t)) and not atomic:
             # the value first (it may use rcx / rdx), then the address
-            if _is_dbl(t):
+            if _is_fp(t):
                 w = self.where(val, "x") if (hasattr(val, "opname") or _tn(val) == "Argument") else None
                 src = w[1] if w is not None and w[0] == "reg" and w[1] not in (0, 1) else None
                 if src is None:
                     self.dbl_into(1, val)
                     src = 1
                 base, disp = self.ptr_base(ptr, scalar=True)
-                a.movsd_store(base, disp, src)                # (straight from the value's register)
+                if _is_flt(t):
+                    self.fmem_store(base, disp, src, t)       # (narrowed in xmm0: src keeps its value)
+                else:
+                    a.movsd_store(base, disp, src)            # (straight from the value's register)
             else:
                 c = self.const_of(val)
                 if isinstance(c, int) and s in (1, 2, 4, 8):
@@ -2748,6 +2884,8 @@ class FnGen:
         results are the same bits; a check at run time keeps the plain loop when the store could overlap a
         load at another element."""
         self.vec = {}
+        if os.environ.get("APSI_X64_VEC") == "0" or getattr(self, "c_code", False):
+            return                                    # (made for Apsi's loops; C's loops break its assumptions)
         preds = {}
         for bb in self.fn.blocks:
             t = bb.instructions[-1] if bb.instructions else None
@@ -2849,7 +2987,7 @@ class FnGen:
         def depth(v):
             if getattr(v, "opname", None) in ("fadd", "fsub", "fmul", "fdiv"):
                 return max(depth(v.operands[0]), depth(v.operands[1]) + 1)
-            if getattr(v, "opname", None) == "call":
+            if _is_vsqrt(v):
                 return depth(v.operands[0])
             return 1
         if depth(stores[0].operands[0]) > len(xfree):
@@ -2862,7 +3000,7 @@ class FnGen:
             if op in ("fadd", "fsub", "fmul", "fdiv"):
                 walk(v.operands[0])
                 walk(v.operands[1])
-            elif op == "call":
+            elif _is_vsqrt(v):
                 walk(v.operands[0])
             elif not (op == "load" and id(v) in mem) and not any(v is x for x, _ in leaves):
                 leaves.append((v, self.alloc(8)))
@@ -2924,7 +3062,7 @@ class FnGen:
                 ev(v.operands[1], regs[1:])
                 a.packed(v.opname[1:], x, regs[1])
                 return
-            if getattr(v, "opname", None) == "call":
+            if _is_vsqrt(v):
                 ev(v.operands[0], regs)
                 a.packed("sqrt", x, x)
                 return
@@ -2965,7 +3103,7 @@ class FnGen:
             op = getattr(v, "opname", None)
             if op in ("fadd", "fsub", "fmul", "fdiv"):
                 return max(depth(v.operands[0]), depth(v.operands[1]) + 1)
-            if op == "call":
+            if _is_vsqrt(v):
                 return depth(v.operands[0])
             return 1
         pin = {}
@@ -3144,7 +3282,7 @@ class FnGen:
                     self.i128_into(RAX, RDX, v)
                 elif _tn(t) == "LiteralStructType" and not self.win and len(t.elements) <= 2:
                     if _tn(v) == "Constant":                    # (zeroinitializer / undef / literal parts)
-                        from llvmlite import ir
+                        from .._vendor import llvmlite_ir as ir
                         c = v.constant if isinstance(v.constant, (list, tuple)) else [None] * len(t.elements)
                         ri, rx = [RAX, RDX], [0, 1]
                         for et, ec in zip(t.elements, c):
@@ -3207,9 +3345,10 @@ class FnGen:
     def op_call(self, ins, bb):
         a = self.a
         f = ins.operands[-1] if getattr(ins, "indirect", False) else ins.callee
-        n = ins.callee.name if _tn(f) == "Function" else ""
+        n = f.name if _tn(f) == "Function" else ""
         if not (n.startswith("llvm.") and n.split(".")[1] in ("sadd", "ssub", "smul", "uadd", "usub", "umul",
-                                                              "sqrt", "fabs", "lifetime", "assume")):
+                                                              "sqrt", "fabs", "lifetime", "assume")
+                or n.startswith(_VEC_INTR)):   # (rax rcx rdx xmm0 xmm1 only; the kernels keep the rest)
             self.spill_all()
         if _tn(f) != "Function":                              # through a pointer: the C convention
             return self.c_call(None, list(ins.args), ins, target=f)
@@ -3303,6 +3442,9 @@ class FnGen:
                 self.dbl_into(r, x)
                 if _is_flt(x.type):
                     a.to_f32(r)                               # (a float argument: single precision)
+                if self.win and getattr(getattr(getattr(ins, "callee", None), "function_type", None), "var_arg",
+                                        False):
+                    a.movq_r_x(ints[r], r)                    # Windows varargs: in the integer register too
         for kind, r, x in plan:
             if kind == "r128":
                 self.i128_into(r[0], r[1], x)
@@ -3357,6 +3499,206 @@ class FnGen:
         elif _tn(t) != "VoidType":
             raise Unsupported("a C call returning a struct")
 
+    # GCC vectors (ANX C): whole-vector operations memory to memory, 16 bytes (SSE) or 32 (AVX) at a time
+    _VCODE = {"add": 0x58, "sub": 0x5C, "mul": 0x59, "div": 0x5E}
+    _VICODE = {("add", "i32"): 0xFE, ("add", "i64"): 0xD4, ("sub", "i32"): 0xFA, ("sub", "i64"): 0xFB,
+               ("band", "i32"): 0xDB, ("band", "i64"): 0xDB, ("bor", "i32"): 0xEB, ("bor", "i64"): 0xEB,
+               ("bxor", "i32"): 0xEF, ("bxor", "i64"): 0xEF}
+
+    def vector_mem(self, name, args):
+        a = self.a
+        parts = name.split(".")
+        if parts[2] in ("vcopy", "vzero"):
+            size = int(parts[3])
+            wide = self.avx and size % 32 == 0             # (32-byte stores for 32-byte loads: a store read by a
+            step = 32 if wide else 16                       # wider load than itself is not forwarded: a stall)
+            if parts[2] == "vcopy":
+                self.int_into(RCX, args[1])
+            elif wide:
+                a.vex(0x57, 0, 0, 0, L=1, pp=0)             # vxorps ymm0, ymm0, ymm0
+            else:
+                a.raw_rr([0x0F, 0x57], 0, 0, w=False)       # xorps xmm0, xmm0
+            self.int_into(RAX, args[0])
+            for off in range(0, size, step):
+                if wide:
+                    if parts[2] == "vcopy":
+                        a.vex(0x10, 0, 0, 0, L=1, pp=0, mem=(RCX, off))
+                    a.vex(0x11, 0, 0, 0, L=1, pp=0, mem=(RAX, off))
+                else:
+                    if parts[2] == "vcopy":
+                        a.raw_rm([0x0F, 0x10], 0, RCX, off, w=False)
+                    a.raw_rm([0x0F, 0x11], 0, RAX, off, w=False)
+            if wide:
+                a.vzeroupper()
+            return
+        if parts[2] == "vsplat":
+            kind, size = parts[3], int(parts[4])
+            out, x = args
+            if kind[0] == "f":
+                self.dbl_into(0, x)
+                if kind == "f32":
+                    a.to_f32(0)
+                    a.raw_rr([0x0F, 0xC6], 0, 0, w=False)    # shufps xmm0, xmm0, 0: four copies
+                    a.b.append(0)
+                else:
+                    a.raw_rr([0x0F, 0x14], 0, 0, w=False, pre=(0x66,))   # unpcklpd xmm0, xmm0: two copies
+            else:
+                self.int_into(RCX, x)
+                if kind == "i32":
+                    a.raw_rr([0x0F, 0x6E], 0, RCX, w=False, pre=(0x66,))  # movd xmm0, ecx
+                    a.raw_rr([0x0F, 0x70], 0, 0, w=False, pre=(0x66,))    # pshufd xmm0, xmm0, 0
+                    a.b.append(0)
+                else:
+                    a.raw_rr([0x0F, 0x6E], 0, RCX, w=True, pre=(0x66,))   # movq xmm0, rcx
+                    a.raw_rr([0x0F, 0x6C], 0, 0, w=False, pre=(0x66,))    # punpcklqdq xmm0, xmm0
+            self.int_into(RAX, out)
+            if self.avx and size % 32 == 0:
+                a.vex(0x18, 0, 0, 0, L=1, mmmmm=3, imm=1, pp=1)        # vinsertf128 ymm0, ymm0, xmm0, 1
+                for off in range(0, size, 32):
+                    a.vex(0x11, 0, 0, 0, L=1, pp=0, mem=(RAX, off))   # vmovups [rax + off], ymm0
+                a.vzeroupper()
+                return
+            for off in range(0, size, 16):
+                a.raw_rm([0x0F, 0x11], 0, RAX, off, w=False)       # movups [rax + off], xmm0
+            return
+        if parts[2] == "vmuladd":                             # p = p + x * y (two roundings, as written)
+            kind, size = parts[3], int(parts[4])
+            p_, x, y = args
+            self.int_into(RCX, x)
+            self.int_into(RDX, y)
+            self.int_into(RAX, p_)
+            if self.avx and size % 32 == 0:
+                pp = 1 if kind == "f64" else 0
+                for off in range(0, size, 32):
+                    a.vex(0x10, 0, 0, 0, L=1, pp=pp, mem=(RCX, off))
+                    a.vex(0x59, 0, 0, 0, L=1, pp=pp, mem=(RDX, off))
+                    a.vex(0x58, 0, 0, 0, L=1, pp=pp, mem=(RAX, off))
+                    a.vex(0x11, 0, 0, 0, L=1, pp=pp, mem=(RAX, off))
+                a.vzeroupper()
+                return
+            pre = (0x66,) if kind == "f64" else ()
+            for off in range(0, size, 16):
+                a.raw_rm([0x0F, 0x10], 0, RCX, off, w=False)
+                a.raw_rm([0x0F, 0x10], 1, RDX, off, w=False)
+                a.raw_rr([0x0F, 0x59], 0, 1, w=False, pre=pre)
+                a.raw_rm([0x0F, 0x10], 1, RAX, off, w=False)
+                a.raw_rr([0x0F, 0x58], 0, 1, w=False, pre=pre)
+                a.raw_rm([0x0F, 0x11], 0, RAX, off, w=False)
+            return
+        op, kind, size = parts[3], parts[4], int(parts[5])
+        out, x, y = args
+        self.int_into(RCX, x)
+        self.int_into(RDX, y)
+        self.int_into(RAX, out)
+        flt = kind[0] == "f"
+        if self.avx and flt and size % 32 == 0:
+            pp = 1 if kind == "f64" else 0
+            for off in range(0, size, 32):
+                a.vex(0x10, 0, 0, 0, L=1, pp=pp, mem=(RCX, off))              # vmovup? ymm0, [rcx + off]
+                a.vex(self._VCODE[op], 0, 0, 0, L=1, pp=pp, mem=(RDX, off))   # v<op>p? ymm0, ymm0, [rdx + off]
+                a.vex(0x11, 0, 0, 0, L=1, pp=pp, mem=(RAX, off))              # vmovup? [rax + off], ymm0
+            a.vzeroupper()
+            return
+        for off in range(0, size, 16):
+            a.raw_rm([0x0F, 0x10], 0, RCX, off, w=False)                     # movups xmm0, [rcx + off]
+            a.raw_rm([0x0F, 0x10], 1, RDX, off, w=False)                     # movups xmm1, [rdx + off]
+            if flt:
+                a.raw_rr([0x0F, self._VCODE[op]], 0, 1, w=False, pre=(0x66,) if kind == "f64" else ())
+            else:
+                a.raw_rr([0x0F, self._VICODE[(op, kind)]], 0, 1, w=False, pre=(0x66,))
+            a.raw_rm([0x0F, 0x11], 0, RAX, off, w=False)                     # movups [rax + off], xmm0
+
+    def gemm_kernel(self, ins, name, args):
+        """the matrix product's micro-kernel (apsi_gemm.c's kern_*): 6 rows x 2 vectors of accumulators in ymm0-11,
+        the two vectors of B in ymm12-13, A's element broadcast in ymm14; kc steps; then the accumulators to c0[] and
+        c1[]. Each step is one fused multiply-add where the processor has FMA3 (else a multiply and an add)."""
+        a = self.a
+        dbl = name.endswith(".d")
+        kc, pa, pb, c0, c1 = args
+        fma = os.environ.get("APSI_X64_FMA") != "0" and cpu_fma()   # (as a C compiler's -march=native makes this
+        # loop: a matrix product's sums are not in the order of three plain loops anyway; APSI_X64_FMA=0: never)
+        t = self.slots[("tmp", id(ins))]
+        for k in range(2, 16):                                # (the function's own values in xmm2-15 are kept)
+            a.raw_rm([0x0F, 0x11], k, RBP, t + 16 * (k - 2), w=False)
+        self.int_into(RCX, kc)
+        self.int_into(RAX, pa)
+        self.int_into(RDX, pb)
+        pp = 1 if dbl else 0
+        for k in range(12):
+            a.vex(0x57, k, k, k, L=1, pp=0)                   # vxorps ymm_k
+        a.alu("test", RCX, RCX)
+        done, top = self.newlab(), self.newlab()
+        a.jcc(CC["le"], done)
+        a.align16()
+        a.label(top)
+        a.vex(0x10, 12, 0, 0, L=1, pp=pp, mem=(RDX, 0))         # vmovup? ymm12, [rdx]
+        a.vex(0x10, 13, 0, 0, L=1, pp=pp, mem=(RDX, 32))        # vmovup? ymm13, [rdx + 32]
+        es = 8 if dbl else 4
+        for i in range(6):
+            a.vex(0x19 if dbl else 0x18, 14, 0, 0, L=1, mmmmm=2, pp=1, mem=(RAX, es * i))   # vbroadcasts? ymm14
+            for j, b in ((2 * i, 12), (2 * i + 1, 13)):
+                if fma:
+                    a.vex(0xB8, j, 14, b, L=1, mmmmm=2, pp=1, W=1 if dbl else 0)   # vfmadd231p? ymm_j, ymm14, b
+                else:
+                    a.vex(0x59, 15, 14, b, L=1, pp=pp)          # vmulp? ymm15, ymm14, ymm_b
+                    a.vex(0x58, j, j, 15, L=1, pp=pp)           # vaddp? ymm_j, ymm_j, ymm15
+        a.alu_imm("add", RAX, 6 * es)
+        a.alu_imm("add", RDX, 64)
+        a.alu_imm("sub", RCX, 1)
+        a.jcc(CC["ne"], top)
+        a.label(done)
+        self.int_into(RAX, c0)
+        self.int_into(RDX, c1)
+        for i in range(6):
+            a.vex(0x11, 2 * i, 0, 0, L=1, pp=pp, mem=(RAX, 32 * i))
+            a.vex(0x11, 2 * i + 1, 0, 0, L=1, pp=pp, mem=(RDX, 32 * i))
+        a.vzeroupper()
+        for k in range(2, 16):
+            a.raw_rm([0x0F, 0x10], k, RBP, t + 16 * (k - 2), w=False)
+
+    def dot_kernel(self, ins, name, args):
+        """apsi_gemm.c's dot loop: v0 += a[k..] * b[k..], v1 += a[k+VL..] * b[k+VL..] for `it` steps of two vectors,
+        v0 and v1 in ymm0 / ymm1 the whole time (a fused multiply-add where the processor has FMA3)"""
+        a = self.a
+        dbl = name.endswith(".d")
+        it, pa, pb, v0, v1 = args
+        fma = os.environ.get("APSI_X64_FMA") != "0" and cpu_fma()
+        pp = 1 if dbl else 0
+        t = self.slots[("tmp", id(ins))]
+        for k in (2, 3):                                      # (the function's own values in xmm2-3 are kept)
+            a.raw_rm([0x0F, 0x11], k, RBP, t + 16 * (k - 2), w=False)
+        self.int_into(RAX, v0)
+        a.vex(0x10, 0, 0, 0, L=1, pp=pp, mem=(RAX, 0))
+        self.int_into(RAX, v1)
+        a.vex(0x10, 1, 0, 0, L=1, pp=pp, mem=(RAX, 0))
+        self.int_into(RCX, it)
+        self.int_into(RAX, pa)
+        self.int_into(RDX, pb)
+        a.alu("test", RCX, RCX)
+        done, top = self.newlab(), self.newlab()
+        a.jcc(CC["le"], done)
+        a.align16()
+        a.label(top)
+        for acc, off in ((0, 0), (1, 32)):
+            a.vex(0x10, 2 + acc, 0, 0, L=1, pp=pp, mem=(RAX, off))        # vmovup? ymm2+acc, [rax + off]
+            if fma:
+                a.vex(0xB8, acc, 2 + acc, 0, L=1, mmmmm=2, pp=1, W=1 if dbl else 0, mem=(RDX, off))
+            else:
+                a.vex(0x59, 2 + acc, 2 + acc, 0, L=1, pp=pp, mem=(RDX, off))   # vmulp? ymm, ymm, [rdx + off]
+                a.vex(0x58, acc, acc, 2 + acc, L=1, pp=pp)                    # vaddp? acc, acc, ymm
+        a.alu_imm("add", RAX, 64)
+        a.alu_imm("add", RDX, 64)
+        a.alu_imm("sub", RCX, 1)
+        a.jcc(CC["ne"], top)
+        a.label(done)
+        self.int_into(RAX, v0)
+        a.vex(0x11, 0, 0, 0, L=1, pp=pp, mem=(RAX, 0))
+        self.int_into(RAX, v1)
+        a.vex(0x11, 1, 0, 0, L=1, pp=pp, mem=(RAX, 0))
+        a.vzeroupper()
+        for k in (2, 3):
+            a.raw_rm([0x0F, 0x10], k, RBP, t + 16 * (k - 2), w=False)
+
     def intrinsic(self, ins, name, args):
         a = self.a
         base = name.split(".")[1]
@@ -3376,6 +3718,19 @@ class FnGen:
             a.load(RAX, RBP, t + 24, 8)
             self.copy_mem(RBP, t, RAX, 0, 16)
             return
+        if base == "anx" and name.startswith("llvm.anx.gemmk."):
+            return self.gemm_kernel(ins, name, args)
+        if base == "anx" and name.startswith("llvm.anx.vdot."):
+            return self.dot_kernel(ins, name, args)
+        if base == "anx" and name.startswith(("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.",
+                                               "llvm.anx.vzero.", "llvm.anx.vmuladd.")):
+            return self.vector_mem(name, args)
+        if base == "anx" and name == "llvm.anx.readgs":
+            off = int(args[0].constant)
+            if a.pending is not None:
+                a.flush()
+            a.b.extend([0x65, 0x48, 0x8B, 0x04, 0x25]); a.b.extend(struct.pack("<i", off))   # mov rax, gs:[off]
+            return self.put_int(ins)
         if base == "anx" and name == "llvm.anx.xgetbv":
             self.int_into(RCX, args[0])
             a.e(0x0F, 0x01, 0xD0)                             # xgetbv: edx:eax
@@ -3543,21 +3898,22 @@ class FnGen:
 
 
 # --------------------------------------------------------------------------------------------- object files
+_TRACE = __import__("os").environ.get("APSI_X64_TRACE")              # each function's name as it starts
+_TRACE_TO = __import__("sys").stderr
 _COAL = __import__("os").environ.get("APSI_X64_COAL", "1") != "0"
 _BIG = int(__import__("os").environ.get("APSI_X64_BIG", "600"))     # instructions: above it, the quick passes
 
 
-def compile_module(module, exported, fmt="elf", avx=False):
+def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=False):
     """bytes of an object file with the module's functions; `exported`: {function name: symbol} of the global
     symbols (the module's other functions are local)."""
     win = fmt == "coff"
     data_globals = [g for g in module.global_values if _tn(g) == "GlobalVariable" and not (
         g.name == "apsi_err" and g.initializer is None and getattr(g, "_anx_data", None) is None)]
-    if data_globals and fmt != "elf":
-        raise Unsupported(f"global {data_globals[0].name} (data in COFF objects: not yet)")
     asm = Asm()
     fns = [f for f in module.functions if f.blocks]
     labels = {id(f): f"F{id(f)}_@start" for f in fns}
+    asm.names = {f"F{id(f)}_@start": f.name for f in fns}
     starts = {}
     import os as _os
     opt = _os.environ.get("APSI_X64_OPT", "1") != "0"
@@ -3596,6 +3952,11 @@ def compile_module(module, exported, fmt="elf", avx=False):
     while k < len(order):
         f = order[k]
         k += 1
+        if _TRACE:
+            import time as _t
+            _t0 = _t.time()
+            print(f"x64: {f.name} ({sum(len(b.instructions) for b in f.blocks)} instructions)", file=_TRACE_TO,
+                  flush=True)
         rt = _returns_twice(f)                                  # setjmp: a second return sees memory as it is then
         big = sum(len(b.instructions) for b in f.blocks) > _BIG
         g = optimize(convert(f), bodies, quick=big) if opt and not rt else f   # inlining, mem2reg, folding, GVN, LICM
@@ -3606,6 +3967,9 @@ def compile_module(module, exported, fmt="elf", avx=False):
             g._anx_returns_twice = True
         if va:
             g._anx_variadic = True
+        if opt and not rt:
+            from .x64opt import strip_ptr_casts
+            strip_ptr_casts(g)
         done[id(f)] = g
         if True:
             for b in g.blocks:
@@ -3613,7 +3977,8 @@ def compile_module(module, exported, fmt="elf", avx=False):
                     c = getattr(i, "callee", None) if i.opname == "call" else None
                     if c is not None and getattr(c, "blocks", None) and id(c) not in done and c not in order:
                         order.append(c)
-                    for o in i.operands:                      # a function passed by address (parallel chunks)
+                    for o in ([v for v, _ in i.incomings] if i.opname == "phi" else i.operands):   # a function
+                        # passed by address (parallel chunks, a pointer chosen by `?:`)
                         if _tn(o) == "Function" and getattr(o, "blocks", None):
                             addr_taken.add(id(o))                 # (called from C: the C convention)
                             if id(o) not in done and o not in order:
@@ -3628,15 +3993,20 @@ def compile_module(module, exported, fmt="elf", avx=False):
         g = done[id(f)]
         if id(f) in cconv:
             g.linkage = "external"
-        FnGen(module, g, asm, win, labels, lab=f"F{id(f)}_", avx=avx, cconv=cconv).gen()
+        fg = FnGen(module, g, asm, win, labels, lab=f"F{id(f)}_", avx=avx, cconv=cconv, fma=fma)
+        fg.c_code = c_code
+        fg.gen()
         while len(asm.b) % 16:
             asm.b.append(0xCC)
     asm.finish()
     syms = {sym: starts[n] for n, sym in exported.items()}
     if data_globals or any(f.linkage in ("internal", "private") and f.name in starts for f in fns):
-        if win:
-            raise Unsupported("data in COFF objects: not yet")
         local_fns = {f.name: starts[f.name] for f in order if f.name in starts and f.name not in exported}
+        if win:
+            for pos, sym, kind in asm.relocs:
+                if kind == "gotpc":
+                    asm.b[pos - 2] = 0x8D                     # mov r,[rip+x] -> lea r,[rip+x]
+            return _coff_full(bytes(asm.b), syms, local_fns, asm.relocs, _data_of(data_globals))
         return _elf_full(bytes(asm.b), syms, local_fns, asm.relocs, _data_of(data_globals))
     if win:
         for pos, sym, kind in asm.relocs:                   # COFF: data by address (static link), not the GOT
@@ -3644,6 +4014,41 @@ def compile_module(module, exported, fmt="elf", avx=False):
                 asm.b[pos - 2] = 0x8D                         # mov r,[rip+x] -> lea r,[rip+x]
         return _coff(bytes(asm.b), syms, asm.relocs)
     return _elf(bytes(asm.b), syms, asm.relocs)
+
+
+def has_fma():
+    """fused multiply-add is used: asked for (APSI_X64_FMA=1; off by default, since a fused a*b+c rounds once and so
+    prints different last digits than the same program run elsewhere) and this processor runs FMA3"""
+    if os.environ.get("APSI_X64_FMA") != "1":
+        return False
+    return cpu_fma()
+
+
+_CPU_FMA = []
+
+
+def cpu_fma():
+    """this processor (and its operating system) runs FMA3"""
+    if _CPU_FMA:
+        return _CPU_FMA[0]
+    _CPU_FMA.append(_cpu_fma())
+    return _CPU_FMA[0]
+
+
+def _cpu_fma():
+    try:
+        if os.path.exists("/proc/cpuinfo"):
+            with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
+                for ln in fh:
+                    if ln.startswith("flags"):
+                        f = ln.split()
+                        return "fma" in f and "avx" in f
+        if os.name == "nt":
+            import ctypes
+            return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))   # AVX2 (FMA3 comes with it)
+    except Exception:                                         # noqa: BLE001
+        return False
+    return False
 
 
 def _cost(module, f, g, win, labels, avx, cconv):
@@ -3919,6 +4324,97 @@ def _elf(text, syms, relocs):
     out.extend(b"\0" * (shoff - len(out)))
     out.extend(sh)
     return bytes(out)
+
+
+def _coff_full(text, syms, local_fns, relocs, datas):
+    """a COFF object (Windows) with .text, .data, .rdata, their relocations and symbols. Thread-local variables
+    are not written here yet (Windows keeps them through the TLS directory)"""
+    secs = {".data": bytearray(), ".rdata": bytearray()}
+    where = {}
+    drel = {".data": [], ".rdata": []}
+    undefined = []
+    for name, data, align, writable, local, defined, rel, tls in datas:
+        if tls:
+            raise Unsupported(f"thread-local {name} in a Windows object (not yet)")
+        if not defined:
+            undefined.append(name)
+            continue
+        sec = ".data" if writable or rel else ".rdata"
+        b = secs[sec]
+        while len(b) % align:
+            b.append(0)
+        where[name] = (sec, len(b), local)
+        for off, sym, add in rel:
+            drel[sec].append((len(b) + off, sym, add))
+        b.extend(data)
+    for sec in drel:                                      # COFF has no addends: they go into the bytes
+        for off, sym, add in drel[sec]:
+            struct.pack_into("<q", secs[sec], off, add)
+    strtab = bytearray()
+
+    def sym_name(n):
+        b = n.encode()
+        if len(b) <= 8:
+            return b.ljust(8, b"\0")
+        off = len(strtab) + 4
+        strtab.extend(b + b"\0")
+        return struct.pack("<II", 0, off)
+    secnum = {".text": 1, ".data": 2, ".rdata": 3}
+    sizes = {".text": len(text), ".data": len(secs[".data"]), ".rdata": len(secs[".rdata"])}
+    nrel = {".text": len(relocs), ".data": len(drel[".data"]), ".rdata": len(drel[".rdata"])}
+    symbols = bytearray()
+    index = {}
+    for sec in (".text", ".data", ".rdata"):                  # section symbols with their auxiliary records
+        symbols += sec.encode().ljust(8, b"\0") + struct.pack("<IhHBB", 0, secnum[sec], 0, 3, 1)
+        symbols += struct.pack("<IHHIHB3x", sizes[sec], nrel[sec], 0, 0, 0, 0)
+
+    def add(n, value, sec, typ, cls):
+        index[n] = len(symbols) // 18
+        return sym_name(n) + struct.pack("<IhHBB", value, sec, typ, cls, 0)
+    for n, off in local_fns.items():
+        symbols += add(n, off, 1, 0x20, 3)                     # static function
+    for n, off in syms.items():
+        symbols += add(n, off, 1, 0x20, 2)                     # external function
+    for n, (sec, off, local) in where.items():
+        symbols += add(n, off, secnum[sec], 0, 3 if local else 2)
+    refs = [s_ for _, s_, _ in relocs] + [s_ for r in drel.values() for _, s_, _ in r] + undefined
+    for n in refs:
+        if n not in index:
+            symbols += add(n, 0, 0, 0, 2)                      # undefined, external
+    rtext = bytearray()
+    for pos, s_, kind in relocs:
+        rtext += struct.pack("<IIH", pos, index[s_], 4)        # IMAGE_REL_AMD64_REL32
+    rd = {}
+    for sec in (".data", ".rdata"):
+        r = bytearray()
+        for off, s_, _ in drel[sec]:
+            r += struct.pack("<IIH", off, index[s_], 1)        # IMAGE_REL_AMD64_ADDR64
+        rd[sec] = r
+    pos = 20 + 40 * 3
+    o_text = pos
+    pos += len(text)
+    o_rtext = pos
+    pos += len(rtext)
+    o_data = pos
+    pos += len(secs[".data"])
+    o_rdata_rel = pos
+    pos += len(rd[".data"])
+    o_rdata = pos
+    pos += len(secs[".rdata"])
+    o_rr = pos
+    pos += len(rd[".rdata"])
+    o_sym = pos
+    hdr = struct.pack("<HHIIIHH", 0x8664, 3, 0, o_sym, len(symbols) // 18, 0, 0)
+    sh = b".text\0\0\0" + struct.pack("<IIIIIIHHI", 0, 0, len(text), o_text, o_rtext if relocs else 0, 0,
+                                       len(relocs), 0, 0x60500020)                  # code, align 16, exec, read
+    sh += b".data\0\0\0" + struct.pack("<IIIIIIHHI", 0, 0, len(secs[".data"]), o_data,
+                                        o_rdata_rel if drel[".data"] else 0, 0, len(drel[".data"]), 0,
+                                        0xC0500040)                                 # data, align 16, read, write
+    sh += b".rdata\0\0" + struct.pack("<IIIIIIHHI", 0, 0, len(secs[".rdata"]), o_rdata,
+                                      o_rr if drel[".rdata"] else 0, 0, len(drel[".rdata"]), 0,
+                                      0x40500040)                                   # data, align 16, read
+    return hdr + sh + text + bytes(rtext) + bytes(secs[".data"]) + bytes(rd[".data"]) + bytes(secs[".rdata"]) + \
+        bytes(rd[".rdata"]) + bytes(symbols) + struct.pack("<I", len(strtab) + 4) + bytes(strtab)
 
 
 def _coff(text, syms, relocs):

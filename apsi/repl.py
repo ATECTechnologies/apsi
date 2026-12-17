@@ -334,8 +334,14 @@ class Repl:
     # ------------------------------------------------------------------ main loop
     def banner(self):
         s = self.style
+        try:
+            from .aot import anx_build
+            engine = "native: ANX" if anx_build.supported() else "native: C compiler"
+        except Exception:                                 # noqa: BLE001
+            engine = "native: C compiler"
+        import platform
         self.print(s.bold(s.accent(f"Apsi {__version__}")) + s.dim(
-            f"  ·  Python {sys.version.split()[0]}  ·  {sys.platform}"))
+            f"  ·  {engine}  ·  {sys.platform} {platform.machine().lower()}"))
         self.print(s.dim("Type Apsi code, :help for commands, cd/ls/run/!cmd for the shell, :quit to exit."))
 
     def loop(self):
@@ -801,7 +807,12 @@ class Repl:
 
     def c_env(self, rest):
         self.print(f"  apsi      {__version__}")
-        self.print(f"  python    {sys.version.split()[0]}  ({sys.executable})")
+        try:
+            from .aot import anx_build
+            self.print(f"  native    {'ANX (own compiler and linker)' if anx_build.supported() else 'C compiler (ANX: not on this processor yet)'}")
+        except Exception:                                 # noqa: BLE001
+            pass
+        self.print(f"  host      Python {sys.version.split()[0]}  ({sys.executable})")
         self.print(f"  platform  {sys.platform}")
         self.print(f"  folder    {os.getcwd()}")
         try:

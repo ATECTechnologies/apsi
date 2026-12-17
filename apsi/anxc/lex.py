@@ -20,9 +20,9 @@ _TOKEN = re.compile(r"""
  (?P<ws>[ \t\r\f\v]+|//[^\n]*|/\*.*?\*/)
 |(?P<nl>\n)
 |(?P<num>\.?[0-9](?:[eEpP][+-]|[0-9a-zA-Z_.])*)
-|(?P<id>[A-Za-z_][A-Za-z_0-9]*)
 |(?P<str>(?:u8|[uUL])?"(?:[^"\\\n]|\\.)*")
 |(?P<chr>(?:[uUL])?'(?:[^'\\\n]|\\.)+')
+|(?P<id>[A-Za-z_][A-Za-z_0-9]*)
 |(?P<punct>""" + "|".join(re.escape(p) for p in _PUNCT) + r""")
 """, re.S | re.X)
 

@@ -95,6 +95,9 @@ Section "Apsi" SecMain
   WriteRegStr HKCU "Software\Classes\Apsi.Source\shell\open\command" "" '"$INSTDIR\apsi-run.cmd" "%1"'
   WriteRegStr HKCU "Software\Classes\Apsi.Source\shell\edit" "" "Edit"
   WriteRegStr HKCU "Software\Classes\Apsi.Source\shell\edit\command" "" 'notepad.exe "%1"'
+  WriteRegStr HKCU "Software\Classes\Apsi.Source\shell\runas" "" "Run with Apsi as administrator"
+  WriteRegStr HKCU "Software\Classes\Apsi.Source\shell\runas" "HasLUAShield" ""
+  WriteRegStr HKCU "Software\Classes\Apsi.Source\shell\runas\command" "" '"$INSTDIR\apsi-run.cmd" "%1"'
   WriteRegStr HKCU "Software\Classes\Apsi.Source\shell\test" "" "Test with Apsi"
   WriteRegStr HKCU "Software\Classes\Apsi.Source\shell\test\command" "" '"$INSTDIR\apsi-run.cmd" --test "%1"'
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'

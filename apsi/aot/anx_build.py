@@ -1,0 +1,196 @@
+"""apsi build with nothing but Apsi: the generated C goes through ANX C (apsi/anxc), ANX's x86-64 code generator
+(apsi/native/x64.py) and ANX's linker (apsi/anxld). No C compiler, no LLVM, no system linker.
+
+    Apsi program -> cgen -> C -> ANX C -> IR -> ANX x64 -> object ----+
+    runtime C sources (once, cached) -> ANX C -> ANX x64 -> objects --+-> ANX linker -> executable
+
+The other ways stay available, chosen explicitly: APSI_BACKEND=c (the C compiler, as before) or the LLVM paths.
+Where ANX does not reach yet (another operating system or processor, C++ sources) apsi build says so, and uses the
+C compiler only when one is there."""
+import hashlib
+import os
+import subprocess
+import sys
+
+RT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rt")
+ANX = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SUPPORT = os.path.join(ANX, "anxc", "support", "anx_support.c")
+RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c"]
+
+
+class AnxUnsupported(Exception):
+    """ANX cannot build this here (yet): the reason"""
+
+
+def supported(target=None):
+    """None when ANX builds for this machine, else why not"""
+    import platform
+    if target:
+        return f"target {target}: ANX builds for this machine only so far"
+    if sys.platform not in ("linux", "win32"):
+        return f"{sys.platform}: ANX's linker writes ELF (Linux) and PE (Windows) so far; Mach-O (macOS) is next"
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return f"{platform.machine()}: ANX's linker handles x86-64 so far"
+    return None
+
+
+def _tool_hash():
+    """the ANX sources: a change to the compiler rebuilds what it compiled"""
+    h = hashlib.sha256("".join(f"{k}={v};" for k, v in sorted(os.environ.items())
+                               if k.startswith("APSI_X64_") or k == "APSI_PORTABLE").encode()
+                       + (b"avx" if _avx() else b""))          # (the code generator's knobs, the processor)
+    for d in (os.path.join(ANX, "anxc"), os.path.join(ANX, "native"), os.path.join(ANX, "anxld")):
+        for root, _, files in sorted(os.walk(d)):
+            for f in sorted(files):
+                if f.endswith((".py", ".h", ".c")):
+                    with open(os.path.join(root, f), "rb") as fh:
+                        h.update(f.encode() + fh.read())
+    return h.hexdigest()[:16]
+
+
+WINDOWS = sys.platform == "win32"
+
+
+def _avx():
+    """AVX for this machine's processor, as the C compiler's -march=native; APSI_PORTABLE=1: code for every x86-64"""
+    if os.environ.get("APSI_PORTABLE") or os.environ.get("APSI_X64_AVX") == "0":
+        return False
+    from ..native import x64
+    return x64.has_avx()
+
+
+def compile_c_file(path, out, defines=None, quick=False):
+    """one C file to an object (ELF, or COFF on Windows) with ANX C and ANX x64"""
+    from ..anxc import compile_file
+    from ..anxc.ctype import Target
+    from ..native import x64
+    d = dict(defines or {})
+    if _avx():
+        d.setdefault("__AVX__", 1)                          # (what the code is made for, as -march=native says)
+    if WINDOWS:
+        d.setdefault("APSI_MS_ABI", 1)                      # (the runtime's own functions in Windows' convention)
+    m = compile_file(path, target=Target("windows") if WINDOWS else None,
+                     include_dirs=[RT, os.path.dirname(os.path.abspath(path))], defines=d)
+    exported = {f.name: f.name for f in m.functions if f.blocks and f.linkage not in ("internal", "private")}
+    old = os.environ.get("APSI_X64_PICK")
+    if quick:                                       # the runtime: one code shape per function (compiled once)
+        os.environ["APSI_X64_PICK"] = "0"
+    try:
+        obj = x64.compile_module(m, exported, fmt="coff" if WINDOWS else "elf", fma=x64.has_fma(), avx=_avx(),
+                                 c_code=True)
+    finally:
+        if quick:
+            if old is None:
+                os.environ.pop("APSI_X64_PICK", None)
+            else:
+                os.environ["APSI_X64_PICK"] = old
+    tmp = out + f".{os.getpid()}.tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(obj)
+    os.replace(tmp, out)
+    return out
+
+
+def runtime_objects(cache_root, report=None):
+    """the runtime compiled by ANX once (side by side, one process per file) and kept by its sources and ANX's"""
+    h = hashlib.sha256(_tool_hash().encode())
+    for f in sorted(os.listdir(RT)):
+        if f.endswith((".c", ".h")):
+            with open(os.path.join(RT, f), "rb") as fh:
+                h.update(f.encode() + fh.read())
+    d = os.path.join(cache_root, "anx-rt-" + h.hexdigest()[:16])
+    os.makedirs(d, exist_ok=True)
+    srcs = [os.path.join(RT, s) for s in RT_SRC] + [SUPPORT]
+    outs = [os.path.join(d, os.path.splitext(os.path.basename(s))[0] + ".o") for s in srcs]
+    todo = [(s, o) for s, o in zip(srcs, outs) if not os.path.isfile(o)]
+    if todo:
+        if report is not None:
+            report.append(("runtime (ANX, once)", "building", 0.0))
+        try:
+            _compile_many(todo, quick=True)
+        except AnxUnsupported as e:
+            raise AnxUnsupported(f"the runtime does not compile with ANX yet: {e}")
+    return outs
+
+
+def _compile_many(jobs, quick=False):
+    """[(C file, object)] compiled side by side, one process each (as many at once as there are cores)"""
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(ANX) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    width = max(1, os.cpu_count() or 1)
+    errs, full, running, todo = [], [], [], list(jobs)
+    while todo or running:
+        while todo and len(running) < width:
+            src, obj = todo.pop(0)
+            cmd = [sys.executable, "-m", "apsi.aot.anx_build", "compile", src, obj] + (["quick"] if quick else [])
+            running.append((src, subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                                  text=True)))
+        src, p = running.pop(0)
+        _, err = p.communicate()
+        if p.returncode != 0:
+            lines = [ln for ln in err.strip().splitlines() if ln.strip()]
+            errs.append(f"{os.path.basename(src)}: {lines[-1] if lines else 'exit code %d' % p.returncode}")
+            full.append(f"== {src}\n{err}")
+    if errs:
+        log = os.path.join(os.path.dirname(jobs[0][1]) if jobs else ".", "anx-errors.log")
+        try:
+            with open(log, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(full))
+            errs.append(f"(the whole reports: {log})")
+        except OSError:
+            pass
+        raise AnxUnsupported("; ".join(errs))
+
+
+def build_exe(cfile, out, extra, cache_root, report=None, units=None, quick=False):
+    """the program's C (and any C files it cload()s) to an executable, ANX only. units: the program's C split
+    into translation units (aot/build.split_c): compiled in parallel, each object kept by its text"""
+    from ..anxld import link, LinkError
+    ready = [f for f in extra if f.lower().endswith((".o", ".obj"))]   # (ANX x64's own: the @native functions)
+    extra = [f for f in extra if f not in ready]
+    for f in extra:
+        if not f.lower().endswith(".c"):
+            raise AnxUnsupported(f"{os.path.basename(f)}: ANX C compiles C, not C++ (yet)")
+    rt = runtime_objects(cache_root, report)
+    work = os.path.dirname(cfile)
+    srcs = []
+    if units:
+        for i, u in enumerate(units):
+            p = os.path.join(work, f"unit{i}.c")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(u)
+            srcs.append(p)
+    else:
+        srcs.append(cfile)
+    tool = _tool_hash()
+    root = os.path.join(cache_root, "anx-units")
+    os.makedirs(root, exist_ok=True)
+    objs, jobs = [], []
+    for s_ in srcs + list(extra):
+        with open(s_, "rb") as fh:
+            key = hashlib.sha256(tool.encode() + (b"q" if quick else b"") + fh.read()).hexdigest()[:24]
+        o = os.path.join(root, key + ".o")
+        objs.append(o)
+        if not os.path.isfile(o):
+            jobs.append((s_, o))
+    _compile_many(jobs, quick=quick)
+    try:
+        if WINDOWS:
+            from ..anxld import pe
+            pe.link(objs + ready + rt, out, exports=pe.dll_exports(cache=os.path.join(cache_root, "anx-dll-exports.json")))
+        else:
+            link(objs + ready + rt, out)
+    except LinkError as e:
+        raise AnxUnsupported(str(e))
+    return out
+
+
+def main(argv):
+    if argv[:1] == ["compile"]:
+        compile_c_file(argv[1], argv[2], quick=len(argv) > 3 and argv[3] == "quick")
+        return 0
+    print("usage: python -m apsi.aot.anx_build compile FILE.c OUT.o [quick]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

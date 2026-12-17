@@ -411,6 +411,45 @@ def link(objects, out, libs=None, entry="main", export_all=True):
     ]
     for k, p in enumerate(ph):
         struct.pack_into("<IIQQQQQQ", img, 64 + 56 * k, *p)
+    # a symbol table for debuggers and profilers (every function and variable with a name, local ones too) and the
+    # section headers it needs; the loader reads none of it
+    strtab = bytearray(b"\0")
+    symtab = bytearray(24)
+    loc, glob_ = [], []
+    for i, o in enumerate(objs):
+        for name, bind, typ, shndx, value, size in o.syms:
+            if not name or typ not in (1, 2) or (i, shndx) not in place:
+                continue
+            kind, off = place[(i, shndx)]
+            if kind in ("tdata", "tbss"):
+                continue
+            (loc if bind == 0 else glob_).append((name, typ, base[kind] + off + value, size, kind))
+    sec_of = {"text": 1, "rodata": 1, "data": 2, "bss": 2}
+    for name, typ, value, size, kind in loc + glob_:
+        bind = 0 if (name, typ, value, size, kind) in loc else 1
+        no = len(strtab)
+        strtab.extend(name.encode() + b"\0")
+        symtab += struct.pack("<IBBHQQ", no, (bind << 4) | typ, 0, sec_of[kind], value, size)
+    nlocal = 1 + len(loc)
+    shstr = b"\0.text\0.data\0.symtab\0.strtab\0.shstrtab\0"
+    o_sym = (len(img) + 7) // 8 * 8
+    img.extend(b"\0" * (o_sym - len(img)))
+    img.extend(symtab)
+    o_str = len(img)
+    img.extend(strtab)
+    o_shs = len(img)
+    img.extend(shstr)
+    shoff = (len(img) + 7) // 8 * 8
+    img.extend(b"\0" * (shoff - len(img)))
+    sh = bytearray(64)
+    sh += struct.pack("<IIQQQQIIQQ", 1, 1, 6, o_text, o_text, seg2_end - o_text, 0, 0, 16, 0)
+    sh += struct.pack("<IIQQQQIIQQ", 7, 8, 3, o_data, o_data, mem_end - o_data, 0, 0, 16, 0)       # (NOBITS: spans)
+    sh += struct.pack("<IIQQQQIIQQ", 13, 2, 0, 0, o_sym, len(symtab), 4, nlocal, 8, 24)
+    sh += struct.pack("<IIQQQQIIQQ", 21, 3, 0, 0, o_str, len(strtab), 0, 0, 1, 0)
+    sh += struct.pack("<IIQQQQIIQQ", 29, 3, 0, 0, o_shs, len(shstr), 0, 0, 1, 0)
+    img.extend(sh)
+    struct.pack_into("<Q", img, 40, shoff)                      # e_shoff
+    struct.pack_into("<HHH", img, 58, 64, 6, 5)                 # e_shentsize, e_shnum, e_shstrndx
     data = bytes(img)
     if out:
         import os

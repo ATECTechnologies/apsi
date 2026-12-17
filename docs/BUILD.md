@@ -4,7 +4,7 @@
 
 | | Windows 10/11 | Linux |
 |---|---|---|
-| Python 3.12+ | `winget install Python.Python.3.12` | `sudo apt install python3 python3-venv` |
+| Python 3.11+ | `winget install Python.Python.3.12` | `sudo apt install python3 python3-venv` |
 | Node.js 20+ (installer only) | `winget install OpenJS.NodeJS.LTS` | `sudo apt install nodejs npm` (or nodejs.org) |
 | NSIS + zip (classic .exe/.deb/zip only) | – | `sudo apt install nsis zip` |
 

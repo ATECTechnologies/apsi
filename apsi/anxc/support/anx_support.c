@@ -34,6 +34,39 @@ static u128 udivmod(u128 n, u128 d, u128 *rem) {
     return q;
 }
 
+/* ANX x64's own helpers: everything through memory, so both calling conventions pass them alike */
+void __anx_divmod128(u128 *out, const u128 *a, const u128 *b, int op) {
+    i128 n = (i128)*a, d = (i128)*b;
+    u128 r;
+    switch (op) {
+    case 0: *out = udivmod(*a, *b, 0); return;
+    case 1: udivmod(*a, *b, &r); *out = r; return;
+    case 2: {
+        int neg = (n < 0) != (d < 0);
+        u128 q = udivmod(n < 0 ? -(u128)n : (u128)n, d < 0 ? -(u128)d : (u128)d, 0);
+        *out = neg ? -q : q; return; }
+    default:
+        udivmod(n < 0 ? -(u128)n : (u128)n, d < 0 ? -(u128)d : (u128)d, &r);
+        *out = n < 0 ? -r : r; return;
+    }
+}
+static double u128_to_double(u128 u);
+static float u128_to_float(u128 u);
+static u128 fixu(double x);
+void __anx_i128_conv(void *out, const void *in, int kind) {
+    i128 v = kind < 4 ? *(const i128 *)in : 0;
+    switch (kind) {
+    case 0: *(double *)out = v < 0 ? -u128_to_double(-(u128)v) : u128_to_double((u128)v); return;
+    case 1: *(double *)out = u128_to_double((u128)v); return;
+    case 2: *(float *)out = v < 0 ? -u128_to_float(-(u128)v) : u128_to_float((u128)v); return;
+    case 3: *(float *)out = u128_to_float((u128)v); return;
+    case 4: { double x = *(const double *)in; *(i128 *)out = x < 0 ? -(i128)fixu(-x) : (i128)fixu(x); return; }
+    default: *(u128 *)out = fixu(*(const double *)in); return;
+    }
+}
+
+#ifndef _WIN32
+/* libgcc's names, for objects of other compilers linked in (Windows passes 128-bit values by address there) */
 u128 __udivti3(u128 n, u128 d) { return udivmod(n, d, 0); }
 u128 __udivmodti4(u128 n, u128 d, u128 *r) { return udivmod(n, d, r); }
 u128 __umodti3(u128 n, u128 d) { u128 r; udivmod(n, d, &r); return r; }
@@ -47,6 +80,8 @@ i128 __modti3(i128 n, i128 d) {
     udivmod(n < 0 ? -(u128)n : (u128)n, d < 0 ? -(u128)d : (u128)d, &r);
     return n < 0 ? -(i128)r : (i128)r;
 }
+
+#endif
 
 /* 128-bit integers to floating point, rounded once: the top 64 bits with a sticky bit for the rest */
 static double u128_to_double(u128 u) {
@@ -66,13 +101,16 @@ static float u128_to_float(u128 u) {
     while (s > 0) { r *= 2.0f; s--; }
     return r;
 }
+#ifndef _WIN32
 double __floatuntidf(u128 u) { return u128_to_double(u); }
 double __floattidf(i128 a) { return a < 0 ? -u128_to_double(-(u128)a) : u128_to_double((u128)a); }
 float __floatuntisf(u128 u) { return u128_to_float(u); }
 float __floattisf(i128 a) { return a < 0 ? -u128_to_float(-(u128)a) : u128_to_float((u128)a); }
 
+#endif
+
 /* floating point to 128-bit integers (toward zero): above 2^64 the value is an exact multiple of 2^64's parts */
-u128 __fixunsdfti(double x) {
+static u128 fixu(double x) {
     if (!(x > 0)) return 0;
     if (x >= 340282366920938463463374607431768211456.0) return ~(u128)0;
     if (x < 18446744073709551616.0) return (u64)x;
@@ -80,10 +118,13 @@ u128 __fixunsdfti(double x) {
     u64 lo = (u64)(x - hi * 18446744073709551616.0);
     return ((u128)(u64)hi << 64) | lo;
 }
+#ifndef _WIN32
+u128 __fixunsdfti(double x) { return fixu(x); }
 i128 __fixdfti(double x) {
-    if (x < 0) return -(i128)__fixunsdfti(-x);
-    return (i128)__fixunsdfti(x);
+    if (x < 0) return -(i128)fixu(-x);
+    return (i128)fixu(x);
 }
+#endif
 
 /* __builtin_cpu_supports: cpuid and the operating system's saved register state (xgetbv) */
 static int cpu_ready;
@@ -127,4 +168,102 @@ int __anx_cpu_supports(const char *f) {
 /* what glibc keeps in its static libc_nonshared.a, not in libc.so: given here so no other library is needed */
 int __cxa_atexit(void (*)(void *), void *, void *);
 int atexit(void (*f)(void)) { return __cxa_atexit((void (*)(void *))f, 0, 0); }
+#endif
+
+#if defined(_WIN32)
+/* Windows: what the Universal C Runtime keeps in its headers (printf and friends are inline functions over
+   __stdio_common_*), thread-local variables, the fiber of the thread, directories (dirent), and the entry point. */
+#include <stdarg.h>
+#include <stddef.h>
+typedef struct _ANX_FILE FILE;
+FILE *__acrt_iob_func(unsigned);
+int __stdio_common_vfprintf(unsigned long long, FILE *, const char *, void *, va_list);
+int __stdio_common_vsprintf(unsigned long long, char *, size_t, const char *, void *, va_list);
+int __stdio_common_vsscanf(unsigned long long, const char *, size_t, const char *, void *, va_list);
+int __stdio_common_vfscanf(unsigned long long, FILE *, const char *, void *, va_list);
+#define ANX_PRINTF_OPTS 0ULL
+#define ANX_SNPRINTF_STD 2ULL                                /* _CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR */
+int vfprintf(FILE *f, const char *fmt, va_list ap) { return __stdio_common_vfprintf(ANX_PRINTF_OPTS, f, fmt, 0, ap); }
+int fprintf(FILE *f, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vfprintf(f, fmt, ap); va_end(ap); return r; }
+int vprintf(const char *fmt, va_list ap) { return vfprintf(__acrt_iob_func(1), fmt, ap); }
+int printf(const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vfprintf(__acrt_iob_func(1), fmt, ap); va_end(ap); return r; }
+int vsnprintf(char *b, size_t n, const char *fmt, va_list ap) {
+    int r = __stdio_common_vsprintf(ANX_PRINTF_OPTS | ANX_SNPRINTF_STD, b, n, fmt, 0, ap);
+    return r < 0 ? -1 : r;
+}
+int snprintf(char *b, size_t n, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vsnprintf(b, n, fmt, ap); va_end(ap); return r; }
+int vsprintf(char *b, const char *fmt, va_list ap) { return __stdio_common_vsprintf(ANX_PRINTF_OPTS, b, (size_t)-1, fmt, 0, ap); }
+int sprintf(char *b, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vsprintf(b, fmt, ap); va_end(ap); return r; }
+int vsscanf(const char *s, const char *fmt, va_list ap) { return __stdio_common_vsscanf(0, s, (size_t)-1, fmt, 0, ap); }
+int sscanf(const char *s, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vsscanf(s, fmt, ap); va_end(ap); return r; }
+int fscanf(FILE *f, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = __stdio_common_vfscanf(0, f, fmt, 0, ap); va_end(ap); return r; }
+
+/* thread-local variables: {TLS index or -1, size, initial bytes} (ANX C's lowering of __thread on Windows) */
+unsigned long TlsAlloc(void); void *TlsGetValue(unsigned long); int TlsSetValue(unsigned long, void *);
+void *calloc(size_t, size_t); void *memcpy(void *, const void *, size_t);
+typedef struct { long long key; long long size; const void *init; } AnxTls;
+void *__anx_tls_addr(AnxTls *d) {
+    long long k = __atomic_load_n(&d->key, __ATOMIC_ACQUIRE);
+    if (k < 0) {
+        long long nk = (long long)TlsAlloc(), want = -1;
+        if (!__atomic_compare_exchange_n(&d->key, &want, nk, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) nk = want;
+        k = nk;
+    }
+    void *p = TlsGetValue((unsigned long)k);
+    if (!p) {
+        p = calloc(1, (size_t)d->size);
+        if (d->init) memcpy(p, d->init, (size_t)d->size);
+        TlsSetValue((unsigned long)k, p);
+    }
+    return p;
+}
+
+/* GetCurrentFiber(): the fiber data of the thread information block */
+void *__anx_current_fiber(void) { return (void *)__builtin_anx_readgs(0x20); }
+
+int _crt_atexit(void (*)(void));
+int atexit(void (*f)(void)) { return _crt_atexit(f); }
+float fabsf(float x) { union { float f; unsigned u; } v; v.f = x; v.u &= 0x7fffffffu; return v.f; }
+size_t strnlen(const char *s, size_t n) { size_t k = 0; while (k < n && s[k]) k++; return k; }
+void sincos(double x, double *s, double *c) { double sin(double), cos(double); *s = sin(x); *c = cos(x); }
+
+/* directories: opendir / readdir / closedir over FindFirstFileA */
+typedef struct { unsigned long attr; unsigned long long t[3]; unsigned long sh, sl, r0, r1; char name[260]; char alt[14];
+                 unsigned long ft, ct; unsigned short fl; } AnxFind;
+void *FindFirstFileA(const char *, AnxFind *); int FindNextFileA(void *, AnxFind *); int FindClose(void *);
+void *malloc(size_t); void free(void *); size_t strlen(const char *); char *strcpy(char *, const char *);
+struct dirent { char d_name[260]; unsigned char d_type; };
+typedef struct { void *h; int first; AnxFind fd; struct dirent ent; } DIR;
+DIR *opendir(const char *path) {
+    size_t n = strlen(path);
+    char *pat = (char *)malloc(n + 3);
+    strcpy(pat, path);
+    if (n && path[n - 1] != '/' && path[n - 1] != '\\') pat[n++] = '\\';
+    pat[n] = '*'; pat[n + 1] = 0;
+    DIR *d = (DIR *)malloc(sizeof(DIR));
+    d->h = FindFirstFileA(pat, &d->fd);
+    free(pat);
+    if (d->h == (void *)(long long)-1) { free(d); return 0; }
+    d->first = 1;
+    return d;
+}
+struct dirent *readdir(DIR *d) {
+    if (!d->first && !FindNextFileA(d->h, &d->fd)) return 0;
+    d->first = 0;
+    strcpy(d->ent.d_name, d->fd.name);
+    d->ent.d_type = (d->fd.attr & 0x10) ? 4 : 8;
+    return &d->ent;
+}
+int closedir(DIR *d) { FindClose(d->h); free(d); return 0; }
+
+/* the entry point: the C runtime's arguments and environment, main, exit with its result */
+int _configure_narrow_argv(int); int _initialize_narrow_environment(void); void _set_app_type(int);
+int *__p___argc(void); char ***__p___argv(void); void exit(int);
+int main(int, char **);
+void __anx_start(void) {
+    _set_app_type(1);                                         /* a console application */
+    _configure_narrow_argv(2);                                /* _crt_argv_unexpanded_arguments */
+    _initialize_narrow_environment();
+    exit(main(*__p___argc(), *__p___argv()));
+}
 #endif

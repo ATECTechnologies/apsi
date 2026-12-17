@@ -1,4 +1,4 @@
+# the Python host (apsi run --python, the REPL); Apsi's own tool chain (ANX) needs none of these
 numpy>=1.26
-llvmlite>=0.43; sys_platform != "darwin" or platform_machine != "x86_64"
 ml_dtypes>=0.5
 h2>=4.1          # HTTP/2 for the server under apsi run --python (native programs have their own)

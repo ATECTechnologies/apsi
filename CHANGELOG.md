@@ -2,7 +2,40 @@
 
 ## 3.07.2 — (in development)
 
+### Changed
+- ANX is the default tool chain end to end: `apsi run` and `apsi build --native` compile the program and the runtime
+  with ANX C and ANX x64 and link with ANX's own linker (ELF on Linux, PE on Windows); no C compiler, LLVM or system
+  linker is used unless chosen (`APSI_BACKEND=c`). `apsi run` waits for ANX's build from the first run
+  (`APSI_RUN=background` gives the old first run on the Python host). See docs/ANX.md.
+- NumPy and llvmlite are no longer required: Apsi's own tool chain needs neither. The Python host (`apsi run
+  --python`, tensors in the REPL) needs NumPy (`pip install apsi[host]`); LLVM is the `llvm` extra. Python 3.11 is
+  supported again (a build-and-run check with 3.11, 3.12, 3.13 and 3.14 on Linux; the test suite runs on 3.13).
+- `apsi security unlock all` lifts every restriction except `secrets`, `protected`, `net-guard`, `overwrite-guard`
+  and the new `sandbox` (lifted restrictions reach `--sandbox` runs too): those are lifted only by name with
+  `--force`. The default profile reaches the internet; private, loopback and link-local addresses still need
+  `--allow-net=HOST`.
+- The REPL's first line says which native compiler is in use (`native: ANX`).
+- Windows: right-click > "Run with Apsi as administrator" on .apsi files (both installers).
+
 ### Added
+- ANX x64: whole-vector code for GCC vector types (SSE / AVX: one instruction per 16 / 32 bytes, broadcasts, wide
+  copies), register-blocked micro-kernels for the matrix product and the dot product (AVX, FMA3 when the processor
+  has it), 64-bit twins of 32-bit loop counters (C's signed `int`: `nsw`), scaled addressing for C's pointer
+  arithmetic, floats in registers, shorter instruction encodings. Measured on this 2-core Linux machine (one Apsi
+  program built with ANX and with gcc -O3 -march=native, run alternately three times): 512 x 512 float64 matmul x10
+  59.7–69.2 ms against 48.6–51.7 ms (before: 1217 ms), float32 25.1–30.8 against 22.9–24.9 ms (before: 3219 ms),
+  2048 x 2048 float64 matrix-vector x50 49.3–62.3 against 44.6–50.6 ms (before: 355 ms).
+
+### Fixed
+- ANX C: `static _Thread_local` variables inside functions were one shared variable (the parallel matrix product
+  wrote one buffer from every thread: wrong results with more than one thread).
+- ANX x64: a branch on a 128-bit compare compared only the low 64 bits (Ints past 64 bits came back wrapped).
+- ANX x64: a load or store of another type than an alloca's was taken as its value (punned structs); a jump
+  threaded past a block left a phi further on without its value (bytes.find gave -1); Apsi's vector loops took C
+  loops they were not made for (LU decomposition, solve()).
+- `round()` of a quantity in compiled programs (it gave the bits of a pointer); it keeps the unit, as `apsi run
+  --python` does.
+
 - gfx windows: two frames in flight (a frame is submitted and shown without waiting for it; its buffers live until
   its slot comes round). On lavapipe the frame time did not change measurably (0.82 vs 0.85 ms best of 3: the
   "card" is the same processor); on a real card it lets the processor prepare the next frame meanwhile (not

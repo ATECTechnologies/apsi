@@ -74,6 +74,7 @@ A_CC AV a_qty_make(AV val, const int16_t *dim);
 #define A_PERM_ENV 4
 #define A_PERM_FFI 8
 #define A_PERM_ALL 15
+#define A_PERM_LAN 16      /* private, loopback and link-local addresses too (--allow-net asked for) */
 /* apsi run's policy (APSI_POLICY), enforced as on the Python host: paths, hosts, environment names */
 void a_policy_init(void);
 int a_policy_on(void);

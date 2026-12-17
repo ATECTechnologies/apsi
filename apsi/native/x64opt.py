@@ -165,6 +165,8 @@ def convert(fn):
                 kw["ordering"] = getattr(ins, "ordering", "seq_cst")
             if op == "atomicrmw":
                 kw["operation"] = ins.operation
+            if op in ("add", "sub", "mul", "shl") and "nsw" in getattr(ins, "flags", ()):
+                kw["nsw"] = True
             ni = Instr(op, [], ins.type, **kw)
             ni.parent = b
             vals[id(ins)] = ni
@@ -356,10 +358,12 @@ def mem2reg(f):
             if i.opname != "alloca" or i.operands:
                 continue
             ok = True
-            for u in users.get(id(i), []):
-                if u.opname == "load" and u.operands[0] is i and u.type is not None:
+            at = str(i.allocated_type)                # (a load or store of another type reads or writes its
+            for u in users.get(id(i), []):            # bytes: the memory stays)
+                if u.opname == "load" and u.operands[0] is i and u.type is not None and str(u.type) == at:
                     continue
-                if u.opname == "store" and u.operands[1] is i and u.operands[0] is not i:
+                if u.opname == "store" and u.operands[1] is i and u.operands[0] is not i and \
+                        str(u.operands[0].type) == at:
                     continue
                 ok = False
                 break
@@ -622,9 +626,6 @@ def _fold(i):
     if op in ("zext", "trunc", "sext") and ks[0] is not None:
         sw = i.operands[0].type.width
         return mk_int(t, sx(ks[0], sw) if op == "sext" else ks[0])
-    if op in ("zext", "sext", "trunc", "bitcast", "freeze") and isinstance(i.operands[0], Instr) and \
-            i.operands[0].type is t:
-        return None
     return None
 
 
@@ -704,7 +705,7 @@ def phi_sccs(f):
         if id(p) not in index:
             strong(p)
     changed = False
-    users = users_map(f)
+    users = None                                          # (only when a group can go)
     for comp in comps:
         ids = {id(p) for p in comp}
         outer = [v for p in comp for v, _ in p.incomings if id(v) not in ids]
@@ -721,6 +722,8 @@ def phi_sccs(f):
             return isinstance(a, Constant) and isinstance(b, Constant) and a.constant is None and \
                 b.constant is None and str(a.type) == str(b.type)
         if all(same(v, first) for v in outer):
+            if users is None:
+                users = users_map(f)
             for p in comp:
                 replace_all(f, p, first, users)
                 p.parent.instructions.remove(p)
@@ -816,18 +819,32 @@ def _dominates_via(idom, a, b):
 def simplify(f):
     """fold, remove dead code and unreachable blocks, straighten branches; to a fixed point"""
     changed_any = False
+    rounds = 0
+    dirty = None                                          # what to fold again (None: everything)
     while True:
         changed = False
-        users = users_map(f)
+        structural = False                                # (blocks or edges changed: everything is folded again)
+        rounds += 1
+        if rounds > 64:                                   # (two rewrites undoing each other: every round is a
+            return changed_any                            # correct program, so stopping is safe)
+        users = None
+        touched = set()
         for b in f.blocks:
             for i in list(b.instructions):
+                if dirty is not None and id(i) not in dirty:
+                    continue
                 r = _fold(i)
                 if isinstance(r, tuple):                  # a new instruction in its place
                     n = r[1]
                     n.parent = b
                     b.instructions.insert(b.instructions.index(i), n)
                     r = n
+                    touched.add(id(n))
                 if r is not None and r is not i:
+                    if users is None:
+                        users = users_map(f)
+                    for u in users.get(id(i), ()):
+                        touched.add(id(u))
                     replace_all(f, i, r, users)
                     b.instructions.remove(i)
                     changed = True
@@ -839,6 +856,7 @@ def simplify(f):
                 if c is None and t.operands[1] is t.operands[2]:
                     c = 1
                 if c is not None:
+                    structural = True
                     keep, drop = (t.operands[1], t.operands[2]) if c else (t.operands[2], t.operands[1])
                     t.operands = [keep]
                     if drop is not keep:
@@ -846,9 +864,15 @@ def simplify(f):
                             if p.opname == "phi":
                                 p.incomings = [(v, blk) for v, blk in p.incomings if blk is not b]
                     changed = True
-        # unreachable blocks
-        _, rpo = dominators(f)
-        reach = {id(x) for x in rpo}
+        # unreachable blocks (a walk from the entry)
+        reach = set()
+        work = [f.blocks[0]] if f.blocks else []
+        while work:
+            x = work.pop()
+            if id(x) in reach:
+                continue
+            reach.add(id(x))
+            work.extend(succs(x))
         if len(reach) != len(f.blocks):
             dead = [x for x in f.blocks if id(x) not in reach]
             for x in f.blocks:
@@ -857,6 +881,7 @@ def simplify(f):
                         p.incomings = [(v, blk) for v, blk in p.incomings if id(blk) in reach]
             f.blocks = [x for x in f.blocks if id(x) in reach]
             changed = True
+            structural = True
             del dead
         # dead code, mark and sweep: what a side effect, a branch or a return needs is live, the rest goes
         # (including cycles of phis that only feed each other, such as a variable reassigned in every iteration)
@@ -881,16 +906,20 @@ def simplify(f):
         # merge a block into its only predecessor; bypass empty blocks
         if merge_blocks(f):
             changed = True
+            structural = True
         for b in f.blocks:
             for i in b.instructions:
                 i.parent = b
         if phi_sccs(f):
             changed = True
+            structural = True
         if jump_thread(f):
             changed = True
+            structural = True
         if not changed:
             return changed_any
         changed_any = True
+        dirty = None if structural else touched
 
 
 def jump_thread(f):
@@ -945,9 +974,8 @@ def jump_thread(f):
                     continue
                 seen.add(id(z))
                 work.extend(succs(z))
-            if any(id(u.parent) in seen and u.parent is not b for u in phi_users if u.opname != "phi") or \
-                    any(u.opname == "phi" and u.parent is tgt for u in phi_users):
-                continue
+            if any(id(u.parent) in seen and u.parent is not b for u in phi_users):
+                continue                              # (a phi there reads b's phi too: on the new path it is not set)
             tp = pr.instructions[-1]
             if tp.opname != "br":
                 continue
@@ -962,7 +990,8 @@ def jump_thread(f):
             for p in phis:
                 p.incomings = [(val, blk) for val, blk in p.incomings if blk is not pr]
             preds = preds_map(f)
-            users = None
+            users = users_map(f)
+            phi_users = [u for p in phis for u in users.get(id(p), []) if u is not cmp]
             changed = True
     return changed
 
@@ -1788,6 +1817,152 @@ def split_gep(f):
     return changed
 
 
+
+# ------------------------------------------------------------------------------------- induction variables
+def widen_ivs(f):
+    """sext(x) of a 32-bit value built by non-wrapping arithmetic (C's signed int: `add nsw`) is the same
+    arithmetic on 64-bit values: sext(i * n + j) = sext(i) * sext(n) + sext(j), and a loop counter `i` gets a
+    64-bit twin phi. An address computed from 32-bit indices then needs no sign extension in the loop, and the
+    32-bit counter (its compare moves to the twin too) is left dead."""
+    memo = {}
+    users = None
+    I64 = None
+    for b in f.blocks:
+        for i in b.instructions:
+            if i.opname == "sext" and _tn(i.type) == "IntType" and i.type.width == 64 and \
+                    _tn(i.operands[0].type) == "IntType" and i.operands[0].type.width == 32:
+                I64 = i.type
+                break
+        if I64 is not None:
+            break
+    if I64 is None:
+        return False
+    entry = f.blocks[0]
+
+    def place_after(x, n):
+        if isinstance(x, Instr):
+            blk = x.parent
+            ins = blk.instructions
+            k = ins.index(x) + 1
+            if x.opname == "phi":
+                while k < len(ins) and ins[k].opname == "phi":
+                    k += 1
+        else:                                                 # an argument
+            blk, ins, k = entry, entry.instructions, 0
+            while k < len(ins) and ins[k].opname in ("phi", "alloca"):
+                k += 1
+        n.parent = blk
+        ins.insert(k, n)
+        return n
+
+    def wide(x, depth=0):
+        k = id(x)
+        if k in memo:
+            return memo[k]
+        c = const_int(x)
+        if c is not None:
+            return Constant(I64, sx(c, 32) & ((1 << 64) - 1))
+        if isinstance(x, Instr) and depth < 24:
+            if x.opname in ("add", "sub", "mul") and getattr(x, "nsw", False):
+                a_, b_ = wide(x.operands[0], depth + 1), wide(x.operands[1], depth + 1)
+                n = Instr(x.opname, [a_, b_], I64, nsw=True)
+                memo[k] = place_after(x, n)
+                return n
+            if x.opname == "phi":
+                n = Instr("phi", [], I64)
+                n.incomings = []
+                memo[k] = n
+                n.parent = x.parent
+                x.parent.instructions.insert(x.parent.instructions.index(x) + 1, n)
+                n.incomings = [(wide(v, depth + 1), blk) for v, blk in x.incomings]
+                return n
+        n = Instr("sext", [x], I64)
+        memo[k] = place_after(x, n)
+        return n
+
+    changed = False
+    for b in list(f.blocks):
+        for i in list(b.instructions):
+            if not (i.opname == "sext" and i.type.width == 64 and _tn(i.operands[0].type) == "IntType"
+                    and i.operands[0].type.width == 32):
+                continue
+            x = i.operands[0]
+            if not (isinstance(x, Instr) and (x.opname == "phi" or
+                                              x.opname in ("add", "sub", "mul") and getattr(x, "nsw", False))):
+                continue
+            w = wide(x)
+            if w is i:
+                continue
+            if users is None:
+                users = users_map(f)
+            replace_all(f, i, w, users)
+            b.instructions.remove(i)
+            changed = True
+    if not changed:
+        return False
+    for b in f.blocks:                                        # a compare of a widened value: on the twin
+        for i in b.instructions:
+            if i.opname == "icmp" and i.op in ("<", "<=", ">", ">=", "==", "!=", "slt", "sle", "sgt", "sge", "eq",
+                                                "ne") and _tn(i.operands[0].type) == "IntType" and \
+                    i.operands[0].type.width == 32:
+                x, y = i.operands
+                if id(x) in memo or id(y) in memo:
+                    i.operands = [wide(x), wide(y)]
+    return True
+
+
+def strip_ptr_casts(f):
+    """for the code generator, after the passes: a load or store through a pointer bitcast takes the pointer itself
+    (its address mode then folds the getelementptr in); the casts left unused go. (Not done before the passes:
+    their memory reasoning tells accesses apart by the pointer they go through.)"""
+    def is_cast(v):
+        return isinstance(v, Instr) and v.opname == "bitcast" and _tn(v.type) == "PointerType" and \
+            _tn(v.operands[0].type) == "PointerType"
+    for b in f.blocks:
+        for i in b.instructions:
+            if i.opname in ("load", "load atomic") and is_cast(i.operands[0]):
+                i.operands = [i.operands[0].operands[0]] + i.operands[1:]
+            elif i.opname in ("store", "store atomic") and is_cast(i.operands[1]):
+                i.operands = [i.operands[0], i.operands[1].operands[0]] + i.operands[2:]
+    users = users_map(f)
+    for b in f.blocks:
+        b.instructions = [i for i in b.instructions if not (is_cast(i) and not users.get(id(i)))]
+
+
+def scale_gep(f):
+    """getelementptr i8, p, x * 8 (C's pointer arithmetic in bytes) -> getelementptr i64, p, x: the scale goes
+    into the addressing mode ([p + x*8]) and the multiply disappears"""
+    from .._vendor.llvmlite_ir import IntType
+    changed = False
+    for b in f.blocks:
+        for g in b.instructions:
+            if g.opname != "getelementptr" or len(g.operands) != 2:
+                continue
+            et = g.source_etype
+            if not (_tn(et) == "IntType" and et.width == 8):
+                continue
+            ix = g.operands[1]
+            if not (isinstance(ix, Instr) and ix.type.width == 64):
+                continue
+            x, c = None, None
+            if ix.opname == "mul":
+                for p_, q in ((0, 1), (1, 0)):
+                    k = const_int(ix.operands[q])
+                    if k in (2, 4, 8, 16):
+                        x, c = ix.operands[p_], k
+                        break
+            elif ix.opname == "shl":
+                k = const_int(ix.operands[1])
+                if k in (1, 2, 3, 4):
+                    x, c = ix.operands[0], 1 << k
+            if x is None:
+                continue
+            g.source_etype = IntType(8 * c)
+            g.operands = [g.operands[0], x]
+            changed = True
+    return changed
+
+
 def tail_dup(f, limit=10):
     """a small block B that several blocks jump to unconditionally (the join after an if / else in a loop), with
     the blocks only it leads to, up to one exit H: each predecessor gets its own copy, so B's phis disappear (each
@@ -2153,6 +2328,9 @@ def hoist_consts(f):
     return bool(made)
 
 
+_INLINE_TOTAL = int(os.environ.get("APSI_X64_INLINE_TOTAL", "3000"))   # instructions: no more inlining above it
+
+
 def optimize(f, bodies=None, skip_extra=None, quick=False):
     """the passes, in order; returns f (changed in place). quick: a large function (C code): the passes that pay
     on every function (mem2reg, folding, one value numbering) and no inlining into it"""
@@ -2161,6 +2339,7 @@ def optimize(f, bodies=None, skip_extra=None, quick=False):
         simplify(f)
         mem2reg(f)
         simplify(f)
+        scale_gep(f)
         gvn(f)
         simplify(f)
         for b in f.blocks:
@@ -2170,8 +2349,10 @@ def optimize(f, bodies=None, skip_extra=None, quick=False):
     if bodies is not None:
         rec_ok = {id(i) for b in f.blocks for i in b.instructions if i.opname == "call"} \
             if os.environ.get("APSI_X64_RECINL", "1") != "0" else None
-        while inline(f, bodies, rec_ok=rec_ok):
-            pass
+        rounds = 0
+        while sum(len(b.instructions) for b in f.blocks) < _INLINE_TOTAL and rounds < 16 and \
+                inline(f, bodies, rec_ok=rec_ok):            # (bounded: chains of calls must not grow without end)
+            rounds += 1
     skip = set(os.environ.get("APSI_X64_SKIP", "").split(",")) | set(skip_extra or ())   # (passes left out)
     f.optional_done = set()                           # the optional passes that changed something
     simplify(f)
@@ -2181,6 +2362,10 @@ def optimize(f, bodies=None, skip_extra=None, quick=False):
         simplify(f)
     if "known_conditions" not in skip and known_conditions(f):
         simplify(f)
+    if "widen_ivs" not in skip and widen_ivs(f):
+        simplify(f)
+    if "scale_gep" not in skip:
+        scale_gep(f)
     if "split_gep" not in skip:
         split_gep(f)
     for _ in range(4):

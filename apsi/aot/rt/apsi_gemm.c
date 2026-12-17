@@ -148,6 +148,13 @@ void a_parallel(PoolFn fn, void *ctx, int64_t ntasks) {
 #else
 #define VB 32
 #endif
+#if defined(__ANXC__) && defined(__AVX__) && VB == 32 && MR == 6
+#define ANX_KERNEL 1      /* ANX compiles the micro-kernel below to its own register-blocked machine code */
+#else
+#define ANX_KERNEL 0
+#define __builtin_anx_gemmk(...) ((void)0)
+#define __builtin_anx_vdot(...) ((void)0)
+#endif
 typedef double vd_t __attribute__((vector_size(VB), aligned(8)));
 typedef float vf_t __attribute__((vector_size(VB), aligned(4)));
 
@@ -159,11 +166,14 @@ static inline T at_a_##S(const GemmP *g, int64_t i, int64_t k) { const T *A = (c
 static inline T at_b_##S(const GemmP *g, int64_t k, int64_t j) { const T *B = (const T *)g->B; return g->tb ? B[j * g->ldb + k] : B[k * g->ldb + j]; } \
 static inline void kern_##S(int64_t kc, const T *a, const T *b, T *c, int64_t ldc, int mr, int nr, int add) {    \
     VT c0[MR], c1[MR];                                                                                            \
+    if (ANX_KERNEL) __builtin_anx_gemmk((int)sizeof(T), kc, a, b, c0, c1);  /* ANX: its own machine code for this */ \
+    else {                                                                                                        \
     for (int i = 0; i < MR; i++) { c0[i] = (VT){0}; c1[i] = (VT){0}; }                                            \
     for (int64_t p = 0; p < kc; p++) {                                                                            \
         VT b0, b1; memcpy(&b0, b + p * NR_##S, VB); memcpy(&b1, b + p * NR_##S + VL_##S, VB);                     \
         const T *ap = a + p * MR;                                                                                 \
         for (int i = 0; i < MR; i++) { VT x = (VT){0} + ap[i]; c0[i] += x * b0; c1[i] += x * b1; }               \
+    }                                                                                                             \
     }                                                                                                             \
     if (mr == MR && nr == NR_##S) {                                                                               \
         for (int i = 0; i < MR; i++) {                                                                            \
@@ -251,7 +261,8 @@ static void rows_task_##S(void *p, int64_t t) {                                 
             const T *a = (const T *)g->A + i * g->lda;                                                            \
             for (int64_t j = 0; j < g->N; j++) {                                                                  \
                 const T *b = r->bt + j * g->K; VT v0 = (VT){0}, v1 = (VT){0}; int64_t k = 0;                      \
-                for (; k + 2 * VL_##S <= g->K; k += 2 * VL_##S) {                                                 \
+                if (ANX_KERNEL) { int64_t it = g->K / (2 * VL_##S); __builtin_anx_vdot((int)sizeof(T), it, a, b, &v0, &v1); k = it * 2 * VL_##S; } \
+                else for (; k + 2 * VL_##S <= g->K; k += 2 * VL_##S) {                                            \
                     VT x0, x1, y0, y1; memcpy(&x0, a + k, VB); memcpy(&x1, a + k + VL_##S, VB);                   \
                     memcpy(&y0, b + k, VB); memcpy(&y1, b + k + VL_##S, VB); v0 += x0 * y0; v1 += x1 * y1;        \
                 }                                                                                                 \
@@ -265,7 +276,8 @@ static void rows_task_##S(void *p, int64_t t) {                                 
             T v = 0; int64_t k = 0;                                                                               \
             if (!g->ta && (g->tb || g->ldb == 1)) {                                                               \
                 const T *a = (const T *)g->A + i * g->lda, *b = (const T *)g->B; VT v0 = (VT){0}, v1 = (VT){0};  \
-                for (; k + 2 * VL_##S <= g->K; k += 2 * VL_##S) {                                                 \
+                if (ANX_KERNEL) { int64_t it = g->K / (2 * VL_##S); __builtin_anx_vdot((int)sizeof(T), it, a, b, &v0, &v1); k = it * 2 * VL_##S; } \
+                else for (; k + 2 * VL_##S <= g->K; k += 2 * VL_##S) {                                            \
                     VT x0, x1, y0, y1; memcpy(&x0, a + k, VB); memcpy(&x1, a + k + VL_##S, VB);                   \
                     memcpy(&y0, b + k, VB); memcpy(&y1, b + k + VL_##S, VB); v0 += x0 * y0; v1 += x1 * y1;        \
                 }                                                                                                 \

@@ -12,7 +12,7 @@ The other files below are made when you build Apsi yourself ([BUILD.md](BUILD.md
 | `ApsiSetup-3.07.2-linux-x86_64.AppImage` | **recommended** — graphical setup (Express/Custom, security, Apsi Guard) | ✓ 3.12 + numpy |
 | `apsi-3.07.2-linux-x86_64.tar.gz` | portable — unpack and use, no install, no root | ✓ 3.12 + numpy |
 | `apsi_3.07.2_all.deb` | Ubuntu/Debian system install with apt | uses the system python3 |
-| `apsi-3.07.2-py3-none-any.whl` | an existing Python 3.12+ or a venv | – |
+| `apsi-3.07.2-py3-none-any.whl` | an existing Python 3.11+ or a venv | – |
 | `apsi-language-3.07.2.vsix` | VS Code extension | – |
 
 ## 0) Shell installer (`ApsiSetup-3.07.2-linux.sh`)
@@ -24,7 +24,7 @@ sh ApsiSetup-3.07.2-linux.sh --prefix ~/apsi    # somewhere else (default: ~/.lo
 ~/.local/share/apsi/uninstall.sh                # remove everything again
 ```
 
-It needs `python3` 3.12 or newer (Ubuntu 24.04+, Debian 13+, Fedora 39+, Arch, openSUSE Tumbleweed; on older systems install one with `uv python install 3.12` or use the portable build, which brings its own Python). It installs:
+It needs `python3` 3.11 or newer (Ubuntu 24.04+, Debian 12+, Fedora 38+, Arch, openSUSE Tumbleweed; on older systems install one with `uv python install 3.12` or use the portable build, which brings its own Python). It installs:
 
 - Apsi with its documentation and examples into `~/.local/share/apsi`
 - the commands `apsi`, `apsi-repl` and `apsi-run` into `~/.local/bin` (it tells you if that folder is not on your

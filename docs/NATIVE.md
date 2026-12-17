@@ -501,6 +501,11 @@ more accurate). On a chain of dependent arithmetic it is much faster: the ODE be
 
 `@native("strict")` turns "cannot compile" into an error instead of a note — useful in tests and CI.
 
+The fallback exists only on the Python host (`apsi run --python`, the REPL). `apsi run` and `apsi build --native`
+compile the whole program with ANX (see [`ANX.md`](ANX.md)): every function is machine code, `@native` or not, and
+there is nothing to fall back to. A program the native build cannot take stops with the reason under
+`APSI_BACKEND=anx`.
+
 ## Tensors
 
 - **Element loops** compile to direct memory access: `a[i, j]` on a contiguous tensor is one address computation.

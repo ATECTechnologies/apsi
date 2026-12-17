@@ -26,7 +26,17 @@ int *__errno_location(void);
 #define EPIPE 32
 #define EDOM 33
 #define ERANGE 34
-#ifdef __APPLE__
+#ifdef _WIN32
+#define EAGAIN 11
+#define EWOULDBLOCK 140
+#define EINPROGRESS 112
+#define ECONNREFUSED 107
+#define ETIMEDOUT 138
+#define ENOTEMPTY 41
+#define ENOSYS 40
+#define EADDRINUSE 100
+#define ECONNRESET 108
+#elif defined(__APPLE__)
 #define EAGAIN 35
 #define EWOULDBLOCK 35
 #define EINPROGRESS 36

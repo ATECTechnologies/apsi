@@ -129,11 +129,11 @@ def main():
             if f.startswith("libpython3"):
                 os.remove(os.path.join(rt, "python", "lib", f))
         strip_binaries(rt)
-    log("installing numpy + llvmlite (native compiler) + apsi into the runtime")
+    log("installing numpy (for the Python host) + apsi into the runtime (the native compiler is ANX, Apsi's own)")
     subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "--no-compile", "--upgrade",
                            "--target", os.path.join(rt, site), "--platform", pip_platform,
                            "--python-version", "3.12", "--implementation", "cp", "--only-binary=:all:",
-                           "numpy>=1.26", "llvmlite>=0.44", "ml_dtypes>=0.5", whl] + (["pyreadline3>=3.4"] if a.platform == "windows" else []))
+                           "numpy>=1.26", "ml_dtypes>=0.5", whl] + (["pyreadline3>=3.4"] if a.platform == "windows" else []))
 
     if a.platform == "windows":
         # the C toolchain for `apsi build --native`: nobody has to install a compiler

@@ -4,7 +4,7 @@ This guide takes you from installation to a first program, a first trained model
 
 ## 1. Install
 
-Apsi 3.07.2 runs on **Windows 10 or newer** and **Linux** (x86-64) and needs **Python 3.12 or newer** as its host runtime. The installers check for Python and offer to install it.
+Apsi 3.07.2 runs on **Windows 10 or newer** and **Linux** (x86-64) and needs **Python 3.11 or newer** to run its compiler (NumPy only for the Python host: `apsi run --python` and tensors in the REPL). The installers check for Python and offer to install it.
 
 - Windows: download `ApsiSetup-3.07.2-x64.exe` from [apsi.dev/download](https://apsi.dev/download) and run it. Details: [Install on Windows](INSTALL.md).
 - Linux: download `ApsiSetup-3.07.2-linux.sh` from [apsi.dev/download](https://apsi.dev/download) and run `sh ApsiSetup-3.07.2-linux.sh`, or install the `.deb` with `sudo apt install ./apsi_3.07.2_all.deb`. Details: [Install on Linux](INSTALL-LINUX.md).

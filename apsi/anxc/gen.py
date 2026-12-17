@@ -9,7 +9,7 @@ Conventions of the IR made here:
   eightbytes, larger ones through a hidden pointer; Windows x64: 1, 2, 4, 8-byte structs in a register, others by
   reference), so code from ANX C links with code from any C compiler.
 """
-import llvmlite.ir as ir
+from .._vendor import llvmlite_ir as ir                  # (the pure-Python IR builder bundled with Apsi)
 
 from .lex import CError
 from .parse import N, Obj, Init
@@ -168,7 +168,7 @@ class Gen:
             g = ir.GlobalVariable(self.m, ir.ArrayType(I8, size), name=o.name)
             g.linkage = "external"
             g.align = max(o.align, 1)
-            g._anx_tls = o.tls
+            g._anx_tls = o.tls and not self.tgt.win
             self.gvars[o] = g
             return g
         data = bytearray(size)
@@ -203,7 +203,7 @@ class Gen:
             g.global_constant = True
         # for ANX's object writer: the bytes and the addresses in them (target global / function, addend)
         g._anx_data = bytes(data)
-        g._anx_tls = o.tls
+        g._anx_tls = o.tls and not self.tgt.win
         g._anx_relocs = [(off, ptr._anx_target, getattr(ptr, "_anx_add", 0)) for off, ptr in relocs]
         self.gvars[o] = g
         return g
@@ -371,6 +371,10 @@ class Gen:
             return
         if n.op == "addr" and n.a is not None and n.a.op == "var" and isinstance(n.a.val, Obj):
             out.add(n.a.val)
+        if n.op == "builtin" and n.val in ("__builtin_va_start", "__builtin_va_arg", "__builtin_va_copy"):
+            for x in n.args or []:                            # (Windows: the char * va_list is written in place)
+                if isinstance(x, N) and x.op == "var" and isinstance(x.val, Obj):
+                    out.add(x.val)
         for x in (n.a, n.b, n.c, n.d, n.body, n.args, n.init):
             self._find_addressed(x, out)
         if n.op == "stmtexpr":
@@ -414,7 +418,12 @@ class Gen:
     def store_raw(self, v, p, t):
         self.b.store(v, self.b.bitcast(p, t.as_pointer()))
 
-    def copy(self, dst, src, size):
+    def copy(self, dst, src, size, wide=False):
+        """wide: a vector (written and read whole): 16-byte moves (one wide store read by narrow loads, or the
+        reverse, would wait for the store)"""
+        if wide and size in (16, 32, 64) and self.tgt.arch == "x86_64":
+            self._vintr(f"llvm.anx.vcopy.{size}", [dst, src])
+            return
         off = 0
         for w in (8, 4, 2, 1):
             t = ir.IntType(8 * w)
@@ -423,7 +432,10 @@ class Gen:
                 self.store_raw(v, self.ptr_add(dst, off), t)
                 off += w
 
-    def zero(self, dst, size):
+    def zero(self, dst, size, wide=False):
+        if wide and size in (16, 32, 64) and self.tgt.arch == "x86_64":
+            self._vintr(f"llvm.anx.vzero.{size}", [dst])
+            return
         off = 0
         for w in (8, 4, 2, 1):
             t = ir.IntType(8 * w)
@@ -594,30 +606,38 @@ class Gen:
         if p is None:                                         # a register scalar
             self.store_scalar(self.expr(init.expr), o)
             return
-        if init.expr is None or o.ty.kind == "array":
-            self.zero(p, o.ty.size)
-        self.init_mem(init, o.ty, p)
+        z = init.expr is None or o.ty.kind == "array"
+        if z:
+            self.zero(p, o.ty.size, o.ty.is_vec())
+        self.init_mem(init, o.ty, p, zeroed=z)
 
-    def init_mem(self, init, ty, p):
+    def init_mem(self, init, ty, p, zeroed=False):
+        """zeroed: the memory is all zero already (a zero in the initializer is not stored again: a vector's
+        `(v){0}` then stays one wide store)"""
         if init is None:
             return
         if init.expr is not None:
             if ty.kind in ("struct", "union"):
-                self.copy(p, self.expr(init.expr), ty.size)
+                self.copy(p, self.expr(init.expr), ty.size, ty.is_vec())
             else:
-                self.store_raw(self.expr(init.expr), p, ity(ty))
+                v = self.expr(init.expr)
+                if zeroed and isinstance(v, ir.Constant) and not isinstance(v.type, ir.PointerType) and \
+                        isinstance(v.constant, (int, float)) and v.constant == 0 and \
+                        not (isinstance(v.constant, float) and str(v.constant).startswith("-")):
+                    return
+                self.store_raw(v, p, ity(ty))
             return
         if ty.kind == "array":
             for k, kid in enumerate(init.kids or []):
                 if kid is not None:
-                    self.init_mem(kid, ty.base, self.ptr_add(p, k * ty.base.size))
+                    self.init_mem(kid, ty.base, self.ptr_add(p, k * ty.base.size), zeroed)
             return
         for name, kid in (init.kids or {}).items():
             f = next(f for f in ty.fields if f[0] == name)
             if f[4] is not None:
                 self.store_bitfield(self.ptr_add(p, f[2]), f, self.expr(kid.expr))
             else:
-                self.init_mem(kid, f[1], self.ptr_add(p, f[2]))
+                self.init_mem(kid, f[1], self.ptr_add(p, f[2]), zeroed)
 
     def cond_branch(self, e, t, f):
         if e.op == "logand":
@@ -650,6 +670,35 @@ class Gen:
         return self.b.icmp_unsigned("!=", self.b.ptrtoint(v, I64), ir.Constant(I64, 0))
 
     # ---- expressions: scalars are IR values, aggregates are addresses
+    # ---- thread-local variables on Windows: {TLS index (or -1), size, the initial bytes}; __anx_tls_addr
+    # (anx_support.c) gives the calling thread's copy (TlsAlloc / TlsGetValue, filled from the initial bytes)
+    def tls_helper(self):
+        f = self.m.globals.get("__anx_tls_addr")
+        if f is None:
+            f = ir.Function(self.m, ir.FunctionType(P8, [P8]), name="__anx_tls_addr")
+        return f
+
+    def tls_desc(self, o, g):
+        name = "__anx_tlsd_" + o.name
+        d = self.m.globals.get(name)
+        if d is not None:
+            return d
+        t = ir.ArrayType(I8, 24)
+        d = ir.GlobalVariable(self.m, t, name=name)
+        d.align = 8
+        if not (o.extern and not o.is_def):
+            import struct as _st
+            data = _st.pack("<qq", -1, max(o.ty.size, 1)) + bytes(8)
+            d.initializer = ir.Constant(t, bytearray(data))
+            d._anx_data = data
+            d._anx_relocs = [(16, g, 0)]
+            if o.static:
+                d.linkage = "internal"
+        else:
+            d.linkage = "external"
+        d._anx_tls = False
+        return d
+
     def lval(self, e):
         """the address (i8*) of an lvalue"""
         op = e.op
@@ -658,6 +707,8 @@ class Gen:
             if o.local:
                 return self.addr_of_local(o)
             g = self.declare_fn(o) if o.ty.kind == "func" else self.global_var(o)
+            if getattr(o, "tls", False) and self.tgt.win:     # Windows: this thread's copy, made on first use
+                return self.b.call(self.tls_helper(), [self.b.bitcast(self.tls_desc(o, g), P8)])
             return self.b.bitcast(g, P8)
         if op == "deref":
             return self.expr(e.a)
@@ -667,8 +718,8 @@ class Gen:
                                 else self.expr(e.a), e.mem[2])
         if op == "compound":
             p = self.addr_of_local(e.obj)
-            self.zero(p, e.ty.size)
-            self.init_mem(e.init, e.ty, p)
+            self.zero(p, e.ty.size, e.ty.is_vec())
+            self.init_mem(e.init, e.ty, p, zeroed=True)
             return p
         if op == "tmpref":
             return self.tmpref_addr
@@ -691,7 +742,7 @@ class Gen:
 
     def store(self, e, v):
         if e.ty.kind in ("struct", "union"):
-            self.copy(self.lval(e), v, e.ty.size)
+            self.copy(self.lval(e), v, e.ty.size, e.ty.is_vec())
             return
         if self.is_register_var(e):
             self.b.store(v, self.locals[e.val][1])
@@ -770,7 +821,7 @@ class Gen:
         if e.ty.kind in ("struct", "union"):
             src = self.expr(e.b)
             dst = self.lval(e.a)
-            self.copy(dst, src, e.ty.size)
+            self.copy(dst, src, e.ty.size, e.ty.is_vec())
             return dst
         v = self.expr(e.b)
         self.store(e.a, v)
@@ -784,10 +835,22 @@ class Gen:
             self.b.store(r, self.locals[e.a.val][1])
             return r
         p = self.lval(e.a)
+        k_ = self._vkind(e.ty) if e.ty.is_vec() else None
+        c = e.c
+        if k_ is not None and c.ty is e.ty and c.a.op == "tmpref" and c.b.ty is e.ty and \
+                c.op in self._VOPS[k_[0]] and not (k_ == "i64" and c.op == "mul"):
+            # v op= w: straight into v (no temporary, no copy); v += x * y in one step (multiply, then add)
+            b_ = c.b
+            if k_[0] == "f" and c.op == "add" and b_.op == "mul" and b_.a.ty is e.ty and b_.b.ty is e.ty:
+                x, y = self.expr(b_.a), self.expr(b_.b)
+                self._vintr(f"llvm.anx.vmuladd.{k_}.{e.ty.size}", [p, x, y])
+                return p
+            self._vintr(f"llvm.anx.vop.{c.op}.{k_}.{e.ty.size}", [p, p, self.expr(b_)])
+            return p
         if e.ty.is_cplx() or e.ty.is_vec():                   # (an aggregate: its address)
             self.tmpref_value = p
             r = self.convert(self.expr(e.c), e.c.ty, e.ty)
-            self.copy(p, r, e.ty.size)
+            self.copy(p, r, e.ty.size, e.ty.is_vec())
             return p
         bf = e.a.op == "member" and e.a.mem[4] is not None
         self.tmpref_value = self.load_bitfield(p, e.a.mem) if bf else self.load_raw(p, ity(e.ty))
@@ -810,7 +873,8 @@ class Gen:
         elif e.ty.is_flt():
             new = self.b.fadd(old, ir.Constant(old.type, float(d)))
         else:
-            new = self.b.add(old, ir.Constant(old.type, d & ((1 << old.type.width) - 1)))
+            nw = ("nsw",) if not e.ty.unsigned and old.type.width >= 32 and not bf else ()   # (int, long: overflow is UB)
+            new = self.b.add(old, ir.Constant(old.type, d & ((1 << old.type.width) - 1)), flags=nw)
         if reg:
             self.b.store(new, self.locals[e.a.val][1])
         elif bf:
@@ -848,17 +912,43 @@ class Gen:
     def vlanes(self, ty):
         return ty.length, ity(ty.base), ty.base.size
 
+    def _vkind(self, ty):
+        """the lane kind ANX x64 has whole-vector instructions for (f32 f64 i32 i64), or None"""
+        b = ty.base
+        if ty.size not in (16, 32, 64) or self.tgt.arch != "x86_64":
+            return None
+        if b.is_flt():
+            return {4: "f32", 8: "f64"}.get(b.size)
+        if b.kind not in ("bool", "ptr") and not b.is_cplx() and b.size in (4, 8):
+            return "i32" if b.size == 4 else "i64"
+        return None
+
+    def _vintr(self, name, args):
+        f = self.m.globals.get(name) or ir.Function(self.m, ir.FunctionType(VOID, [a.type for a in args]), name=name)
+        self.b.call(f, args)
+
     def vconvert(self, v, src, dst):
         n, t, sz = self.vlanes(dst)
         out = self.tmp_mem(dst)
         x = self.convert(v, src, dst.base)
+        k_ = self._vkind(dst)
+        if k_ is not None:                                    # one broadcast (ANX x64: vbroadcast / shuffles)
+            self._vintr(f"llvm.anx.vsplat.{k_}.{dst.size}", [out, x])
+            return out
         for k in range(n):
             self.store_raw(x, self.ptr_add(out, k * sz), t)
         return out
 
+    _VOPS = {"f": ("add", "sub", "mul", "div"), "i": ("add", "sub", "band", "bor", "bxor")}
+
     def varith(self, op, a, b, ty):
         n, t, sz = self.vlanes(ty)
         out = self.tmp_mem(ty)
+        k_ = self._vkind(ty)
+        if k_ is not None and op in self._VOPS[k_[0]] and not (k_ == "i64" and op == "mul"):
+            # the whole vector in one instruction per 16 / 32 bytes (lanes of a GCC vector, memory to memory)
+            self._vintr(f"llvm.anx.vop.{op}.{k_}.{ty.size}", [out, a, b])
+            return out
         for k in range(n):
             x = self.load_raw(self.ptr_add(a, k * sz), t)
             y = self.load_raw(self.ptr_add(b, k * sz), t)
@@ -976,12 +1066,13 @@ class Gen:
         if ty.is_cplx():
             return self.carith(op, a, b, ty)
         f = ty.is_flt()
+        nw = ("nsw",) if not f and not getattr(ty, "unsigned", True) else ()   # (signed overflow is undefined)
         if op == "add":
-            return self.b.fadd(a, b) if f else self.b.add(a, b)
+            return self.b.fadd(a, b) if f else self.b.add(a, b, flags=nw)
         if op == "sub":
-            return self.b.fsub(a, b) if f else self.b.sub(a, b)
+            return self.b.fsub(a, b) if f else self.b.sub(a, b, flags=nw)
         if op == "mul":
-            return self.b.fmul(a, b) if f else self.b.mul(a, b)
+            return self.b.fmul(a, b) if f else self.b.mul(a, b, flags=nw)
         if op == "div":
             return self.b.fdiv(a, b) if f else (self.b.udiv(a, b) if ty.unsigned else self.b.sdiv(a, b))
         if op == "mod":
@@ -1006,7 +1097,7 @@ class Gen:
     def e_ptradd(self, e):
         p, i = self.expr(e.a), self.expr(e.b)
         if e.val != 1:
-            i = self.b.mul(i, ir.Constant(I64, e.val))
+            i = self.b.mul(i, ir.Constant(I64, e.val), flags=("nsw",))
         return self.b.gep(p, [i])
 
     def e_ptrsub(self, e):
@@ -1116,6 +1207,16 @@ class Gen:
             direct = self.declare_fn(fe.a.val)
         elif fe.op == "var" and fe.ty.kind == "func":
             direct = self.declare_fn(fe.val)
+        if direct is not None and direct.name == "memcpy" and not direct.blocks and len(e.args) == 3 and \
+                self.tgt.arch == "x86_64":                    # memcpy(d, s, 16 / 32 / 64): moved whole, no call
+            n_ = self.expr(e.args[2])
+            if isinstance(n_, ir.Constant) and n_.constant in (16, 32, 64):
+                d_, s_ = self.expr(e.args[0]), self.expr(e.args[1])
+                self._vintr(f"llvm.anx.vcopy.{n_.constant}", [self.b.bitcast(d_, P8), self.b.bitcast(s_, P8)])
+                return d_
+            args_pre = n_
+        else:
+            args_pre = None
         args = []
         rc = self.classify(ft.ret, abi)
         sret_mem = None
@@ -1124,7 +1225,7 @@ class Gen:
             args.append(sret_mem)
         for k, a in enumerate(e.args):
             pt = ft.params[k] if k < len(ft.params) else a.ty
-            v = self.expr(a)
+            v = args_pre if (k == 2 and args_pre is not None) else self.expr(a)
             if pt.kind in ("struct", "union"):
                 c = self.classify(pt, abi)
                 if c[0] == "indirect" and abi == "sysv":
@@ -1302,8 +1403,13 @@ class Gen:
                 f = self.m.globals.get("memset") or ir.Function(self.m, ir.FunctionType(P8, [P8, I32, I64]),
                                                                   name="memset")
                 return self.b.call(f, [self.expr(a[0]), self.int_cast(self.expr(a[1]), I32, True), sz])
+            d_, s_ = self.expr(a[0]), self.expr(a[1])
+            if cname == "memcpy" and isinstance(sz, ir.Constant) and sz.constant in (16, 32, 64) and \
+                    self.tgt.arch == "x86_64":                # (a vector's bytes: moved whole, no call)
+                self._vintr(f"llvm.anx.vcopy.{sz.constant}", [d_, s_])
+                return d_
             f = self.m.globals.get(cname) or ir.Function(self.m, ir.FunctionType(P8, [P8, P8, I64]), name=cname)
-            return self.b.call(f, [self.expr(a[0]), self.expr(a[1]), sz])
+            return self.b.call(f, [d_, s_, sz])
         if name in ("__builtin_clz", "__builtin_clzl", "__builtin_clzll", "__builtin_ctz", "__builtin_ctzl",
                     "__builtin_ctzll", "__builtin_popcount", "__builtin_popcountl", "__builtin_popcountll"):
             v = self.expr(a[0])
@@ -1368,11 +1474,21 @@ class Gen:
         if name == "__builtin_alloca":
             sz = self.int_cast(self.expr(a[0]), I64, False)
             return self.b.alloca(I8, sz)
+        if name in ("__builtin_anx_gemmk", "__builtin_anx_vdot"):   # (ANX x64 with AVX: GEMM micro-kernel, dot)
+            es = self.expr(a[0])
+            kind = "d" if isinstance(es, ir.Constant) and es.constant == 8 else "f"
+            f = intr(f"llvm.anx.{name[14:]}.{kind}", VOID, [I64, P8, P8, P8, P8])
+            self.b.call(f, [self.int_cast(self.expr(a[1]), I64, True)] +
+                        [self.b.bitcast(self.expr(x), P8) for x in a[2:6]])
+            return ir.Constant(I32, 0)
         if name == "__builtin_anx_cpuid":                        # (ANX x64 only: cpuid into four words)
             f = intr("llvm.anx.cpuid", VOID, [I32, I32, P8])
             self.b.call(f, [self.int_cast(self.expr(a[0]), I32, False), self.int_cast(self.expr(a[1]), I32, False),
                             self.b.bitcast(self.expr(a[2]), P8)])
             return ir.Constant(I32, 0)
+        if name == "__builtin_anx_readgs":                       # (ANX x64 only: a word at gs:[offset])
+            f = intr("llvm.anx.readgs", I64, [I32])
+            return self.b.call(f, [self.int_cast(self.expr(a[0]), I32, False)])
         if name == "__builtin_anx_xgetbv":
             f = intr("llvm.anx.xgetbv", I64, [I32])
             return self.b.call(f, [self.int_cast(self.expr(a[0]), I32, False)])

@@ -182,7 +182,8 @@ def _aot_key(args, entry, perms):
     from . import __version__
     h = hashlib.sha256(f"{__version__}|{perms}|{entry}|{os.environ.get('APSI_FRONTEND', 'python')}|{os.environ.get('APSI_NATIVE_FAST', '0')}|{_backend()}".encode())
     pkg = os.path.dirname(os.path.abspath(__file__))
-    for root, dirs, files in [w for d in ("aot", "selfhost", "native") for w in os.walk(os.path.join(pkg, d))]:
+    for root, dirs, files in [w for d in ("aot", "selfhost", "native", "anxc", "anxld")
+                                  for w in os.walk(os.path.join(pkg, d))]:
         # a changed runtime or compiler (the Python one or the self-hosted one): rebuild
         dirs[:] = sorted(d for d in dirs if d != "__pycache__")
         for f in sorted(files):
@@ -207,7 +208,12 @@ def _aot_key(args, entry, perms):
 
 
 def _aot_explicit(args):
-    return os.environ.get("APSI_RUN", "").strip().lower() == "aot" or bool(getattr(args, "aot", False))
+    """the run waits for ANX's build (the default: every run is ANX's machine code, from the first one);
+    APSI_RUN=background: a first build longer than APSI_BUILD_WAIT seconds goes on in the background while the
+    Python host runs this once"""
+    if os.environ.get("APSI_RUN", "").strip().lower() == "background":
+        return bool(getattr(args, "aot", False))
+    return True
 
 
 def _spawn(argv):
@@ -229,12 +235,11 @@ def _spawn(argv):
 
 def _run_aot(args):
     """Run the program as machine code built with Apsi's own runtime (no Python at run time). The build is cached
-    until the program, its modules or Apsi change. The first run of a program builds it quickly (-O1); a full -O3
-    build follows in the background and replaces it for the runs after. By default the first run waits for the
-    build only APSI_BUILD_WAIT seconds (default 3): a build that takes longer goes on in the background and this run
-    is made on the Python host, so a first run is never held up by a long build. With --aot (APSI_RUN=aot) the run
-    waits for the build. Programs the native compiler cannot take (pyimport of a Python library, for example) run on
-    the Python host (None is returned), and that is remembered until the program changes."""
+    until the program, its modules or Apsi change. The first run of a program builds it quickly (-O1) and runs it;
+    a full -O3 build follows in the background and replaces it for the runs after. With APSI_RUN=background the
+    first run waits for the build only APSI_BUILD_WAIT seconds (default 3) and is otherwise made on the Python host.
+    Programs the native compiler cannot take (pyimport of a Python library, for example) run on the Python host
+    (None is returned), and that is remembered until the program changes."""
     import subprocess
     import time
     if not os.path.isdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "aot", "rt")):
@@ -247,7 +252,9 @@ def _run_aot(args):
         return None
     explicit = _aot_explicit(args)
     try:
-        find_cc()
+        from .aot.anx_build import supported
+        if (os.environ.get("APSI_BACKEND") or "anx").lower() != "anx" or supported() is not None:
+            find_cc()                                          # ANX builds here: no C compiler needed
     except NativeError as e:                                   # no C compiler: the host runs it
         if explicit:
             print(f"apsi run: this program needs the Python host ({str(e).splitlines()[0][:200]})", file=sys.stderr)
@@ -975,13 +982,14 @@ def cmd_security(args):
     """apsi security [status] | list | unlock NAME... [--for TIME] [--yes] | lock NAME... : lift Apsi's restrictions on
     programs one by one (or all), for a while or until locked again; every change goes to ~/.apsi/security.log."""
     import time
-    from .security import UNLOCKS, unlocked, set_unlocked, parse_seconds, PermissionErr
+    from .security import UNLOCKS, FORCE_ONLY, unlocked, set_unlocked, unlock_names, parse_seconds, PermissionErr
     act = args.action
     if act == "list":
         cur = unlocked()
         for k, (what, risk) in UNLOCKS.items():
-            print(f"  {'LIFTED ' if k in cur else 'locked '}{k:16} {what}\n  {'':7}{'':16} risk: {risk}")
-        print(f"  {'':7}all              every one of these")
+            print(f"  {'LIFTED ' if k in cur else 'locked '}{k:16} {what}{'  [--force]' if k in FORCE_ONLY else ''}"
+                  f"\n  {'':7}{'':16} risk: {risk}")
+        print(f"  {'':7}all              every one not marked [--force]; those are lifted only by name with --force")
         return 0
     if act == "log":
         from .security import config_dir
@@ -1016,16 +1024,13 @@ def cmd_security(args):
             set_unlocked(args.names, False)
             print("restored: " + ", ".join(UNLOCKS if "all" in args.names else args.names))
             return 0
-        names = list(UNLOCKS) if "all" in args.names else args.names
-        bad = [n for n in names if n not in UNLOCKS]
-        if bad:
-            raise PermissionErr(f"unknown restriction {', '.join(bad)}; the names are: {', '.join(UNLOCKS)}, all")
+        names = unlock_names(args.names, True, args.force)
         seconds = parse_seconds(args.duration) if args.duration else None
         print("lifting:")
         for n in names:
             print(f"  {n:16} {UNLOCKS[n][0]}\n  {'':16} risk: {UNLOCKS[n][1]}")
         print("  for " + (f"{int(seconds)} s" if seconds else "every run until `apsi security lock`") +
-              "; --sandbox runs stay sandboxed; ~/.apsi stays closed to programs")
+              ("" if "sandbox" in names else "; --sandbox runs stay sandboxed") + "; ~/.apsi stays closed to programs")
         if not args.yes:
             if not sys.stdin.isatty():
                 print("apsi security unlock: confirm with --yes (no terminal to ask)", file=sys.stderr)
@@ -1038,7 +1043,7 @@ def cmd_security(args):
             if answer.strip().lower() != "yes":
                 print("nothing changed")
                 return 1
-        set_unlocked(names, True, seconds)
+        set_unlocked(names, True, seconds, force=args.force)
         print("lifted (logged in ~/.apsi/security.log)")
         return 0
     except (PermissionErr, ValueError) as e:
@@ -1391,6 +1396,8 @@ def _parser(light=False):
     p.add_argument("names", nargs="*", help="restrictions (apsi security list), or all")
     p.add_argument("--for", dest="duration", help="lift them only for this long, e.g. 30m, 2h")
     p.add_argument("--yes", action="store_true", help="do not ask (scripts)")
+    p.add_argument("--force", action="store_true", help="also lift the restrictions marked [--force] that are named "
+                                                        "(secrets, protected, net-guard, overwrite-guard, sandbox)")
     p.set_defaults(fn=cmd_security)
 
     p = sub.add_parser("scan", help="scan programs, folders and companion files for malware patterns")

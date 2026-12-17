@@ -17,3 +17,13 @@ int mblen(const char *, size_t); void quick_exit(int) __attribute__((noreturn));
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
 #define RAND_MAX 2147483647
+#ifdef _WIN32
+void *_aligned_malloc(size_t, size_t); void _aligned_free(void *); int _putenv_s(const char *, const char *);
+char *_fullpath(char *, const char *, size_t); char ***__p__environ(void); int *__p___argc(void); char ***__p___argv(void);
+#define _environ (*__p__environ())
+#define environ _environ
+#define strtoll _strtoi64
+#define strtoull _strtoui64
+long long _strtoi64(const char *, char **, int); unsigned long long _strtoui64(const char *, char **, int);
+#define _MAX_PATH 260
+#endif

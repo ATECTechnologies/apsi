@@ -486,7 +486,7 @@ static void net_classify(const struct sockaddr *sa, int *ll, int *pv, char *ip, 
 }
 static void net_guard(const char *host, int64_t port, const char *what) {
     a_net_check(host, port, what);
-    if (!a_policy_on()) return;
+    if (!a_policy_on() && ((a_perm & A_PERM_LAN) || (a_perm & A_PERM_ALL) == A_PERM_ALL)) return;
     net_init();
     struct addrinfo hints, *ai = NULL, *p; memset(&hints, 0, sizeof hints); hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
     char ps[16]; snprintf(ps, sizeof ps, "%lld", (long long)port);

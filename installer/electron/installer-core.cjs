@@ -777,6 +777,10 @@ async function install(options, hooks = {}) {
         const editCmd = codeExe && fs.existsSync(codeExe) ? `"${codeExe}" "%1"` : `notepad.exe "%1"`;
         await regAdd(`${cls}\\Apsi.Source\\shell\\edit`, "", "Edit");
         await regAdd(`${cls}\\Apsi.Source\\shell\\edit\\command`, "", editCmd);
+        // right-click > Run as administrator (Windows asks for the elevation: the verb `runas`)
+        await regAdd(`${cls}\\Apsi.Source\\shell\\runas`, "", "Run with Apsi as administrator");
+        await regAdd(`${cls}\\Apsi.Source\\shell\\runas`, "HasLUAShield", "");
+        await regAdd(`${cls}\\Apsi.Source\\shell\\runas\\command`, "", runVerb);
         await regAdd(`${cls}\\Apsi.Source\\shell\\test`, "", "Test with Apsi");
         await regAdd(`${cls}\\Apsi.Source\\shell\\test\\command`, "", `"${path.join(sbin, "apsi-run.cmd")}" --test "%1"`);
         shared.registryKeys.push(`${cls}\\.apsi`, `${cls}\\Apsi.Source`);

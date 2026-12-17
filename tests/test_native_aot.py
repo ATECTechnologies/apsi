@@ -567,8 +567,9 @@ def test_converted_python_native(tmp_path, name):
 
 @pytest.mark.skipif(CC is None, reason="no C compiler")
 def test_native_permissions(tmp_path):
-    """A native program has apsi run's permissions: files by default; the network, the environment and C libraries
-    only with --allow-* (given to apsi build --native, or on its own command line, which args() never sees)."""
+    """A native program has apsi run's permissions: files and the internet by default (not the local network); the
+    local network, the environment and C libraries only with --allow-* (given to apsi build --native, or on its own
+    command line, which args() never sees)."""
     from apsi.aot.build import build
     prog = tmp_path / "perm.apsi"
     prog.write_text('print(permissions(), args())\n'
@@ -577,9 +578,9 @@ def test_native_permissions(tmp_path):
                     'except Exception as e:\n    print("network tried")\n')
     exe = build(str(prog), str(tmp_path / "perm"))
     out = subprocess.run([exe, "x"], capture_output=True, text=True, cwd=tmp_path).stdout.splitlines()
-    assert out[0] == '["fs"] ["x"]'
+    assert out[0] == '["fs", "net"] ["x"]'
     assert out[1].startswith("refused: reading environment variable 'PATH' needs --allow-env")
-    assert out[2].startswith("refused:") and "net" in out[2]
+    assert out[2].startswith("refused:") and "local network" in out[2]
     out = subprocess.run([exe, "--allow-env", "--allow-net", "y"], capture_output=True, text=True,
                          cwd=tmp_path).stdout.splitlines()
     assert out[0] == '["env", "fs", "net"] ["y"]' and out[1] == "true" and out[2] == "network tried"

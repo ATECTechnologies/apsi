@@ -588,7 +588,22 @@ def meshgrid(x, y):
     return (xx, yy)
 
 
-_RNG = [np.random.default_rng(0)]
+class _LazyRNG(list):
+    """[the generator]: made at its first use (so that Apsi loads without NumPy for its own tool chain)"""
+
+    def __getitem__(self, i):
+        if not list.__len__(self):
+            list.append(self, np.random.default_rng(0))
+        return list.__getitem__(self, i)
+
+    def __setitem__(self, i, v):
+        if not list.__len__(self):
+            list.append(self, v)
+            return
+        list.__setitem__(self, i, v)
+
+
+_RNG = _LazyRNG()
 
 
 def seed(n):

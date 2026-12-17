@@ -32,7 +32,7 @@ Download from [apsi.dev/download](https://apsi.dev/download) (built yourself: th
 | Windows 10/11 (x64) | `ApsiSetup-3.07.2-x64.exe` — setup wizard with its own Python; no administrator rights needed |
 | Any Linux (also WSL) | `sh ApsiSetup-3.07.2-linux.sh` — one-file installer, no root; commands, `.apsi` file type with icon, editor support |
 | Ubuntu / Debian | `sudo apt install ./apsi_3.07.2_all.deb` |
-| Any system with Python 3.12+ | `pip install apsi-3.07.2-py3-none-any.whl` |
+| Any system with Python 3.11+ | `pip install apsi-3.07.2-py3-none-any.whl` |
 | Code editors | the setup wizard adds Apsi to VS Code, Cursor, Windsurf, VSCodium, Sublime Text, Vim/Neovim and Notepad++ it finds (`apsi editors install` does the same later) |
 
 The installer adds `apsi` to your PATH, registers `.apsi` files (icon, *Run with Apsi*, *Edit*, and

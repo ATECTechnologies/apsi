@@ -370,7 +370,8 @@ variable cannot.
 apsi security list                      # every restriction, whether it is lifted, and what lifting it risks
 apsi security unlock secrets            # one (asks first; --yes for scripts)
 apsi security unlock net env --for 2h   # several, for two hours
-apsi security unlock all                # everything
+apsi security unlock all                # everything except the five below marked [--force]
+apsi security unlock protected --force  # a [--force] one: only by name, with --force
 apsi security status                    # what is lifted now, and for how long
 apsi security lock net                  # put one back
 apsi security lock all                  # back to normal
@@ -388,8 +389,17 @@ apsi security log                       # the last changes, and what ran while s
 | private-net | a wildcard net grant reaches private and loopback addresses, also under strict |
 | overwrite-guard | the ransomware / wiper monitor no longer stops a program |
 | scan | the threat scan before a run reports but no longer blocks |
+| sandbox | what is lifted also reaches runs started with `--sandbox` |
 
-What stays the same whatever is lifted: `--sandbox` runs stay sandboxed; `~/.apsi` (Apsi's settings, this state
+`secrets`, `protected`, `net-guard`, `overwrite-guard` and `sandbox` are lifted only on direct request: named one by
+one with `--force` (`apsi security unlock secrets --force`, or `unlock all --force` for every one). `unlock all`
+without `--force` leaves them in place.
+
+The default profile (`standard`) reads and writes files anywhere and reaches the internet; private, loopback and
+link-local addresses are reached only when the host is named (`--allow-net=localhost:5432`) or `private-net` is
+lifted. `strict` and `--sandbox` keep the network closed.
+
+What stays the same whatever is lifted: `--sandbox` runs stay sandboxed (unless `sandbox` is lifted with `--force`); `~/.apsi` (Apsi's settings, this state
 and its log) stays closed to programs, so a program cannot unlock itself; every run that has something lifted says so
 in one line on stderr; every change is appended to `~/.apsi/security.log` with the time, user and process. The state
 is kept in `~/.apsi/unlock.json`; lifts with `--for` end by themselves. Both engines (the interpreter and compiled
