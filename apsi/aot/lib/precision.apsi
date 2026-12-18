@@ -24,6 +24,79 @@ let _FORMATS = {"f64": [64, "native", 1.7976931348623157e308], "f32": [32, "nati
                 "fp6_e3m2": [6, "minifloat", 28.0], "fp6_e2m3": [6, "minifloat", 7.5], "fp4_e2m1": [4, "minifloat", 6.0],
                 "int8": [8, "int", 127.0], "int4": [4, "int", 7.0], "uint8": [8, "uint", 255.0]}
 
+# block-scaled formats (OCP Microscaling v1.0, NVIDIA NVFP4): elements of a small format, each block of `block`
+# elements sharing one scale: a power of two (E8M0, one byte) or an FP8 E4M3 scale under one FP32 scale (NVFP4)
+let _BLOCK = {"mxfp8_e4m3": ["fp8_e4m3", 32, "e8m0"], "mxfp8_e5m2": ["fp8_e5m2", 32, "e8m0"],
+              "mxfp6_e3m2": ["fp6_e3m2", 32, "e8m0"], "mxfp6_e2m3": ["fp6_e2m3", 32, "e8m0"],
+              "mxfp4": ["fp4_e2m1", 32, "e8m0"], "mxint8": ["int8", 32, "e8m0"], "nvfp4": ["fp4_e2m1", 16, "e4m3"]}
+let _BLOCK_ALIASES = {"mxfp8": "mxfp8_e4m3", "mxfp6": "mxfp6_e3m2", "mxfp4_e2m1": "mxfp4"}
+let tf32 = "tf32"
+let mxfp8 = "mxfp8_e4m3"
+let mxfp8_e4m3 = "mxfp8_e4m3"
+let mxfp8_e5m2 = "mxfp8_e5m2"
+let mxfp6 = "mxfp6_e3m2"
+let mxfp6_e3m2 = "mxfp6_e3m2"
+let mxfp6_e2m3 = "mxfp6_e2m3"
+let mxfp4 = "mxfp4"
+let mxint8 = "mxint8"
+let nvfp4 = "nvfp4"
+
+fn _bname(f):
+    let n = str(f)
+    return _BLOCK_ALIASES.get(n, n)
+
+fn _tf32(x):
+    # FP32 rounded to TF32 (10-bit mantissa, tensor cores' input format), to nearest
+    let v = tensor(x, f64)
+    let a = abs(v)
+    let e = floor(log2(where(a > 0, a, ones_like(a))))
+    let q = 2.0 ** (e - 10.0)
+    return tensor(where(a > 0, round(v / q) * q, v), f32)
+
+class BlockQ:
+    var name = ""
+    var elems = none
+    var scales = none
+    var shape = []
+    var ndim = 0
+    var block = 32
+    var nbytes = 0
+    fn dequantize(self) = dequantize(self)
+    fn __str__(self) = f"QTensor[{'x'.join([str(d) for d in self.shape])}, {self.name}, {self.nbytes} bytes]"
+
+fn _block_quantize(name, xv):
+    let spec = _BLOCK[name]
+    let elem = spec[0]
+    let block = spec[1]
+    let emx = _FORMATS[elem][2]
+    let flat = reshape(tensor(xv, f64), -1)
+    let n = len(flat)
+    let pad = (block - n % block) % block
+    let b = reshape(concat([flat, zeros(pad)], 0), -1, block)
+    let amax = max(abs(b), axis=1)
+    var scales = none
+    var extra = 0
+    if spec[2] == "e8m0":
+        let emax = floor(log2(emx))
+        let e = where(amax > 0, floor(log2(where(amax > 0, amax, ones_like(amax)))) - emax, zeros_like(amax))
+        scales = 2.0 ** clip(e, -127.0, 127.0)
+    else:
+        let g = float(max(amax)) if len(amax) > 0 else 0.0
+        let ts = g / (448.0 * emx) if g > 0 else 1.0
+        let sc = tensor(dequantize(quantize(amax / emx / ts, "fp8_e4m3", scale=1.0)), f64)
+        scales = where(sc > 0, sc * ts, ones_like(sc))
+        extra = 4
+    let y = b / reshape(scales, -1, 1)
+    var q = BlockQ()
+    q.name = name
+    q.elems = quantize(reshape(y, -1), elem, scale=1.0)
+    q.scales = tensor(scales, f32)
+    q.shape = list(shape(xv)) if ndim(xv) > 0 else []
+    q.ndim = len(q.shape)
+    q.block = block
+    q.nbytes = nbytes(q.elems) + len(scales) + extra
+    return q
+
 fn _name(f):
     let n = str(f)
     let m = _ALIASES.get(n, n)
@@ -108,6 +181,11 @@ fn _unit_of(x):
     return none
 
 fn quantize(x, fmt, scale="auto", axis=none):
+    let bn = _bname(fmt)
+    if bn == "tf32":
+        return _tf32(_plain(x))
+    if bn in _BLOCK:
+        return _block_quantize(bn, _plain(x))
     let name = _name(fmt)
     let info = _FORMATS[name]
     let xv = _plain(x)
@@ -160,6 +238,14 @@ fn quantize(x, fmt, scale="auto", axis=none):
     return q
 
 fn dequantize(q):
+    if isinstance(q, BlockQ):
+        let e = reshape(tensor(dequantize(q.elems), f32), -1, q.block)
+        let v = reshape(e * reshape(q.scales, -1, 1), -1)
+        var n = 1
+        for d in q.shape:
+            n = n * d
+        let w = v[0:n]
+        return reshape(w, q.shape) if len(q.shape) > 0 else float(w[0])
     if not isinstance(q, QTensor):                    # f32 / f64 are kept as plain tensors: already the values
         return q
     let info = _FORMATS[q.fmt]
@@ -180,6 +266,13 @@ fn dequantize(q):
     return v
 
 fn round_to(x, fmt, scale="auto", axis=none):
+    let bn = _bname(fmt)
+    if bn == "tf32" or bn in _BLOCK:
+        if __is_traced(x):
+            let r = round_to(stop_gradient(x), bn)
+            return x + stop_gradient(r - x)
+        let r = dequantize(quantize(_plain(x), bn))
+        return tensor(r, f64) if ndim(r) > 0 else float(r)
     let name = _name(fmt)
     if __unit_str(x) != none:
         let mag = _plain(x)
@@ -201,12 +294,12 @@ fn round_to(x, fmt, scale="auto", axis=none):
     return tensor(r, f64) if ndim(r) > 0 else float(r)
 
 fn qmatmul(a, b):
-    let av = dequantize(a) if isinstance(a, QTensor) else tensor(_plain(a), f32)
-    let bv = dequantize(b) if isinstance(b, QTensor) else tensor(_plain(b), f32)
+    let av = dequantize(a) if isinstance(a, QTensor) or isinstance(a, BlockQ) else tensor(_plain(a), f32)
+    let bv = dequantize(b) if isinstance(b, QTensor) or isinstance(b, BlockQ) else tensor(_plain(b), f32)
     return av @ bv
 
 fn nbytes(x):
-    if isinstance(x, QTensor):
+    if isinstance(x, QTensor) or isinstance(x, BlockQ):
         return x.nbytes
     let v = si_magnitude(x)
     if isinstance(v, list):
@@ -225,6 +318,14 @@ fn quant_error(x, fmt, axis=none):
     return sqrt(float(mean((r - xv) ** 2))) / denom
 
 fn format_info(fmt):
+    let bn = _bname(fmt)
+    if bn == "tf32":
+        return record(name="tf32", bits=19, max=3.4028234663852886e38, eps=2.0 ** -10, tiny=2.0 ** -126)
+    if bn in _BLOCK:
+        let spec = _BLOCK[bn]
+        let ef = _FORMATS[spec[0]]
+        return record(name=bn, element=spec[0], block=spec[1], scale=spec[2], bits=ef[0] + 8.0 / spec[1],
+                      max=ef[2] * (2.0 ** 127 if spec[2] == "e8m0" else 448.0))
     let name = _name(fmt)
     let info = _FORMATS[name]
     if name == "f64":

@@ -285,14 +285,18 @@ BI(lb_gfx_mesh_free) { (void)self; (void)kw; (void)n; if (a[0].t == T_INT) apsi_
 BI(lb_gfx_image) {
     (void)self; (void)kw; (void)n;
     const char *path = STR(a_to_str(a[0]))->s;
-    FILE *f = fopen(a_fs_path(path, 1, "reading an image"), "rb");
-    if (!f) a_error("FileNotFoundError", "gfx.image: no such file: '%s'", path);
+    int64_t en = 0; const unsigned char *ed = a_embedded(path, &en);   /* (built into the program: no permission asked) */
+    FILE *f = ed ? NULL : fopen(a_fs_path(path, 1, "reading an image"), "rb");
+    if (!f && !ed) a_error("FileNotFoundError", "gfx.image: no such file: '%s'", path);
     uint8_t *buf = NULL; size_t nb = 0, cap = 0, k;
-    for (;;) {
-        if (nb + 65536 > cap) { cap = cap ? cap * 2 : 1 << 17; buf = (uint8_t *)realloc(buf, cap); }
-        k = fread(buf + nb, 1, 65536, f); if (!k) break; nb += k;
+    if (ed) { buf = (uint8_t *)malloc((size_t)en + 1); memcpy(buf, ed, (size_t)en); nb = (size_t)en; }
+    else {
+        for (;;) {
+            if (nb + 65536 > cap) { cap = cap ? cap * 2 : 1 << 17; buf = (uint8_t *)realloc(buf, cap); }
+            k = fread(buf + nb, 1, 65536, f); if (!k) break; nb += k;
+        }
+        fclose(f);
     }
-    fclose(f);
     uint8_t *px = NULL; int w = 0, h = 0;
     const char *err = png_read(buf, nb, &px, &w, &h);
     free(buf);

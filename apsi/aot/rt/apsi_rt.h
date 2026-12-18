@@ -79,6 +79,11 @@ A_CC AV a_qty_make(AV val, const int16_t *dim);
 void a_policy_init(void);
 int a_policy_on(void);
 const char *a_fs_path(const char *path, int mode, const char *what);   /* mode: 1 read, 2 write, 3 both */
+/* files built into the program (apsi build --native: the files the program names, such as its images): read when
+   the file is not on disk beside it */
+typedef struct { const char *name; const unsigned char *data; int64_t size; } AEmbed;
+void a_embed_register(const AEmbed *table, int n);
+const unsigned char *a_embedded(const char *path, int64_t *size);
 void a_net_check(const char *host, int64_t port, const char *what);
 void a_net_ip_check(const char *host, const char *ip, int linklocal, int priv, const char *what);
 void a_env_check(const char *name);

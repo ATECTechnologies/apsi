@@ -277,7 +277,8 @@ def cmd_build_native(args):
     from .aot.build import build, CheckError
     from .aot.cgen import NativeError
     entry = os.path.abspath(args.file)
-    out_dir = os.path.abspath(args.output) if args.output else os.path.dirname(entry)
+    # by default a folder of its own beside the program (build/): executables never mix with the sources
+    out_dir = os.path.abspath(args.output) if args.output else os.path.join(os.path.dirname(entry), "build")
     os.makedirs(out_dir, exist_ok=True)
     name = args.name or os.path.splitext(os.path.basename(entry))[0]
     target = getattr(args, "target", None)

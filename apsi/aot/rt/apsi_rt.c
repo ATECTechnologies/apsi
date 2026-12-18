@@ -4012,14 +4012,40 @@ static A_CC AV b_randn(int n, AV *a, ADict *kw, AV self) { return with_seed(b_ra
 static A_CC AV b_randint(int n, AV *a, ADict *kw, AV self) { return with_seed(b_randint0, n, a, kw, self); }
 static A_CC AV b_permutation(int n, AV *a, ADict *kw, AV self) { return with_seed(b_permutation0, n, a, kw, self); }
 /* ---- files */
-static A_CC AV b_exists(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; FILE *f = fopen(a_fs_path(STR(a_to_str(a[0]))->s, 1, NULL), "rb"); if (f) fclose(f); return a_bool(f != NULL); }
+static const AEmbed *a_emb; static int a_nemb;
+void a_embed_register(const AEmbed *table, int n) { a_emb = table; a_nemb = n; }
+const unsigned char *a_embedded(const char *path, int64_t *size) {
+    if (!a_nemb || !path) return NULL;
+    char p[1024]; size_t k = 0;
+    for (const char *q = path; *q && k + 1 < sizeof p; q++) p[k++] = *q == '\\' ? '/' : *q;
+    p[k] = 0;
+    const char *s = p;
+    while (s[0] == '.' && s[1] == '/') s += 2;
+    for (int i = 0; i < a_nemb; i++) {
+        size_t ln = strlen(a_emb[i].name), ls = strlen(s);
+        /* the name as written in the program, or a path ending in it (the program's folder put in front) */
+        if (!strcmp(s, a_emb[i].name) || (ls > ln && s[ls - ln - 1] == '/' && !strcmp(s + ls - ln, a_emb[i].name))) {
+            if (size) *size = a_emb[i].size;
+            return a_emb[i].data;
+        }
+    }
+    return NULL;
+}
+static A_CC AV b_exists(int n, AV *a, ADict *kw, AV self) {
+    (void)n; (void)kw; (void)self; const char *p = STR(a_to_str(a[0]))->s;
+    if (a_embedded(p, NULL)) return a_bool(1);
+    FILE *f = fopen(a_fs_path(p, 1, NULL), "rb"); if (f) fclose(f);
+    return a_bool(f != NULL);
+}
 static A_CC AV b_read_text(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
-    const char *p = STR(a_to_str(a[0]))->s; FILE *f = fopen(a_fs_path(p, 1, NULL), "rb");
-    if (!f) a_error("FileNotFoundError", "[Errno 2] No such file or directory: '%s'", p);
+    const char *p = STR(a_to_str(a[0]))->s;
+    int64_t en = 0; const unsigned char *ed = a_embedded(p, &en);   /* (built into the program: no permission asked) */
+    FILE *f = ed ? NULL : fopen(a_fs_path(p, 1, NULL), "rb");
+    if (!f && !ed) a_error("FileNotFoundError", "[Errno 2] No such file or directory: '%s'", p);
     SB b = {0}; char buf[65536]; size_t k;
-    while ((k = fread(buf, 1, sizeof buf, f)) > 0) sb_put(&b, buf, (int64_t)k);
-    fclose(f);
+    if (ed) sb_put(&b, (const char *)ed, en);
+    else { while ((k = fread(buf, 1, sizeof buf, f)) > 0) sb_put(&b, buf, (int64_t)k); fclose(f); }
     if (b.n >= 3 && (unsigned char)b.p[0] == 0xEF && (unsigned char)b.p[1] == 0xBB && (unsigned char)b.p[2] == 0xBF) { memmove(b.p, b.p + 3, (size_t)b.n - 2); b.n -= 3; }
     {   /* text mode, as apsi run (Python) reads files: \r\n and \r become \n */
         int64_t w = 0;
@@ -4038,8 +4064,11 @@ static A_CC AV b_at(int n, AV *a, ADict *kw, AV self) {
 }
 static A_CC AV b_read_bytes(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)kw; (void)self;
-    const char *p = STR(a_to_str(a[0]))->s; FILE *f = fopen(a_fs_path(p, 1, NULL), "rb");
-    if (!f) a_error("FileNotFoundError", "[Errno 2] No such file or directory: '%s'", p);
+    const char *p = STR(a_to_str(a[0]))->s;
+    int64_t en = 0; const unsigned char *ed = a_embedded(p, &en);   /* (built into the program: no permission asked) */
+    FILE *f = ed ? NULL : fopen(a_fs_path(p, 1, NULL), "rb");
+    if (!f && !ed) a_error("FileNotFoundError", "[Errno 2] No such file or directory: '%s'", p);
+    if (ed) return a_bytes((const char *)ed, en);
     SB b = {0}; char buf[65536]; size_t k;
     while ((k = fread(buf, 1, sizeof buf, f)) > 0) sb_put(&b, buf, (int64_t)k);
     fclose(f);

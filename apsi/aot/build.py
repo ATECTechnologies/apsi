@@ -189,6 +189,52 @@ def build_report():
     return "\n".join(f"  {p.ljust(w)}  {how:15} {sec:6.2f} s" for p, how, sec in LAST_REPORT)
 
 
+EMBED_LIMIT = 256 * 1024 * 1024
+
+
+def embed_files(src, path):
+    """the files a program names in its string literals that exist beside it (images, data, levels): their
+    relative names, as written, and their paths. APSI_EMBED=0 builds none in."""
+    import re
+    if os.environ.get("APSI_EMBED") == "0":
+        return []
+    here = os.path.dirname(os.path.abspath(path))
+    found, seen, total = [], set(), 0
+    for m in re.finditer(r'"([^"\\\n{}]{1,400})"|\'([^\'\\\n{}]{1,400})\'', src):
+        name = (m.group(1) or m.group(2) or "").strip()
+        if not name or name in seen or name.startswith(("http:", "https:", "/")) or ":" in name[:3]:
+            continue
+        full = os.path.normpath(os.path.join(here, name))
+        if not full.startswith(here) or not os.path.isfile(full) or full == os.path.abspath(path):
+            continue
+        size = os.path.getsize(full)
+        if total + size > EMBED_LIMIT:
+            continue
+        seen.add(name)
+        total += size
+        found.append((name.replace("\\", "/").lstrip("./") if name.startswith("./") else name.replace("\\", "/"), full))
+    return found
+
+
+def _embed_c(files):
+    """C for the files: each one a string of octal escapes, and the table a_embed_register gets at start-up"""
+    out = ["/* files built into the program (apsi build: the files it names) */"]
+    for i, (name, full) in enumerate(files):
+        data = open(full, "rb").read()
+        out.append(f"static const unsigned char apsi_emb{i}[{len(data) + 1}] =")
+        for k in range(0, len(data), 96):
+            out.append('    "' + "".join(f"\\{b:03o}" for b in data[k:k + 96]) + '"')
+        if not data:
+            out.append('    ""')
+        out[-1] += ";"
+    out.append("static const AEmbed apsi_embedded[] = {")
+    for i, (name, full) in enumerate(files):
+        esc = name.replace("\\", "\\\\").replace('"', '\\"')
+        out.append(f'    {{"{esc}", apsi_emb{i}, {os.path.getsize(full)}}},')
+    out.append("};")
+    return "\n".join(out) + "\n"
+
+
 def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     import time as _t
     LAST_REPORT.clear()
@@ -219,6 +265,13 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
         LAST_REPORT.append(("C code", "rebuilt", _t.perf_counter() - t0))
     if perms is not None:                       # the permissions the program starts with
         c = c.replace("    a_init(argc, argv);", f"    a_perm = {int(perms)};\n    a_init(argc, argv);", 1)
+    emb = embed_files(src, path)                # the files it names, built in: one file to hand over
+    if emb and "    a_init(argc, argv);" in c:
+        main_at = c.rindex("int main(")
+        c = c[:main_at] + _embed_c(emb) + c[main_at:]
+        c = c.replace("    a_init(argc, argv);", f"    a_embed_register(apsi_embedded, {len(emb)});\n    a_init(argc, argv);", 1)
+        LAST_REPORT.append((f"files built in: {len(emb)} ({sum(os.path.getsize(f) for _, f in emb) // 1024} KB)",
+                            "note", 0.0))
     # the system the program is for: the target asked for, else APSI_ANX_TARGET, else this one (a Linux or macOS
     # program built on Windows has no .exe; a Windows program built elsewhere has one)
     if target:
