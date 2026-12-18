@@ -221,7 +221,8 @@ static void tile_task_##S(void *p, int64_t t) {                                 
 }                                                                                                                 \
 static void packed_##S(const GemmP *g, int parallel) {                                                            \
     int th = parallel ? a_threads() : 1;                                                                          \
-    T *Bp = (T *)ALLOC64(sizeof(T) * (size_t)KC * (size_t)((NC + NR_##S - 1) / NR_##S * NR_##S) + 64);            \
+    int64_t kcm = g->K < KC ? g->K : KC, ncm = g->N < NC ? g->N : NC;   /* (only what this product needs: a  */ \
+    T *Bp = (T *)ALLOC64(sizeof(T) * (size_t)kcm * (size_t)((ncm + NR_##S - 1) / NR_##S * NR_##S) + 64); /* small one maps no pages) */ \
     for (int64_t jc = 0; jc < g->N; jc += NC) {                                                                   \
         int64_t nc = g->N - jc < NC ? g->N - jc : NC, panels = (nc + NR_##S - 1) / NR_##S;                        \
         for (int64_t pc = 0; pc < g->K; pc += KC) {                                                               \
@@ -239,12 +240,64 @@ static void packed_##S(const GemmP *g, int parallel) {                          
     }                                                                                                             \
     FREE64(Bp);                                                                                                   \
 }                                                                                                                 \
+/* C[i, j0..j1] (=, += with add) = sum_k A[i, k] * B[k, j0..j1] for B not transposed: four vectors of columns at a \
+   time held in registers over the whole of K (each B row is read once, contiguous), the remainder by one vector,    \
+   then one by one */                                                                                             \
+static void rowvec_##S(const GemmP *g, int64_t i, int64_t j0, int64_t j1, T *c) {                                  \
+    const T *B = (const T *)g->B; int64_t K = g->K, ldb = g->ldb, j = j0;                                         \
+    for (; j + 4 * VL_##S <= j1; j += 4 * VL_##S) {                                                               \
+        VT v0 = (VT){0}, v1 = (VT){0}, v2 = (VT){0}, v3 = (VT){0};                                                \
+        const T *b = B + j;                                                                                       \
+        for (int64_t k = 0; k < K; k++, b += ldb) {                                                               \
+            VT x = (VT){0} + at_a_##S(g, i, k), y0, y1, y2, y3;                                                   \
+            memcpy(&y0, b, VB); memcpy(&y1, b + VL_##S, VB); memcpy(&y2, b + 2 * VL_##S, VB); memcpy(&y3, b + 3 * VL_##S, VB); \
+            v0 += x * y0; v1 += x * y1; v2 += x * y2; v3 += x * y3;                                               \
+        }                                                                                                         \
+        T *o = c + j;                                                                                             \
+        if (g->add) { VT p0, p1, p2, p3; memcpy(&p0, o, VB); memcpy(&p1, o + VL_##S, VB); memcpy(&p2, o + 2 * VL_##S, VB); memcpy(&p3, o + 3 * VL_##S, VB); v0 += p0; v1 += p1; v2 += p2; v3 += p3; } \
+        memcpy(o, &v0, VB); memcpy(o + VL_##S, &v1, VB); memcpy(o + 2 * VL_##S, &v2, VB); memcpy(o + 3 * VL_##S, &v3, VB); \
+    }                                                                                                             \
+    for (; j + VL_##S <= j1; j += VL_##S) {                                                                       \
+        VT v0 = (VT){0}; const T *b = B + j;                                                                      \
+        for (int64_t k = 0; k < K; k++, b += ldb) { VT x = (VT){0} + at_a_##S(g, i, k), y; memcpy(&y, b, VB); v0 += x * y; } \
+        if (g->add) { VT p0; memcpy(&p0, c + j, VB); v0 += p0; }                                                  \
+        memcpy(c + j, &v0, VB);                                                                                   \
+    }                                                                                                             \
+    for (; j < j1; j++) {                                                                                         \
+        T v = 0; for (int64_t k = 0; k < K; k++) v += at_a_##S(g, i, k) * B[k * ldb + j];                       \
+        c[j] = g->add ? c[j] + v : v;                                                                             \
+    }                                                                                                             \
+}                                                                                                                 \
 /* rows lo..hi of C without packing: for M = 1 and N = 1 and a thin K, which only stream memory */                \
 typedef struct { const GemmP *g; int64_t step; const T *bt; } Rows_##S;                                                        \
 static void rows_task_##S(void *p, int64_t t) {                                                                   \
     Rows_##S *r = (Rows_##S *)p; const GemmP *g = r->g; T *C = (T *)g->C;                                         \
     if (g->M == 1) {                                  /* a row times B: columns t*step.. of the result */        \
         int64_t j0 = t * r->step, j1 = j0 + r->step < g->N ? j0 + r->step : g->N, w = j1 - j0;                    \
+        if (!g->tb && w >= 4 * VL_##S) {              /* B's rows streamed whole: vector sums kept in L1 */      \
+            VT av[512 / VL_##S]; int64_t nv = w / VL_##S;                                                         \
+            for (int64_t q = 0; q < nv; q++) av[q] = (VT){0};                                                    \
+            const T *bk = (const T *)g->B + j0; int64_t k = 0;                                                    \
+            for (; k + 2 <= g->K; k += 2, bk += 2 * g->ldb) {                                                     \
+                VT x0 = (VT){0} + at_a_##S(g, 0, k), x1 = (VT){0} + at_a_##S(g, 0, k + 1);                         \
+                const T *bk1 = bk + g->ldb;                                                                       \
+                for (int64_t q = 0; q < nv; q++) {                                                                \
+                    VT y0, y1; memcpy(&y0, bk + q * VL_##S, VB); memcpy(&y1, bk1 + q * VL_##S, VB);               \
+                    av[q] += x0 * y0 + x1 * y1;                                                                   \
+                }                                                                                                 \
+            }                                                                                                     \
+            for (; k < g->K; k++, bk += g->ldb) {                                                                 \
+                VT x0 = (VT){0} + at_a_##S(g, 0, k);                                                              \
+                for (int64_t q = 0; q < nv; q++) { VT y0; memcpy(&y0, bk + q * VL_##S, VB); av[q] += x0 * y0; }   \
+            }                                                                                                     \
+            T *o = C + j0;                                                                                        \
+            for (int64_t q = 0; q < nv; q++) {                                                                    \
+                VT v = av[q]; if (g->add) { VT p0; memcpy(&p0, o + q * VL_##S, VB); v += p0; }                    \
+                memcpy(o + q * VL_##S, &v, VB);                                                                   \
+            }                                                                                                     \
+            if (nv * VL_##S < w) rowvec_##S(g, 0, j0 + nv * VL_##S, j1, C);                                       \
+            return;                                                                                               \
+        }                                                                                                         \
         T acc[512]; for (int64_t j = 0; j < w; j++) acc[j] = 0;                                                   \
         for (int64_t k = 0; k < g->K; k++) {                                                                      \
             T x = at_a_##S(g, 0, k);                                                                              \
@@ -287,6 +340,7 @@ static void rows_task_##S(void *p, int64_t t) {                                 
             c[0] = g->add ? c[0] + v : v;                                                                         \
             continue;                                                                                             \
         }                                                                                                         \
+        if (!g->tb) { rowvec_##S(g, i, 0, g->N, c); continue; }   /* thin K / few rows: vectors over the columns */ \
         for (int64_t j0 = 0; j0 < g->N; j0 += 256) {  /* thin K: C[i, j..] = sum_k A[i, k] * B[k, j..], once */ \
             int64_t w = g->N - j0 < 256 ? g->N - j0 : 256; T acc[256];                                            \
             for (int64_t j = 0; j < w; j++) acc[j] = g->add ? c[j0 + j] : (T)0;                                   \
@@ -320,7 +374,7 @@ static void run_##S(const GemmP *g, int parallel) {                             
         if (th > 1 && tasks > 1) a_parallel(rows_task_##S, &r, tasks); else for (int64_t t = 0; t < tasks; t++) rows_task_##S(&r, t); \
         free(bt); return;                                                                                         \
     }                                                                                                             \
-    if (g->M == 1 || g->N == 1 || g->K <= 8 || (g->K <= 32 && g->N >= 2048) || (g->M < 4 && !g->ta)) {               \
+    if (g->M == 1 || g->N == 1 || (!ANX_KERNEL && (g->K <= 8 || (g->K <= 32 && g->N >= 2048) || (g->M < 4 && !g->ta)))) { \
         Rows_##S r = {g, 1, NULL};                                                                                      \
         int64_t tasks;                                                                                            \
         if (g->M == 1) { r.step = 512; tasks = (g->N + 511) / 512; }                                              \
