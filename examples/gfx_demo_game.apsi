@@ -2,7 +2,8 @@
 #   W A S D / arrows  move (relative to the camera)        Space  jump (hold: higher; land on a hunter: stomp)
 #   Shift             dash (stuns a hunter it hits)        Q / E  turn the camera
 #   P  pause    R  start again    1 2 4 8  anti-aliasing (samples a pixel)    T  render scale 1 / 1.5 / 2
-#   (supersampling: finer detail)    F  frames unpaced (the title shows what a frame costs)    Escape  quit
+#   (supersampling: finer detail)    F  frames unpaced (the title shows what a frame costs)
+#   F11  full screen / a window again (resizable, still at the screen's own pixels)    Escape  quit
 # Collect the seven gems: on the ground, on platforms, on the moving platform and on top of the pillars (climb the
 # steps). Hunters chase you on the ground and cannot climb. Crates are pushed and can be stood on.
 # Drawing: 1920 x 1080 (sharp on high-DPI screens), physically based sun with soft shadows that follow the player in

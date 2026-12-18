@@ -45,7 +45,7 @@ typedef struct { VkCommandBuffer cb; VkFence fence; int pending; void *bufs[72];
 static GFrame gfx_fr[GFX_FRAMES];
 static int gfx_fr_next;
 static VkFence gfx_fence;
-static VkSampler gfx_sampler;
+static VkSampler gfx_sampler, gfx_sampler_near;   /* (near: depth textures, whose formats need not filter) */
 static int32_t gfx_depth_fmt = VK_FORMAT_D32_SFLOAT;
 
 static int gfx_init(void) {
@@ -82,6 +82,8 @@ static int gfx_init(void) {
     sci.maxAnisotropy = 1.0f;
     sci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
     if (vkCreateSampler(vk_dev, &sci, NULL, &gfx_sampler) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: sampler"); return 0; }
+    sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
+    if (vkCreateSampler(vk_dev, &sci, NULL, &gfx_sampler_near) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: sampler"); return 0; }
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(vk_phys, VK_FORMAT_D32_SFLOAT, &fp);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) gfx_depth_fmt = VK_FORMAT_D16_UNORM;
@@ -270,6 +272,7 @@ static GPipe *gfx_pipe(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = (cull & GFX_CULL) ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
     rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
+    if (cull & GFX_DDIRECT) rs.frontFace = 1 /* CLOCKWISE */;   /* (drawn with y not flipped: the winding turns) */
     VkPipelineMultisampleStateCreateInfo ms;
     memset(&ms, 0, sizeof ms);
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO; ms.rasterizationSamples = samples;
@@ -433,25 +436,26 @@ static int gfx_ms_targets(uint32_t samples) {
 }
 
 static int gfx_targets(uint32_t w, uint32_t h, int32_t fmt) {
-    if (gfx_ts_cur >= 0 && gfx_rt_color.img && gfx_rt_w == w && gfx_rt_h == h && gfx_rt_fmt == fmt) { gfx_ts[gfx_ts_cur].last = ++gfx_ts_clock; return 1; }
+    /* fmt 0: depth only (a shadow map read back): no color image at all */
+    if (gfx_ts_cur >= 0 && gfx_rt_depth.img && gfx_rt_w == w && gfx_rt_h == h && gfx_rt_fmt == fmt) { gfx_ts[gfx_ts_cur].last = ++gfx_ts_clock; return 1; }
     gfx_ts_save();
     for (int k = 0; k < GFX_TSETS; k++)
-        if (gfx_ts[k].color.img && gfx_ts[k].w == w && gfx_ts[k].h == h && gfx_ts[k].fmt == fmt) { gfx_ts_load(k); return 1; }
+        if (gfx_ts[k].depth.img && gfx_ts[k].w == w && gfx_ts[k].h == h && gfx_ts[k].fmt == fmt) { gfx_ts_load(k); return 1; }
     int k = 0;                                        /* a free set, else the one used longest ago */
     for (int i = 0; i < GFX_TSETS; i++) {
-        if (!gfx_ts[i].color.img) { k = i; break; }
+        if (!gfx_ts[i].depth.img) { k = i; break; }
         if (gfx_ts[i].last < gfx_ts[k].last) k = i;
     }
     GTargets *t = &gfx_ts[k];
-    if (t->color.img) {                               /* (frames in flight may still draw into it) */
+    if (t->depth.img) {                               /* (frames in flight may still draw into it) */
         gfx_drain();
         gimg_free(&t->color); gimg_free(&t->depth); gimg_free(&t->msc); gimg_free(&t->msd);
     }
     memset(t, 0, sizeof *t);
     t->fmt = fmt;
     gfx_ts_load(k);
-    if (!gimg_new(w, h, fmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                  VK_IMAGE_ASPECT_COLOR_BIT, &gfx_rt_color) ||
+    if ((fmt && !gimg_new(w, h, fmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT, &gfx_rt_color)) ||
         !gimg_new(w, h, gfx_depth_fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                   VK_IMAGE_ASPECT_DEPTH_BIT, &gfx_rt_depth)) {
         gimg_free(&gfx_rt_color); gimg_free(&gfx_rt_depth);
@@ -621,9 +625,9 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
                  const uint32_t *tex_w, const uint32_t *tex_h, uint32_t w, uint32_t h, const float *clear, int cull,
                  float *color_out, float *depth_out, int *color_keep, int *depth_keep) {
     if (!gfx_init()) return -1;
-    /* (drawing a kept depth texture directly, without the copy, is not right yet: off unless APSI_GFX_DDIRECT=1) */
+    /* a kept depth texture is drawn into directly (no copy, no staging memory); APSI_GFX_DDIRECT=0: the copy */
     static int dd_on = -1;
-    if (dd_on < 0) { const char *e = getenv("APSI_GFX_DDIRECT"); dd_on = e && e[0] == '1'; }
+    if (dd_on < 0) { const char *e = getenv("APSI_GFX_DDIRECT"); dd_on = !(e && e[0] == '0'); }
     if (dd_on && !fs && depth_keep && !depth_out) cull |= GFX_DDIRECT; else cull &= ~GFX_DDIRECT;
     if ((cull & GFX_HALF) && (color_out || color_keep || depth_out || depth_keep)) cull &= ~GFX_HALF;   /* (read back:
                                                                                                     32-bit floats) */
@@ -712,7 +716,7 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     }
     /* the render targets and the framebuffer are kept while the size stays the same (a game's frames) */
     int ddirect = (cull & GFX_DDIRECT) != 0;
-    if (!ddirect && !gfx_targets(w, h, (cull & GFX_HALF) ? 97 : VK_FORMAT_R32G32B32A32_SFLOAT)) goto done;
+    if (!ddirect && !gfx_targets(w, h, !g->color ? 0 : (cull & GFX_HALF) ? 97 : VK_FORMAT_R32G32B32A32_SFLOAT)) goto done;
     uint32_t nsamp = g->color ? gfx_samples(cull) : 1u;
     int ms4 = nsamp > 1;
     if (ms4 && !gfx_ms_targets(nsamp)) goto done;
@@ -799,7 +803,10 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
                 bi[i].buffer = ub[i]->buf; bi[i].offset = 0; bi[i].range = res_size[i];
                 x->descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; x->pBufferInfo = &bi[i];
             } else {
-                ii[i].sampler = gfx_sampler; ii[i].imageView = kinds[i] == 2 ? gfx_tex[res_size[i]].im.view : tex[i].view;
+                int depth_tex = kinds[i] == 2 && (gfx_tex[res_size[i]].fmt == VK_FORMAT_D32_SFLOAT ||
+                                                   gfx_tex[res_size[i]].fmt == VK_FORMAT_D16_UNORM);
+                ii[i].sampler = depth_tex ? gfx_sampler_near : gfx_sampler;
+                ii[i].imageView = kinds[i] == 2 ? gfx_tex[res_size[i]].im.view : tex[i].view;
                 ii[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 x->descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; x->pImageInfo = &ii[i];
             }
@@ -822,6 +829,8 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     vkCmdBeginRenderPass(gfx_cbuf, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(gfx_cbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipe);
     VkViewport vp = {0.0f, (float)h, (float)w, -(float)h, 0.0f, 1.0f};   /* y up, as in OpenGL; row 0 the top */
+    if (cull & GFX_DDIRECT) { vp.y = 0.0f; vp.height = (float)h; }   /* a kept depth texture: rows bottom-up as
+                                                                         every kept texture (v = 0 is the bottom) */
     VkRect2D sc = {{0, 0}, {w, h}};
     vkCmdSetViewport(gfx_cbuf, 0, 1, &vp);
     vkCmdSetScissor(gfx_cbuf, 0, 1, &sc);

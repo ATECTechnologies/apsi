@@ -47,6 +47,7 @@ static const GKey gkeys[] = {
 
 typedef struct {
     int used, closed, w, h, vsync, fullscreen;
+    int saved[4];                                         /* the window's place and size before full screen */
     unsigned char down[GKEYS], pressed[GKEYS], released[GKEYS];
     double mx, my, wheel;
     int buttons, buttons_pressed;
@@ -66,12 +67,42 @@ static void gwin_key(GWin *g, int idx, int is_down) {
 
 #if defined(_WIN32)
 /* ---- Win32 */
+/* F11: full screen (borderless, every pixel of the screen) and back to the window it was, frame and all; the swap
+   chain follows the new size at the next frame, so the picture stays at the screen's own pixels either way */
+static void gwin_toggle_fullscreen(GWin *g) {
+    HMODULE u = LoadLibraryA("user32.dll");
+    if (!u) return;
+    typedef int (*Metric)(int);
+    typedef BOOL (*GetRect)(HWND, RECT *);
+    typedef BOOL (*SetPos)(HWND, HWND, int, int, int, int, UINT);
+    typedef LONG_PTR (*SetLong)(HWND, int, LONG_PTR);
+    Metric gsm = (Metric)GetProcAddress(u, "GetSystemMetrics");
+    GetRect grect = (GetRect)GetProcAddress(u, "GetWindowRect");
+    SetPos spos = (SetPos)GetProcAddress(u, "SetWindowPos");
+    SetLong slong = (SetLong)GetProcAddress(u, "SetWindowLongPtrW");
+    if (!gsm || !grect || !spos || !slong) return;
+    HWND hw = (HWND)g->hwnd;
+    if (!g->fullscreen) {
+        RECT r;
+        if (grect(hw, &r)) { g->saved[0] = r.left; g->saved[1] = r.top; g->saved[2] = r.right - r.left; g->saved[3] = r.bottom - r.top; }
+        slong(hw, -16 /* GWL_STYLE */, (LONG_PTR)(0x80000000L | WS_VISIBLE));          /* WS_POPUP */
+        spos(hw, NULL, 0, 0, gsm(0), gsm(1), 0x0020 | 0x0040 | 0x0004);   /* FRAMECHANGED | SHOWWINDOW | NOZORDER */
+        g->fullscreen = 1;
+    } else {
+        slong(hw, -16, (LONG_PTR)(WS_OVERLAPPEDWINDOW | WS_VISIBLE));
+        int w = g->saved[2] > 0 ? g->saved[2] : 1280, h = g->saved[3] > 0 ? g->saved[3] : 720;
+        spos(hw, NULL, g->saved[2] > 0 ? g->saved[0] : 100, g->saved[3] > 0 ? g->saved[1] : 100, w, h, 0x0020 | 0x0040 | 0x0004);
+        g->fullscreen = 0;
+    }
+}
+
 static LRESULT CALLBACK gwin_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     GWin *g = (GWin *)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (g) switch (m) {
     case WM_CLOSE: g->closed = 1; return 0;
     case WM_SIZE: g->w = LOWORD(lp); g->h = HIWORD(lp); g->stale = 1; return 0;
     case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_KEYUP: case WM_SYSKEYUP:
+        if (m == WM_KEYDOWN && wp == 0x7A /* F11 */ && !(lp & (1L << 30))) gwin_toggle_fullscreen(g);   /* (not repeats) */
         for (int i = 0; gkeys[i].name; i++) if (gkeys[i].vk == (int)wp) gwin_key(g, i, m == WM_KEYDOWN || m == WM_SYSKEYDOWN);
         return 0;
     case WM_MOUSEMOVE: g->mx = (double)(short)LOWORD(lp); g->my = (double)(short)HIWORD(lp); return 0;
