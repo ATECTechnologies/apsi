@@ -263,8 +263,13 @@ fn sdf(mask) = __gfx_sdf(mask)
 
 # ---------------------------------------------------------------- windows (as apsi/gfx.py)
 class Window:
-    fn __init__(self, title="Apsi", width=1280, height=720, vsync=true, aa=1):
+    fn __init__(self, title="Apsi", width=1280, height=720, vsync=true, aa=1, max_fps=0):
         self.aa = aa
+        self.max_fps = float(max_fps if max_fps != none else 0)
+        self.t_last = 0
+        self.t_next = 0
+        self.dt_s = 0.0
+        self.ms = 0.0
         self.id = __gfx_win_open(str(title), int(width), int(height), vsync)
 
     fn open(self) = self.id > 0 and __gfx_win_poll(self.id)
@@ -286,6 +291,26 @@ class Window:
                depth=true, aa=none):
         __gfx_draw(vs, fs, vertices, resources if resources != none else {}, 0, 0, clear,
                    _flags(cull, reverse_z, blend, depth, self.aa if aa == none else aa), false, self.id)
+        self._pace()
+
+    fn _pace(self):
+        var now = __mono_ns()
+        if self.max_fps > 0.0:
+            let period = int(1000000000.0 / self.max_fps)
+            if self.t_next == 0 or now - self.t_next > 4 * period:
+                self.t_next = now
+            self.t_next = self.t_next + period
+            __wait_until_ns(self.t_next, 200000)
+            now = __mono_ns()
+        if self.t_last != 0:
+            let ms = float(now - self.t_last) / 1000000.0
+            self.dt_s = min(ms / 1000.0, 0.1)
+            self.ms = ms if self.ms == 0.0 else self.ms * 0.9 + ms * 0.1
+        self.t_last = now
+
+    fn dt(self) = self.dt_s
+    fn frame_ms(self) = self.ms
+    fn fps(self) = 1000.0 / self.ms if self.ms > 0.0 else 0.0
 
     fn close(self):
         if self.id > 0:
@@ -293,4 +318,5 @@ class Window:
         self.id = 0
 
 
-fn window(title="Apsi", width=1280, height=720, vsync=true, aa=1) = Window(title, width, height, vsync, aa)
+fn window(title="Apsi", width=1280, height=720, vsync=true, aa=1, max_fps=0) = Window(title, width, height, vsync, aa,
+                                                                                    max_fps)

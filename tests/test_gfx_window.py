@@ -144,3 +144,44 @@ def test_keyboard_and_mouse(tmp_path, xserver, engine):
     out, err = p.communicate(timeout=120)
     assert p.returncode == 0, err
     assert out.strip() == '["a pressed", "a released", "click at 100,50", "escape"]'
+
+
+PACED = '''use gfx
+
+@vertex
+fn vs(pos: Vec2):
+    return vec4(pos, 0.0, 1.0)
+
+@fragment
+fn fs() -> Vec4:
+    return vec4(1.0, 1.0, 1.0, 1.0)
+
+let win = gfx.window("paced", 160, 120, vsync=false, aa=4, max_fps=50)
+let tri = [[-0.8, -0.8], [0.8, -0.8], [0.0, 0.8]]
+var frames = 0
+while win.open() and frames < 40:
+    win.present(vs, fs, tri, {})
+    frames += 1
+print(frames, round(win.fps()), win.dt() <= 0.1)
+win.close()
+'''
+
+
+@pytest.mark.parametrize("engine", ["python", "native"])
+def test_max_fps_paces_frames_with_aa(tmp_path, xserver, engine):
+    """max_fps=50: frames on a steady 20 ms clock (fps() 48..52), anti-aliased frames shown"""
+    prog = tmp_path / "paced.apsi"
+    prog.write_text(PACED)
+    env = dict(os.environ, DISPLAY=xserver)
+    if engine == "python":
+        cmd = [sys.executable, "-m", "apsi", "run", "--python", str(prog)]
+    else:
+        out = tmp_path / "out"
+        b = subprocess.run([sys.executable, "-m", "apsi", "build", "--native", str(prog), "-o", str(out)], cwd=ROOT,
+                           capture_output=True, text=True, timeout=900)
+        assert b.returncode == 0, b.stderr[-2000:]
+        cmd = [str(out / "paced")]
+    r = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, r.stderr[-2000:]
+    frames, fps, ok = r.stdout.split()
+    assert frames == "40" and 48 <= int(fps) <= 52 and ok == "true", r.stdout

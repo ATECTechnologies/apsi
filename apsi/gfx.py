@@ -499,8 +499,12 @@ def look_at_relative(eye, target, up):
 class Window:
     """a window drawn with Vulkan: `while win.open():` ... `win.present(vs, fs, vertices, resources)`"""
 
-    def __init__(self, title="Apsi", width=1280, height=720, vsync=True, aa=1):
+    def __init__(self, title="Apsi", width=1280, height=720, vsync=True, aa=1, max_fps=0):
         self.aa = aa
+        self.max_fps = float(max_fps or 0)
+        self._t_last = self._t_next = 0
+        self._dt = 0.0
+        self._ms = 0.0
         L = _load()
         self.id = L.apsi_win_open(str(title).encode(), int(width), int(height), 1 if vsync else 0)
         if self.id <= 0:
@@ -565,6 +569,38 @@ class Window:
         _draw(vs, fs, vertices, resources or {}, 0, 0, clear,
               _flags(cull, reverse_z, blend, depth, self.aa if aa is None else aa), True, window=self.id)
         self._frames += 1
+        self._pace()
+
+    def _pace(self):
+        """frame pacing: with max_fps the frames start on a steady clock (a sleep, then a short spin: even frame
+        times, no drift); dt() is the time a game step should cover, clamped so a hitch does not jump the world"""
+        import time
+        from .rt import _wait_until
+        now = time.perf_counter_ns()
+        if self.max_fps > 0:
+            period = int(1e9 / self.max_fps)
+            if self._t_next == 0 or now - self._t_next > 4 * period:
+                self._t_next = now                             # (first frame, or a long stall: start afresh)
+            self._t_next += period
+            _wait_until(self._t_next)
+            now = time.perf_counter_ns()
+        if self._t_last:
+            ms = (now - self._t_last) / 1e6
+            self._dt = min(ms / 1000.0, 0.1)
+            self._ms = ms if self._ms == 0.0 else self._ms * 0.9 + ms * 0.1
+        self._t_last = now
+
+    def dt(self):
+        """seconds the last frame took (at most 0.1: a sudden load slows the game instead of teleporting it)"""
+        return self._dt
+
+    def frame_ms(self):
+        """milliseconds a frame takes, smoothed over the last frames"""
+        return self._ms
+
+    def fps(self):
+        """frames a second, smoothed"""
+        return 1000.0 / self._ms if self._ms > 0 else 0.0
 
     def close(self):
         if self.id > 0 and _lib is not None:
@@ -578,9 +614,10 @@ class Window:
             pass
 
 
-def window(title="Apsi", width=1280, height=720, vsync=True, aa=1):
-    """aa=4: every frame anti-aliased (4 samples a pixel)"""
-    return Window(title, width, height, vsync, aa)
+def window(title="Apsi", width=1280, height=720, vsync=True, aa=1, max_fps=0):
+    """aa=4: every frame anti-aliased (4 samples a pixel); max_fps: frames paced to at most this rate (steady frame
+    times without vsync); win.dt() / win.fps() / win.frame_ms() measure it"""
+    return Window(title, width, height, vsync, aa, max_fps)
 
 
 # ---------------------------------------------------------------- 2D
