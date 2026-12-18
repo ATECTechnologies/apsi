@@ -2937,6 +2937,9 @@ def _gpu_shaders(prog):
 def compile_c(src, filename="<program>", sources_out=None):
     _EV[0] = 0                               # evolve_deriv_1 … numbered per program: the same source, the same C
     prog = _own_parse(src)
+    if os.environ.get("APSI_HOIST_LOOPS", "1") != "0":
+        from .hoist import hoist_loops            # the script's own loops: functions, so they run natively
+        hoist_loops(prog)
     g = CGen(filename, src)
     g.py_needed = []
     # GPU functions: their SPIR-V with the other machine-code paths (a build); without it, ordinary compiled code
