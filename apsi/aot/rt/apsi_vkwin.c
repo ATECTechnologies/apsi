@@ -55,6 +55,7 @@ typedef struct {
     void *hwnd;                                                      /* Win32 */
     VkSurfaceKHR surface; VkSwapchainKHR swap; VkImage imgs[8]; uint32_t nimg; int32_t fmt; uint32_t sw, sh;
     VkSemaphore acquired[8], done[8]; int stale;          /* per frame in flight; per window image */
+    int hz; long long hz_at;                              /* (the screen's refresh rate, and when it was looked up) */
 } GWin;
 static GWin gwins[8];
 
@@ -149,14 +150,17 @@ static double gwin_dpi_scale(void) {
 
 /* the screen's refresh rate (Hz) where the window is, or 0 */
 static int gwin_refresh(GWin *g) {
-    HMODULE u = LoadLibraryA("user32.dll"), gd = LoadLibraryA("gdi32.dll");
-    if (!u || !gd) return 0;
     typedef HDC (*GetDCf)(HWND);
     typedef int (*RelDCf)(HWND, HDC);
     typedef int (*Capsf)(HDC, int);
-    GetDCf getdc = (GetDCf)GetProcAddress(u, "GetDC");
-    RelDCf reldc = (RelDCf)GetProcAddress(u, "ReleaseDC");
-    Capsf caps = (Capsf)GetProcAddress(gd, "GetDeviceCaps");
+    static GetDCf getdc; static RelDCf reldc; static Capsf caps;
+    if (!getdc) {
+        HMODULE u = LoadLibraryA("user32.dll"), gd = LoadLibraryA("gdi32.dll");
+        if (!u || !gd) return 0;
+        getdc = (GetDCf)GetProcAddress(u, "GetDC");
+        reldc = (RelDCf)GetProcAddress(u, "ReleaseDC");
+        caps = (Capsf)GetProcAddress(gd, "GetDeviceCaps");
+    }
     if (!getdc || !reldc || !caps) return 0;
     HDC dc = getdc((HWND)g->hwnd);
     if (!dc) return 0;
@@ -253,6 +257,7 @@ static struct {
     unsigned long (*InternAtom)(void *, const char *, int);
     int (*SetWMProtocols)(void *, unsigned long, unsigned long *, int);
     int (*Pending)(void *);
+    int (*EventsQueued)(void *, int);
     int (*NextEvent)(void *, AXEvent *);
     unsigned long (*LookupKeysym)(AXInput *, int);
     int (*DestroyWindow)(void *, unsigned long);
@@ -267,7 +272,7 @@ static int x11_load(void) {
     if (!X.lib) { snprintf(vk_err, sizeof vk_err, "window: no libX11 (install X11 or run under a desktop)"); return 0; }
 #define XL(n) *(void **)&X.n = dlsym(X.lib, "X" #n); if (!X.n) { snprintf(vk_err, sizeof vk_err, "window: libX11 has no X%s", #n); X.lib = NULL; return 0; }
     XL(OpenDisplay) XL(DefaultScreen) XL(RootWindow) XL(BlackPixel) XL(CreateSimpleWindow) XL(SelectInput)
-    XL(MapWindow) XL(StoreName) XL(InternAtom) XL(SetWMProtocols) XL(Pending) XL(NextEvent) XL(LookupKeysym)
+    XL(MapWindow) XL(StoreName) XL(InternAtom) XL(SetWMProtocols) XL(Pending) XL(EventsQueued) XL(NextEvent) XL(LookupKeysym)
     XL(DestroyWindow) XL(CloseDisplay) XL(Flush)
 #undef XL
     return 1;
@@ -294,7 +299,9 @@ static int gwin_create(GWin *g, const char *title, int w, int h) {
 }
 
 static void gwin_poll(GWin *g) {
-    while (X.Pending(g->dpy)) {
+    /* events already read, then what has arrived on the socket (QueuedAfterReading): no flush of the request
+       buffer each frame (XPending's flush waited on the display's lock, which the swap chain's presenting holds) */
+    while (X.EventsQueued(g->dpy, 1)) {
         AXEvent e;
         X.NextEvent(g->dpy, &e);
         switch (e.type) {
@@ -514,7 +521,11 @@ int apsi_win_refresh(int id) {
     GWin *g = gwin_get(id);
     if (!g) return 0;
 #if defined(_WIN32)
-    return gwin_refresh(g);
+    /* asked every frame (win.size() carries it): the screen's rate looked up at most twice a second (GetDC and
+       GetDeviceCaps cost far more than a frame should spend on them) */
+    static LARGE_INTEGER f; LARGE_INTEGER c; if (!f.QuadPart) QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    if (!g->hz || c.QuadPart - g->hz_at > f.QuadPart / 2) { g->hz = gwin_refresh(g); g->hz_at = c.QuadPart; }
+    return g->hz;
 #else
     return 0;
 #endif

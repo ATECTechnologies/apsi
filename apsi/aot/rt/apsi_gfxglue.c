@@ -59,7 +59,12 @@ static int64_t gfx_floats(AV v, float *out, int64_t cap) {
         int sp = a_ntmp;
         AV h = to_host(v); A_PUSH(h);
         ATensor *t = TT(h);
-        for (int64_t i = 0; i < t->n && i < cap; i++) out[i] = (float)t_get(t, i);
+        int64_t m = t->n < cap ? t->n : cap;            /* (whole arrays converted in one loop, not one by one) */
+        if (m > 0) {
+            if (t->dt == DT_F32) memcpy(out, t->p, (size_t)m * 4);
+            else if (t->dt == DT_F64) { const double *d = (const double *)t->p; for (int64_t i = 0; i < m; i++) out[i] = (float)d[i]; }
+            else for (int64_t i = 0; i < m; i++) out[i] = (float)t_get(t, i);
+        }
         a_ntmp = sp;
         return t->n;
     }
@@ -299,6 +304,67 @@ BI(lb_gfx_image) {
     return a_obj(t);
 }
 
+/* __gfx_transform(vertices (n, f), m (4x4), pos, normal): the vertices with their position (3 floats at pos) moved
+   by m and their normal (at normal, -1: none) turned by m, everything else as it was: one pass, one new array */
+BI(lb_gfx_transform) {
+    (void)self; (void)kw; (void)n;
+    int sp = a_ntmp;
+    AV vt = is_t(a[0]) ? to_host(a[0]) : t_from(a[0], DT_F64); A_PUSH(vt);
+    ATensor *v = TT(vt);
+    if (v->nd != 2 || v->sh[1] < 3) a_error("ValueError", "gfx.transform: vertices are rows of floats (n, at least 3)");
+    float m[16];
+    if (gfx_floats(a[1], m, 16) != 16) a_error("ValueError", "gfx.transform: a 4 x 4 matrix");
+    int64_t rows = v->sh[0], f = v->sh[1], pos = a[2].i, nor = a[3].i;
+    if (pos < 0 || pos + 3 > f || nor + 3 > f) a_error("ValueError", "gfx.transform: position or normal beyond a row");
+    ATensor *o = t_new(DT_F32, 2, v->sh);
+    float *op = (float *)o->p;
+    for (int64_t r = 0; r < rows; r++) {
+        float *row = op + r * f;
+        if (v->dt == DT_F32) memcpy(row, (float *)v->p + r * f, (size_t)f * 4);
+        else if (v->dt == DT_F64) { const double *d = (const double *)v->p + r * f; for (int64_t k = 0; k < f; k++) row[k] = (float)d[k]; }
+        else for (int64_t k = 0; k < f; k++) row[k] = (float)t_get(v, r * f + k);
+        float x = row[pos], y = row[pos + 1], z = row[pos + 2];
+        row[pos] = m[0] * x + m[1] * y + m[2] * z + m[3];
+        row[pos + 1] = m[4] * x + m[5] * y + m[6] * z + m[7];
+        row[pos + 2] = m[8] * x + m[9] * y + m[10] * z + m[11];
+        if (nor >= 0) {
+            x = row[nor]; y = row[nor + 1]; z = row[nor + 2];
+            row[nor] = m[0] * x + m[1] * y + m[2] * z;
+            row[nor + 1] = m[4] * x + m[5] * y + m[6] * z;
+            row[nor + 2] = m[8] * x + m[9] * y + m[10] * z;
+        }
+    }
+    a_ntmp = sp;
+    return a_obj(o);
+}
+
+/* __gfx_place(vertices, x, y, z, ax, ay, az, degrees, sx, sy, sz): the matrix translate @ rotate(axis, degrees) @
+   scale made here and applied as __gfx_transform does (position from column 0, normal from column 3) */
+BI(lb_gfx_place) {
+    (void)self; (void)kw;
+    if (n < 11) a_error("TypeError", "gfx.place: vertices, position, axis, degrees, scale");
+    double v[10];
+    for (int i = 0; i < 10; i++) {
+        if (a[i + 1].t == T_INT || a[i + 1].t == T_BOOL) v[i] = (double)a[i + 1].i;
+        else if (a[i + 1].t == T_FLOAT) v[i] = a[i + 1].f;
+        else a_error("TypeError", "gfx.place: numbers for the position, axis, angle and scale");
+    }
+    double ax = v[3], ay = v[4], az = v[5], len = sqrt(ax * ax + ay * ay + az * az), h = v[6] * 3.14159265358979323846 / 360.0;
+    double x = 0, y = 0, z = 0, w = 1;
+    if (len > 0) { double s = sin(h) / len; x = ax * s; y = ay * s; z = az * s; w = cos(h); }
+    double r[9] = {1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
+                   2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
+                   2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)};
+    AV m[16];
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) m[i * 4 + j] = a_float(r[i * 3 + j] * v[7 + j]);
+        m[i * 4 + 3] = a_float(v[i]);
+    }
+    m[12] = m[13] = m[14] = a_float(0); m[15] = a_float(1);
+    AV args[4] = {a[0], a_list(16, m), a_int(0), a_int(3)};
+    return lb_gfx_transform(4, args, NULL, A_NONE);
+}
+
 BI(lb_gfx_texture_free) { (void)self; (void)kw; (void)n; if (a[0].t == T_INT) apsi_vk_texture_free((int)a[0].i); return A_NONE; }
 
 /* __gfx_sdf(mask) -> the signed distance field (pixels), a tensor (height, width) */
@@ -355,7 +421,7 @@ BI(lb_gfx_win_close) { (void)self; (void)kw; (void)n; apsi_win_close((int)a[0].i
 BI(lb_gfx_device) { (void)self; (void)kw; (void)n; (void)a; return a_str(apsi_vk_draw_device()); }
 
 static const TEnt gfx_builtins[] = {
-    {"__gfx_draw", lb_gfx_draw}, {"__gfx_texture", lb_gfx_texture}, {"__gfx_texture_free", lb_gfx_texture_free}, {"__gfx_image", lb_gfx_image},
+    {"__gfx_draw", lb_gfx_draw}, {"__gfx_texture", lb_gfx_texture}, {"__gfx_texture_free", lb_gfx_texture_free}, {"__gfx_image", lb_gfx_image}, {"__gfx_transform", lb_gfx_transform}, {"__gfx_place", lb_gfx_place},
     {"__gfx_mesh", lb_gfx_mesh}, {"__gfx_mesh_free", lb_gfx_mesh_free},
     {"__gfx_device", lb_gfx_device}, {"__gfx_sdf", lb_gfx_sdf}, {"__gfx_win_open", lb_gfx_win_open},
     {"__gfx_win_poll", lb_gfx_win_poll}, {"__gfx_win_key", lb_gfx_win_key}, {"__gfx_win_mouse", lb_gfx_win_mouse},

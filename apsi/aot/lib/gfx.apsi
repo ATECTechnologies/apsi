@@ -55,8 +55,10 @@ fn _split(vertices):
                 if isinstance(x, Mesh):
                     ids.append(x.handle)
                 else:
-                    arrs.append(tensor(x))
-            return [concat(arrs, 0) if len(arrs) > 0 else [], ids]
+                    arrs.append(x)
+            if len(arrs) == 1:
+                return [arrs[0], ids]                  # (one array: sent as it is, no copy)
+            return [concat([tensor(x) for x in arrs], 0) if len(arrs) > 0 else [], ids]
     return [vertices, []]
 
 
@@ -118,6 +120,19 @@ fn draw_depth(vs, vertices, resources=none, width=1024, height=1024, cull=false,
     if keep:
         return Texture(r, width, height)
     return r
+
+
+fn transform(vertices, m, pos=0, normal=3):
+    # the vertices (rows of floats) with their position (3 floats from column pos) moved by the 4 x 4 matrix m and
+    # their normal (from column normal; -1: none) turned by it, the rest as it was: in one pass, as float32
+    return __gfx_transform(vertices, m, pos, normal)
+
+
+fn place(vertices, at=[0.0, 0.0, 0.0], axis=[0.0, 1.0, 0.0], degrees=0.0, scale=1.0):
+    # the vertices (position in columns 0-2, normal in 3-5) scaled, turned degrees about axis and moved to at, in
+    # one pass in the runtime (no matrices made in the program): what a moving object needs each frame
+    let s = scale if isinstance(scale, list) or isinstance(scale, tuple) else [scale, scale, scale]
+    return __gfx_place(vertices, at[0], at[1], at[2], axis[0], axis[1], axis[2], degrees, s[0], s[1], s[2])
 
 
 fn image(path):

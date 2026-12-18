@@ -141,12 +141,7 @@ fn box(sx, sy, sz, r, g, b, kind):
         out = out + [corners[0], corners[1], corners[2], corners[0], corners[2], corners[3]]
     return tensor(out)
 
-fn moved(mesh, m):
-    let k = shape(mesh)[0]
-    let mt = transpose(tensor(m))
-    let pos = concat([mesh[:, 0:3], ones([k, 1])], 1) @ mt
-    let nor = concat([mesh[:, 3:6], zeros([k, 1])], 1) @ mt
-    return concat([pos[:, 0:3], nor[:, 0:3], mesh[:, 6:10]], 1)
+fn moved(mesh, m) = gfx.transform(mesh, m)               # (one pass in the runtime: position moved, normal turned)
 
 fn sgn(x) = 1.0 if x >= 0.0 else -1.0
 
@@ -168,6 +163,41 @@ fn label(text, x, y, h, r, g, b, aspect):
     return v
 
 fn centered(text, y, h, r, g, b, aspect) = label(text, -gfx.text_width(text, h, aspect) / 2.0, y, h, r, g, b, aspect)
+
+fn hud_shapes(health, dash, score, hurt, caught, won_k, aspect):
+    var hud = bar(-0.96, 0.88, 0.42, 0.04, health, 0.9 - 0.75 * health, 0.1 + 0.6 * health, 0.08, aspect)
+    hud.extend(bar(-0.96, 0.82, 0.25, 0.022, dash, 0.15, 0.45, 1.0, aspect))
+    for i in range(7):
+        let x0 = 0.62 + i * 0.048
+        hud.extend(rect(x0 - 0.003, 0.875 - 0.003 * aspect, x0 + 0.039, 0.93 + 0.003 * aspect, 0.02, 0.02, 0.025))
+        if i < score:
+            hud.extend(rect(x0, 0.875, x0 + 0.036, 0.93, 0.15, 1.0, 0.45))
+        else:
+            hud.extend(rect(x0, 0.875, x0 + 0.036, 0.93, 0.05, 0.07, 0.06))
+    if hurt:
+        let e = 0.02
+        hud.extend(rect(-1.0, -1.0, 1.0, -1.0 + e * aspect, 0.9, 0.02, 0.0))
+        hud.extend(rect(-1.0, 1.0 - e * aspect, 1.0, 1.0, 0.9, 0.02, 0.0))
+        hud.extend(rect(-1.0, -1.0, -1.0 + e, 1.0, 0.9, 0.02, 0.0))
+        hud.extend(rect(1.0 - e, -1.0, 1.0, 1.0, 0.9, 0.02, 0.0))
+    if caught:
+        hud.extend(rect(-0.42, -0.09, 0.42, 0.12, 0.25, 0.01, 0.01))
+    if won_k >= 0.0:
+        hud.extend(rect(-0.42 * won_k, -0.09, 0.42 * won_k, 0.12, 0.35, 0.22, 0.01))
+    return hud
+
+var text_made = 0
+fn text_slot(slots, name, centred, text, a0, a1, a2, a3, a4, a5, a6=0.0):
+    # words on the display kept on the card for this slot while they stay the same (no new mesh, no new string)
+    let old = slots.get(name)
+    if old != none and old[0] == text:
+        return old[1]
+    if old != none:
+        old[1].free()
+    text_made += 1
+    let m = gfx.mesh(centered(text, a0, a1, a2, a3, a4, a5) if centred else label(text, a0, a1, a2, a3, a4, a5, a6))
+    slots[name] = [text, m]
+    return m
 
 fn cached(slots, name, key, make):
     # a mesh kept for this slot while its key (its words, the screen's shape) stays the same
@@ -347,8 +377,31 @@ fn visible(planes, x, y, z, r):
     return true
 var frames = 0
 var hud_slots = {}
+var hud_aspect = 0.0
 var fps_shown = [0.0, ""]
-while win.open():
+var tm_on = false                                    # APSI_DEMO_TIMING=1: where the program's time goes
+try:
+    tm_on = (getenv("APSI_DEMO_TIMING") or "") == "1"
+except PermissionError:
+    tm_on = false
+var tm_last = 0.0
+var tm_name = ""
+var tm_acc = {}
+var tm_frames = 0
+fn tmark(name):
+    if not tm_on:
+        return
+    let now = magnitude(clock())
+    if tm_name != "":
+        tm_acc[tm_name] = tm_acc.get(tm_name, 0.0) + (now - tm_last)
+    tm_name = name
+    tm_last = now
+
+while true:
+    tmark("poll")
+    if not win.open():
+        break
+    tmark("top")
     if win.pressed("escape") or (max_frames > 0 and frames >= max_frames):
         break
     frames += 1
@@ -405,6 +458,7 @@ while win.open():
     var all = solids + [mover]
     for c in g["crates"]:
         all.append(crate_box(c))
+    tmark("input")
     # ---- input, relative to the camera
     var ix = 0.0
     var iz = 0.0
@@ -464,6 +518,7 @@ while win.open():
     v[1] = max(v[1] - 26.0 * dt, -30.0)
     if g["ground"] and abs(p[0] - mover[0]) < 1.4 and abs(p[1] - (mover[1] + 0.55)) < 0.05 and abs(p[2] - mover[2]) < 1.4:
         p[0] = p[0] + carry
+    tmark("move")
     # ---- move in steps no longer than a tenth of the body, one axis at a time: nothing passes through anything
     let h = 0.4
     let dist = (abs(v[0]) + abs(v[1]) + abs(v[2])) * dt
@@ -501,6 +556,7 @@ while win.open():
                         v[axis] = 0.0
     p[0] = clip(p[0], -14.5, 14.5)
     p[2] = clip(p[2], -14.5, 14.5)
+    tmark("crates")
     # ---- crates: slide with friction, stopped by the level and by each other (stepped too)
     for ci in range(len(g["crates"])):
         let c = g["crates"][ci]
@@ -525,6 +581,7 @@ while win.open():
                 if hit:
                     c[axis] = before
                     c[vk] = -c[vk] * 0.2
+    tmark("hunters")
     # ---- hunters: on the ground only; stomped from above or dashed into: stunned
     for hn in g["hunters"]:
         hn["stun"] = max(hn["stun"] - dt, 0.0)
@@ -556,6 +613,7 @@ while win.open():
                 hn["stun"] = 1.0
     g["hurt"] = max(g["hurt"] - dt, 0.0)
     g["shield"] = max(g["shield"] - dt, 0.0)
+    tmark("turrets")
     # ---- turrets: aim where the player will be (lead by the shot's flight time) and fire; shots fly straight, stop
     # at walls, hurt on a hit unless shielded or dashing
     for tr in g["turrets"]:
@@ -624,90 +682,84 @@ while win.open():
     g["gems"] = left
     if g["score"] == 7 and g["won"] < 0.0:
         g["won"] = t
+    tmark("frame_parts")
     # ---- the frame
-    var parts = [still, moved(mover_mesh, gfx.translate(mover[0], mover[1], mover[2])),
-                 moved(player_mesh, gfx.translate(p[0], p[1], p[2]) @ gfx.rotate([0.0, 1.0, 0.0], t * 40.0))]
+    var parts = [still, gfx.place(mover_mesh, at=mover),
+                 gfx.place(player_mesh, at=p, degrees=t * 40.0)]
     var centers = [[0.0, 0.0, 0.0, -1.0], [mover[0], mover[1], mover[2], 1.5], [p[0], p[1], p[2], 0.7]]   # (x, y, z, radius)
     for gm in g["gems"]:
         let gx = mover[0] if abs(gm[0] - mover_x0) < 0.01 and abs(gm[2] - mover[2]) < 0.01 else gm[0]
         centers.append([gx, gm[1], gm[2], 0.4])
-        parts.append(moved(gem_mesh, gfx.translate(gx, gm[1] + 0.15 * sin(t * 3.0 + gm[0]), gm[2]) @
-                                     gfx.rotate([0.3, 1.0, 0.2], t * 120.0)))
+        parts.append(gfx.place(gem_mesh, at=[gx, gm[1] + 0.15 * sin(t * 3.0 + gm[0]), gm[2]], axis=[0.3, 1.0, 0.2],
+                               degrees=t * 120.0))
     for hn in g["hunters"]:
         let wob = 0.0 if hn["stun"] > 0.0 else 0.12 * abs(sin(t * 10.0 + hn["x"]))
         let squash = 0.5 if hn["stun"] > 0.0 else 1.0
         centers.append([hn["x"], 0.4, hn["z"], 0.7])
-        parts.append(moved(hunter_mesh, gfx.translate(hn["x"], 0.35 * squash + wob, hn["z"]) @
-                                        gfx.scale(1.0, squash, 1.0) @
-                                        gfx.rotate([0.0, 1.0, 0.0], t * (20.0 if hn["stun"] > 0.0 else 300.0))))
+        parts.append(gfx.place(hunter_mesh, at=[hn["x"], 0.35 * squash + wob, hn["z"]],
+                                  degrees=t * (20.0 if hn["stun"] > 0.0 else 300.0), scale=[1.0, squash, 1.0]))
     for c in g["crates"]:
         centers.append([c["x"], 0.5, c["z"], 0.9])
-        parts.append(moved(crate_mesh, gfx.translate(c["x"], 0.5, c["z"])))
+        parts.append(gfx.place(crate_mesh, at=[c["x"], 0.5, c["z"]]))
     for sh in g["shots"]:
         centers.append([sh["x"], sh["y"], sh["z"], 0.3])
-        parts.append(moved(shot_mesh, gfx.translate(sh["x"], sh["y"], sh["z"]) @ gfx.rotate([1.0, 1.0, 0.0], t * 400.0)))
+        parts.append(gfx.place(shot_mesh, at=[sh["x"], sh["y"], sh["z"]], axis=[1.0, 1.0, 0.0], degrees=t * 400.0))
     for sp in g["sparks"]:
         centers.append([sp["x"], sp["y"], sp["z"], 0.1])
-        parts.append(moved(spark_mesh, gfx.translate(sp["x"], sp["y"], sp["z"]) @ gfx.scale(sp["life"] + 0.2)))
+        parts.append(gfx.place(spark_mesh, at=[sp["x"], sp["y"], sp["z"]], scale=sp["life"] + 0.2))
     if sa != none:
         centers.append([sa[0], sa[1], sa[2], 0.5])
-        parts.append(moved(shield_mesh, gfx.translate(sa[0], sa[1] + 0.15 * sin(t * 2.0), sa[2]) @ gfx.rotate([0.0, 1.0, 0.0], t * 90.0)))
+        parts.append(gfx.place(shield_mesh, at=[sa[0], sa[1] + 0.15 * sin(t * 2.0), sa[2]], degrees=t * 90.0))
     if g["shield"] > 0.0:                              # four shards circling the player while it lasts
         for k in range(4):
             let a = t * 4.0 + float(k) * pi / 2.0
             centers.append([p[0], p[1], p[2], 1.2])
-            parts.append(moved(spark_mesh, gfx.translate(p[0] + cos(a) * 0.8, p[1] + 0.2 * sin(t * 6.0 + float(k)), p[2] + sin(a) * 0.8) @ gfx.scale(1.6)))
+            parts.append(gfx.place(spark_mesh, at=[p[0] + cos(a) * 0.8, p[1] + 0.2 * sin(t * 6.0 + float(k)), p[2] + sin(a) * 0.8], scale=1.6))
+    tmark("hud")
     let (w, hh) = win.size()
     let aspect = float(w) / float(max(hh, 1))
     let health = g["health"]
-    var hud = bar(-0.96, 0.88, 0.42, 0.04, health, 0.9 - 0.75 * health, 0.1 + 0.6 * health, 0.08, aspect)
-    hud.extend(bar(-0.96, 0.82, 0.25, 0.022, g["dash"], 0.15, 0.45, 1.0, aspect))
-    for i in range(7):
-        let x0 = 0.62 + i * 0.048
-        hud.extend(rect(x0 - 0.003, 0.875 - 0.003 * aspect, x0 + 0.039, 0.93 + 0.003 * aspect, 0.02, 0.02, 0.025))
-        if i < g["score"]:
-            hud.extend(rect(x0, 0.875, x0 + 0.036, 0.93, 0.15, 1.0, 0.45))
-        else:
-            hud.extend(rect(x0, 0.875, x0 + 0.036, 0.93, 0.05, 0.07, 0.06))
-    if g["hurt"] > 0.0:
-        let e = 0.02
-        hud.extend(rect(-1.0, -1.0, 1.0, -1.0 + e * aspect, 0.9, 0.02, 0.0))
-        hud.extend(rect(-1.0, 1.0 - e * aspect, 1.0, 1.0, 0.9, 0.02, 0.0))
-        hud.extend(rect(-1.0, -1.0, -1.0 + e, 1.0, 0.9, 0.02, 0.0))
-        hud.extend(rect(1.0 - e, -1.0, 1.0, 1.0, 0.9, 0.02, 0.0))
+    tmark("hud_shapes")
+    # the bars and boxes: one mesh, made again only when what they show changes (quantized to a pixel or so)
+    let won_k = min((t - g["won"]) * 2.0, 1.0) if g["won"] >= 0.0 else -1.0
+    let rect_key = f"{round(health * 400.0)}|{round(g['dash'] * 250.0)}|{g['score']}|{g['hurt'] > 0.0}|{health <= 0.0}|{round(won_k * 20.0)}"
+    if hud_aspect != aspect:                           # (a new shape of screen: every piece made again)
+        for k in hud_slots.keys():
+            hud_slots[k][1].free()
+        hud_slots = {}
+        hud_aspect = aspect
+    let shapes = cached(hud_slots, "shapes", rect_key, fn() => hud_shapes(health, g["dash"], g["score"], g["hurt"] > 0.0, health <= 0.0, won_k, aspect))
     # words: what each bar is, the gems, the frame's cost, the state and the keys; each piece kept on the card as a
     # mesh and made again only when its words change (sent every frame, the letters cost more than the world)
+    tmark("hud_words")
     if t - fps_shown[0] >= 0.25 or fps_shown[1] == "":
         fps_shown[0] = t
         fps_shown[1] = f"{round(win.fps())} FPS  {round(win.frame_ms(), 2)} MS"
-    var words = []
-    words.append(cached(hud_slots, "w1", "HEALTH" + f"|{aspect}", fn() => label("HEALTH", -0.96, 0.955, 0.035, 0.9, 0.9, 0.9, aspect)))
-    words.append(cached(hud_slots, "w2", "DASH" + f"|{aspect}", fn() => label("DASH", -0.96, 0.81, 0.025, 0.6, 0.75, 1.0, aspect)))
-    words.append(cached(hud_slots, "w3", f"LEVEL {g['level']}/3  GEMS {g['score']}/7  TOTAL {g['total'] + g['score']}" + f"|{aspect}", fn() => label(f"LEVEL {g['level']}/3  GEMS {g['score']}/7  TOTAL {g['total'] + g['score']}", 0.40, 0.975, 0.035, 0.7, 1.0, 0.8, aspect)))
+    var words = [shapes]
+    words.append(text_slot(hud_slots, "w1", false, "HEALTH", -0.96, 0.955, 0.035, 0.9, 0.9, 0.9, aspect))
+    words.append(text_slot(hud_slots, "w2", false, "DASH", -0.96, 0.81, 0.025, 0.6, 0.75, 1.0, aspect))
+    words.append(text_slot(hud_slots, "w3", false, f"LEVEL {g['level']}/3  GEMS {g['score']}/7  TOTAL {g['total'] + g['score']}", 0.40, 0.975, 0.035, 0.7, 1.0, 0.8, aspect))
     if g["shield"] > 0.0:
-        words.append(cached(hud_slots, "w4", f"SHIELD {round(g['shield'], 1)}" + f"|{aspect}", fn() => label(f"SHIELD {round(g['shield'], 1)}", -0.96, 0.76, 0.03, 0.4, 0.7, 1.0, aspect)))
-    words.append(cached(hud_slots, "fps", fps_shown[1] + f"|{aspect}", fn() => label(fps_shown[1], 0.62, 0.84, 0.025, 0.85, 0.85, 0.85, aspect)))
+        words.append(text_slot(hud_slots, "w4", false, f"SHIELD {round(g['shield'], 1)}", -0.96, 0.76, 0.03, 0.4, 0.7, 1.0, aspect))
+    words.append(text_slot(hud_slots, "fps", false, fps_shown[1], 0.62, 0.84, 0.025, 0.85, 0.85, 0.85, aspect))
     if health <= 0.0:
-        hud.extend(rect(-0.42, -0.09, 0.42, 0.12, 0.25, 0.01, 0.01))
-        words.append(cached(hud_slots, "w5", "CAUGHT" + f"|{aspect}", fn() => centered("CAUGHT", 0.09, 0.09, 1.0, 0.35, 0.3, aspect)))
-        words.append(cached(hud_slots, "w6", "PRESS R TO PLAY AGAIN" + f"|{aspect}", fn() => centered("PRESS R TO PLAY AGAIN", -0.03, 0.04, 0.9, 0.9, 0.9, aspect)))
+        words.append(text_slot(hud_slots, "w5", true, "CAUGHT", 0.09, 0.09, 1.0, 0.35, 0.3, aspect))
+        words.append(text_slot(hud_slots, "w6", true, "PRESS R TO PLAY AGAIN", -0.03, 0.04, 0.9, 0.9, 0.9, aspect))
     if g["won"] >= 0.0:
         let k = min((t - g["won"]) * 2.0, 1.0)
-        hud.extend(rect(-0.42 * k, -0.09, 0.42 * k, 0.12, 0.35, 0.22, 0.01))
         if k >= 1.0:
             if g["level"] < 3:
-                words.append(cached(hud_slots, "w7", f"LEVEL {g['level']} DONE" + f"|{aspect}", fn() => centered(f"LEVEL {g['level']} DONE", 0.09, 0.09, 1.0, 0.85, 0.2, aspect)))
-                words.append(cached(hud_slots, "w8", f"TIME {round(g['won'], 1)} S  -  LEVEL {g['level'] + 1} NEXT" + f"|{aspect}", fn() => centered(f"TIME {round(g['won'], 1)} S  -  LEVEL {g['level'] + 1} NEXT", -0.03, 0.04, 0.95, 0.95, 0.95, aspect)))
+                words.append(text_slot(hud_slots, "w7", true, f"LEVEL {g['level']} DONE", 0.09, 0.09, 1.0, 0.85, 0.2, aspect))
+                words.append(text_slot(hud_slots, "w8", true, f"TIME {round(g['won'], 1)} S  -  LEVEL {g['level'] + 1} NEXT", -0.03, 0.04, 0.95, 0.95, 0.95, aspect))
             else:
-                words.append(cached(hud_slots, "w9", "YOU WIN!" + f"|{aspect}", fn() => centered("YOU WIN!", 0.09, 0.09, 1.0, 0.85, 0.2, aspect)))
-                words.append(cached(hud_slots, "w10", f"ALL 21 GEMS  -  PRESS R" + f"|{aspect}", fn() => centered(f"ALL 21 GEMS  -  PRESS R", -0.03, 0.04, 0.95, 0.95, 0.95, aspect)))
+                words.append(text_slot(hud_slots, "w9", true, "YOU WIN!", 0.09, 0.09, 1.0, 0.85, 0.2, aspect))
+                words.append(text_slot(hud_slots, "w10", true, f"ALL 21 GEMS  -  PRESS R", -0.03, 0.04, 0.95, 0.95, 0.95, aspect))
     if paused:
-        words.append(cached(hud_slots, "w11", "PAUSED" + f"|{aspect}", fn() => centered("PAUSED", 0.05, 0.08, 0.95, 0.95, 0.95, aspect)))
-    words.append(cached(hud_slots, "w12", "WASD MOVE  SPACE JUMP  SHIFT DASH  RIGHT MOUSE / Q E CAMERA  WHEEL ZOOM  P PAUSE  F11 SCREEN" + f"|{aspect}", fn() => label("WASD MOVE  SPACE JUMP  SHIFT DASH  RIGHT MOUSE / Q E CAMERA  WHEEL ZOOM  P PAUSE  F11 SCREEN",
-                     -0.96, -0.935, 0.022, 0.8, 0.8, 0.8, aspect)))
-    parts.append(tensor(hud))
-    centers.append([0.0, 0.0, 0.0, -1.0])                # (the display: always drawn)
+        words.append(text_slot(hud_slots, "w11", true, "PAUSED", 0.05, 0.08, 0.95, 0.95, 0.95, aspect))
+    words.append(text_slot(hud_slots, "w12", false, "WASD MOVE  SPACE JUMP  SHIFT DASH  RIGHT MOUSE / Q E CAMERA  WHEEL ZOOM  P PAUSE  F11 SCREEN",
+                     -0.96, -0.935, 0.022, 0.8, 0.8, 0.8, aspect))
     let verts = [still, concat(parts[1:], 0)]            # (the world kept on the card + what moves this frame)
+    tmark("camera")
     # the camera: behind the player at the chosen angle, following smoothly
     let flat = cos(cam_pitch) * cam_dist
     let goal = [p[0] + sin(cam_yaw) * flat, p[1] + sin(cam_pitch) * cam_dist, p[2] + cos(cam_yaw) * flat]
@@ -719,15 +771,17 @@ while win.open():
     let scene = {"view_proj": view_proj, "light_view_proj": light_proj @ light_view_at(p[0], p[2]),
                  "light_far_view_proj": light_far, "sun_dir": sun_dir,
                  "camera": cam, "lantern": [p[0], p[1] + 1.2, p[2] + 0.5], "time": t}
+    tmark("shadows")
     # the shadow map: drawn into the same texture every frame (nothing made, freed or waited for)
     shadow = gfx.draw_depth(shadow_vs, verts, {"scene": scene}, shadow_res, shadow_res,
                             keep=shadow if shadow != none else true)
     shadow_far = gfx.draw_depth(shadow_far_vs, verts, {"scene": scene}, 1024, 1024,
                                 keep=shadow_far if shadow_far != none else true)
+    tmark("cull_present")
     # the picture: only what the camera can see (the shadow maps above take everything: a thing out of sight still
     # casts its shadow into view)
     let planes = frustum_planes(view_proj)
-    var seen = [still, moved(mover_mesh, gfx.translate(mover[0], mover[1], mover[2]))]
+    var seen = [still, gfx.place(mover_mesh, at=mover)]
     var culled = 0
     for k in range(2, len(parts)):
         let c = centers[k]
@@ -737,10 +791,22 @@ while win.open():
             culled += 1
     var shown = [still, concat(seen[1:], 0)]
     shown.extend(words)
+    tmark("present")
     win.present(vs, fs, shown, {"scene": scene, "shadow_map": shadow, "shadow_far": shadow_far},
                 clear=[0.55, 0.66, 0.80, 1.0], cull=true, aa=aa, scale=scale)
+    tmark("after")
+    if tm_on:
+        tm_frames += 1
+        if tm_frames == 300:
+            var line = "program ms a frame:"
+            for k in tm_acc.keys():
+                line = line + f" {k} {tm_acc[k] * 1000.0 / 300.0:.3f}"
+            write_err(line + f" (texts made {text_made})\n")
+            tm_acc = {}
+            tm_frames = 0
     if frames % 20 == 0:
         let state = "YOU WIN - R plays again" if g["won"] >= 0.0 else ("CAUGHT - R plays again" if health <= 0.0 else ("PAUSED" if paused else f"health {round(health * 100)} %"))
         win.title(f"Gem Run - gems {g['score']} / 7 - {state} - {round(win.fps())} fps ({win.refresh_rate()} Hz screen) {round(win.frame_ms(), 2)} ms - aa {aa}, scale {scale} - {w}x{hh} - {culled} out of view not drawn")
+    tmark("title")
 win.close()
 print("gems", g["score"], "of 7, health", round(g["health"], 2), ",", frames, "frames,", round(win.fps()), "fps")

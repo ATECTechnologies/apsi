@@ -307,6 +307,34 @@ def image(path):
     return rgba.astype(np.float64) / 255.0
 
 
+def transform(vertices, m, pos=0, normal=3):
+    """the vertices (rows of floats) with their position (3 floats from column pos) moved by the 4 x 4 matrix m and
+    their normal (from column normal; -1: none) turned by it, the rest as it was (float32)"""
+    v = np.array(vertices, dtype=np.float32, copy=True)
+    m = np.asarray(m, dtype=np.float32).reshape(4, 4)
+    if v.ndim != 2 or v.shape[1] < pos + 3 or v.shape[1] < normal + 3:
+        raise RuntimeErr("gfx.transform: vertices are rows of floats, with room for the position and normal")
+    p = v[:, pos:pos + 3].copy()
+    v[:, pos:pos + 3] = p @ m[:3, :3].T + m[:3, 3]
+    if normal >= 0:
+        v[:, normal:normal + 3] = v[:, normal:normal + 3] @ m[:3, :3].T
+    return v
+
+
+def place(vertices, at=(0.0, 0.0, 0.0), axis=(0.0, 1.0, 0.0), degrees=0.0, scale=1.0):
+    """the vertices (position in columns 0-2, normal in 3-5) scaled, turned degrees about axis and moved to at"""
+    s = scale if isinstance(scale, (list, tuple)) else (scale, scale, scale)
+    ax = np.asarray(axis, float); n = np.linalg.norm(ax); h = math.radians(float(degrees)) / 2.0
+    x = y = z = 0.0; w = 1.0
+    if n > 0:
+        x, y, z = ax * (math.sin(h) / n); w = math.cos(h)
+    r = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                  [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                  [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]) * np.asarray(s, float)
+    m = np.eye(4); m[:3, :3] = r; m[:3, 3] = [float(at[0]), float(at[1]), float(at[2])]
+    return transform(vertices, m)
+
+
 def texture(image):
     """the image (height, width, 1..4 channels) as a texture on the card, uploaded once"""
     t, w, h = _texture(image, "image")
@@ -851,7 +879,7 @@ def sdf(mask):
 
 
 def module():
-    return {"draw": draw, "draw_depth": draw_depth, "texture": texture, "image": image, "device": device, "perspective": perspective,
+    return {"draw": draw, "draw_depth": draw_depth, "texture": texture, "image": image, "transform": transform, "place": place, "device": device, "perspective": perspective,
             "ortho": ortho, "look_at": look_at, "perspective_reverse_z": perspective_reverse_z,
             "translate": translate, "scale": scale, "normal_matrix": normal_matrix, "rotate": rotate, "quat": quat, "quat_mul": quat_mul,
             "quat_normalize": quat_normalize, "quat_rotate": quat_rotate, "quat_matrix": quat_matrix,
