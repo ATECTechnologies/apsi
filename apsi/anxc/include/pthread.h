@@ -18,11 +18,18 @@ typedef unsigned long pthread_key_t;
 #define PTHREAD_ONCE_INIT {0x30B1BCBA, {0}}
 #else
 typedef unsigned long pthread_t;
+#ifdef __aarch64__                                        /* (glibc AArch64: larger mutex, attributes) */
+typedef union { char __size[48]; long __align; } pthread_mutex_t;
+typedef union { char __size[64]; long __align; } pthread_attr_t;
+typedef union { char __size[8]; int __align; } pthread_mutexattr_t;
+typedef union { char __size[8]; int __align; } pthread_condattr_t;
+#else
 typedef union { char __size[40]; long __align; } pthread_mutex_t;
-typedef union { char __size[48]; long long __align; } pthread_cond_t;
 typedef union { char __size[56]; long __align; } pthread_attr_t;
 typedef union { char __size[4]; int __align; } pthread_mutexattr_t;
 typedef union { char __size[4]; int __align; } pthread_condattr_t;
+#endif
+typedef union { char __size[48]; long long __align; } pthread_cond_t;
 typedef union { char __size[56]; long __align; } pthread_rwlock_t;
 typedef int pthread_once_t;
 typedef unsigned int pthread_key_t;

@@ -25,6 +25,13 @@ struct stat { int st_dev; unsigned short st_mode; unsigned short st_nlink; unsig
 #define st_mtime st_mtimespec.tv_sec
 #define st_ctime st_ctimespec.tv_sec
 #define st_mtim st_mtimespec
+#elif defined(__aarch64__)
+struct stat { unsigned long st_dev, st_ino; unsigned int st_mode, st_nlink, st_uid, st_gid; unsigned long st_rdev, __pad1;
+              long st_size; int st_blksize, __pad2; long st_blocks; struct timespec st_atim, st_mtim, st_ctim;
+              int __unused_[2]; };                         /* (the generic layout of AArch64) */
+#define st_atime st_atim.tv_sec
+#define st_mtime st_mtim.tv_sec
+#define st_ctime st_ctim.tv_sec
 #else
 struct stat { unsigned long st_dev; unsigned long st_ino; unsigned long st_nlink; unsigned int st_mode; unsigned int st_uid;
               unsigned int st_gid; int __pad0; unsigned long st_rdev; long st_size; long st_blksize; long st_blocks;

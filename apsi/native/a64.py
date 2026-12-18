@@ -753,6 +753,16 @@ class FnGen:
             if _scalar(arg.type):
                 cand[id(arg)] = arg
                 pos[id(arg)] = 0
+        livev = dict(cand)                                  # (live ranges of every value: shared frame slots)
+        for bb in blocks:
+            for ins in bb.instructions:
+                if id(ins) not in livev and _tn(ins.type) != "VoidType" and ins.opname != "alloca" and \
+                        id(ins) not in self.skip:
+                    livev[id(ins)] = ins
+        for arg in self.fn.args:
+            if id(arg) not in livev:
+                livev[id(arg)] = arg
+                pos[id(arg)] = 0
         for k, c in self.early.items():
             if k in cand:
                 pos[k] = pos[id(c)]                         # (written at the call)
@@ -769,7 +779,7 @@ class FnGen:
             for ins in bb.instructions:
                 if ins.opname == "phi":
                     for v, blk in ins.incomings:
-                        if id(v) in cand:
+                        if id(v) in livev:
                             phi_out[id(blk)].add(id(v))
                             use_at.setdefault(id(v), []).append(end[id(blk)])
                     defined.add(id(ins))
@@ -777,7 +787,7 @@ class FnGen:
                 if id(ins) in self.early:
                     continue                                # (its operand is the call: nothing read here)
                 for v in ins.operands:
-                    if id(v) in cand:
+                    if id(v) in livev:
                         use_at.setdefault(id(v), []).append(pos[id(ins)])
                         if id(v) not in defined:
                             gen[id(bb)].add(id(v))
@@ -807,8 +817,8 @@ class FnGen:
                 if out != live_out[k] or inn != live_in[k]:
                     live_out[k], live_in[k] = out, inn
                     changed = True
-        lo = {k: pos[k] for k in cand}
-        hi = {k: max(use_at.get(k, [pos[k]])) for k in cand}
+        lo = {k: pos[k] for k in livev}
+        hi = {k: max(use_at.get(k, [pos[k]])) for k in livev}
         for bb in blocks:
             for k in live_in[id(bb)]:
                 if k in lo:                                 # (live before the block's first instruction: a call
@@ -818,11 +828,12 @@ class FnGen:
                     hi[k] = max(hi[k], end[id(bb)])
         for bb in blocks:
             for ins in bb.instructions:
-                if ins.opname == "phi" and id(ins) in cand:
+                if ins.opname == "phi" and id(ins) in livev:
                     for _, pb in ins.incomings:
                         if id(pb) in end:
                             lo[id(ins)] = min(lo[id(ins)], end[id(pb)])
                             hi[id(ins)] = max(hi[id(ins)], end[id(pb)])
+        self.live_lo, self.live_hi = lo, hi
         across = {k for k in cand if any(lo[k] < c < hi[k] or (lo[k] < c and c == hi[k] and False) for c in calls)}
         # (a value read by the call itself is read before it: not across)
         depth = self.depths()
@@ -974,13 +985,40 @@ class FnGen:
         self.save_at = self.out + self.alloc(8 * nsave) if nsave else 0
         self.va_save = self.out + self.alloc(192, 16) if getattr(self, "variadic", False) else None   # x0-x7, q0-q7
         self.rtmp = self.out + self.alloc(64, 16)           # (a constant struct returned: built here)
-        # every value without a register gets its slot now (frame size known before the prologue)
+        # every value without a register gets its slot now (frame size known before the prologue); values whose
+        # live ranges do not meet share one (smaller frames: deeper recursion, fewer cache lines)
+        lo, hi = getattr(self, "live_lo", None), getattr(self, "live_hi", None)
+        want = []
         for bb in fn.blocks:
             for ins in bb.instructions:
                 if _tn(ins.type) != "VoidType" and ins.opname not in ("store", "br", "ret", "alloca") and \
-                        id(ins) not in self.loc:
-                    self.slot(ins)
-        nphi = sum(_slot(p.type) for bb in fn.blocks for p in bb.instructions if p.opname == "phi")
+                        id(ins) not in self.loc and id(ins) not in self.slots:
+                    want.append(ins)
+        if lo is None:
+            for ins in want:
+                self.slot(ins)
+        else:
+            shared = [v for v in want if id(v) in lo]
+            for v in want:
+                if id(v) not in lo:
+                    self.slot(v)
+            shared.sort(key=lambda v: (lo[id(v)], id(v)))
+            free, active = {}, []
+            import heapq
+            for v in shared:
+                k = id(v)
+                while active and active[0][0] < lo[k]:
+                    _, _, kk, off = heapq.heappop(active)
+                    free.setdefault(kk, []).append(off)
+                sz, al = size_align(v.type)
+                key = (max(sz, 8) + 7) // 8 * 8, max(al, 8)
+                if free.get(key):
+                    off = free[key].pop()
+                else:
+                    off = self.alloc(key[0], key[1])
+                self.slots[k] = off
+                heapq.heappush(active, (hi[k], id(v), key, off))
+        nphi = max([sum(_slot(p.type) for p in bb.instructions if p.opname == "phi") for bb in fn.blocks] or [0])
         self.ptmp_size = nphi
         self.ptmp = self.out + self.alloc(nphi) if nphi else 0   # parallel copies (phis) through memory
         frame = (self.out + self.frame + getattr(self, "extra_frame", 0) + 15) // 16 * 16

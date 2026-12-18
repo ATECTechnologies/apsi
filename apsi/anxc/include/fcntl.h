@@ -38,6 +38,10 @@ int open(const char *, int, ...); int fcntl(int, int, ...); int creat(const char
 #define O_APPEND 02000
 #define O_NONBLOCK 04000
 #define O_CLOEXEC 02000000
+#ifdef __aarch64__
+#define O_DIRECTORY 040000                                /* (AArch64) */
+#else
 #define O_DIRECTORY 0200000
+#endif
 #endif
 #endif
