@@ -227,6 +227,15 @@ def warm(cache_root, targets=None):
 def _compile_many(jobs, quick=False):
     """[(C file, object[, extra environment])] compiled side by side, one process each (as many at once as there
     are cores)"""
+    if len(jobs) == 1 and len(jobs[0]) == 2 and os.environ.get("APSI_ANX_INPROC", "1") != "0":
+        # one file for this machine: compiled here (a new process would cost a second Python start, ~0.2 s)
+        try:
+            compile_c_file(jobs[0][0], jobs[0][1], quick=quick)
+            return
+        except AnxUnsupported:
+            raise
+        except Exception as e:                              # noqa: BLE001 - reported as the process would
+            raise AnxUnsupported(f"{os.path.basename(jobs[0][0])}: {type(e).__name__}: {e}")
     env = dict(os.environ, PYTHONPATH=os.path.dirname(ANX) + os.pathsep + os.environ.get("PYTHONPATH", ""))
     width = max(1, os.cpu_count() or 1)
     errs, full, running, todo = [], [], [], list(jobs)
