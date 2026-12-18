@@ -1,0 +1,12 @@
+use plot
+let xs = [float(i) * 0.1 for i in range(100)]
+var p = plot.figure("Waves", xlabel="t (s)", ylabel="value")
+p.line(xs, [sin(x) for x in xs], label="sin")
+p.line(xs, [cos(x) for x in xs], label="cos")
+p.scatter(xs, [sin(x) * 0.5 for x in xs], label="half")
+p.save("waves.svg")
+plot.figure("Bars").bars(["a", "b", "c"], [3, 5, 2]).save("bars.svg")
+plot.figure("Histogram").hist(randn(5000, seed=1), bins=40).save("hist.svg")
+plot.training([2.0 * exp(-float(i) / 30.0) + 0.05 for i in range(200)], "train.svg")
+plot.figure("Log", ylog=true).line([10.0 ** (-float(i) / 10.0) for i in range(60)], label="error").save("log.svg")
+print("ok")
