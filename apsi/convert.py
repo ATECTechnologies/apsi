@@ -1870,19 +1870,28 @@ def cmd_convert(args):
             pass
         paths = roots or paths
     jobs = []
+    copies = []
     for p in paths:
         if os.path.isdir(p):
+            # a folder becomes one new folder beside it (NAME-apsi): the converted code and the project's other
+            # files (data, images, configuration) in the same places, nothing written into the original
+            dest = args.output or (os.path.abspath(p).rstrip(os.sep) + "-apsi")
+            if getattr(args, "in_place", False):
+                dest = None
             for root, dirs, files in os.walk(p):
                 dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("__pycache__", "venv", ".venv",
-                                                                                   "node_modules", "build", "dist")]
+                                                                                   "node_modules", "build", "dist")
+                           and not (dest and os.path.abspath(os.path.join(root, d)) == os.path.abspath(dest))]
                 for f in sorted(files):
+                    src = os.path.join(root, f)
+                    rel = os.path.relpath(src, p)
                     if f.endswith((".py", ".ipynb")):
-                        src = os.path.join(root, f)
                         if excl and _excluded(src, p, excl):
                             continue
-                        rel = os.path.relpath(src, p)
-                        out = os.path.join(args.output, rel) if args.output else src
+                        out = os.path.join(dest, rel) if dest else src
                         jobs.append((src, os.path.splitext(out)[0] + ".apsi"))
+                    elif dest and not f.startswith(".") and not f.endswith((".pyc", ".pyo")):
+                        copies.append((src, os.path.join(dest, rel)))
         elif os.path.isfile(p):
             out = args.output if args.output and not os.path.isdir(args.output) else (
                 os.path.join(args.output, os.path.basename(p)) if args.output else p)
@@ -1893,6 +1902,13 @@ def cmd_convert(args):
     if not jobs:
         print("apsi convert: no .py or .ipynb files found", file=sys.stderr)
         return 2
+    if copies and not args.stdout:
+        import shutil
+        for src, out in copies:
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            if not os.path.exists(out) or os.path.getmtime(out) < os.path.getmtime(src):
+                shutil.copy2(src, out)
+        print(f"copied {len(copies)} other files into {os.path.dirname(os.path.commonpath([o for _, o in copies])) if len(copies) > 1 else os.path.dirname(copies[0][1])}")
     only = getattr(args, "only", False)
     named = {os.path.abspath(a) for a, _b in jobs}
     keep_local = (lambda path: os.path.abspath(path) not in named) if only else None
@@ -2073,7 +2089,9 @@ def add_parser(sub):
     p = sub.add_parser("convert", help="translate Python files, Jupyter notebooks or folders into Apsi (numpy, math, "
                                        "torch, … mapped)")
     p.add_argument("paths", nargs="+", help=".py or .ipynb files, or folders")
-    p.add_argument("-o", "--output", help="output file or folder (default: next to each .py file)")
+    p.add_argument("-o", "--output", help="output file or folder (default: a file next to it; a folder becomes a new "
+                                          "folder NAME-apsi beside it, with its other files)")
+    p.add_argument("--in-place", action="store_true", help="a folder: write the .apsi files next to the .py files")
     p.add_argument("--stdout", action="store_true", help="print the Apsi code instead of writing files")
     p.add_argument("--run", action="store_true", help="run the result (single file) when it checks cleanly")
     p.add_argument("--no-check", action="store_true", help="do not run the Apsi checker on the result")

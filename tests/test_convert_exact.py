@@ -116,7 +116,13 @@ class Scopes(unittest.TestCase):
             self.assertIn("would write 5 files", plan.stdout)
             self.assertEqual(self.converted(td), [])                      # --plan writes nothing
             self.assertEqual(apsi("convert", main, "--project", "--exclude", "tests/*").returncode, 0)
-            self.assertEqual(self.converted(td), ["helper.apsi", "main.apsi", "pkg/__init__.apsi", "pkg/util.apsi"])
+            out = td.rstrip(os.sep) + "-apsi"                             # a new folder beside the project
+            try:
+                self.assertEqual(self.converted(td), [])
+                self.assertEqual(self.converted(out), ["helper.apsi", "main.apsi", "pkg/__init__.apsi", "pkg/util.apsi"])
+            finally:
+                import shutil
+                shutil.rmtree(out, ignore_errors=True)
 
 
 class Libraries(unittest.TestCase):
