@@ -37,7 +37,7 @@ P="$BUILD/deb/apsi_${V}_all"
 mkdir -p "$P/DEBIAN" "$P/usr/bin" "$P/usr/lib/python3/dist-packages/apsi" "$P/usr/share/doc/apsi" "$P/usr/share/apsi"
 cp apsi/*.py apsi/MANIFEST.json "$P/usr/lib/python3/dist-packages/apsi/"
 # every subpackage at any depth (apsi/native, apsi/aot, its C runtime and the native standard library), no caches
-(cd apsi && find . -type f \( -name '*.py' -o -name '*.c' -o -name '*.h' -o -name '*.json' -o -name '*.ptx.gz' -o -name '*.apsi' \) \
+(cd apsi && find . -type f \( -name '*.py' -o -name '*.c' -o -name '*.h' -o -name '*.json' -o -name '*.ptx.gz' -o -name '*.json.gz' -o -name '*.apsi' \) \
    ! -path '*__pycache__*' | while read -r f; do
      mkdir -p "$P/usr/lib/python3/dist-packages/apsi/$(dirname "$f")"
      cp "$f" "$P/usr/lib/python3/dist-packages/apsi/$f"

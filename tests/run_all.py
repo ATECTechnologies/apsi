@@ -7,10 +7,13 @@ Stages (in this order; each one runs even when an earlier one failed):
   handoff    every point of the 3.09.5 work list, one PASS / FAIL / SKIP line each (tests/handoff_check.py)
   host       every test file of apsi run, one pytest per file
   native     every native test: each program built to an executable must print what apsi run prints
+  anx        ANX itself: x86-64 code, its printf, the in-process loader, one program built for Linux (ELF),
+             Windows (PE) and macOS (Mach-O) from this machine, each checked (and run where this machine can)
   examples   every example under apsi run and as a native program: the same output
   stress     many clients and tasks at once, memory over long runs, hostile files, fuzzing, the sandbox
   speed      tests/speed/*.apsi: start-up, integer loops, calls, lists, dicts and strings, objects, text, tensors,
              native against apsi run (the same output, then the time of each, best of three)
+  pythons    every other Python 3.11-3.14 installed here: Apsi imports, runs a program, builds one with ANX
   security   permissions, signed packages, the servers, file formats, the fuzzers
   gpu        apsi cuda, the GPU test files, the card from a native program (exact, own kernels, tf32, bf16),
              the GPU examples, speed against apsi run
@@ -32,7 +35,8 @@ PY = sys.executable
 WIN = os.name == "nt"
 EXE = ".exe" if WIN else ""
 
-STAGES = ["env", "toolchain", "handoff", "host", "native", "examples", "stress", "speed", "servers", "security", "gpu"]
+STAGES = ["env", "toolchain", "handoff", "host", "native", "anx", "examples", "stress", "speed", "servers", "security",
+          "pythons", "gpu"]
 SECURITY = ["test_security.py", "test_modelpack.py", "test_ai_server.py", "test_web.py", "test_websocket.py",
             "test_native_fuzz.py", "test_venv.py"]
 OWN_STAGE = {"test_native_aot.py", "test_stress.py"} | set(SECURITY)
@@ -187,6 +191,85 @@ def stage_host(r):
 
 def stage_native(r):
     r.pytest("native", os.path.join(HERE, "test_native_aot.py"))
+
+
+def stage_anx(r):
+    """one program built for each system ANX writes, from this machine: Linux (ELF), Windows (PE), macOS (Mach-O)"""
+    prog = os.path.join(ROOT, "examples", "01_hello.apsi")
+    want = subprocess.run([PY, "-m", "apsi", "run", "--python", prog], capture_output=True, text=True, timeout=600,
+                          env=r.env, cwd=ROOT).stdout
+    here = "windows" if WIN else "macos" if sys.platform == "darwin" else "linux"
+    x64 = platform.machine().lower() in ("x86_64", "amd64")
+    for system, target, magic in (("linux", "x86_64-linux-gnu", b"\x7fELF"), ("windows", "x86_64-windows-gnu", b"MZ"),
+                                  ("macos", "x86_64-apple-darwin", b"\xcf\xfa\xed\xfe")):
+        log = r.log_path("anx_" + system)
+        out = os.path.join(r.out, "anx_" + system)
+        env = dict(r.env, APSI_BACKEND="anx")
+        rc, sec = r.sh([PY, "-m", "apsi", "build", "--native", prog, "-o", out, "--name", "hello", "--target", target],
+                       log, timeout=1800, env=env)
+        exe = os.path.join(out, "hello" + (".exe" if system == "windows" else ""))
+        if rc != 0 or not os.path.exists(exe):
+            r.item("anx", f"build for {system}", "FAIL", sec, _last(log))
+            continue
+        with open(exe, "rb") as fh:
+            head = fh.read(4)
+        if not head.startswith(magic):
+            r.item("anx", f"build for {system}", "FAIL", sec, f"not a {system} program: {head!r}")
+            continue
+        runner = None
+        if system == here and x64:
+            runner = [exe]
+        elif system == "macos" and here == "linux" and x64:
+            runner = [PY, os.path.join(HERE, "macho_run.py"), exe]          # (loaded as dyld would)
+        elif system == "macos" and here == "macos":
+            runner = [exe]                                                   # (Rosetta 2 on Apple silicon)
+        if runner is None:
+            r.item("anx", f"build for {system}", "PASS", sec, "built and checked (runs on that system)")
+            continue
+        got = subprocess.run(runner, capture_output=True, text=True, timeout=600, cwd=out)
+        ok = got.returncode == 0 and got.stdout == want
+        r.item("anx", f"build for {system} and run", "PASS" if ok else "FAIL", sec,
+               "the same output as apsi run --python" if ok else f"printed {got.stdout[:80]!r} {got.stderr[-200:]!r}")
+
+
+def _pythons():
+    """other Pythons 3.11-3.14 on this machine: [(version, path)]"""
+    found, seen = [], set()
+    for v in ("3.11", "3.12", "3.13", "3.14"):
+        cands = [["py", "-" + v]] if WIN else [["python" + v]]
+        for c in cands:
+            if not shutil.which(c[0]):
+                continue
+            try:
+                p = subprocess.run(c + ["-c", "import sys; print(sys.executable)"], capture_output=True, text=True,
+                                   timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            exe = p.stdout.strip()
+            if p.returncode == 0 and exe and os.path.realpath(exe) not in seen:
+                seen.add(os.path.realpath(exe))
+                found.append((v, exe))
+    return found
+
+
+def stage_pythons(r):
+    pys = _pythons()
+    if not pys:
+        r.item("pythons", "Python 3.11-3.14", "SKIP", 0.0, "no other Python found (py launcher / python3.X)")
+        return
+    prog = os.path.join(ROOT, "examples", "01_hello.apsi")
+    for v, exe in pys:
+        log = r.log_path("python_" + v)
+        env = dict(r.env)
+        rc1, s1 = r.sh([exe, "-c", "import apsi, sys; print(apsi.__version__, sys.version)"], log, env=env, timeout=300)
+        rc2, s2 = r.sh([exe, "-m", "apsi", "run", prog], log, env=dict(env, APSI_BUILD_WAIT="900"), timeout=1800,
+                       append=True)
+        out = os.path.join(r.out, "py" + v.replace(".", ""))
+        rc3, s3 = r.sh([exe, "-m", "apsi", "build", "--native", prog, "-o", out], log, env=env, timeout=1800,
+                       append=True)
+        ok = rc1 == 0 and rc2 == 0 and rc3 == 0
+        r.item("pythons", f"Python {v}", "PASS" if ok else "FAIL", s1 + s2 + s3,
+               f"{exe}: import, apsi run, apsi build (ANX)" if ok else _last(log))
 
 
 def stage_examples(r):

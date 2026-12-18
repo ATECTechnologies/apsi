@@ -4,7 +4,9 @@ rem Default (build + every test, the tests several at a time):
 rem   1 tidy Downloads (only the Apsi 3.09.5 work folders it made itself)   2 download dev/3.09.5
 rem   3 setup.ps1 -Installer -SkipTests   4 smoke test (apsi run, apsi run --python and a native build print the same)
 rem   5 the installer into apsi-3.09.5-windows\   6 every test: tests/run_all.py (the 3.09.5 list, every test file,
-rem     native programs, every example on both engines, stress, security, the card), speed stage left for "bench"
+rem     native programs, ANX (one program built for Windows, Linux and macOS), every example on both engines,
+rem     stress, the servers under load, security, every Python 3.11-3.14 installed (py launcher), the card);
+rem     the speed stage is left for "bench"
 rem   At the end: the verdict (PASS / FAIL counts and every FAIL line) on screen and in apsi-3.09.5-work\LOG.txt
 rem "BUILD_AND_BENCH_APSI_3.09.5.bat bench" only measures: the GPU bench in turns 2.6.6 -> 3.09.5 -> 2.6.6 (needs
 rem   main = 2.6.6, downloaded then) and the native speed stage. It never rebuilds and never deletes the installer.
@@ -43,7 +45,7 @@ echo Apsi 3.09.5 build and bench - %DATE% %TIME% > "%LOG%"
 
 rem ---------------------------------------------------------------- 1 tidy (only what this script makes)
 call :step "1 tidy Downloads"
-for %%F in ("%DL%\BUILD_AND_BENCH_APSI_2.6.6.bat" "%DL%\UPDATE_APSI_SITE_2.6.6_FINAL.bat") do if exist %%F del /q %%F
+for %%F in ("%DL%\BUILD_AND_BENCH_APSI_2.6.6.bat" "%DL%\UPDATE_APSI_SITE_2.6.6_FINAL.bat" "%DL%\BUILD_AND_BENCH_APSI_3.07.2.bat") do if exist %%F del /q %%F
 if exist "%SRC%" rmdir /s /q "%SRC%"
 if exist "%OLD%" rmdir /s /q "%OLD%"
 if exist "%WORK%\tests" rmdir /s /q "%WORK%\tests"
@@ -56,7 +58,11 @@ call :fetch "dev/3.09.5" "%SRC%" || goto failed
 rem ---------------------------------------------------------------- 3 setup with the installer
 call :step "3 setup.ps1 -Installer -SkipTests"
 pushd "%SRC%"
-powershell -NoProfile -ExecutionPolicy Bypass -File setup.ps1 -Installer -SkipTests >> "%LOG%" 2>&1 || (popd & goto failed)
+powershell -NoProfile -ExecutionPolicy Bypass -File setup.ps1 -Installer -SkipTests >> "%LOG%" 2>&1
+if errorlevel 1 (
+  echo setup.ps1 -Installer failed ^(Node.js or NSIS missing?^): Apsi without the installer, the tests still run>> "%LOG%"
+  powershell -NoProfile -ExecutionPolicy Bypass -File setup.ps1 -SkipTests >> "%LOG%" 2>&1 || (popd & goto failed)
+)
 set "PY=%SRC%\.venv\Scripts\python.exe"
 popd
 
@@ -82,8 +88,9 @@ copy /y "%SRC%\dist\ApsiSetup-3.09.5-x64.exe" "%WIN%\" >> "%LOG%" 2>&1
 copy /y "%SRC%\dist\*.vsix" "%WIN%\" >nul 2>&1
 
 rem ---------------------------------------------------------------- 6 every test, several at a time
-call :step "6 every test (tests/run_all.py: the 3.09.5 list, test files, native, examples, stress, security, card)"
-"%PY%" "%SRC%\tests\run_all.py" --out "%WORK%\tests" --skip speed,examples >> "%LOG%" 2>&1
+call :step "6 every test (tests/run_all.py: the 3.09.5 list, test files, native, ANX, examples, stress, servers, security, Pythons, card)"
+echo   (a few hours: every line also goes to %WORK%\tests\SUMMARY.txt as it happens)
+"%PY%" "%SRC%\tests\run_all.py" --out "%WORK%\tests" --skip speed >> "%LOG%" 2>&1
 copy /y "%WORK%\tests\HANDOFF_CHECK.txt" "%WORK%\" >nul 2>&1
 call :step "verdict"
 findstr /b /c:"TOTAL" "%WORK%\tests\SUMMARY.txt" >> "%LOG%"
@@ -111,7 +118,7 @@ timeout /t 20 /nobreak >nul
 call :bench_one "2.6.6" "%OLD%" c
 findstr /c:"hold the temperature" "%BENCH%\*.log" >nul || echo WARNING: no "fans ... hold the temperature" line: these bench runs are not valid>> "%LOG%"
 
-call :step "9 native speed (own runtime against apsi run --python)"
+call :step "9 native speed (ANX programs against apsi run --python: loops, calls, text, objects, tensors, matmul / gemv)"
 "%PY%" "%SRC%\tests\run_all.py" --only speed --out "%WORK%\speed" >> "%LOG%" 2>&1
 type "%WORK%\speed\SUMMARY.txt" >> "%LOG%" 2>nul
 

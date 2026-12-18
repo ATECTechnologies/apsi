@@ -90,9 +90,18 @@ def dll_exports(dlls=None, cache=None):
     if cache and os.path.isfile(cache):
         with open(cache, encoding="utf-8") as fh:
             got = json.load(fh)
-        if got.get("dlls") == dlls:
+        if got.get("dlls") == dlls and got.get("exports"):
             return got["exports"]
     sysdir = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+    if not os.path.isdir(sysdir):                     # (another system: a cross build) the table Apsi carries,
+        import gzip                                   # read from Windows 11's DLLs (apsi/anxld/win_exports.json.gz)
+        with gzip.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "win_exports.json.gz")) as fh:
+            t = json.load(fh)
+        out = {}
+        for dll in dlls:
+            for n in t["names"].get(dll, []):
+                out.setdefault(n, dll)
+        return out
     out = {}
     for dll in dlls:
         p = os.path.join(sysdir, dll)

@@ -1,0 +1,17 @@
+# speed: matrix products, ANX's own kernels against NumPy's BLAS (tests/run_all.py times it native and under
+# apsi run). Small whole numbers: every sum is exact, so both print the same digits.
+let a = round(randn(512, 512, seed=1) * 2.0)
+let b = round(randn(512, 512, seed=2) * 2.0)
+let af = a.astype("float32")
+let bf = b.astype("float32")
+let m = round(randn(2048, 2048, seed=6) * 2.0)
+let v = round(randn(2048, seed=5) * 2.0)
+var c = a @ b
+var cf = af @ bf
+var y = m @ v
+for r in range(19):
+    c = a @ b
+    cf = af @ bf
+for r in range(99):
+    y = m @ v
+print(sum(c), float(sum(cf)), sum(y))

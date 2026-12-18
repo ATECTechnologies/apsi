@@ -194,6 +194,10 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     LAST_REPORT.clear()
     if target:
         os.environ["APSI_TARGET"] = target       # the machine code of native functions: for the target's processor
+        if (os.environ.get("APSI_BACKEND") or "anx").lower() == "anx":
+            from . import anx_build as AB
+            if AB.target_os(target):
+                AB.set_target(AB.target_os(target))   # (their object format too: ELF, or COFF for Windows)
     t0 = _t.perf_counter()
     src = open(path, encoding="utf-8").read()
     extra = []
