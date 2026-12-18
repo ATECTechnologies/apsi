@@ -119,6 +119,24 @@ fn translate(x, y, z):
                    [0.0, 0.0, 0.0, 1.0]])
 
 
+fn normal_matrix(model):
+    let m = tolist(tensor(model))
+    let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1]
+    let c01 = m[1][2] * m[2][0] - m[1][0] * m[2][2]
+    let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0]
+    let c10 = m[0][2] * m[2][1] - m[0][1] * m[2][2]
+    let c11 = m[0][0] * m[2][2] - m[0][2] * m[2][0]
+    let c12 = m[0][1] * m[2][0] - m[0][0] * m[2][1]
+    let c20 = m[0][1] * m[1][2] - m[0][2] * m[1][1]
+    let c21 = m[0][2] * m[1][0] - m[0][0] * m[1][2]
+    let c22 = m[0][0] * m[1][1] - m[0][1] * m[1][0]
+    let det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02
+    if abs(det) < 1e-300:
+        raise ValueError("gfx.normal_matrix: the model matrix squashes space flat (determinant 0)")
+    return tensor([[c00 / det, c01 / det, c02 / det, 0.0], [c10 / det, c11 / det, c12 / det, 0.0],
+                   [c20 / det, c21 / det, c22 / det, 0.0], [0.0, 0.0, 0.0, 1.0]])
+
+
 fn scale(x, y=none, z=none):
     let sy = x if y == none else y
     let sz = x if z == none else z

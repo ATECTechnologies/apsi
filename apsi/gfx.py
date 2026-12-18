@@ -400,6 +400,24 @@ def translate(x, y, z):
     return m
 
 
+def normal_matrix(model):
+    """the matrix that carries normals with a model matrix (the inverse transpose of its 3 x 3 part, as a 4 x 4):
+    normals stay at right angles to the surface under non-uniform scale"""
+    m = np.asarray(model, dtype=np.float64)[:3, :3]
+    c = np.array([[m[1, 1] * m[2, 2] - m[1, 2] * m[2, 1], m[1, 2] * m[2, 0] - m[1, 0] * m[2, 2],
+                   m[1, 0] * m[2, 1] - m[1, 1] * m[2, 0]],
+                  [m[0, 2] * m[2, 1] - m[0, 1] * m[2, 2], m[0, 0] * m[2, 2] - m[0, 2] * m[2, 0],
+                   m[0, 1] * m[2, 0] - m[0, 0] * m[2, 1]],
+                  [m[0, 1] * m[1, 2] - m[0, 2] * m[1, 1], m[0, 2] * m[1, 0] - m[0, 0] * m[1, 2],
+                   m[0, 0] * m[1, 1] - m[0, 1] * m[1, 0]]])          # the cofactors = det * inverse transpose
+    det = float(m[0] @ c[0])
+    if abs(det) < 1e-300:
+        raise RuntimeErr("gfx.normal_matrix: the model matrix squashes space flat (determinant 0)")
+    out = np.eye(4)
+    out[:3, :3] = c / det
+    return out
+
+
 def scale(x, y=None, z=None):
     y = x if y is None else y
     z = x if z is None else z
@@ -601,7 +619,7 @@ def sdf(mask):
 def module():
     return {"draw": draw, "draw_depth": draw_depth, "texture": texture, "device": device, "perspective": perspective,
             "ortho": ortho, "look_at": look_at, "perspective_reverse_z": perspective_reverse_z,
-            "translate": translate, "scale": scale, "rotate": rotate, "quat": quat, "quat_mul": quat_mul,
+            "translate": translate, "scale": scale, "normal_matrix": normal_matrix, "rotate": rotate, "quat": quat, "quat_mul": quat_mul,
             "quat_normalize": quat_normalize, "quat_rotate": quat_rotate, "quat_matrix": quat_matrix,
             "slerp": slerp, "relative": relative, "look_at_relative": look_at_relative, "ortho2d": ortho2d,
             "sprite": sprite, "sdf": sdf, "window": window}

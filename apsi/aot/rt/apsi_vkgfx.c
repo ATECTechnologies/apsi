@@ -484,6 +484,20 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
                  const uint32_t *tex_w, const uint32_t *tex_h, uint32_t w, uint32_t h, const float *clear, int cull,
                  float *color_out, float *depth_out, int *color_keep, int *depth_keep) {
     if (!gfx_init()) return -1;
+    if ((cull & GFX_MSAA) && (!fs || (!color_out && !color_keep && !gfx_present_to)))
+        cull &= ~GFX_MSAA;                             /* nothing anti-aliased to see: one sample is the same depth */
+    if ((cull & GFX_MSAA) && (depth_out || depth_keep)) {
+        /* the picture anti-aliased, then the depth of the same triangles at one sample a pixel (sample 0 of each
+           pixel, as a resolve with SAMPLE_ZERO gives): no limit on what aa=4 hands back */
+        if (apsi_vk_draw(vs, vsn, fs, fsn, verts, nverts, vfloats, nres, kinds, res_data, res_size, tex_w, tex_h, w, h,
+                         clear, cull, color_out, NULL, color_keep, NULL) != 0) return -1;
+        void *present = gfx_present_to;
+        gfx_present_to = 0;
+        int rc = apsi_vk_draw(vs, vsn, fs, fsn, verts, nverts, vfloats, nres, kinds, res_data, res_size, tex_w, tex_h,
+                              w, h, clear, cull & ~GFX_MSAA, NULL, depth_out, NULL, depth_keep);
+        gfx_present_to = present;
+        return rc;
+    }
     if (nres > 32) { snprintf(vk_err, sizeof vk_err, "Vulkan: more than 32 uniforms and textures"); return -1; }
     int pkinds[32];                                    /* (a texture handle is a texture to the pipeline) */
     for (int i = 0; i < nres; i++) {
@@ -540,9 +554,6 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     /* the render targets and the framebuffer are kept while the size stays the same (a game's frames) */
     if (!gfx_targets(w, h)) goto done;
     int ms4 = g->color && (cull & GFX_MSAA);
-    if (ms4 && (depth_out || depth_keep)) {
-        snprintf(vk_err, sizeof vk_err, "draw: anti-aliasing (aa=4) keeps no depth; draw the depth without it"); goto done;
-    }
     if (ms4 && !gfx_ms_targets()) goto done;
     color = gfx_rt_color; depth = gfx_rt_depth;
     if (g->fb && g->fb_gen != gfx_rt_gen) { vkDestroyFramebuffer(vk_dev, g->fb, NULL); g->fb = 0; }

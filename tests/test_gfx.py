@@ -119,7 +119,7 @@ def test_2d_light_with_soft_shadows_from_a_distance_field():
                                      "open side lit true", "soft penumbra true"]
 
 
-@pytest.mark.parametrize("prog", ["triangle", "shadow", "texture", "zfight", "m3d", "light2d", "aa"])
+@pytest.mark.parametrize("prog", ["triangle", "shadow", "texture", "zfight", "m3d", "light2d", "aa", "fxaa"])
 def test_compiled_programs_draw_the_same(tmp_path, prog):
     """apsi build --native: the C runtime reads each binding from Apsi's SPIR-V; same output as apsi run"""
     want = run(os.path.join(HERE, f"{prog}.apsi"))

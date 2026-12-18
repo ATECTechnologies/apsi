@@ -177,3 +177,79 @@ fn shadow_2d(sdf: Texture, size: Vec2, p: Vec2, light: Vec2, softness: Float) ->
             lit = min(lit, softness * d / t)
             t += max(d, 1.0)
     return clamp(lit, 0.0, 1.0)
+
+# ---- coordinate spaces (Apsi draws with y up, depth 0..1 as Vulkan / Direct3D; OpenGL's -1..1 converts below)
+fn ndc_to_uv(ndc: Vec2) -> Vec2:
+    return ndc * 0.5 + vec2(0.5)
+
+fn uv_to_ndc(uv: Vec2) -> Vec2:
+    return uv * 2.0 - vec2(1.0)
+
+fn depth_gl_to_vk(z: Float) -> Float:
+    # an OpenGL depth (-1..1) as Vulkan's (0..1)
+    return z * 0.5 + 0.5
+
+fn linear_depth(d: Float, near: Float, far: Float) -> Float:
+    # the distance from the camera of a depth 0..1 drawn with gfx.perspective
+    return near * far / (far - d * (far - near))
+
+fn linear_depth_reverse_z(d: Float, near: Float) -> Float:
+    # the distance from the camera of a depth drawn with gfx.perspective_reverse_z (1 near .. 0 at infinity)
+    return near / max(d, 0.0000001)
+
+fn shadow_coord(light_clip: Vec4) -> Vec3:
+    # a light's clip-space position as (u, v, depth) for shadow_hard / shadow_pcf / shadow_pcss
+    let p = light_clip.xyz / light_clip.w
+    return vec3(p.xy * 0.5 + vec2(0.5), p.z)
+
+fn shadow_bias(n: Vec3, l: Vec3, base: Float, slope: Float) -> Float:
+    # slope-scaled bias: small where the light hits straight on, larger at grazing angles (no acne, little peter-panning)
+    let c = clamp(dot(normalize(n), normalize(l)), 0.05, 1.0)
+    return base + slope * sqrt(1.0 - c * c) / c
+
+# ---- normals in fewer bits (G-buffers): octahedral encoding, a unit vector in two numbers -1..1
+fn oct_encode(n: Vec3) -> Vec2:
+    let m = n / (abs(n.x) + abs(n.y) + abs(n.z))
+    if m.z >= 0.0:
+        return m.xy
+    return (vec2(1.0) - abs(vec2(m.y, m.x))) * vec2(1.0 if m.x >= 0.0 else -1.0, 1.0 if m.y >= 0.0 else -1.0)
+
+fn oct_decode(e: Vec2) -> Vec3:
+    var v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y))
+    let t = clamp(-v.z, 0.0, 1.0)
+    v = vec3(v.x + (t if v.x < 0.0 else -t), v.y + (t if v.y < 0.0 else -t), v.z)
+    return normalize(v)
+
+# ---- banding: a fraction of a step of noise before the picture is stored in 8 bits
+fn dither(color: Vec3, pixel: Vec2) -> Vec3:
+    let n = fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))))
+    return color + vec3((n - 0.5) / 255.0)
+
+# ---- FXAA (fast approximate anti-aliasing): a post pass over a picture drawn with keep=true; texel = 1 / size.
+# Cheaper than aa=4 (one pass, no extra samples); softens every edge, also edges inside textures and shaders.
+fn fxaa(picture: Texture, uv: Vec2, texel: Vec2) -> Vec3:
+    let rgb_m = sample_lod(picture, uv, 0.0).xyz
+    let rgb_nw = sample_lod(picture, uv + vec2(-1.0, 1.0) * texel, 0.0).xyz
+    let rgb_ne = sample_lod(picture, uv + vec2(1.0, 1.0) * texel, 0.0).xyz
+    let rgb_sw = sample_lod(picture, uv + vec2(-1.0, -1.0) * texel, 0.0).xyz
+    let rgb_se = sample_lod(picture, uv + vec2(1.0, -1.0) * texel, 0.0).xyz
+    let l_m = luminance(rgb_m)
+    let l_nw = luminance(rgb_nw)
+    let l_ne = luminance(rgb_ne)
+    let l_sw = luminance(rgb_sw)
+    let l_se = luminance(rgb_se)
+    let l_min = min(l_m, min(min(l_nw, l_ne), min(l_sw, l_se)))
+    let l_max = max(l_m, max(max(l_nw, l_ne), max(l_sw, l_se)))
+    if l_max - l_min < max(0.0312, l_max * 0.125):
+        return rgb_m
+    let dir0 = vec2(-((l_nw + l_ne) - (l_sw + l_se)), (l_nw + l_sw) - (l_ne + l_se))
+    let reduce = max((l_nw + l_ne + l_sw + l_se) * 0.03125, 0.0078125)
+    let rcp = 1.0 / (min(abs(dir0.x), abs(dir0.y)) + reduce)
+    let dir = clamp(dir0 * rcp, vec2(-8.0), vec2(8.0)) * texel
+    let a = (sample_lod(picture, uv + dir * (1.0 / 3.0 - 0.5), 0.0).xyz +
+             sample_lod(picture, uv + dir * (2.0 / 3.0 - 0.5), 0.0).xyz) * 0.5
+    let b = a * 0.5 + (sample_lod(picture, uv - dir * 0.5, 0.0).xyz + sample_lod(picture, uv + dir * 0.5, 0.0).xyz) * 0.25
+    let lb = luminance(b)
+    if lb < l_min or lb > l_max:
+        return a
+    return b

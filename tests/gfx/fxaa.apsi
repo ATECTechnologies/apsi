@@ -1,0 +1,40 @@
+use gfx
+
+@vertex
+fn vs(pos: Vec2):
+    return vec4(pos, 0.5, 1.0)
+
+@fragment
+fn fs() -> Vec4:
+    return vec4(1.0, 1.0, 1.0, 1.0)
+
+@vertex
+fn vs_full(pos: Vec2):
+    return (vec4(pos, 0.5, 1.0), pos * 0.5 + vec2(0.5))
+
+@fragment
+fn fs_fxaa(uv: Vec2, picture: Texture) -> Vec4:
+    return vec4(fxaa(picture, uv, vec2(1.0 / 32.0, 1.0 / 32.0)), 1.0)
+
+@fragment
+fn fs_space(uv: Vec2) -> Vec4:
+    let n = normalize(vec3(uv.x - 0.5, 0.3, uv.y - 0.5))
+    let back = oct_decode(oct_encode(n))
+    return vec4(length(back - n), shadow_bias(n, vec3(0.0, 1.0, 0.0), 0.001, 0.002), linear_depth(0.5, 1.0, 3.0),
+                linear_depth_reverse_z(0.25, 0.5))
+
+let tri = [[-0.9, -0.7], [0.8, -0.9], [0.1, 0.85]]
+let full = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+let pic = gfx.draw(vs, fs, tri, {}, 32, 32, clear=[0.0, 0.0, 0.0, 1.0], keep=true)
+let out = gfx.draw(vs_full, fs_fxaa, full, {"picture": pic}, 32, 32)
+var part = 0
+for y in range(32):
+    for x in range(32):
+        if out[y, x, 0] > 0.01 and out[y, x, 0] < 0.99:
+            part += 1
+print("fxaa softened", part > 10)
+let sp = gfx.draw(vs_full, fs_space, full, {}, 8, 8)
+print("oct round trip", sp[3, 3, 0] < 0.001, "bias", sp[3, 3, 1] >= 0.001, "depth", round(sp[3, 3, 2], 3),
+      round(sp[3, 3, 3], 3))
+let nm = gfx.normal_matrix(gfx.scale(2.0, 1.0, 1.0))
+print("normal matrix", round(nm[0, 0], 3), round(nm[1, 1], 3))
