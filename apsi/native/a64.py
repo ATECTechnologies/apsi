@@ -379,6 +379,8 @@ class Asm:
                 self.w[at] |= (d & 0x7FFFF) << 5
             else:                                            # adr: byte offset
                 d *= 4
+                if not -(1 << 20) <= d < (1 << 20):
+                    raise Unsupported("an address out of ADR's reach")
                 self.w[at] |= ((d & 3) << 29) | (((d >> 2) & 0x7FFFF) << 5)
         return b"".join(struct.pack("<I", x) for x in self.w)
 
@@ -529,6 +531,12 @@ class FnGen:
         if n == "Function":
             if id(v) not in self.labels:                    # another object's (the C library's): through the GOT
                 a.got_addr(scratch, v.name)
+                return scratch
+            if getattr(self, "far", False):                 # (C: the text can pass 1 MB; ADRP + ADD by symbol)
+                a.relocs.append((4 * a.pos(), v.name, 275, 0))
+                a.e(0x90000000 | scratch)
+                a.relocs.append((4 * a.pos(), v.name, 277, 0))
+                a.e(0x91000000 | (scratch << 5) | scratch)
                 return scratch
             a.adr_label(scratch, self.labels[id(v)])
             return scratch
@@ -2396,6 +2404,7 @@ def compile_module(module, exported, optimize=True, c_code=False):
         g = done[id(f)]
         fg = FnGen(g, asm, labels, cconv, f"F{id(f)}_", c=id(f) in cconv)
         fg.name = f.name
+        fg.far = c_code
         fg.sret = bool(getattr(f, "_anx_sret", False)) and id(f) in cconv
         fg.variadic = bool(getattr(getattr(f, "function_type", None), "var_arg", False))
         fg.noregs = _calls_returns_twice(f) or f.name in noregs
@@ -2413,6 +2422,7 @@ def compile_module(module, exported, optimize=True, c_code=False):
                 del asm.fix[state[2]:]
                 del asm.relocs[state[3]:]
                 fg = FnGen(g, asm, labels, cconv, f"F{id(f)}_", c=id(f) in cconv)
+                fg.name, fg.far = f.name, c_code
                 fg.sret = bool(getattr(f, "_anx_sret", False)) and id(f) in cconv
                 fg.variadic = bool(getattr(getattr(f, "function_type", None), "var_arg", False))
                 fg.noregs = _calls_returns_twice(f)
