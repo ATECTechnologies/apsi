@@ -2382,10 +2382,11 @@ def compile_module(module, exported, optimize=True, c_code=False, apple=False):
     noregs = set(_os.environ.get("APSI_A64_NOREGS", "").split(","))  # (debugging: these with no registers)
     APPLE[0] = apple
     data_globals = [g for g in module.global_values if _tn(g) == "GlobalVariable" and not (
-        g.name == "apsi_err" and g.initializer is None and getattr(g, "_anx_data", None) is None)]
+        g.name in ("apsi_err", "apsi_native_stack_floor") and g.initializer is None and
+        getattr(g, "_anx_data", None) is None)]
     if not c_code:
         for g in data_globals:
-            if g.name != "apsi_err":
+            if g.name not in ("apsi_err", "apsi_native_stack_floor"):
                 raise Unsupported(f"global {g.name}")
         data_globals = []
     asm = Asm()

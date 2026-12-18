@@ -108,9 +108,8 @@ def guess_kinds(fd, prog_body=(), speculate=False):
         names.append(p.name if getattr(p, "type", None) is None else None)
     if not any(names):
         return None
-    for n in _all(fd.body):                      # recursion: the ordinary body checks its depth, machine code not
-        if isinstance(n, A.Call) and isinstance(n.func, A.Name) and n.func.id == fd.name:
-            return None
+    # (recursion is guessed too: a function with typed parameters recurses natively already; machine-code frames
+    # are small, so the depth the ordinary body allows fits the stack many times over)
     local = {}                                   # names first bound to a number literal or a range() loop variable
     for n in _all(fd.body):
         if isinstance(n, A.Let) and isinstance(n.value, A.Num) and len(n.targets) == 1 and isinstance(n.targets[0], str):
@@ -488,8 +487,8 @@ def _compile_function(fd, cache_dir, auto=False, table=None, guess=None, par=Non
                 name = line.split("@", 1)[1].split("(", 1)[0].strip('"')
                 if not (name in _ALLOWED or name.startswith("llvm.")):
                     return None
-            elif line.startswith("@") and " external " in line and not line.startswith('@"apsi_err"') \
-                    and not line.startswith("@apsi_err"):
+            elif line.startswith("@") and " external " in line and not line.startswith(
+                    ('@"apsi_err"', "@apsi_err", '@"apsi_native_stack_floor"', "@apsi_native_stack_floor")):
                 return None
         obj = emit_object(text, cache_dir, "native", module=m, rename={"apsi_direct_HASH": sym})
         return {"sym": sym, "kinds": kinds, "ret": {C.I64: "i", C.BOOL: "b", C.F64: "f", C.F32: "f",

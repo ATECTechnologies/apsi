@@ -165,6 +165,9 @@ class Engine:
         llvm = self.llvm
         _error = (ctypes.c_int64 * 8)()
         llvm.add_symbol("apsi_err", ctypes.addressof(_error))
+        global _floor
+        _floor = ctypes.c_uint64(0)                    # (no stack floor here: the host's own limits hold)
+        llvm.add_symbol("apsi_native_stack_floor", ctypes.addressof(_floor))
         libs = []
         if sys.platform == "win32":
             for name in ("ucrtbase", "msvcrt"):

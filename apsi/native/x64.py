@@ -4153,7 +4153,8 @@ def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=Fal
     symbols (the module's other functions are local)."""
     win = fmt == "coff"
     data_globals = [g for g in module.global_values if _tn(g) == "GlobalVariable" and not (
-        g.name == "apsi_err" and g.initializer is None and getattr(g, "_anx_data", None) is None)]
+        g.name in ("apsi_err", "apsi_native_stack_floor") and g.initializer is None and
+        getattr(g, "_anx_data", None) is None)]
     asm = Asm()
     fns = [f for f in module.functions if f.blocks]
     labels = {id(f): f"F{id(f)}_@start" for f in fns}

@@ -760,6 +760,7 @@ _Noreturn void a_raise(AV exc) {
     a_handler = h->prev;
     a_frame = h->frame;
     a_ntmp = h->ntmp;
+    apsi_native_off = h->noff;
     longjmp(h->jb, 1);
 }
 _Noreturn void a_error(const char *type, const char *fmt, ...) {
@@ -4540,6 +4541,8 @@ static LONG WINAPI a_crash_filter(EXCEPTION_POINTERS *ep) {
 }
 #endif
 void a_gc_config(void);
+extern uintptr_t apsi_native_stack_floor;
+int apsi_native_off;
 void a_init(int argc, char **argv) {
     a_gc_config();
 #ifdef _WIN32
@@ -4547,6 +4550,9 @@ void a_init(int argc, char **argv) {
     SetUnhandledExceptionFilter(a_crash_filter);
 #endif
     stack_init();
+    /* machine code's recursion stops 2 MB above where the ordinary code's does: the ordinary body then runs the
+       call and reports the depth */
+    if (a_stack_lo) apsi_native_stack_floor = (uintptr_t)a_stack_lo + ((uintptr_t)2 << 20);
     a_policy_init();
     int keep = 1;
     for (int i = 1; i < argc; i++) {

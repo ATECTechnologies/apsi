@@ -565,6 +565,26 @@ def new_frame(fn):
     return f
 
 
+STACK_MARK = 0x53544B    # apsi_err[3] of a recursion that reached the stack floor: the thunk then runs the whole
+                         # call through the ordinary body, which never re-enters machine code below it
+
+
+def _calls_itself(fd):
+    stack = [fd.body]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, (list, tuple)):
+            stack.extend(n)
+        elif isinstance(n, A.AST):
+            if isinstance(n, A.Call) and isinstance(n.func, A.Name) and n.func.id == fd.name:
+                return True
+            for f in n._fields:
+                v = getattr(n, f, None)
+                if isinstance(v, (list, tuple, A.AST)):
+                    stack.append(v)
+    return False
+
+
 class FnEmitter:
     def __init__(self, mc, spec, dry):
         self.mc, self.spec, self.dry = mc, spec, dry
@@ -603,6 +623,18 @@ class FnEmitter:
                     nflag += 1
                 else:
                     self.store_np(key, a.npv)
+        if self.fallback and not self.dry and not self.mc.gpu and _calls_itself(fd):
+            # recursion without @native: deeper than the stack allows, the ordinary body takes the call (and says
+            # how deep it went) instead of the machine code overrunning the stack
+            g = self.mc.module.globals.get("apsi_native_stack_floor")
+            if g is None:
+                g = ir.GlobalVariable(self.mc.module, i64t(), "apsi_native_stack_floor")
+                g.linkage = "external"
+            b = self.f.b
+            here = b.ptrtoint(self.f.arena, i64t())
+            low = b.icmp_unsigned("<", here, b.load(g))
+            with b.if_then(low, likely=False):
+                self.fail(E_NORETURN, fd, ir.Constant(i64t(), STACK_MARK))
         if fd.is_expr:
             v = self.expr(fd.body)
             self.do_return(v, fd.body)

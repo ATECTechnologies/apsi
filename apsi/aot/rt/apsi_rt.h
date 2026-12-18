@@ -136,12 +136,15 @@ A_CC void a_root(AV *slots, int n);             /* module globals */
 A_CC void *a_alloc(size_t size, AKind kind);
 
 /* ------------------------------------------------------------------ exceptions */
-typedef struct AHandler { jmp_buf jb; struct AHandler *prev; AFrame *frame; int ntmp; } AHandler;
+typedef struct AHandler { jmp_buf jb; struct AHandler *prev; AFrame *frame; int ntmp, noff; } AHandler;
+/* above 0 while a recursion that reached the machine-code stack floor runs in the ordinary body: functions compiled
+   to machine code without @native then run their ordinary body too */
+extern int apsi_native_off;
 /* the runtime's own temporaries that must live across a call back into compiled code */
 extern AV *a_tmp; extern int a_ntmp, a_tmpcap;
 #define A_PUSH(v) do { AV a_pv_ = (v); if (a_ntmp >= a_tmpcap) a_overflow(); a_tmp[a_ntmp++] = a_pv_; } while (0)
 A_CC void a_overflow(void);
-#define A_TRY(h) ((h).prev = a_handler, (h).frame = a_frame, (h).ntmp = a_ntmp, a_handler = &(h), setjmp((h).jb))
+#define A_TRY(h) ((h).prev = a_handler, (h).frame = a_frame, (h).ntmp = a_ntmp, (h).noff = apsi_native_off, a_handler = &(h), setjmp((h).jb))
 extern AHandler *a_handler;
 extern AV a_exc;                           /* the exception being raised / handled (an instance) */
 _Noreturn void a_raise(AV exc);

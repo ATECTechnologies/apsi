@@ -1918,7 +1918,7 @@ if {done}:
                     lines.append(f"        double *T{i} = NULL; int64_t S{i}[8];")
             box = {"i": "a_int(r)", "b": "a_bool((int)r)", "f": "a_float(r)", "n": "A_NONE"}[var["ret"]]
             lines.append(f"        if ({tests or '1'}) {{")
-            lines.append("            int ok = 1;")
+            lines.append(f"            int ok = {'!apsi_native_off' if nat.get('auto') else '1'};")
             writ = [i for i, x in enumerate(kinds) if x[0] == "W"]
             for i, x in enumerate(kinds):     # a list read in place: every item of the type (else the next way)
                 if x in ("L", "K", "M"):
@@ -1946,6 +1946,11 @@ if {done}:
                 lines.append(f"                if (apsi_err[0]) {{ {undo} }}")
                 lines.append(f"                {frees}")
             if nat.get("auto"):
+                from ..native.compiler import STACK_MARK
+                from ..native.types import E_NORETURN
+                lines.append(f"                if (apsi_err[0] == {E_NORETURN} && apsi_err[3] == {STACK_MARK}) {{ "
+                             "apsi_err[0] = 0; apsi_native_off++; AV r = a_call(self, n, a, kw); apsi_native_off--; "
+                             "return r; }")
                 lines.append("                if (apsi_err[0]) { apsi_err[0] = 0; return a_call(self, n, a, kw); }")
             else:
                 lines.append(f"                if (apsi_err[0]) a_native_fail({cstr(s.name)});")

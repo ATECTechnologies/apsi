@@ -483,6 +483,10 @@ GEMM_T(float, f, vf_t)
    a matrix product to apsi_gemm (as apsi/native/engine.py does under the Python host). A tensor is described by
    {data, base, shape[2], strides[2]} (strides in elements). 0: done here; 1: the loops must run (nothing written). */
 int64_t apsi_err[8];
+/* the lowest stack address machine code may reach (recursive functions compiled without @native check it at each
+   call and hand the call to the ordinary body, which reports the recursion depth, instead of overrunning the
+   stack); set by a_init from the ordinary code's own limit; 0: no check */
+uintptr_t apsi_native_stack_floor;
 static int lay(const int64_t *d, int *trans, int64_t *ld) {
     if (d[5] == 1) { *trans = 0; *ld = d[4]; return 1; }
     if (d[4] == 1) { *trans = 1; *ld = d[5]; return 1; }
