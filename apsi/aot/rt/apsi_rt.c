@@ -4857,6 +4857,17 @@ static void real_path(const char *path, char *out, size_t cap) {
 #ifdef _WIN32
     if (!_fullpath(out, tmp, cap)) snprintf(out, cap, "%s", tmp);
     for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
+    {   /* short (8.3) names in the existing part made long, as os.path.realpath does (C:\Users\RUNNER~1 -> ...) */
+        char head[8192], longp[8192]; snprintf(head, sizeof head, "%s", out);
+        size_t n = strlen(head);
+        for (;;) {
+            DWORD r = GetLongPathNameA(head, longp, (DWORD)sizeof longp);
+            if (r && r < sizeof longp) { char t[8192]; snprintf(t, sizeof t, "%s%s", longp, out + n); snprintf(out, cap, "%s", t); break; }
+            char *sl = strrchr(head, '\\');
+            if (!sl || sl <= head + 2) break;
+            *sl = 0; n = (size_t)(sl - head);
+        }
+    }
 #else
     if (tmp[0] != '/') { char cwd[4096]; if (getcwd(cwd, sizeof cwd)) { char t2[8192]; snprintf(t2, sizeof t2, "%s/%s", cwd, tmp); snprintf(tmp, sizeof tmp, "%s", t2); } }
     /* lexical clean-up first, then the longest part that exists is resolved by realpath() */
