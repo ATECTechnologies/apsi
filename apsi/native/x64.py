@@ -3814,6 +3814,11 @@ class FnGen:
         if base == "anx" and name.startswith(("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.",
                                                "llvm.anx.vzero.", "llvm.anx.vmuladd.")):
             return self.vector_mem(name, args)
+        if base == "anx" and name == "llvm.anx.pause":
+            if a.pending is not None:
+                a.flush()
+            a.b.extend([0xF3, 0x90])                          # pause
+            return
         if base == "anx" and name == "llvm.anx.readgs":
             off = int(args[0].constant)
             if a.pending is not None:

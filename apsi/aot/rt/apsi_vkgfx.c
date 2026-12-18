@@ -405,9 +405,9 @@ static void gfx_prof_frame(void) {                    /* (after each present) */
 
 static void gfx_frame_retire(GFrame *f) {
     if (!f->pending) return;
-    int64_t t = gfx_prof() ? gfx_ns() : 0;
+    int64_t tw = gfx_prof() ? gfx_ns() : 0;
     vkWaitForFences(vk_dev, 1, &f->fence, 1, ~0ULL);
-    if (t) gfx_prof_wait += gfx_ns() - t;
+    if (tw) gfx_prof_wait += gfx_ns() - tw;
     for (int i = 0; i < f->nbufs; i++) ((VBuf *)f->bufs[i])->busy = 0;
     if (f->set) vkFreeDescriptorSets(vk_dev, f->pool, 1, &f->set);
     GImg *t = (GImg *)f->tex;

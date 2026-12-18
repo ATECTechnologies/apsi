@@ -1393,7 +1393,7 @@ class Parser:
                 "__sync_fetch_and_add", "__sync_fetch_and_sub", "__sync_add_and_fetch", "__sync_sub_and_fetch",
                 "__sync_bool_compare_and_swap", "__sync_val_compare_and_swap", "__sync_lock_test_and_set",
                 "__sync_lock_release", "__sync_fetch_and_or", "__sync_fetch_and_and"}
-    _BUILTINS = {"__builtin_anx_cpuid", "__builtin_anx_gemmk", "__builtin_anx_gemms", "__builtin_anx_gemmd", "__builtin_anx_vdot", "__builtin_anx_axpy", "__builtin_anx_xgetbv", "__builtin_anx_readgs", "__builtin_creal", "__builtin_cimag", "__builtin_conj", "__builtin_crealf", "__builtin_cimagf",
+    _BUILTINS = {"__builtin_anx_cpuid", "__builtin_anx_gemmk", "__builtin_anx_gemms", "__builtin_anx_gemmd", "__builtin_anx_vdot", "__builtin_anx_axpy", "__builtin_anx_xgetbv", "__builtin_anx_readgs", "__builtin_anx_pause", "__builtin_creal", "__builtin_cimag", "__builtin_conj", "__builtin_crealf", "__builtin_cimagf",
                  "__builtin_conjf", "__builtin_expect", "__builtin_unreachable", "__builtin_trap", "__builtin_clz", "__builtin_clzl",
                  "__builtin_clzll", "__builtin_ctz", "__builtin_ctzl", "__builtin_ctzll", "__builtin_popcount",
                  "__builtin_popcountl", "__builtin_popcountll", "__builtin_bswap16", "__builtin_bswap32",

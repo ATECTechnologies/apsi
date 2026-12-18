@@ -64,34 +64,98 @@ static int64_t mono_ns(void) {             /* a steady clock in nanoseconds (for
 #endif
 }
 BI(lb_mono_ns) { (void)self; (void)kw; (void)n; (void)a; return a_int(mono_ns()); }
-/* __wait_until_ns(deadline, spin): a coarse sleep, then a short spin on the steady clock, so a tick lands within
-   microseconds of its deadline while the processor stays mostly idle */
-BI(lb_wait_until_ns) {
-    (void)self; (void)kw; int64_t dl = a[0].i, spin = n > 1 ? a[1].i : 200000;
-    int64_t rem = dl - mono_ns();
-    if (rem > spin) {
-        int64_t s = rem - spin;
-#ifdef _WIN32
-        Sleep((DWORD)(s / 1000000));
-#else
-        struct timespec ts = {(time_t)(s / 1000000000LL), (long)(s % 1000000000LL)}; while (nanosleep(&ts, &ts) && errno == EINTR) {}
-#endif
-    }
-    while (mono_ns() < dl) {}
-    return A_NONE;
-}
-/* __rt_mode(on): 1 ms timers on Windows, no timer slack on Linux, while a real-time loop runs */
+/* __wait_until_ns(deadline, spin): sleep, then spin on the steady clock, so a tick lands within microseconds of its
+   deadline while the processor stays mostly idle. The sleep is on an absolute deadline (no drift from the time the
+   call took): Linux clock_nanosleep(TIMER_ABSTIME), Windows a high-resolution waitable timer (0.5 ms steps; 1 ms
+   Sleep where there is none). How late the system wakes us is learnt as the loop runs (a decaying worst case), and
+   the spin covers that: a quiet machine spins a few tens of microseconds, a busy one more, never a fixed guess.
+   The spin pauses the core between reads (less power, a hyper-thread sibling keeps its speed). */
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <sched.h>
+#include <sys/mman.h>
 #endif
+static int64_t rt_wake = 60000;                       /* the learnt wake-up lateness, ns */
+static inline void rt_relax(void) {
+#if defined(__ANXC__) && defined(__x86_64__)
+    __builtin_anx_pause();
+#elif defined(__ANXC__)
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    __asm__ __volatile__("pause");
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+#ifdef _WIN32
+static HANDLE rt_timer;
+#endif
+BI(lb_wait_until_ns) {
+    (void)self; (void)kw; int64_t dl = a[0].i, spin_max = n > 1 ? a[1].i : 200000;
+    int64_t spin = rt_wake + rt_wake / 4 + 20000;
+    if (spin > spin_max && spin_max > 0) spin = spin_max;
+    int64_t wake = dl - spin, now = mono_ns();
+    if (wake > now) {
+#ifdef _WIN32
+        if (!rt_timer) {
+            typedef HANDLE (WINAPI *CWT)(void *, const wchar_t *, DWORD, DWORD);
+            CWT cw = (CWT)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "CreateWaitableTimerExW");
+            if (cw) rt_timer = cw(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */, 0x1F0003 /* TIMER_ALL_ACCESS */);
+            if (!rt_timer && cw) rt_timer = cw(NULL, NULL, 0, 0x1F0003);
+        }
+        LARGE_INTEGER due; due.QuadPart = -((wake - now) / 100);   /* relative, 100 ns units */
+        if (rt_timer && due.QuadPart < 0 && SetWaitableTimer(rt_timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(rt_timer, INFINITE);
+        else Sleep((DWORD)((wake - now) / 1000000));
+#elif defined(__linux__)
+        struct timespec ts = {(time_t)(wake / 1000000000LL), (long)(wake % 1000000000LL)};
+        while (clock_nanosleep(CLOCK_MONOTONIC, 1 /* TIMER_ABSTIME */, &ts, NULL) == EINTR) {}
+#else
+        int64_t s = wake - now; struct timespec ts = {(time_t)(s / 1000000000LL), (long)(s % 1000000000LL)};
+        while (nanosleep(&ts, &ts) && errno == EINTR) {}
+#endif
+        int64_t late = mono_ns() - wake;                  /* learn how late the system woke us */
+        if (late > rt_wake) rt_wake = late > 2000000 ? 2000000 : late;   /* (a worst case counts at once ...) */
+        else rt_wake -= (rt_wake - late) / 64;                          /* (... and is forgotten slowly) */
+    }
+    while (mono_ns() < dl) rt_relax();
+    return A_NONE;
+}
+/* __rt_mode(on): while a real-time loop runs: Windows 1 ms timers, the thread at time-critical priority and in the
+   "Pro Audio" multimedia class (the scheduler favours it); Linux no timer slack, real-time priority where allowed
+   (SCHED_FIFO; quietly nothing without the right), memory locked so no page fault stalls a tick (where allowed) */
 BI(lb_rt_mode) {
     (void)self; (void)kw; (void)n; int on = a_truthy(a[0]);
 #ifdef _WIN32
-    static HMODULE wm; typedef unsigned (WINAPI *TP)(unsigned);
+    static HMODULE wm, av; static HANDLE task; static int prio_was = 0;
+    typedef unsigned (WINAPI *TP)(unsigned);
     if (!wm) wm = LoadLibraryA("winmm.dll");
     if (wm) { TP f = (TP)(void *)GetProcAddress(wm, on ? "timeBeginPeriod" : "timeEndPeriod"); if (f) f(1); }
+    if (on) { prio_was = GetThreadPriority(GetCurrentThread()); SetThreadPriority(GetCurrentThread(), 15 /* TIME_CRITICAL */); }
+    else SetThreadPriority(GetCurrentThread(), prio_was);
+    if (!av) av = LoadLibraryA("avrt.dll");
+    if (av) {
+        if (on && !task) {
+            typedef HANDLE (WINAPI *AVS)(const wchar_t *, DWORD *);
+            AVS f = (AVS)(void *)GetProcAddress(av, "AvSetMmThreadCharacteristicsW"); DWORD idx = 0;
+            if (f) task = f(L"Pro Audio", &idx);
+        } else if (!on && task) {
+            typedef BOOL (WINAPI *AVR)(HANDLE);
+            AVR f = (AVR)(void *)GetProcAddress(av, "AvRevertMmThreadCharacteristics");
+            if (f) f(task);
+            task = NULL;
+        }
+    }
 #elif defined(__linux__)
     prctl(29, on ? 1 : 0, 0, 0, 0);
+    static int pol_was = -1; static struct sched_param sp_was;
+    if (on) {
+        pol_was = sched_getscheduler(0); sched_getparam(0, &sp_was);
+        struct sched_param sp; memset(&sp, 0, sizeof sp); sp.sched_priority = 20;
+        (void)sched_setscheduler(0, 1 /* SCHED_FIFO */, &sp);   /* (refused without the right: nothing changes) */
+        (void)mlockall(1 | 2 /* MCL_CURRENT | MCL_FUTURE */);
+    } else if (pol_was >= 0) {
+        (void)sched_setscheduler(0, pol_was, &sp_was);
+        (void)munlockall();
+    }
 #else
     (void)on;
 #endif

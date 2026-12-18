@@ -1585,6 +1585,9 @@ class Gen:
             self.b.call(f, [self.int_cast(self.expr(a[0]), I32, False), self.int_cast(self.expr(a[1]), I32, False),
                             self.b.bitcast(self.expr(a[2]), P8)])
             return ir.Constant(I32, 0)
+        if name == "__builtin_anx_pause":                       # (ANX x64: the spin-wait hint)
+            self.b.call(intr("llvm.anx.pause", VOID, []), [])
+            return ir.Constant(I32, 0)
         if name == "__builtin_anx_readgs":                       # (ANX x64 only: a word at gs:[offset])
             f = intr("llvm.anx.readgs", I64, [I32])
             return self.b.call(f, [self.int_cast(self.expr(a[0]), I32, False)])
