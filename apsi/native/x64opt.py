@@ -162,6 +162,8 @@ def convert(fn):
                 kw["idx"] = list(ins.indices)
             if op == "call":
                 kw["callee"] = ins.callee
+                if getattr(ins, "_anx_sret", False):
+                    kw["_anx_sret"] = True                     # (AArch64: the result's address goes in x8)
             if op in ("store atomic", "load atomic", "atomicrmw", "cmpxchg"):
                 kw["ordering"] = getattr(ins, "ordering", "seq_cst")
             if op == "atomicrmw":

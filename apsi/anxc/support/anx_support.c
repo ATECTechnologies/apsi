@@ -126,6 +126,7 @@ i128 __fixdfti(double x) {
 }
 #endif
 
+#if defined(__x86_64__)
 /* __builtin_cpu_supports: cpuid and the operating system's saved register state (xgetbv) */
 static int cpu_ready;
 static unsigned cpu1_ecx, cpu1_edx, cpu7_ebx, cpu7_ecx, os_avx, os_avx512;
@@ -163,6 +164,10 @@ int __anx_cpu_supports(const char *f) {
     if (streq(f, "avx512vl")) return os_avx512 && ((cpu7_ebx >> 31) & 1);
     return 0;
 }
+#else
+void __anx_cpu_init(void) {}
+int __anx_cpu_supports(const char *f) { (void)f; return 0; }   /* (x86 feature names: none on ARM64) */
+#endif
 
 #if defined(__linux__)
 /* what glibc keeps in its static libc_nonshared.a, not in libc.so: given here so no other library is needed */
@@ -170,8 +175,8 @@ int __cxa_atexit(void (*)(void *), void *, void *);
 int atexit(void (*f)(void)) { return __cxa_atexit((void (*)(void *))f, 0, 0); }
 #endif
 
-#if defined(__APPLE__)
-/* macOS: thread-local variables {key or -1, size, initial bytes} (ANX C's lowering of __thread here, as on Windows:
+#if defined(__APPLE__) || defined(__aarch64__)
+/* macOS and ARM64: thread-local variables {key or -1, size, initial bytes} (ANX C's lowering of __thread here, as on Windows:
    no __thread_vars section to build), each thread's copy made on first use and freed when the thread ends */
 typedef unsigned long anx_key_t;
 int pthread_key_create(anx_key_t *, void (*)(void *)); void *pthread_getspecific(anx_key_t);

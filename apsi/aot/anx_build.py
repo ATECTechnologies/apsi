@@ -54,15 +54,17 @@ def supported(target=None):
             return None                                     # (x86-64 programs: Rosetta 2 runs them)
         return ("arm64 Mac: ANX writes x86-64 programs, run by Rosetta 2 - install it once with "
                 "`softwareupdate --install-rosetta --agree-to-license`")
+    if mach in ("aarch64", "arm64") and sys.platform.startswith("linux"):
+        return None                                         # (ANX for ARM64: a64.py, elf_a64.py)
     if mach not in ("x86_64", "amd64"):
-        return f"{platform.machine()}: ANX's code generator writes x86-64 so far (ARM64 is next)"
+        return f"{platform.machine()}: ANX writes x86-64 and ARM64 (Linux) programs"
     return None
 
 
 def _tool_hash():
     """the ANX sources: a change to the compiler rebuilds what it compiled"""
     h = hashlib.sha256("".join(f"{k}={v};" for k, v in sorted(os.environ.items())
-                               if k.startswith("APSI_X64_") or k in ("APSI_PORTABLE", "APSI_ANX_TARGET")).encode()
+                               if k.startswith("APSI_X64_") or k in ("APSI_PORTABLE", "APSI_ANX_TARGET", "APSI_ANX_ARCH")).encode()
                        + (b"avx" if _avx() else b""))          # (the code generator's knobs, the processor)
     for d in (os.path.join(ANX, "anxc"), os.path.join(ANX, "native"), os.path.join(ANX, "anxld")):
         for root, _, files in sorted(os.walk(d)):
@@ -79,6 +81,9 @@ if TARGET not in ("linux", "windows", "macos"):
     TARGET = HOST
 WINDOWS = TARGET == "windows"
 MACOS = TARGET == "macos"
+import platform as _pf
+_HOST_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}.get(_pf.machine().lower(), _pf.machine().lower())
+ARCH = os.environ.get("APSI_ANX_ARCH") or ("x86_64" if (MACOS and _HOST_ARCH == "aarch64") else _HOST_ARCH)
 
 
 def target_os(target):
@@ -87,7 +92,7 @@ def target_os(target):
     if not t:
         return HOST
     if t.startswith(("aarch64", "arm64")):
-        return None
+        return "linux" if "linux" in t else None
     if any(w in t for w in ("darwin", "macos", "apple")):
         return "macos"
     if any(w in t for w in ("windows", "mingw", "win64")):
@@ -97,9 +102,15 @@ def target_os(target):
     return None
 
 
-def set_target(name):
+def set_target(name, arch=None):
     """build for `name` (linux, windows or macos) from here on, this process and the compilers it starts"""
-    global TARGET, WINDOWS, MACOS
+    global TARGET, WINDOWS, MACOS, ARCH
+    if arch:
+        ARCH = arch
+        if arch == _HOST_ARCH:
+            os.environ.pop("APSI_ANX_ARCH", None)
+        else:
+            os.environ["APSI_ANX_ARCH"] = arch
     TARGET = name
     WINDOWS, MACOS = name == "windows", name == "macos"
     if name == HOST:
@@ -110,7 +121,7 @@ def set_target(name):
 
 def _avx():
     """AVX for this machine's processor, as the C compiler's -march=native; APSI_PORTABLE=1: code for every x86-64"""
-    if os.environ.get("APSI_PORTABLE") or os.environ.get("APSI_X64_AVX") == "0":
+    if os.environ.get("APSI_PORTABLE") or os.environ.get("APSI_X64_AVX") == "0" or ARCH != "x86_64":
         return False
     if TARGET != HOST or MACOS:                             # (another machine; a Mac may run it under Rosetta 2)
         return os.environ.get("APSI_X64_AVX") == "1"
@@ -128,6 +139,17 @@ def compile_c_file(path, out, defines=None, quick=False):
         d.setdefault("__AVX__", 1)                          # (what the code is made for, as -march=native says)
     if WINDOWS:
         d.setdefault("APSI_MS_ABI", 1)                      # (the runtime's own functions in Windows' convention)
+    if ARCH == "aarch64":                                   # ANX for ARM64 (apsi/native/a64.py)
+        from ..native import a64
+        m = compile_file(path, target=Target(TARGET, "aarch64"),
+                         include_dirs=[RT, os.path.dirname(os.path.abspath(path))], defines=dict(defines or {}))
+        exported = {f.name: f.name for f in m.functions if f.blocks and f.linkage not in ("internal", "private")}
+        obj = a64.compile_module(m, exported, c_code=True)
+        tmp = out + f".{os.getpid()}.tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(obj)
+        os.replace(tmp, out)
+        return out
     m = compile_file(path, target=Target(TARGET) if TARGET != "linux" else None,
                      include_dirs=[RT, os.path.dirname(os.path.abspath(path))], defines=d)
     exported = {f.name: f.name for f in m.functions if f.blocks and f.linkage not in ("internal", "private")}
@@ -233,7 +255,10 @@ def build_exe(cfile, out, extra, cache_root, report=None, units=None, quick=Fals
             jobs.append((s_, o))
     _compile_many(jobs, quick=quick)
     try:
-        if MACOS:
+        if ARCH == "aarch64" and not MACOS and not WINDOWS:
+            from ..anxld import elf_a64
+            elf_a64.link(objs + ready + rt, out)
+        elif MACOS:
             from ..anxld import macho
             macho.link(objs + ready + rt, out)
         elif WINDOWS:

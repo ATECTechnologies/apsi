@@ -31,14 +31,14 @@ class LinkError(Exception):
 class Obj:
     """one relocatable object: its allocated sections, symbols and relocations"""
 
-    def __init__(self, data, name):
+    def __init__(self, data, name, machine=62):
         self.name = name
         if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
             raise LinkError(f"{name}: not a 64-bit little-endian ELF object")
         (etype, mach, _, _, _, shoff, _, _, _, _, shentsize, shnum, shstrndx) = \
             struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
-        if etype != 1 or mach != 62:
-            raise LinkError(f"{name}: not an x86-64 relocatable object")
+        if etype != 1 or mach != machine:
+            raise LinkError(f"{name}: not an {'x86-64' if machine == 62 else 'AArch64'} relocatable object")
         self.sh = []
         for k in range(shnum):
             self.sh.append(struct.unpack_from("<IIQQQQIIQQ", data, shoff + k * shentsize))

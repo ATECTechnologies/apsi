@@ -1,6 +1,8 @@
 #pragma once
 #ifdef _WIN32
 typedef char *va_list;
+#elif defined(__aarch64__) && !defined(__APPLE__)
+typedef struct { void *__stack, *__gr_top, *__vr_top; int __gr_offs, __vr_offs; } va_list;   /* AAPCS64 */
 #else
 typedef struct { unsigned int gp_offset, fp_offset; void *overflow_arg_area, *reg_save_area; } __va_elem;
 typedef __va_elem va_list[1];

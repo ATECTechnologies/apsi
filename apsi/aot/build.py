@@ -197,7 +197,8 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
         if (os.environ.get("APSI_BACKEND") or "anx").lower() == "anx":
             from . import anx_build as AB
             if AB.target_os(target):
-                AB.set_target(AB.target_os(target))   # (their object format too: ELF, or COFF for Windows)
+                AB.set_target(AB.target_os(target), "aarch64" if target.lower().startswith(("aarch64", "arm64"))
+                              else "x86_64")          # (their object format too: ELF, or COFF for Windows)
     t0 = _t.perf_counter()
     src = open(path, encoding="utf-8").read()
     extra = []
@@ -235,7 +236,8 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
         from . import anx_build as AB
         why = AB.supported(target)
         if why is None and target:
-            AB.set_target(AB.target_os(target))             # (a cross build: another system's program)
+            AB.set_target(AB.target_os(target), "aarch64" if target.lower().startswith(("aarch64", "arm64"))
+                          else "x86_64")                    # (a cross build: another system's program)
         if why is None:
             import hashlib
             t0 = _t.perf_counter()

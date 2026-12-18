@@ -60,6 +60,26 @@ class Gen:
             if ty.size in (1, 2, 4, 8):
                 return ("direct", [ir.IntType(8 * ty.size)])
             return ("indirect",)
+        if abi == "aapcs":                                   # AArch64: a homogeneous float aggregate in d / s
+            leaves = []                                       # registers, else up to 16 bytes in x registers,
+
+            def leaf(t):                                      # else by reference
+                if t.kind in ("struct", "union"):
+                    for (_, ft, _, _, _) in t.fields:
+                        leaf(ft)
+                elif t.kind == "array":
+                    for _ in range(t.length or 0):
+                        leaf(t.base)
+                else:
+                    leaves.append(t)
+            leaf(ty)
+            if 1 <= len(leaves) <= 4 and ty.kind != "union" and all(x.is_flt() and x.size == leaves[0].size
+                                                                     for x in leaves) and \
+                    ty.size == leaves[0].size * len(leaves):
+                return ("direct", [F64 if leaves[0].size == 8 else F32] * len(leaves), "hfa")
+            if ty.size > 16 or ty.size == 0:
+                return ("indirect",)
+            return ("direct", [ir.IntType(8 * min(8, ty.size - 8 * i)) for i in range((ty.size + 7) // 8)])
         if ty.size > 16 or ty.size == 0:
             return ("indirect",)
         classes = ["none", "none"]
@@ -87,6 +107,8 @@ class Gen:
         return ("direct", parts)
 
     def abi_of(self, ft):
+        if self.tgt.arch == "aarch64":
+            return "aapcs"
         if ft.abi == "ms_abi":
             return "ms"
         if ft.abi == "sysv_abi":
@@ -332,7 +354,7 @@ class Gen:
                 for part in c[1]:
                     v = args.pop(0)
                     self.store_raw(v, self.ptr_add(dst, off), part)
-                    off += 8
+                    off += 4 if part is F32 and len(c) > 2 else 8
             else:
                 self.store_scalar(args.pop(0), p)
         self.ret_ty = o.ty.ret
@@ -592,7 +614,7 @@ class Gen:
             off = 0
             for k, part in enumerate(parts):
                 st = self.b.insert_value(st, self.load_raw(self.ptr_add(src, off), part), k)
-                off += 8
+                off += 4 if part is F32 and len(self.ret_class) > 2 else 8
             self.b.ret(st)
             return
         v = self.expr(e)
@@ -1246,7 +1268,7 @@ class Gen:
                     off = 0
                     for part in c[1]:
                         args.append(self.load_raw(self.ptr_add(v, off), part))
-                        off += 8
+                        off += 4 if part is F32 and len(c) > 2 else 8
             else:
                 args.append(v)
         if direct is not None:
@@ -1255,6 +1277,8 @@ class Gen:
             fty, _ = self.fn_type(ft)
             callee = self.b.bitcast(self.expr(fe), fty.as_pointer())
         r = self.b.call(callee, args)
+        if sret_mem is not None and abi == "aapcs":
+            r._anx_sret = True                              # (AArch64: the result's address in x8, not x0)
         if direct is None and ft.abi == "sysv_abi" and self.tgt.win:
             r.calling_convention = "x86_64_sysvcc"
         if ft.ret.kind == "void":
@@ -1270,7 +1294,7 @@ class Gen:
                 off = 0
                 for k, part in enumerate(parts):
                     self.store_raw(self.b.extract_value(r, k), self.ptr_add(mem, off), part)
-                    off += 8
+                    off += 4 if part is F32 and len(rc) > 2 else 8
             return mem
         return r
 
@@ -1284,6 +1308,8 @@ class Gen:
             addr = cur
             if agg and ty.size not in (1, 2, 4, 8):
                 addr = self.load_raw(cur, P8)                    # (passed by reference)
+        elif self.tgt.arch == "aarch64":
+            addr = self.va_arg_aapcs(self.expr(apn), ty)
         else:
             ap = self.expr(apn)
             c = self.classify(ty, "sysv")
@@ -1317,6 +1343,44 @@ class Gen:
         if agg:
             return addr
         return self.load_raw(addr, ity(ty))
+
+    def va_arg_aapcs(self, ap, ty):
+        """AArch64 (Linux): va_list {stack, gr_top, vr_top, gr_offs, vr_offs}; the argument's address"""
+        c = self.classify(ty, "aapcs")
+        indirect = c[0] == "indirect"
+        hfa = len(c) > 2
+        if hfa and len(c[1]) > 1:
+            raise CError("va_arg of a struct of several floats is not supported by ANX C yet")
+        fp = (not indirect) and c[1][0] in (F64, F32)
+        words = 1 if indirect or fp else (ty.size + 7) // 8
+        at, top, step = (28, 16, 16) if fp else (24, 8, 8 * words)
+        off = self.load_raw(self.ptr_add(ap, at), I32)
+        b_try, b_reg, b_mem, b_end = (self.new_block("va_try"), self.new_block("va_reg"), self.new_block("va_mem"),
+                                      self.new_block("va_end"))
+        self.b.cbranch(self.b.icmp_signed(">=", off, ir.Constant(I32, 0)), b_mem, b_try)
+        self.b.position_at_end(b_try)
+        nxt = self.b.add(off, ir.Constant(I32, step))
+        self.store_raw(nxt, self.ptr_add(ap, at), I32)
+        self.b.cbranch(self.b.icmp_signed("<=", nxt, ir.Constant(I32, 0)), b_reg, b_mem)
+        self.b.position_at_end(b_reg)
+        a_reg = self.b.gep(self.load_raw(self.ptr_add(ap, top), P8), [self.b.sext(off, I64)])
+        self.b.branch(b_end)
+        self.b.position_at_end(b_mem)
+        st = self.load_raw(ap, P8)
+        al = 16 if (not indirect and ty.align == 16) else 8
+        if al == 16:
+            st = self.b.inttoptr(self.b.and_(self.b.add(self.b.ptrtoint(st, I64), ir.Constant(I64, 15)),
+                                             ir.Constant(I64, -16)), P8)
+        n = 8 if indirect or fp else (ty.size + 7) // 8 * 8
+        self.store_raw(self.b.gep(st, [ir.Constant(I64, n)]), ap, P8)
+        self.b.branch(b_end)
+        self.b.position_at_end(b_end)
+        addr = self.b.phi(P8)
+        addr.add_incoming(a_reg, b_reg)
+        addr.add_incoming(st, b_mem)
+        if indirect:
+            addr = self.load_raw(addr, P8)
+        return addr
 
     def atomic(self, name, a, e):
         """GCC's __atomic_* / __sync_* builtins as LLVM atomic instructions (sequentially consistent)"""
@@ -1464,7 +1528,7 @@ class Gen:
             if self.tgt.win:
                 self.b.store(self.load_raw(self.lval(a[1]), P8), self.b.bitcast(self.lval(a[0]), P8.as_pointer()))
             else:
-                self.copy(self.expr(a[0]), self.expr(a[1]), 24)
+                self.copy(self.expr(a[0]), self.expr(a[1]), 32 if self.tgt.arch == "aarch64" else 24)
             return ir.Constant(I32, 0)
         if name == "__builtin_va_arg":
             return self.va_arg(a[0], e.ty)

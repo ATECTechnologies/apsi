@@ -63,7 +63,7 @@ class Target:
     def __init__(self, os_name="linux", arch="x86_64"):
         self.os, self.arch = os_name, arch
         self.win = os_name == "windows"
-        self.tls_emul = self.win or os_name == "macos"      # (__thread through __anx_tls_addr: no TLS sections)
+        self.tls_emul = self.win or os_name == "macos" or arch == "aarch64"   # (__thread through __anx_tls_addr)
         self.long_size = 4 if self.win else 8
         self.char_unsigned = arch == "aarch64" and not self.win and os_name != "macos"
 
