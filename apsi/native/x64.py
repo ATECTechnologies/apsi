@@ -581,7 +581,8 @@ def _is_vsqrt(v):
 
 
 # ANX's vector operations: they use rax, rcx, rdx and xmm0-1 (the kernels save what else they use)
-_VEC_INTR = ("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.", "llvm.anx.vzero.", "llvm.anx.gemmk.",
+_VEC_INTR = ("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.", "llvm.anx.vzero.", "llvm.anx.gemmk.", "llvm.anx.gemms.",
+             "llvm.anx.gemmd.",
              "llvm.anx.vmuladd.", "llvm.anx.vdot.", "llvm.anx.axpy.")
 
 # condition codes
@@ -1490,9 +1491,11 @@ class FnGen:
                 if ins.opname == "call" and getattr(ins.callee, "name", "") == "llvm.anx.cpuid":
                     self.slots[("tmp", id(ins))] = self.alloc(32, 16)
                 if ins.opname == "call" and getattr(ins.callee, "name", "").startswith(("llvm.anx.gemmk.",
+                                                                                         "llvm.anx.gemms.",
+                                                                                         "llvm.anx.gemmd.",
                                                                                          "llvm.anx.vdot.",
                                                                                          "llvm.anx.axpy.")):
-                    self.slots[("tmp", id(ins))] = self.alloc(16 * 14, 16)
+                    self.slots[("tmp", id(ins))] = self.alloc(16 * 15, 16)
                 if ins.opname == "alloca":
                     if ins.operands:                          # a run-time size (C's VLAs, alloca()): below rsp
                         continue
@@ -3615,18 +3618,26 @@ class FnGen:
                 a.raw_rr([0x0F, self._VICODE[(op, kind)]], 0, 1, w=False, pre=(0x66,))
             a.raw_rm([0x0F, 0x11], 0, RAX, off, w=False)                     # movups [rax + off], xmm0
 
-    def gemm_kernel(self, ins, name, args):
+    def gemm_kernel(self, ins, name, args, strided=False, direct=False):
         """the matrix product's micro-kernel (apsi_gemm.c's kern_*): 6 rows x 2 vectors of accumulators in ymm0-11,
         the two vectors of B in ymm12-13, A's element broadcast in ymm14; kc steps; then the accumulators to c0[] and
         c1[]. Each step is one fused multiply-add where the processor has FMA3 (else a multiply and an add)."""
         a = self.a
         dbl = name.endswith(".d")
-        kc, pa, pb, c0, c1 = args
+        if direct:                                            # (and the 6 x 2 vectors written to C itself: rows
+            kc, pa, pb, ldb, pc, ldc, add = args              # ldc bytes apart, added to what is there when add)
+        elif strided:                                         # (B read in place: its rows ldb bytes apart)
+            kc, pa, pb, ldb, c0, c1 = args
+        else:
+            kc, pa, pb, c0, c1 = args
         fma = os.environ.get("APSI_X64_FMA") != "0" and cpu_fma()   # (as a C compiler's -march=native makes this
         # loop: a matrix product's sums are not in the order of three plain loops anyway; APSI_X64_FMA=0: never)
         t = self.slots[("tmp", id(ins))]
         for k in range(2, 16):                                # (the function's own values in xmm2-15 are kept)
             a.raw_rm([0x0F, 0x11], k, RBP, t + 16 * (k - 2), w=False)
+        if strided:                                           # (the row stride kept in the slot: added from memory)
+            self.int_into(RAX, ldb)
+            a.store(RBP, t + 224, RAX)
         self.int_into(RCX, kc)
         self.int_into(RAX, pa)
         self.int_into(RDX, pb)
@@ -3650,15 +3661,42 @@ class FnGen:
                     a.vex(0x59, 15, 14, b, L=1, pp=pp)          # vmulp? ymm15, ymm14, ymm_b
                     a.vex(0x58, j, j, 15, L=1, pp=pp)           # vaddp? ymm_j, ymm_j, ymm15
         a.alu_imm("add", RAX, 6 * es)
-        a.alu_imm("add", RDX, 64)
+        if strided:
+            a.alu_m("add", RDX, RBP, t + 224)
+        else:
+            a.alu_imm("add", RDX, 64)
         a.alu_imm("sub", RCX, 1)
         a.jcc(CC["ne"], top)
         a.label(done)
-        self.int_into(RAX, c0)
-        self.int_into(RDX, c1)
-        for i in range(6):
-            a.vex(0x11, 2 * i, 0, 0, L=1, pp=pp, mem=(RAX, 32 * i))
-            a.vex(0x11, 2 * i + 1, 0, 0, L=1, pp=pp, mem=(RDX, 32 * i))
+        if direct:
+            self.int_into(RAX, ldc)
+            a.store(RBP, t + 232, RAX)
+            self.int_into(RCX, add)
+            self.int_into(RAX, pc)
+            plain, out = self.newlab(), self.newlab()
+            a.alu("test", RCX, RCX)
+            a.jcc(CC["e"], plain)
+            for i in range(6):                                # C += the sums
+                if i:
+                    a.alu_m("add", RAX, RBP, t + 232)
+                for half in (0, 1):
+                    r = 2 * i + half
+                    a.vex(0x58, r, r, 0, L=1, pp=pp, mem=(RAX, 32 * half))      # vaddp? ymm_r, ymm_r, [rax + ..]
+                    a.vex(0x11, r, 0, 0, L=1, pp=pp, mem=(RAX, 32 * half))
+            a.jmp(out)
+            a.label(plain)
+            for i in range(6):                                # C = the sums
+                if i:
+                    a.alu_m("add", RAX, RBP, t + 232)
+                a.vex(0x11, 2 * i, 0, 0, L=1, pp=pp, mem=(RAX, 0))
+                a.vex(0x11, 2 * i + 1, 0, 0, L=1, pp=pp, mem=(RAX, 32))
+            a.label(out)
+        else:
+            self.int_into(RAX, c0)
+            self.int_into(RDX, c1)
+            for i in range(6):
+                a.vex(0x11, 2 * i, 0, 0, L=1, pp=pp, mem=(RAX, 32 * i))
+                a.vex(0x11, 2 * i + 1, 0, 0, L=1, pp=pp, mem=(RDX, 32 * i))
         a.vzeroupper()
         for k in range(2, 16):
             a.raw_rm([0x0F, 0x10], k, RBP, t + 16 * (k - 2), w=False)
@@ -3765,6 +3803,10 @@ class FnGen:
             return
         if base == "anx" and name.startswith("llvm.anx.gemmk."):
             return self.gemm_kernel(ins, name, args)
+        if base == "anx" and name.startswith("llvm.anx.gemms."):
+            return self.gemm_kernel(ins, name, args, strided=True)
+        if base == "anx" and name.startswith("llvm.anx.gemmd."):
+            return self.gemm_kernel(ins, name, args, strided=True, direct=True)
         if base == "anx" and name.startswith("llvm.anx.vdot."):
             return self.dot_kernel(ins, name, args)
         if base == "anx" and name.startswith("llvm.anx.axpy."):

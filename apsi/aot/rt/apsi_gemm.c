@@ -143,6 +143,9 @@ void a_parallel(PoolFn fn, void *ctx, int64_t ntasks) {
 #define KC 256
 #define MC 96
 #define NC 2048
+#ifndef DIRECT_WORK
+#define DIRECT_WORK 4.5e6        /* M * N * K up to about 165^3: B read in place (packing it would cost more) */
+#endif
 #ifdef __AVX512F__
 #define VB 64
 #else
@@ -155,6 +158,8 @@ void a_parallel(PoolFn fn, void *ctx, int64_t ntasks) {
 #define __builtin_anx_gemmk(...) ((void)0)
 #define __builtin_anx_vdot(...) ((void)0)
 #define __builtin_anx_axpy(...) ((void)0)
+#define __builtin_anx_gemms(...) ((void)0)
+#define __builtin_anx_gemmd(...) ((void)0)
 #endif
 typedef double vd_t __attribute__((vector_size(VB), aligned(8)));
 typedef float vf_t __attribute__((vector_size(VB), aligned(4)));
@@ -185,6 +190,29 @@ static inline void kern_##S(int64_t kc, const T *a, const T *b, T *c, int64_t ld
     } else                                                                                                        \
         for (int i = 0; i < mr; i++) for (int j = 0; j < nr; j++) {                                               \
             T v = j < VL_##S ? c0[i][j] : c1[i][j - VL_##S]; c[i * ldc + j] = add ? c[i * ldc + j] + v : v; }    \
+}                                                                                                                 \
+/* the same micro-kernel with B read in place (its rows ldb elements apart, NR columns from b): small and medium  \
+   products skip packing B */                                                                                     \
+static inline void kerns_##S(int64_t kc, const T *a, const T *b, int64_t ldb, T *c, int64_t ldc, int mr, int add) { \
+    if (ANX_KERNEL && mr == MR) {                     /* a whole tile: the sums go straight to C */               \
+        __builtin_anx_gemmd((int)sizeof(T), kc, a, b, ldb * (int64_t)sizeof(T), c, ldc * (int64_t)sizeof(T), add); \
+        return;                                                                                                   \
+    }                                                                                                             \
+    VT c0[MR], c1[MR];                                                                                            \
+    if (ANX_KERNEL) __builtin_anx_gemms((int)sizeof(T), kc, a, b, ldb * (int64_t)sizeof(T), c0, c1);               \
+    else {                                                                                                        \
+    for (int i = 0; i < MR; i++) { c0[i] = (VT){0}; c1[i] = (VT){0}; }                                            \
+    for (int64_t p = 0; p < kc; p++) {                                                                            \
+        VT b0, b1; memcpy(&b0, b + p * ldb, VB); memcpy(&b1, b + p * ldb + VL_##S, VB);                           \
+        const T *ap = a + p * MR;                                                                                 \
+        for (int i = 0; i < MR; i++) { VT x = (VT){0} + ap[i]; c0[i] += x * b0; c1[i] += x * b1; }               \
+    }                                                                                                             \
+    }                                                                                                             \
+    for (int i = 0; i < mr; i++) {                                                                                \
+        T *ci = c + i * ldc; VT o0 = c0[i], o1 = c1[i];                                                           \
+        if (add) { VT p0, p1; memcpy(&p0, ci, VB); memcpy(&p1, ci + VL_##S, VB); o0 += p0; o1 += p1; }           \
+        memcpy(ci, &o0, VB); memcpy(ci + VL_##S, &o1, VB);                                                        \
+    }                                                                                                             \
 }                                                                                                                 \
 /* B[pc.., jc..] -> NR-wide panels; panel q of the block goes to out + q * kc * NR */                             \
 static void pack_b_##S(const GemmP *g, int64_t pc, int64_t kc, int64_t jc, int64_t nc, int64_t q, T *out) {       \
@@ -360,6 +388,34 @@ static void rows_task_##S(void *p, int64_t t) {                                 
         }                                                                                                         \
     }                                                                                                             \
 }                                                                                                                 \
+/* small and medium products (B not transposed, at least one NR-wide column block): A packed once per row block    \
+   (cheap: M x K), B read where it lies by the micro-kernel, the last narrow columns through a small packed panel;  \
+   the row blocks split over the cores when it pays */                                                            \
+typedef struct { const GemmP *g; int64_t nfull; } Dir_##S;                                                        \
+static void direct_task_##S(void *p, int64_t ib) {                                                                \
+    Dir_##S *d = (Dir_##S *)p; const GemmP *g = d->g;                                                            \
+    static _Thread_local T Ap[MR * KC] __attribute__((aligned(64)));                                              \
+    static _Thread_local T Bt[KC * NR_##S] __attribute__((aligned(64)));                                          \
+    const T *B = (const T *)g->B; T *C = (T *)g->C;                                                              \
+    int64_t i0 = ib * MR, mr = g->M - i0 < MR ? g->M - i0 : MR;                                                   \
+    for (int64_t pc = 0; pc < g->K; pc += KC) {                                                                   \
+        int64_t kc = g->K - pc < KC ? g->K - pc : KC; int add = g->add || pc > 0;                                 \
+        pack_a_##S(g, i0, mr, pc, kc, Ap);                                                                        \
+        int64_t j = 0;                                                                                            \
+        for (; j < d->nfull; j += NR_##S)                                                                         \
+            kerns_##S(kc, Ap, B + pc * g->ldb + j, g->ldb, C + i0 * g->ldc + j, g->ldc, (int)mr, add);            \
+        if (j < g->N) {                                                                                           \
+            pack_b_##S(g, pc, kc, j, g->N - j, 0, Bt);                                                            \
+            kern_##S(kc, Ap, Bt, C + i0 * g->ldc + j, g->ldc, (int)mr, (int)(g->N - j), add);                    \
+        }                                                                                                         \
+    }                                                                                                             \
+}                                                                                                                 \
+static void direct_##S(const GemmP *g, int th) {                                                                  \
+    Dir_##S d = {g, g->N / NR_##S * NR_##S};                                                                      \
+    int64_t blocks = (g->M + MR - 1) / MR;                                                                        \
+    if (th > 1 && blocks > 1) a_parallel(direct_task_##S, &d, blocks);                                            \
+    else for (int64_t b = 0; b < blocks; b++) direct_task_##S(&d, b);                                            \
+}                                                                                                                 \
 static void run_##S(const GemmP *g, int parallel) {                                                               \
     if (g->M <= 0 || g->N <= 0) return;                                                                           \
     if (g->K <= 0) { if (!g->add) for (int64_t i = 0; i < g->M; i++) memset((T *)g->C + i * g->ldc, 0, sizeof(T) * (size_t)g->N); return; } \
@@ -389,6 +445,8 @@ static void run_##S(const GemmP *g, int parallel) {                             
         if (th > 1 && tasks > 1) a_parallel(rows_task_##S, &r, tasks); else for (int64_t t = 0; t < tasks; t++) rows_task_##S(&r, t); \
         return;                                                                                                   \
     }                                                                                                             \
+    if (!g->tb && g->N >= NR_##S && g->M >= MR && work <= DIRECT_WORK) { direct_##S(g, th); return; }  /* small, medium: \
+                                                                                                  no packing of B */ \
     packed_##S(g, th > 1);                                                                                        \
 }                                                                                                                 \
 /* C (ldc) = / += op(A) @ op(B): op = transpose when ta / tb; A is M x K as used (K x M stored when ta) */        \
