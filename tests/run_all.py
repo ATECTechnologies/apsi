@@ -4,7 +4,7 @@ Stages (in this order; each one runs even when an earlier one failed):
 
   env        Python, NumPy, the operating system, the processor, the card (nvidia-smi)
   toolchain  the C toolchain for native programs (fetched once when missing)
-  handoff    every point of the 3.07.2 work list, one PASS / FAIL / SKIP line each (tests/handoff_check.py)
+  handoff    every point of the 3.09.5 work list, one PASS / FAIL / SKIP line each (tests/handoff_check.py)
   host       every test file of apsi run, one pytest per file
   native     every native test: each program built to an executable must print what apsi run prints
   examples   every example under apsi run and as a native program: the same output
@@ -153,7 +153,7 @@ def _test_files():
 
 
 def stage_handoff(r):
-    """Every point of the 3.07.2 work list, one line each (tests/handoff_check.py)."""
+    """Every point of the 3.09.5 work list, one line each (tests/handoff_check.py)."""
     log = r.log_path("handoff")
     rc, sec = r.sh([PY, os.path.join(HERE, "handoff_check.py"), "--out", r.out], log, timeout=10800)
     for line in open(os.path.join(r.out, "HANDOFF_CHECK.txt"), encoding="utf-8") if os.path.exists(

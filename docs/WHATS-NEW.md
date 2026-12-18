@@ -1,9 +1,10 @@
-# What's new in Apsi 3.07.2
+# What's new in Apsi 3.09.5
 
-3.07.2 starts from 2.6.6. Programs written for 2.6.6 run unchanged. This page lists what is in the
-`dev/3.07.2` branch now; it grows with the version. The changes of 2.6.6 are in
+3.09.5 starts from 2.6.6. Programs written for 2.6.6 run unchanged. This page lists what is in the
+`dev/3.09.5` branch now; it grows with the version. The changes of 2.6.6 are in
 [What's new in 2.6.6](WHATS-NEW-2.6.6.md).
 
+- [ANX: Apsi's own compiler and linker](#anx-apsis-own-compiler-and-linker)
 - [`apsi run` without Python](#apsi-run-without-python)
 - [A front-end written in Apsi](#a-front-end-written-in-apsi)
 - [Servers for heavy load](#servers-for-heavy-load)
@@ -15,12 +16,25 @@
 - [Files, models and data](#files-models-and-data)
 - [Tools](#tools)
 
+## ANX: Apsi's own compiler and linker
+
+- `apsi run` and `apsi build --native` compile the program and the runtime with ANX (ANX C, the ANX optimizer, ANX
+  x64) and link with ANX's linker: ELF on Linux, PE on Windows. No C compiler, LLVM or system linker; NumPy and
+  llvmlite are no longer required (`pip install apsi[host]` for the Python host, `apsi[llvm]` for LLVM).
+- Matrix and matrix-vector products on ANX's own AVX / FMA kernels; GCC vector types as whole-vector code. Numbers
+  against gcc -O3 -march=native are in [ANX](ANX.md#speed).
+- 64-bit only: x86-64 and ARM64, a 64-bit Python 3.11 or newer. 32-bit systems are refused by the installers and by
+  Apsi itself.
+- The grammar of the language, written out: [Grammar](GRAMMAR.md).
+- `apsi security unlock all` leaves `secrets`, `protected`, `net-guard`, `overwrite-guard` and `sandbox` in place;
+  they are lifted only by name with `--force`. Programs reach the internet by default, not the local network.
+
 ## `apsi run` without Python
 
 - `apsi run app.apsi` compiles the program to machine code with Apsi's own runtime (once; cached) and runs that: no
   Python at run time. `apsi run --python` (or `APSI_RUN=python`) uses the Python host.
-- A first build longer than `APSI_BUILD_WAIT` seconds (default 3) goes on in the background, and that one run is
-  made on the host. `--aot` waits for the build.
+- The run waits for the first build (`APSI_RUN=background`: a first build longer than `APSI_BUILD_WAIT` seconds goes
+  on in the background and that one run is made on the host).
 - A program that calls Python (`pyimport`), stdin, and the options only the host has run on the host, silently.
 - The same rules on both engines: Apsi Guard, file scopes (paths are read from the program's folder), protected and
   credential locations, `--allow-net` hosts and blocked addresses, `--allow-env` names, the wiper monitor,

@@ -157,6 +157,7 @@ def convert(fn):
                 kw["source_etype"] = ins.source_etype if hasattr(ins, "source_etype") else ins.pointer.type.pointee
             if op == "alloca":
                 kw["allocated_type"] = ins.allocated_type
+                kw["align"] = getattr(ins, "align", None) or 0       # (C's aligned(16): Windows' jmp_buf)
             if op in ("extractvalue", "insertvalue"):
                 kw["idx"] = list(ins.indices)
             if op == "call":

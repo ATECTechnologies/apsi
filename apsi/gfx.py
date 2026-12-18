@@ -47,6 +47,10 @@ def _load():
             os.replace(sd + ".tmp", sd)
         except OSError:
             pass
+    from .anxld.inproc import host_library
+    L = host_library(os.path.join(sd, "apsi_gfxlib.c"), "gfx")       # (ANX: no C compiler)
+    if L is not None:
+        return _setup(L)
     ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
     path = os.path.join(d, f"apsi_gfx-{h.hexdigest()[:16]}{ext}")
     if not os.path.exists(path):
@@ -61,7 +65,11 @@ def _load():
         if r.returncode != 0:
             raise RuntimeErr("gfx: building the Vulkan runtime failed: " + r.stderr[-400:])
         os.replace(tmp, path)
-    L = ctypes.CDLL(path)
+    return _setup(ctypes.CDLL(path))
+
+
+def _setup(L):
+    global _lib
     P, sz, u32 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32
     L.apsi_vk_draw.argtypes = [P, sz, P, sz, P, u32, u32, ctypes.c_int, P, P, P, P, P, u32, u32, P, ctypes.c_int,
                                P, P, P, P]

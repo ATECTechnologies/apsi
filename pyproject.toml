@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "apsi"
-version = "3.07.2"
+version = "3.09.5"
 description = "Apsi: a programming language for AI, physics and servers, compiled to native machine code — units, shapes, autodiff, low-precision formats, data pipelines and a hardened web server built in"
 readme = "README.md"
 requires-python = ">=3.11"

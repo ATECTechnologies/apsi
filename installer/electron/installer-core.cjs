@@ -628,6 +628,9 @@ const STEPS = [
 ];
 
 async function install(options, hooks = {}) {
+  if (!["x64", "arm64"].includes(process.arch) || !["x64", "arm64"].includes(os.arch())) {
+    throw new Error(`Apsi runs on 64-bit systems only (x86-64 or ARM64); this one is ${process.arch}`);
+  }
   const payload = payloadDir(hooks.resourcesPath);
   const info = readPayloadInfo(payload);
   const root = path.resolve(options.dir);                 // the Apsi folder, shared by every version

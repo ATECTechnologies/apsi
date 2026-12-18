@@ -1,4 +1,4 @@
-"""Every type that :type and :vars print parses back as an annotation meaning the same type (A1 of 3.07.2)."""
+"""Every type that :type and :vars print parses back as an annotation meaning the same type (A1 of 3.09.5)."""
 import os
 import subprocess
 import sys

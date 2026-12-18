@@ -1,4 +1,4 @@
-"""Every point of the 3.07.2 work list, checked one by one: python tests/handoff_check.py [--out DIR] [--only A2,1b-6]
+"""Every point of the 3.09.5 work list, checked one by one: python tests/handoff_check.py [--out DIR] [--only A2,1b-6]
 
 Each item prints PASS, FAIL (with what is wrong) or SKIP (with why it cannot be checked on this machine, e.g. no
 GPU). An item is checked on every engine it applies to: the compiled host (apsi run --python), the interpreter

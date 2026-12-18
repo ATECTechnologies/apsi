@@ -1,4 +1,4 @@
-"""apsi audit prints the exact flags a program needs (A6 of 3.07.2): with them the program runs, and without any
+"""apsi audit prints the exact flags a program needs (A6 of 3.09.5): with them the program runs, and without any
 one of them it does not. Constant arguments are evaluated; a value only known at run time is named with its line."""
 import http.server
 import os

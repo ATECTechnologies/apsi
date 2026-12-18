@@ -1,4 +1,4 @@
-"""Many concurrent keep-alive connections against an Apsi server (the 10,000-connection target of 3.07.2).
+"""Many concurrent keep-alive connections against an Apsi server (the 10,000-connection target of 3.09.5).
 
     python tools/c10k.py http://127.0.0.1:8080/hello --connections 10000 --requests 5
     python tools/c10k.py ws://127.0.0.1:8080/ws --connections 1000 --requests 5      (WebSocket: echo messages)

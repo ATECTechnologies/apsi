@@ -48,9 +48,13 @@ fi
 say() { printf '\033[36m==>\033[0m %s\n' "$*"; }
 
 say "Apsi $V installer"
+case "$(uname -m)" in
+  x86_64|amd64|aarch64|arm64) ;;
+  *) echo "Apsi runs on 64-bit systems only (x86-64 or ARM64); this one is $(uname -m)."; exit 1 ;;
+esac
 PY=""
 for c in python3.15 python3.14 python3.13 python3.12 python3.11 python3; do
-  if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+  if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)' 2>/dev/null; then
     PY="$(command -v "$c")"; break
   fi
 done

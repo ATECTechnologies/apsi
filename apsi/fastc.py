@@ -1,4 +1,5 @@
-"""Small C kernels compiled on first use (gcc/clang/cc), cached per user; everything works without them."""
+"""Small C kernels compiled on first use (ANX; with APSI_BACKEND=c gcc/clang/cc), cached per user; everything works
+without them."""
 import ctypes
 import hashlib
 import os
@@ -35,6 +36,9 @@ def load(name):
 
 def _build(name):
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc", name + ".c")
+    from .anxld.inproc import load_c
+    if os.environ.get("APSI_BACKEND", "anx").lower() != "c":
+        return load_c(src)                                     # (ANX: no C compiler)
     with open(src, "rb") as fh:
         code = fh.read()
     tag = hashlib.sha256(code + sys.platform.encode()).hexdigest()[:16]

@@ -82,7 +82,7 @@ def test_settings_stay_closed(tmp_path):
     apsi(tmp_path, "security", "unlock", "all", "--yes")
     target = tmp_path / ".apsi" / "unlock.json"
     prog = tmp_path / "relock.apsi"
-    prog.write_text(f'write_text("{target}", "{{}}")\n')
+    prog.write_text(f'write_text("{target.as_posix()}", "{{}}")\n')
     r = apsi(tmp_path, "run", str(prog))
     assert r.returncode != 0 and "protected" in r.stderr
     assert "unlocked" in target.read_text()

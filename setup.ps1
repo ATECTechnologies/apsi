@@ -1,5 +1,5 @@
 <#
-  Apsi 3.07.2 — one-shot setup for Windows 10/11 (run from the source folder).
+  Apsi 3.09.5 — one-shot setup for Windows 10/11 (run from the source folder).
 
     powershell -ExecutionPolicy Bypass -File setup.ps1               # install Apsi for development + run tests
     powershell -ExecutionPolicy Bypass -File setup.ps1 -Installer    # also build the setup wizard (ApsiSetup-*.exe)
@@ -57,7 +57,7 @@ if ($Installer) {
   Step "Building the VS Code extension (optional)"
   Push-Location editors\vscode
   try {
-    $vsixOut = Join-Path $PSScriptRoot "dist\apsi-language-3.07.2.vsix"
+    $vsixOut = Join-Path $PSScriptRoot "dist\apsi-language-3.09.5.vsix"
     New-Item -ItemType Directory -Force (Split-Path $vsixOut) | Out-Null
     npm install --no-audit --no-fund --silent
     npx --yes @vscode/vsce@2 package --allow-missing-repository --skip-license -o $vsixOut
@@ -82,13 +82,13 @@ if ($Installer) {
   npx electron-builder --win portable --x64 --publish never
   if ($LASTEXITCODE) { Pop-Location; exit 1 }
   Pop-Location
-  # npm writes 3.07.2 as 3.7.2 (semver drops the leading zero): the file keeps Apsi's version
+  # npm writes 3.09.5 as 3.7.2 (semver drops the leading zero): the file keeps Apsi's version
   $short = "installer\release\ApsiSetup-3.7.2-x64.exe"
-  if (Test-Path $short) { Move-Item -Force $short "installer\release\ApsiSetup-3.07.2-x64.exe" }
+  if (Test-Path $short) { Move-Item -Force $short "installer\release\ApsiSetup-3.09.5-x64.exe" }
   New-Item -ItemType Directory -Force dist | Out-Null
-  Copy-Item -Force "installer\release\ApsiSetup-3.07.2-x64.exe" dist\ -ErrorAction SilentlyContinue
+  Copy-Item -Force "installer\release\ApsiSetup-3.09.5-x64.exe" dist\ -ErrorAction SilentlyContinue
   Get-ChildItem installer\release\*.exe | ForEach-Object { Write-Host "built $($_.FullName)" -ForegroundColor Green }
-  Write-Host "Run it:     .\installer\release\ApsiSetup-3.07.2-x64.exe" -ForegroundColor Green
+  Write-Host "Run it:     .\installer\release\ApsiSetup-3.09.5-x64.exe" -ForegroundColor Green
 }
 
 Step "Done"

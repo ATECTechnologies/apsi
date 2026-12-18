@@ -1,6 +1,6 @@
 # Changelog
 
-## 3.07.2 — (in development)
+## 3.09.5 — (in development)
 
 ### Changed
 - ANX is the default tool chain end to end: `apsi run` and `apsi build --native` compile the program and the runtime
@@ -193,9 +193,9 @@
   (`cpu_peak()`).
 - **`apsi build --native` report** of what was rebuilt and what came from the cache, with times; an unchanged
   program's executable comes from the cache.
-- **`tests/handoff_check.py`** (stage `handoff` of `tests/run_all.py`): every point of the 3.07.2 list, PASS / FAIL /
+- **`tests/handoff_check.py`** (stage `handoff` of `tests/run_all.py`): every point of the 3.09.5 list, PASS / FAIL /
   SKIP with the reason.
-- **`BUILD_AND_BENCH_APSI_3.07.2.bat`** (packaging/windows) and a check of the Linux `.sh` installer in
+- **`BUILD_AND_BENCH_APSI_3.09.5.bat`** (packaging/windows) and a check of the Linux `.sh` installer in
   `tools/check_release.py`.
 - **Names in code are English**: another script in a name is an error (Greek letters and math marks are allowed).
 

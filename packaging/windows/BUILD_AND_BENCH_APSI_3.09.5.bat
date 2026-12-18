@@ -1,12 +1,12 @@
 @echo off
-rem BUILD_AND_BENCH_APSI_3.07.2.bat - the one file to run on the owner's PC (put it in Downloads, double-click it).
+rem BUILD_AND_BENCH_APSI_3.09.5.bat - the one file to run on the owner's PC (put it in Downloads, double-click it).
 rem Default (build + every test, the tests several at a time):
-rem   1 tidy Downloads (only the Apsi 3.07.2 work folders it made itself)   2 download dev/3.07.2
+rem   1 tidy Downloads (only the Apsi 3.09.5 work folders it made itself)   2 download dev/3.09.5
 rem   3 setup.ps1 -Installer -SkipTests   4 smoke test (apsi run, apsi run --python and a native build print the same)
-rem   5 the installer into apsi-3.07.2-windows\   6 every test: tests/run_all.py (the 3.07.2 list, every test file,
+rem   5 the installer into apsi-3.09.5-windows\   6 every test: tests/run_all.py (the 3.09.5 list, every test file,
 rem     native programs, every example on both engines, stress, security, the card), speed stage left for "bench"
-rem   At the end: the verdict (PASS / FAIL counts and every FAIL line) on screen and in apsi-3.07.2-work\LOG.txt
-rem "BUILD_AND_BENCH_APSI_3.07.2.bat bench" only measures: the GPU bench in turns 2.6.6 -> 3.07.2 -> 2.6.6 (needs
+rem   At the end: the verdict (PASS / FAIL counts and every FAIL line) on screen and in apsi-3.09.5-work\LOG.txt
+rem "BUILD_AND_BENCH_APSI_3.09.5.bat bench" only measures: the GPU bench in turns 2.6.6 -> 3.09.5 -> 2.6.6 (needs
 rem   main = 2.6.6, downloaded then) and the native speed stage. It never rebuilds and never deletes the installer.
 rem It asks for administrator rights itself, so the fans and the power limit hold the card's temperature in the bench.
 setlocal EnableExtensions EnableDelayedExpansion
@@ -28,8 +28,8 @@ if errorlevel 1 (
 
 set "DL=%~dp0"
 if "%DL:~-1%"=="\" set "DL=%DL:~0,-1%"
-set "WORK=%DL%\apsi-3.07.2-work"
-set "WIN=%DL%\apsi-3.07.2-windows"
+set "WORK=%DL%\apsi-3.09.5-work"
+set "WIN=%DL%\apsi-3.09.5-windows"
 set "SRC=%WORK%\source"
 set "OLD=%WORK%\apsi-2.6.6"
 set "LOG=%WORK%\LOG.txt"
@@ -39,7 +39,7 @@ if not exist "%WIN%" mkdir "%WIN%"
 if not exist "%BENCH%" mkdir "%BENCH%"
 
 if /i "%MODE%"=="bench" goto bench
-echo Apsi 3.07.2 build and bench - %DATE% %TIME% > "%LOG%"
+echo Apsi 3.09.5 build and bench - %DATE% %TIME% > "%LOG%"
 
 rem ---------------------------------------------------------------- 1 tidy (only what this script makes)
 call :step "1 tidy Downloads"
@@ -49,9 +49,9 @@ if exist "%OLD%" rmdir /s /q "%OLD%"
 if exist "%WORK%\tests" rmdir /s /q "%WORK%\tests"
 del /q "%WORK%\*.zip" 2>nul
 
-rem ---------------------------------------------------------------- 2 download dev/3.07.2
-call :step "2 download dev/3.07.2 from GitHub"
-call :fetch "dev/3.07.2" "%SRC%" || goto failed
+rem ---------------------------------------------------------------- 2 download dev/3.09.5
+call :step "2 download dev/3.09.5 from GitHub"
+call :fetch "dev/3.09.5" "%SRC%" || goto failed
 
 rem ---------------------------------------------------------------- 3 setup with the installer
 call :step "3 setup.ps1 -Installer -SkipTests"
@@ -74,15 +74,15 @@ smoke_bin\smoke.exe > smoke_native.txt 2>> "%LOG%"
 fc /b smoke_host.txt smoke_own.txt >nul || (echo smoke: apsi run printed something else than --python>> "%LOG%" & popd & goto failed)
 fc /b smoke_host.txt smoke_native.txt >nul && (echo smoke: the same output>> "%LOG%") || (echo smoke: DIFFERENT output>> "%LOG%" & popd & goto failed)
 popd
-for %%I in ("%SRC%\dist\ApsiSetup-3.07.2-x64.exe") do if exist %%I "%PY%" "%SRC%\tools\check_release.py" %%I >> "%LOG%" 2>&1
+for %%I in ("%SRC%\dist\ApsiSetup-3.09.5-x64.exe") do if exist %%I "%PY%" "%SRC%\tools\check_release.py" %%I >> "%LOG%" 2>&1
 
 rem ---------------------------------------------------------------- 5 the installer
-call :step "5 the installer into apsi-3.07.2-windows"
-copy /y "%SRC%\dist\ApsiSetup-3.07.2-x64.exe" "%WIN%\" >> "%LOG%" 2>&1
+call :step "5 the installer into apsi-3.09.5-windows"
+copy /y "%SRC%\dist\ApsiSetup-3.09.5-x64.exe" "%WIN%\" >> "%LOG%" 2>&1
 copy /y "%SRC%\dist\*.vsix" "%WIN%\" >nul 2>&1
 
 rem ---------------------------------------------------------------- 6 every test, several at a time
-call :step "6 every test (tests/run_all.py: the 3.07.2 list, test files, native, examples, stress, security, card)"
+call :step "6 every test (tests/run_all.py: the 3.09.5 list, test files, native, examples, stress, security, card)"
 "%PY%" "%SRC%\tests\run_all.py" --out "%WORK%\tests" --skip speed,examples >> "%LOG%" 2>&1
 copy /y "%WORK%\tests\HANDOFF_CHECK.txt" "%WORK%\" >nul 2>&1
 call :step "verdict"
@@ -100,13 +100,13 @@ exit /b 0
 :bench
 if not defined PY set "PY=%SRC%\.venv\Scripts\python.exe"
 if not exist "%PY%" ( echo No build yet: run the bat once without "bench".& pause & exit /b 1 )
-echo Apsi 3.07.2 bench - %DATE% %TIME% >> "%LOG%"
+echo Apsi 3.09.5 bench - %DATE% %TIME% >> "%LOG%"
 if not exist "%OLD%" ( call :step "download main (2.6.6) for the bench" & call :fetch "main" "%OLD%" || goto failed )
-call :step "8 GPU bench in turns 2.6.6 -> 3.07.2 -> 2.6.6 (2 whole epochs each, the same Python)"
+call :step "8 GPU bench in turns 2.6.6 -> 3.09.5 -> 2.6.6 (2 whole epochs each, the same Python)"
 nvidia-smi >> "%LOG%" 2>&1
 call :bench_one "2.6.6" "%OLD%" a
 timeout /t 20 /nobreak >nul
-call :bench_one "3.07.2" "%SRC%" b
+call :bench_one "3.09.5" "%SRC%" b
 timeout /t 20 /nobreak >nul
 call :bench_one "2.6.6" "%OLD%" c
 findstr /c:"hold the temperature" "%BENCH%\*.log" >nul || echo WARNING: no "fans ... hold the temperature" line: these bench runs are not valid>> "%LOG%"
@@ -145,7 +145,7 @@ del /q "%Z%"
 exit /b 0
 
 :bench_one
-rem %1 version, %2 source folder, %3 turn: whole 2-epoch trainings (127M and 10.9M, apsi\gpu_epochs.py of 3.07.2) with that version's trainer and the same Python
+rem %1 version, %2 source folder, %3 turn: whole 2-epoch trainings (127M and 10.9M, apsi\gpu_epochs.py of 3.09.5) with that version's trainer and the same Python
 echo -- %~1 (turn %~3)>> "%LOG%"
 set "PYTHONPATH=%~2"
 "%PY%" -c "import runpy,sys; sys.argv=['gpu_epochs','127m']; runpy.run_path(r'%SRC%\apsi\gpu_epochs.py', run_name='__main__')" > "%BENCH%\%~1-%~3-127m.log" 2>&1

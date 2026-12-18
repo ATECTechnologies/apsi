@@ -12,9 +12,10 @@
   <a href="https://github.com/ATECTechnologies/apsi/actions/workflows/darwin-arm64.yml"><img src="https://github.com/ATECTechnologies/apsi/actions/workflows/darwin-arm64.yml/badge.svg" alt="darwin-arm64"></a>
 </p>
 <p align="center">
-  <a href="https://apsi.dev/download"><img src="https://img.shields.io/badge/download-3.07.2-2ea44f" alt="Download Apsi 3.07.2"></a>
-  <img src="https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14-3776ab" alt="Python 3.12 | 3.13 | 3.14">
-  <img src="https://img.shields.io/badge/native-executables%20%7C%20AVX2%20%7C%20AVX--512%20%7C%20NEON-555" alt="native code">
+  <a href="https://apsi.dev/download"><img src="https://img.shields.io/badge/download-3.09.5-2ea44f" alt="Download Apsi 3.09.5"></a>
+  <img src="https://img.shields.io/badge/compiler-ANX%20(Apsi's%20own)-0f9d8a" alt="ANX: Apsi's own compiler">
+  <img src="https://img.shields.io/badge/64--bit-x86--64%20%7C%20ARM64-555" alt="64-bit only">
+  <img src="https://img.shields.io/badge/python-3.11%20to%203.14%20(host)-3776ab" alt="Python 3.11 to 3.14">
   <img src="https://img.shields.io/badge/GPU-CUDA%20%7C%20Tensor%20Cores-76b900" alt="GPU">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apsi%202.0-blue" alt="license"></a>
 </p>
@@ -22,7 +23,7 @@
 <p align="center">
   <a href="https://apsi.dev">Website</a> ·
   <a href="https://apsi.dev/docs">Documentation</a> ·
-  <a href="docs/WHATS-NEW.md">What's new in 3.07.2</a> ·
+  <a href="docs/WHATS-NEW.md">What's new in 3.09.5</a> ·
   <a href="https://apsi.dev/download">Download</a>
 </p>
 
@@ -32,8 +33,8 @@
 
 Apsi is a programming language with the syntax of Python and the safety net of a compiler. Physical units, tensor
 shapes and types are checked before the program starts, so `5m + 2s` or a matrix of the wrong size is an error on
-the line where you wrote it, not a wrong number an hour later. Since 2.6.6, an Apsi program can also be compiled
-into a standalone executable that runs without Python, and it works with C and C++ code directly.
+the line where you wrote it, not a wrong number an hour later. Programs are compiled to machine code by ANX, Apsi's
+own compiler and linker: no C compiler, no LLVM and no NumPy are needed to build or run them.
 
 ```apsi
 use physics.constants
@@ -46,50 +47,36 @@ let wrong = 5m + 2s                    # ✗ UnitError before running: cannot ad
 ```
 
 ```bash
-apsi run physics.apsi                  # compiled to machine code once (cached) and run on Apsi's own runtime
-apsi build --native physics.apsi       # or make physics.exe: one file, no Python inside
+apsi run physics.apsi                  # compiled by ANX to machine code once (cached), then run
+apsi build --native physics.apsi       # physics / physics.exe: one file, Apsi's own runtime inside
 ```
 
-## A new architecture (since 2.6.6)
-
-Until 2.6.2, every Apsi program ran on top of a Python host. 2.6.6 adds a second way to run Apsi, built from the
-ground up for it:
+## ANX: Apsi's own tool chain (3.09.5)
 
 ```
-            ┌──────── apsi run (3.07.2) ─────────┐
- app.apsi → │ checker → C → machine code (cached)│   the default: Apsi's own runtime, no Python at run time
-            └────────────────────────────────────┘
-            ┌──────── apsi build --native ───────┐
- app.apsi → │ checker → C → machine code         │   app.exe: one file, no Python, Apsi's own runtime
-            └────────────────────────────────────┘
-            ┌──────── apsi run --python ─────────┐
- app.apsi → │ checker → Python host (NumPy, …)   │   pyimport of Python libraries, the REPL and debugger
-            └────────────────────────────────────┘
+            ┌──────── apsi run / apsi build --native (the default) ──────────────┐
+ app.apsi → │ checker → ANX C → ANX optimizer → ANX x64 → ANX linker (ELF / PE)  │  machine code, nothing else
+            └────────────────────────────────────────────────────────────────────┘
+            ┌──────── apsi run --python ───────────────┐
+ app.apsi → │ checker → Python host (NumPy)            │  pyimport of Python libraries, the REPL, the debugger
+            └──────────────────────────────────────────┘
 ```
 
-Since 3.07.2, `apsi run` builds the program with Apsi's own runtime (once, cached) and runs the machine code; the
-Python host runs a program only when asked (`--python`) or when the program calls a Python library. The front-end
-itself is written in Apsi too (`apsi/selfhost/`, see [SELFHOST.md](docs/SELFHOST.md)).
+- **Its own compiler, end to end.** The program and Apsi's runtime are compiled by ANX C and ANX x64 and linked by
+  ANX's linker: ELF on Linux, PE on Windows (imports read straight from the system's DLLs). A C compiler, LLVM or
+  the Python host are used only when you choose them (`APSI_BACKEND=c`, `apsi run --python`).
+- **Fast where it counts.** Matrix and matrix-vector products run on ANX's own register-blocked AVX / FMA kernels;
+  GCC vector types compile to whole-vector instructions. Measured against the same program built with gcc -O3
+  -march=native: see [docs/ANX.md](docs/ANX.md#speed).
+- **Apsi's own runtime.** Values, memory, strings, collections, closures, classes, exceptions, generators, units,
+  tensors, automatic differentiation and the GPU: a native program contains no Python interpreter.
+- **The standard library in Apsi.** `nn` (layers, losses, optimizers, CNNs, LSTMs, GRUs), the `evolve` integrators and
+  the physical constants are written in Apsi and compiled with your program.
+- **The same answers.** Native programs are tested against the Python host: same output, same errors, same numbers.
+- **64-bit only.** x86-64 and ARM64; 32-bit systems are not supported.
 
-- **Apsi's own runtime.** Values, memory management, strings, collections, closures, classes, exceptions,
-  generators, units, tensors, automatic differentiation and the GPU are implemented in Apsi's runtime, written in C.
-  A native program contains no Python interpreter.
-- **The standard library in Apsi.** The functional helpers, `nn` (layers, losses, optimizers, CNNs, LSTMs, GRUs),
-  the `evolve` integrators and the physical constants are written in Apsi and compiled with your program.
-- **Built for the machine it runs on.** Matrix products use packed, register-blocked kernels on every core;
-  element-wise maths, `exp` and `tanh` use the CPU's widest vector unit.
-- **The GPU without a toolkit.** Kernels are built into the program, and the NVIDIA driver is the only thing the
-  card needs.
-- **C and C++ next to Apsi.** `cload("vecmath.c")` or `cload("model.cpp")` takes the source file itself. A native
-  build compiles it into the program, and `apsi run` builds it once and caches it. Tensors are passed to C without a
-  copy.
-- **Nothing to install.** On Windows, Apsi carries its own C toolchain (clang and lld), so no compiler setup is needed.
-- **The same answers.** Native programs are tested against `apsi run`: same output, same error messages, same
-  numbers, and they run clean under AddressSanitizer.
-
-`apsi run` stays as it was, so existing programs, Python libraries and tools keep working. Both ways share one
-checker, so a program that passes it behaves the same either way. The full list is in
-[What's new in 2.6.6](docs/WHATS-NEW-2.6.6.md), and the native compiler is covered in [docs/NATIVE.md](docs/NATIVE.md).
+What ANX covers today, and what is next (macOS's Mach-O, ARM64 programs, ANX written in Apsi itself), is in
+[docs/ANX.md](docs/ANX.md); the full grammar is in [docs/GRAMMAR.md](docs/GRAMMAR.md).
 
 ## How Apsi is different
 
@@ -110,9 +97,9 @@ Download: [apsi.dev/download](https://apsi.dev/download) — every version, with
 
 | System | File | Install |
 |---|---|---|
-| Windows 10/11 (x64) | `ApsiSetup-3.07.2-x64.exe` | double-click (brings its own Python and C toolchain; no administrator rights) |
-| Any Linux, also WSL | `ApsiSetup-3.07.2-linux.sh` | `sh ApsiSetup-3.07.2-linux.sh` (no root) |
-| Ubuntu / Debian | `apsi_3.07.2_all.deb` | `sudo apt install ./apsi_3.07.2_all.deb` |
+| Windows 10/11 (x64) | `ApsiSetup-3.09.5-x64.exe` | double-click (brings its own Python and C toolchain; no administrator rights) |
+| Any Linux, also WSL | `ApsiSetup-3.09.5-linux.sh` | `sh ApsiSetup-3.09.5-linux.sh` (no root) |
+| Ubuntu / Debian | `apsi_3.09.5_all.deb` | `sudo apt install ./apsi_3.09.5_all.deb` |
 
 From this repository: `pip install numpy`, then `./apsi.sh run examples/01_hello.apsi` (Linux, macOS) or
 `apsi.bat run examples\01_hello.apsi` (Windows). Native builds on Linux and macOS use the system's `clang` or

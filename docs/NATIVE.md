@@ -7,7 +7,7 @@ Apsi has two ways to turn a program into machine code:
 - **`@native` functions** inside `apsi run`: single numeric functions compiled with LLVM while the rest of the
   program runs on the Python host.
 
-**`apsi run` uses Apsi's own runtime (3.07.2):**
+**`apsi run` uses Apsi's own runtime (3.09.5):**
 
 ```bash
 apsi run app.apsi                    # compiled once (cached), then the machine code runs; no Python at run time
@@ -687,7 +687,7 @@ a user can pick for one run with `APSI_NATIVE_OBJ=llvm` (llvmlite's LLVM, or cla
 backend = "llvm"      # or "anx" (the default), "clang"
 ```
 
-Optimizations added in 3.07.2:
+Optimizations added in 3.09.5:
 
 - Memory: a pointer's object is found through its address arithmetic; two different fresh objects (lists,
   arrays, locals) never overlap. A load from memory that no store in a loop can reach is read once in front of the

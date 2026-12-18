@@ -61,3 +61,19 @@ Measured on the build machine (Linux, 2 cores, AVX2 and FMA3): one Apsi program 
 
 Loops of plain C are slower than gcc -O3 where gcc vectorizes the loop itself: ANX vectorizes GCC's vector types and
 the runtime's kernels, not ordinary C loops yet.
+
+## What is missing, in order
+
+1. **ANX written in Apsi.** ANX runs in Python today, so the installers carry a private Python. Porting ANX C, the
+   optimizer, ANX x64 and the linkers to Apsi (as the front-end already is, `apsi/selfhost/`) and compiling them with
+   themselves removes Python from Apsi entirely, and makes builds many times faster.
+2. **macOS.** A Mach-O linker (x86-64 and ARM64, with the ad-hoc code signature ARM64 needs) and ANX C's Darwin
+   target. Until then macOS builds use the C compiler.
+3. **ARM64 programs.** ANX's AArch64 back end compiles Apsi's machine-code functions; whole C programs (the runtime)
+   are next, with ELF and Mach-O linking for ARM64.
+4. **Loops of plain C.** Vectorizing ordinary loops (not only GCC vector types and the runtime's kernels), unrolling,
+   and keeping vector values in registers between statements.
+5. **Windows on real hardware.** The PE path is built and checked on Linux; it needs runs on Windows, and unwind
+   tables (`.pdata`) for debuggers and crash reports.
+6. **Build speed.** The optimizer's passes on large functions (compiling the runtime takes minutes, once per
+   machine).

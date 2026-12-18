@@ -1,5 +1,5 @@
 """Soak test: a steady mixed load on a running server for a long time, watching its memory (the 24-hour target of
-3.07.2: no memory growth and no failed requests).
+3.09.5: no memory growth and no failed requests).
 
     python tools/soak.py http://127.0.0.1:8080/hello --pid 12345 --hours 24
     python tools/soak.py http://127.0.0.1:8080/hello --pid 12345 --minutes 5 --ws ws://127.0.0.1:8080/ws

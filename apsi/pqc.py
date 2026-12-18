@@ -37,6 +37,10 @@ def _load():
         with open(srcpath + ".tmp", "wb") as fh:
             fh.write(src)
         os.replace(srcpath + ".tmp", srcpath)
+    from .anxld.inproc import host_library
+    L = host_library(srcpath, "pqc")       # (ANX: no C compiler)
+    if L is not None:
+        return _setup(L)
     ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
     path = os.path.join(d, f"apsi_pqc-{tag}{ext}")
     if not os.path.exists(path):
@@ -53,7 +57,11 @@ def _load():
         if r.returncode != 0:
             raise RuntimeErr("pqc: building the post-quantum code failed: " + r.stderr[-400:])
         os.replace(tmp, path)
-    L = ctypes.CDLL(path)
+    return _setup(ctypes.CDLL(path))
+
+
+def _setup(L):
+    global _lib
     sz = ctypes.c_size_t
     p = ctypes.c_char_p
     for name, args, res in (

@@ -1,7 +1,7 @@
 name: linux-arm64
 on:
   push:
-    branches: [main]
+    branches: [main, "dev/**"]
   pull_request:
   workflow_dispatch:
 jobs:

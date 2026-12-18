@@ -155,9 +155,9 @@ class CFunction:
 
 
 class CLibrary:
-    def __init__(self, path):
+    def __init__(self, path, lib=None):
         self.path = path
-        self.lib = ctypes.CDLL(path)
+        self.lib = lib if lib is not None else ctypes.CDLL(path)
 
     def fn(self, name, argtypes=(), restype="f64"):
         """Declare a C function signature: lib.fn("dot", [ptr_f64, ptr_f64, i64], f64)."""
@@ -338,6 +338,12 @@ def install(interp):
         from .aot.csource import is_source, compile_shared
         if is_source(path):                    # a C / C++ source file: built once with Apsi's toolchain
             src = path if os.path.isabs(path) else os.path.join(interp.dir_stack[-1], path)
+            if src.lower().endswith(".c") and os.environ.get("APSI_BACKEND", "anx").lower() != "c":
+                from .anxld.inproc import load_c         # ANX: compiled and loaded here, no C compiler
+                try:
+                    return CLibrary(src, load_c(src))
+                except Exception as e:                   # noqa: BLE001 - reported
+                    raise RuntimeErr(f"cannot build '{path}' with ANX: {e}")
             try:
                 return CLibrary(compile_shared(src))
             except (OSError, RuntimeError) as e:

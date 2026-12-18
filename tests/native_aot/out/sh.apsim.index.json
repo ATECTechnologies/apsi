@@ -2,7 +2,7 @@
  "metadata": {
   "format": "apsi-model",
   "version": "1",
-  "apsi": "3.07.2",
+  "apsi": "3.09.5",
   "units": "{\"mass\": [\"0\", \"1\", \"0\", \"0\", \"0\", \"0\", \"0\"]}",
   "qtensors": "{}",
   "empty": "{}",

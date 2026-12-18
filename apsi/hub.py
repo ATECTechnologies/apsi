@@ -101,7 +101,7 @@ class Hub:
         hops = 0
         while True:
             self._check(url)
-            h = {"User-Agent": "apsi-hub/3.07.2"}
+            h = {"User-Agent": "apsi-hub/3.09.5"}
             if headers:
                 h.update(headers)
             tok = _token(token)

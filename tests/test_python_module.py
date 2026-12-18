@@ -1,5 +1,5 @@
 """`python` is a real, fully documented module whose members work under the permission rules; a use of Python
-without the needed permission names the exact flag (A4 of 3.07.2)."""
+without the needed permission names the exact flag (A4 of 3.09.5)."""
 import os
 import subprocess
 import sys

@@ -1,11 +1,11 @@
-"""apsi gpu bench: complete 2-epoch trainings on a fixed synthetic English corpus (the speed measure of 3.07.2).
+"""apsi gpu bench: complete 2-epoch trainings on a fixed synthetic English corpus (the speed measure of 3.09.5).
 
 Every number is a whole training run trained to the end: tokens/s = all tokens of the 2 epochs / the wall time of the
 whole training, and each epoch's own speed. The corpus is made here, by a few lines of code, from a fixed vocabulary
 and a fixed seed: the same bytes on every run, every machine and every version, in well under a second.
 
 This file imports only `apsi.layers`, `apsi.gpu_train` and `apsi.stdlib`, so it also measures an older Apsi the same
-way:  set PYTHONPATH=<old source>  and run  python <this file> 127m  (the bench of BUILD_AND_BENCH_APSI_3.07.2.bat).
+way:  set PYTHONPATH=<old source>  and run  python <this file> 127m  (the bench of BUILD_AND_BENCH_APSI_3.09.5.bat).
 """
 import io
 import json

@@ -1,4 +1,4 @@
-# Apsi 3.07.2 documentation
+# Apsi 3.09.5 documentation
 
 Every page, grouped by what you want to do. New to Apsi? Read **Getting started**, then **Write Apsi your way**.
 
@@ -9,7 +9,7 @@ Every page, grouped by what you want to do. New to Apsi? Read **Getting started*
 | [Getting started](GETTING-STARTED.md) | install, a first program, a first model and a first library in about ten minutes |
 | [Cookbook](COOKBOOK.md) | fifteen complete programs to copy and adapt: classes, files, units, training, an LLM, a web API, databases, tables, video tracking, C, async, tests, PINNs |
 | [Write Apsi your way](WRITE-APSI.md) | three ways to write Apsi: like Python, the Apsi way, or mixed |
-| [What's new in 3.07.2](WHATS-NEW.md) | destructuring everywhere, every printed type is writable, Apsi's own asyncio, the python module, exact errors and audit flags |
+| [What's new in 3.09.5](WHATS-NEW.md) | destructuring everywhere, every printed type is writable, Apsi's own asyncio, the python module, exact errors and audit flags |
 | [What's new in 2.6.6](WHATS-NEW-2.6.6.md) | native programs, C and C++, Python habits, real time, PINNs on the GPU, Windows speed, licence 2.2 |
 | [Project overview](OVERVIEW.md) | everything Apsi does on one page, commands, examples, source layout |
 | [Versions compared](VERSIONS.md) | what 2.6.6, 2.6.2, 2.4.4, 2.0.0 and 1.10.0 can each do |

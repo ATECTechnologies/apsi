@@ -9,7 +9,7 @@ on:
 jobs:
   test:
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       PYTHONUTF8: "1"
     steps:
@@ -17,7 +17,7 @@ jobs:
       - uses: actions/setup-python@v6
         with: { python-version: "${{ inputs.python }}" }
       - name: Install
-        run: python -m pip install -e . pytest
+        run: python -m pip install -e ".[host]" pytest
       - name: Build native example (Linux, macOS)
         if: runner.os != 'Windows'
         run: sh examples/native/build.sh
@@ -31,7 +31,14 @@ jobs:
         run: apsi test examples tests/apsi --allow-all
       - name: Language tests (reference interpreter)
         run: apsi test examples tests/apsi --allow-all --engine interp
+      - name: ANX (Apsi's own compiler and linker)
+        if: runner.arch == 'X64' && runner.os != 'macOS'
+        run: |
+          python -m pytest -q tests/test_x64.py
+          apsi run examples/01_hello.apsi
       - name: Toolchain tests
-        run: python tools/ci_tests.py 20
+        # (the many native-build tests with the C compiler: ANX runs in Python and would take hours on a runner)
+        env: { APSI_BACKEND: c }
+        run: python tools/ci_tests.py 40
       - name: Formatting
         run: apsi fmt --check examples tests/apsi

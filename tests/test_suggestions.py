@@ -1,4 +1,4 @@
-"""Every "did you mean" names something that exists in that exact place and works there (A5 of 3.07.2): the
+"""Every "did you mean" names something that exists in that exact place and works there (A5 of 3.09.5): the
 program with the suggestion applied runs. Checked on each suggestion path, on both engines."""
 import os
 import re

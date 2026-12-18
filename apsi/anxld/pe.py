@@ -290,6 +290,16 @@ def link(objects, out, exports=None, entry="__anx_start", subsystem=3, stack=256
                     struct.pack_into("<I", b, P, S + add)
                 else:
                     raise LinkError(f"{o.name}: COFF relocation type {typ} is not supported")
+    if os.environ.get("APSI_ANX_MAP"):                    # every symbol's address, for crash reports
+        rows = []
+        for i, o in enumerate(objs):
+            for j, (nm, value, sec, cls) in o.syms.items():
+                if sec > 0 and (i, sec) in place and nm and not nm.startswith("."):
+                    kind, off = place[(i, sec)]
+                    rows.append((secrva[kind] + off + value, nm, o.name))
+        with open(os.path.splitext(out)[0] + ".map", "w", encoding="utf-8") as fh:
+            for rva, nm, on in sorted(rows):
+                fh.write(f"{rva:016x} {nm} {os.path.basename(str(on))}\n")
     # import tables
     for d, (dll, names) in enumerate(by_dll.items()):
         struct.pack_into("<IIIII", rdata, idt_off + 20 * d, rdata_rva + ilt[dll], 0, 0, rdata_rva + dllname[dll],

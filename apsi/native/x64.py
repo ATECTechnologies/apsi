@@ -1492,7 +1492,9 @@ class FnGen:
                     if ins.operands:                          # a run-time size (C's VLAs, alloca()): below rsp
                         continue
                     s, al = size_align(ins.allocated_type)
-                    self.slots[("mem", id(ins))] = self.alloc(max(s, 1), max(al, 8))
+                    al = min(max(al, 8, getattr(ins, "align", 0) or 0), 16)   # (rbp is 16-aligned; ANX's own
+                    # vector moves do not need more)
+                    self.slots[("mem", id(ins))] = self.alloc(max(s, 1), al)
         self.analyse()
         self.plan_addr()
         self.plan_overflow()

@@ -1,4 +1,4 @@
-"""Every autodiff function documents itself fully (A3 of 3.07.2), and the examples in that documentation run and
+"""Every autodiff function documents itself fully (A3 of 3.09.5), and the examples in that documentation run and
 print what the documentation says they print."""
 import os
 import re

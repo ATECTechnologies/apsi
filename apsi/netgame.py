@@ -44,6 +44,10 @@ def _load():
             os.replace(sd + ".tmp", sd)
         except OSError:
             pass
+    from .anxld.inproc import host_library
+    L = host_library(os.path.join(sd, "apsi_netgamelib.c"), "netgame")       # (ANX: no C compiler)
+    if L is not None:
+        return _setup(L)
     ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
     path = os.path.join(d, f"apsi_netgame-{tag}{ext}")
     if not os.path.exists(path):
@@ -62,7 +66,11 @@ def _load():
         if r.returncode != 0:
             raise RuntimeErr("netgame: building the network runtime failed: " + r.stderr[-400:])
         os.replace(tmp, path)
-    L = ctypes.CDLL(path)
+    return _setup(ctypes.CDLL(path))
+
+
+def _setup(L):
+    global _lib
     P, i32, sz = ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t
     L.ng_open.argtypes = [i32, ctypes.c_char_p, i32, i32, ctypes.c_char_p, P]
     L.ng_open.restype = i32

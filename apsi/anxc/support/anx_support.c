@@ -181,18 +181,29 @@ int __stdio_common_vfprintf(unsigned long long, FILE *, const char *, void *, va
 int __stdio_common_vsprintf(unsigned long long, char *, size_t, const char *, void *, va_list);
 int __stdio_common_vsscanf(unsigned long long, const char *, size_t, const char *, void *, va_list);
 int __stdio_common_vfscanf(unsigned long long, FILE *, const char *, void *, va_list);
-#define ANX_PRINTF_OPTS 0ULL
-#define ANX_SNPRINTF_STD 2ULL                                /* _CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR */
-int vfprintf(FILE *f, const char *fmt, va_list ap) { return __stdio_common_vfprintf(ANX_PRINTF_OPTS, f, fmt, 0, ap); }
+/* printf and friends: ANX's own formatting (anx_printf.c), so the digits are C's (a decimal tie rounds to even) and
+   the same as on Linux and macOS; UCRT's would round 0.125 to "0.13". */
+#include "anx_printf.c"
+size_t fwrite(const void *, size_t, size_t, FILE *);
+void *malloc(size_t);
+void free(void *);
+int vfprintf(FILE *f, const char *fmt, va_list ap) {
+    char sb[1024]; va_list aq; va_copy(aq, ap);
+    int n = anx_vsnprintf(sb, sizeof sb, fmt, ap);
+    if (n < (int)sizeof sb) { va_end(aq); return fwrite(sb, 1, (size_t)n, f) == (size_t)n ? n : -1; }
+    char *b = (char *)malloc((size_t)n + 1);
+    if (!b) { va_end(aq); return -1; }
+    anx_vsnprintf(b, (size_t)n + 1, fmt, aq); va_end(aq);
+    int r = fwrite(b, 1, (size_t)n, f) == (size_t)n ? n : -1;
+    free(b);
+    return r;
+}
 int fprintf(FILE *f, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vfprintf(f, fmt, ap); va_end(ap); return r; }
 int vprintf(const char *fmt, va_list ap) { return vfprintf(__acrt_iob_func(1), fmt, ap); }
 int printf(const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vfprintf(__acrt_iob_func(1), fmt, ap); va_end(ap); return r; }
-int vsnprintf(char *b, size_t n, const char *fmt, va_list ap) {
-    int r = __stdio_common_vsprintf(ANX_PRINTF_OPTS | ANX_SNPRINTF_STD, b, n, fmt, 0, ap);
-    return r < 0 ? -1 : r;
-}
+int vsnprintf(char *b, size_t n, const char *fmt, va_list ap) { return anx_vsnprintf(b, n, fmt, ap); }
 int snprintf(char *b, size_t n, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vsnprintf(b, n, fmt, ap); va_end(ap); return r; }
-int vsprintf(char *b, const char *fmt, va_list ap) { return __stdio_common_vsprintf(ANX_PRINTF_OPTS, b, (size_t)-1, fmt, 0, ap); }
+int vsprintf(char *b, const char *fmt, va_list ap) { return anx_vsnprintf(b, (size_t)1 << 30, fmt, ap); }
 int sprintf(char *b, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vsprintf(b, fmt, ap); va_end(ap); return r; }
 int vsscanf(const char *s, const char *fmt, va_list ap) { return __stdio_common_vsscanf(0, s, (size_t)-1, fmt, 0, ap); }
 int sscanf(const char *s, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vsscanf(s, fmt, ap); va_end(ap); return r; }
@@ -228,8 +239,8 @@ size_t strnlen(const char *s, size_t n) { size_t k = 0; while (k < n && s[k]) k+
 void sincos(double x, double *s, double *c) { double sin(double), cos(double); *s = sin(x); *c = cos(x); }
 
 /* directories: opendir / readdir / closedir over FindFirstFileA */
-typedef struct { unsigned long attr; unsigned long long t[3]; unsigned long sh, sl, r0, r1; char name[260]; char alt[14];
-                 unsigned long ft, ct; unsigned short fl; } AnxFind;
+typedef struct { unsigned long attr; unsigned long t[6]; unsigned long sh, sl, r0, r1; char name[260]; char alt[14];
+                 unsigned long ft, ct; unsigned short fl; } AnxFind;      /* (WIN32_FIND_DATAA: FILETIMEs are 4-aligned, cFileName at 44) */
 void *FindFirstFileA(const char *, AnxFind *); int FindNextFileA(void *, AnxFind *); int FindClose(void *);
 void *malloc(size_t); void free(void *); size_t strlen(const char *); char *strcpy(char *, const char *);
 struct dirent { char d_name[260]; unsigned char d_type; };
@@ -260,7 +271,43 @@ int closedir(DIR *d) { FindClose(d->h); free(d); return 0; }
 int _configure_narrow_argv(int); int _initialize_narrow_environment(void); void _set_app_type(int);
 int *__p___argc(void); char ***__p___argv(void); void exit(int);
 int main(int, char **);
+/* APSI_CRASH_TRACE=1: an access violation (or any fatal exception) prints its code and the address in the image,
+   which `APSI_ANX_MAP=1` builds' .map file turns into a function name */
+typedef struct { unsigned long code, flags; void *rec, *addr; } AnxExcRec;
+typedef struct { AnxExcRec *rec; void *ctx; } AnxExcPtrs;
+void *AddVectoredExceptionHandler(unsigned long, long (*)(AnxExcPtrs *));
+void *GetModuleHandleA(const char *); void *GetStdHandle(unsigned long);
+int WriteFile(void *, const void *, unsigned long, unsigned long *, void *);
+char *getenv(const char *);
+int GetModuleHandleExA(unsigned long, const void *, void **);
+unsigned long GetModuleFileNameA(void *, char *, unsigned long);
+static void anx_out(const char *m, unsigned long n) { unsigned long w; WriteFile(GetStdHandle((unsigned long)-12), m, n, &w, 0); }
+static void anx_hexline(const char *label, unsigned long long v) {
+    char m[64]; unsigned long n = 0;
+    while (label[n]) { m[n] = label[n]; n++; }
+    for (int i = 15; i >= 0; i--) { m[n + i] = "0123456789abcdef"[v & 15]; v >>= 4; }
+    n += 16; m[n++] = '\n'; anx_out(m, n);
+}
+static long anx_crash(AnxExcPtrs *e) {
+    unsigned long c = e->rec->code;
+    if (c == 0xC0000005 || c == 0xC00000FD || c == 0xC000001D || c == 0xC0000094 || c == 0xC0000409) {
+        unsigned long long base = (unsigned long long)GetModuleHandleA(0), at = (unsigned long long)e->rec->addr;
+        unsigned long size = *(unsigned long *)(base + *(unsigned *)(base + 0x3C) + 0x50);
+        anx_hexline("anx: exception ", c);
+        void *mod = 0; char name[260];
+        if (GetModuleHandleExA(6, e->rec->addr, &mod) && mod) {           /* FROM_ADDRESS | UNCHANGED_REFCOUNT */
+            unsigned long n = GetModuleFileNameA(mod, name, 259); anx_out("  in ", 5); anx_out(name, n); anx_out("\n", 1);
+            anx_hexline("  at offset ", at - (unsigned long long)mod);
+        }
+        unsigned long long *sp = *(unsigned long long **)((char *)e->ctx + 0x98);   /* CONTEXT.Rsp */
+        for (int k = 0, shown = 0; k < 512 && shown < 16; k++)
+            if (sp[k] >= base && sp[k] < base + size) { anx_hexline("  called from image+", sp[k] - base); shown++; }
+    }
+    return 0;                                                 /* EXCEPTION_CONTINUE_SEARCH */
+}
+
 void __anx_start(void) {
+    if (getenv("APSI_CRASH_TRACE")) AddVectoredExceptionHandler(1, anx_crash);
     _set_app_type(1);                                         /* a console application */
     _configure_narrow_argv(2);                                /* _crt_argv_unexpanded_arguments */
     _initialize_narrow_environment();
