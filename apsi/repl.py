@@ -336,7 +336,7 @@ class Repl:
         s = self.style
         try:
             from .aot import anx_build
-            engine = "native: ANX" if anx_build.supported() else "native: C compiler"
+            engine = "native: ANX" if anx_build.supported() is None else "native: C compiler"
         except Exception:                                 # noqa: BLE001
             engine = "native: C compiler"
         import platform
@@ -809,7 +809,7 @@ class Repl:
         self.print(f"  apsi      {__version__}")
         try:
             from .aot import anx_build
-            self.print(f"  native    {'ANX (own compiler and linker)' if anx_build.supported() else 'C compiler (ANX: not on this processor yet)'}")
+            self.print(f"  native    {'ANX (own compiler and linker)' if anx_build.supported() is None else 'C compiler (ANX: not on this processor yet)'}")
         except Exception:                                 # noqa: BLE001
             pass
         self.print(f"  host      Python {sys.version.split()[0]}  ({sys.executable})")

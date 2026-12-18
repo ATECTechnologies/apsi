@@ -168,7 +168,7 @@ class Gen:
             g = ir.GlobalVariable(self.m, ir.ArrayType(I8, size), name=o.name)
             g.linkage = "external"
             g.align = max(o.align, 1)
-            g._anx_tls = o.tls and not self.tgt.win
+            g._anx_tls = o.tls and not self.tgt.tls_emul
             self.gvars[o] = g
             return g
         data = bytearray(size)
@@ -203,7 +203,7 @@ class Gen:
             g.global_constant = True
         # for ANX's object writer: the bytes and the addresses in them (target global / function, addend)
         g._anx_data = bytes(data)
-        g._anx_tls = o.tls and not self.tgt.win
+        g._anx_tls = o.tls and not self.tgt.tls_emul
         g._anx_relocs = [(off, ptr._anx_target, getattr(ptr, "_anx_add", 0)) for off, ptr in relocs]
         self.gvars[o] = g
         return g
@@ -707,7 +707,7 @@ class Gen:
             if o.local:
                 return self.addr_of_local(o)
             g = self.declare_fn(o) if o.ty.kind == "func" else self.global_var(o)
-            if getattr(o, "tls", False) and self.tgt.win:     # Windows: this thread's copy, made on first use
+            if getattr(o, "tls", False) and self.tgt.tls_emul:   # Windows, macOS: this thread's copy, on first use
                 return self.b.call(self.tls_helper(), [self.b.bitcast(self.tls_desc(o, g), P8)])
             return self.b.bitcast(g, P8)
         if op == "deref":

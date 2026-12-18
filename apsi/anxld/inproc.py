@@ -94,6 +94,9 @@ def _libs():
 
 
 def _resolve(name):
+    if sys.platform == "darwin":
+        from .macho import VARIANTS                     # (the 64-bit-inode functions ANX's headers describe)
+        name = VARIANTS.get(name, name)
     for lib in _libs():
         try:
             return ctypes.cast(getattr(lib, name), ctypes.c_void_p).value
@@ -340,17 +343,30 @@ def load_c(path, cache_root=None, defines=None):
     obj = os.path.join(d, key + ".o")
     if not os.path.isfile(obj):
         anx_build.compile_c_file(path, obj, defines=defines)
-    with open(obj, "rb") as fh:
-        lib = load_objects([(os.path.basename(path), fh.read())])
+    sup = os.path.join(d, "anx_support-" + anx_build._tool_hash() + ".o")    # (128-bit helpers, __thread, ...)
+    if not os.path.isfile(sup):
+        anx_build.compile_c_file(anx_build.SUPPORT, sup, quick=True)
+    objs = []
+    for f in (obj, sup):
+        with open(f, "rb") as fh:
+            objs.append((os.path.basename(f), fh.read()))
+    lib = load_objects(objs)
     _LOADED[key] = lib
     return lib
+
+
+def usable():
+    """ANX code runs in this process: an x86-64 Python, and APSI_BACKEND is not c"""
+    import platform
+    return os.environ.get("APSI_BACKEND", "anx").lower() != "c" and \
+        platform.machine().lower() in ("x86_64", "amd64")
 
 
 def host_library(path, what):
     """the library a host module needs, from C source: ANX by default (no C compiler); None when APSI_BACKEND=c
     asks for the system's C compiler instead. A failure names what and why."""
-    if os.environ.get("APSI_BACKEND", "anx").lower() == "c":
-        return None
+    if not usable():
+        return None                                     # (ANX writes x86-64: an ARM64 Python uses the C compiler)
     try:
         return load_c(path)
     except Exception as e:                                                     # noqa: BLE001 - reported

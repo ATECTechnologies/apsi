@@ -28,5 +28,10 @@ int link(const char *, const char *); int fsync(int); int ftruncate(int, off_t);
 uid_t getuid(void); uid_t geteuid(void); gid_t getgid(void); int gethostname(char *, size_t); char *ttyname(int);
 int setsid(void); int chown(const char *, uid_t, gid_t); long syscall(long, ...);
 ssize_t pread(int, void *, size_t, off_t); ssize_t pwrite(int, const void *, size_t, off_t); int getpagesize(void);
+#ifdef __APPLE__
+char ***_NSGetEnviron(void);                      /* (a program's environ on macOS: <crt_externs.h>) */
+#define environ (*_NSGetEnviron())
+#else
 extern char **environ;
+#endif
 int getentropy(void *, size_t);

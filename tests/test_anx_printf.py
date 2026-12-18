@@ -7,7 +7,9 @@ import struct
 
 import pytest
 
-from apsi.anxld.inproc import load_c
+from apsi.anxld.inproc import load_c, usable
+
+pytestmark = pytest.mark.skipif(not usable(), reason="ANX code runs in an x86-64 Python")
 
 HERE = os.path.dirname(__file__)
 SRC = os.path.join(HERE, "..", "apsi", "anxc", "support", "anx_printf.c")

@@ -26,18 +26,26 @@ def supported(target=None):
     """None when ANX builds for this machine, else why not"""
     import platform
     if target:
-        return f"target {target}: ANX builds for this machine only so far"
-    if sys.platform not in ("linux", "win32"):
-        return f"{sys.platform}: ANX's linker writes ELF (Linux) and PE (Windows) so far; Mach-O (macOS) is next"
-    if platform.machine().lower() not in ("x86_64", "amd64"):
-        return f"{platform.machine()}: ANX's linker handles x86-64 so far"
+        if target_os(target) is None:
+            return f"target {target}: ANX writes x86-64 Linux, Windows and macOS programs so far (ARM64 is next)"
+        return None
+    if sys.platform not in ("linux", "win32", "darwin"):
+        return f"{sys.platform}: ANX's linkers write ELF (Linux), PE (Windows) and Mach-O (macOS)"
+    mach = platform.machine().lower()
+    if sys.platform == "darwin" and mach == "arm64":
+        if os.path.exists("/Library/Apple/usr/share/rosetta/rosetta") or os.environ.get("APSI_ANX_ROSETTA") == "1":
+            return None                                     # (x86-64 programs: Rosetta 2 runs them)
+        return ("arm64 Mac: ANX writes x86-64 programs, run by Rosetta 2 - install it once with "
+                "`softwareupdate --install-rosetta --agree-to-license`")
+    if mach not in ("x86_64", "amd64"):
+        return f"{platform.machine()}: ANX's code generator writes x86-64 so far (ARM64 is next)"
     return None
 
 
 def _tool_hash():
     """the ANX sources: a change to the compiler rebuilds what it compiled"""
     h = hashlib.sha256("".join(f"{k}={v};" for k, v in sorted(os.environ.items())
-                               if k.startswith("APSI_X64_") or k == "APSI_PORTABLE").encode()
+                               if k.startswith("APSI_X64_") or k in ("APSI_PORTABLE", "APSI_ANX_TARGET")).encode()
                        + (b"avx" if _avx() else b""))          # (the code generator's knobs, the processor)
     for d in (os.path.join(ANX, "anxc"), os.path.join(ANX, "native"), os.path.join(ANX, "anxld")):
         for root, _, files in sorted(os.walk(d)):
@@ -48,13 +56,47 @@ def _tool_hash():
     return h.hexdigest()[:16]
 
 
-WINDOWS = sys.platform == "win32"
+HOST = "windows" if sys.platform == "win32" else "macos" if sys.platform == "darwin" else "linux"
+TARGET = os.environ.get("APSI_ANX_TARGET", HOST)       # (linux, windows or macos: another one is a cross build)
+if TARGET not in ("linux", "windows", "macos"):
+    TARGET = HOST
+WINDOWS = TARGET == "windows"
+MACOS = TARGET == "macos"
+
+
+def target_os(target):
+    """apsi build --target NAME -> the operating system ANX builds for (x86-64), or None"""
+    t = (target or "").lower()
+    if not t:
+        return HOST
+    if t.startswith(("aarch64", "arm64")):
+        return None
+    if any(w in t for w in ("darwin", "macos", "apple")):
+        return "macos"
+    if any(w in t for w in ("windows", "mingw", "win64")):
+        return "windows"
+    if "linux" in t:
+        return "linux"
+    return None
+
+
+def set_target(name):
+    """build for `name` (linux, windows or macos) from here on, this process and the compilers it starts"""
+    global TARGET, WINDOWS, MACOS
+    TARGET = name
+    WINDOWS, MACOS = name == "windows", name == "macos"
+    if name == HOST:
+        os.environ.pop("APSI_ANX_TARGET", None)
+    else:
+        os.environ["APSI_ANX_TARGET"] = name
 
 
 def _avx():
     """AVX for this machine's processor, as the C compiler's -march=native; APSI_PORTABLE=1: code for every x86-64"""
     if os.environ.get("APSI_PORTABLE") or os.environ.get("APSI_X64_AVX") == "0":
         return False
+    if TARGET != HOST or MACOS:                             # (another machine; a Mac may run it under Rosetta 2)
+        return os.environ.get("APSI_X64_AVX") == "1"
     from ..native import x64
     return x64.has_avx()
 
@@ -69,7 +111,7 @@ def compile_c_file(path, out, defines=None, quick=False):
         d.setdefault("__AVX__", 1)                          # (what the code is made for, as -march=native says)
     if WINDOWS:
         d.setdefault("APSI_MS_ABI", 1)                      # (the runtime's own functions in Windows' convention)
-    m = compile_file(path, target=Target("windows") if WINDOWS else None,
+    m = compile_file(path, target=Target(TARGET) if TARGET != "linux" else None,
                      include_dirs=[RT, os.path.dirname(os.path.abspath(path))], defines=d)
     exported = {f.name: f.name for f in m.functions if f.blocks and f.linkage not in ("internal", "private")}
     old = os.environ.get("APSI_X64_PICK")
@@ -174,7 +216,10 @@ def build_exe(cfile, out, extra, cache_root, report=None, units=None, quick=Fals
             jobs.append((s_, o))
     _compile_many(jobs, quick=quick)
     try:
-        if WINDOWS:
+        if MACOS:
+            from ..anxld import macho
+            macho.link(objs + ready + rt, out)
+        elif WINDOWS:
             from ..anxld import pe
             pe.link(objs + ready + rt, out, exports=pe.dll_exports(cache=os.path.join(cache_root, "anx-dll-exports.json")))
         else:

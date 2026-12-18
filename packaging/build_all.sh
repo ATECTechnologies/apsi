@@ -5,6 +5,8 @@
 #   apsi-<v>-windows-x64.zip      portable Windows build with its own Python 3.12 + numpy
 #   ApsiSetup-<v>-x64.exe         Windows 10/11 installer (needs NSIS: apt install nsis)
 #   apsi-language-<v>.vsix        VS Code extension (needs Node.js)
+#   ApsiSetup-<v>-linux.sh        Linux installer (self-extracting, every distribution)
+#   ApsiSetup-<v>-macos.command   macOS installer (self-extracting, Intel and Apple silicon)
 #
 # Usage: sh packaging/build_all.sh [path/to/cpython-3.12-x86_64-pc-windows-msvc-install_only.tar.gz]
 set -e
@@ -19,6 +21,10 @@ rm -rf "$BUILD/wheel" "$BUILD/deb" "$BUILD/windows"
 python3 -c "from apsi.security import write_manifest; write_manifest()"
 mkdir -p "$DIST" "$BUILD"
 echo "== Apsi $V"
+
+# ---------------------------------------------------------------- Linux and macOS installers
+python3 packaging/make_linux_installer.py "$DIST" >/dev/null && echo "built dist/ApsiSetup-$V-linux.sh"
+python3 packaging/make_macos_installer.py "$DIST" >/dev/null && echo "built dist/ApsiSetup-$V-macos.command"
 
 # ---------------------------------------------------------------- wheel
 # standard library only: works offline and with any setuptools version

@@ -6,8 +6,17 @@ typedef unsigned int sigset_t;
 #else
 typedef struct { unsigned long __val[16]; } sigset_t;
 #endif
+#ifdef __APPLE__
+typedef struct { void *ss_sp; size_t ss_size; int ss_flags; } stack_t;
+#else
 typedef struct { void *ss_sp; int ss_flags; size_t ss_size; } stack_t;
+#endif
+#ifdef __APPLE__
+typedef struct { int si_signo, si_errno, si_code, si_pid; unsigned si_uid; int si_status; void *si_addr;
+                 char __rest[72]; } siginfo_t;
+#else
 typedef struct { int si_signo, si_errno, si_code; int __pad; void *si_addr; char __rest[104]; } siginfo_t;
+#endif
 struct sigaction {
     union { void (*sa_handler)(int); void (*sa_sigaction)(int, siginfo_t *, void *); } __sa_handler;
 #ifdef __APPLE__

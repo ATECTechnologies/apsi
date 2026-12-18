@@ -170,6 +170,35 @@ int __cxa_atexit(void (*)(void *), void *, void *);
 int atexit(void (*f)(void)) { return __cxa_atexit((void (*)(void *))f, 0, 0); }
 #endif
 
+#if defined(__APPLE__)
+/* macOS: thread-local variables {key or -1, size, initial bytes} (ANX C's lowering of __thread here, as on Windows:
+   no __thread_vars section to build), each thread's copy made on first use and freed when the thread ends */
+typedef unsigned long anx_key_t;
+int pthread_key_create(anx_key_t *, void (*)(void *)); void *pthread_getspecific(anx_key_t);
+int pthread_setspecific(anx_key_t, const void *); int pthread_key_delete(anx_key_t);
+void *calloc(unsigned long, unsigned long); void *memcpy(void *, const void *, unsigned long); void free(void *);
+typedef struct { long long key; long long size; const void *init; } AnxTls;
+void *__anx_tls_addr(AnxTls *d) {
+    long long k = __atomic_load_n(&d->key, __ATOMIC_ACQUIRE);
+    if (k < 0) {
+        anx_key_t nk;
+        pthread_key_create(&nk, free);
+        long long want = -1;
+        if (!__atomic_compare_exchange_n(&d->key, &want, (long long)nk, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            pthread_key_delete(nk);                            /* (another thread made it first) */
+            k = want;
+        } else k = (long long)nk;
+    }
+    void *p = pthread_getspecific((anx_key_t)k);
+    if (!p) {
+        p = calloc(1, (unsigned long)(d->size ? d->size : 1));
+        if (d->init) memcpy(p, d->init, (unsigned long)d->size);
+        pthread_setspecific((anx_key_t)k, p);
+    }
+    return p;
+}
+#endif
+
 #if defined(_WIN32)
 /* Windows: what the Universal C Runtime keeps in its headers (printf and friends are inline functions over
    __stdio_common_*), thread-local variables, the fiber of the thread, directories (dirent), and the entry point. */

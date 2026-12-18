@@ -36,6 +36,20 @@ jobs:
         run: |
           python -m pytest -q tests/test_x64.py
           apsi run examples/01_hello.apsi
+      - name: ANX on macOS (Mach-O; Rosetta 2 on Apple silicon)
+        if: runner.os == 'macOS'
+        run: |
+          if [ "$(uname -m)" = "arm64" ]; then softwareupdate --install-rosetta --agree-to-license || true; fi
+          python -m pytest -q tests/test_macho.py tests/test_anx_printf.py
+          apsi build examples/01_hello.apsi --native -o anx-out && ./anx-out/01_hello
+      - name: macOS installer (install, run, uninstall)
+        if: runner.os == 'macOS'
+        run: |
+          python packaging/make_macos_installer.py dist/macos
+          sh dist/macos/ApsiSetup-*-macos.command --no-editors < /dev/null
+          ~/.local/bin/apsi version
+          ~/.local/bin/apsi run examples/01_hello.apsi
+          "$HOME/Library/Application Support/Apsi/$(cat "$HOME/Library/Application Support/Apsi/current.txt")/uninstall.sh"
       - name: Toolchain tests
         # (the many native-build tests with the C compiler: ANX runs in Python and would take hours on a runner)
         env: { APSI_BACKEND: c }

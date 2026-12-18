@@ -36,8 +36,8 @@ def load(name):
 
 def _build(name):
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc", name + ".c")
-    from .anxld.inproc import load_c
-    if os.environ.get("APSI_BACKEND", "anx").lower() != "c":
+    from .anxld.inproc import load_c, usable
+    if usable():
         return load_c(src)                                     # (ANX: no C compiler)
     with open(src, "rb") as fh:
         code = fh.read()

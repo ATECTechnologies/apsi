@@ -230,6 +230,8 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
     if backend == "anx" and not os.environ.get("APSI_GPU_EMU_BUILD"):
         from . import anx_build as AB
         why = AB.supported(target)
+        if why is None and target:
+            AB.set_target(AB.target_os(target))             # (a cross build: another system's program)
         if why is None:
             import hashlib
             t0 = _t.perf_counter()

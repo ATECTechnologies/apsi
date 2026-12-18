@@ -338,7 +338,8 @@ def install(interp):
         from .aot.csource import is_source, compile_shared
         if is_source(path):                    # a C / C++ source file: built once with Apsi's toolchain
             src = path if os.path.isabs(path) else os.path.join(interp.dir_stack[-1], path)
-            if src.lower().endswith(".c") and os.environ.get("APSI_BACKEND", "anx").lower() != "c":
+            from .anxld.inproc import usable
+            if src.lower().endswith(".c") and usable():
                 from .anxld.inproc import load_c         # ANX: compiled and loaded here, no C compiler
                 try:
                     return CLibrary(src, load_c(src))
