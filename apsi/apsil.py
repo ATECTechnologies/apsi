@@ -762,8 +762,9 @@ def install(requirements, project_dir=None, global_=False, registry=None, upgrad
                                    f"apsi install --exact {name}, or [security] allow = [\"{name}\"]")
         info = package_info(name, registry)
         versions = {v["version"]: v for v in info.get("versions", []) if not v.get("yanked")}
-        if name in lock and not upgrade and lv != "off":   # the lock file decides: the same version and contents
-            spec = "=" + lock[name]["version"] if "version" in lock[name] else spec
+        locked = lock.get(name, {}).get("version")
+        if locked and not upgrade and lv != "off" and locked in versions and satisfies(locked, spec):
+            spec = "=" + locked                    # the lock file decides when it fits: same version, same contents
         if min_age > 0:                            # the cool-off: versions too young to have been checked by anyone
             young = [k for k, m in versions.items() if not _age_ok(m, min_age)]
             for k in young:
