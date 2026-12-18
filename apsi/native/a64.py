@@ -422,6 +422,9 @@ class _Regrow(Exception):
     pass
 
 
+_BIG = int(__import__("os").environ.get("APSI_X64_BIG", "600"))
+
+
 def _calls_returns_twice(f):
     for b in f.blocks:
         for i in b.instructions:
@@ -1024,6 +1027,9 @@ class FnGen:
         # every value without a register gets its slot now (frame size known before the prologue); values whose
         # live ranges do not meet share one (smaller frames: deeper recursion, fewer cache lines)
         lo, hi = getattr(self, "live_lo", None), getattr(self, "live_hi", None)
+        import os as _os
+        if _os.environ.get("APSI_A64_NOSHARE"):
+            lo = hi = None
         want = []
         for bb in fn.blocks:
             for ins in bb.instructions:
@@ -2419,7 +2425,8 @@ def compile_module(module, exported, optimize=True, c_code=False, apple=False):
         f = order[k]
         k += 1
         rt = _calls_returns_twice(f) or f.name in plain or "*" in plain
-        g = (opt(convert(f), bodies) if not rt else convert(f)) if optimize else f
+        big = c_code and sum(len(b.instructions) for b in f.blocks) > _BIG    # (as the x86-64 back end: quick passes)
+        g = (opt(convert(f), bodies, quick=big) if not rt else convert(f)) if optimize else f
         done[id(f)] = g
         for b in g.blocks:
             for i in b.instructions:
