@@ -22,6 +22,23 @@ class AnxUnsupported(Exception):
     """ANX cannot build this here (yet): the reason"""
 
 
+_ROSETTA = []
+
+
+def rosetta():
+    """an Apple silicon Mac runs x86-64 programs (Rosetta 2 is installed)"""
+    if not _ROSETTA:
+        ok = os.environ.get("APSI_ANX_ROSETTA") == "1"
+        if not ok and sys.platform == "darwin":
+            try:
+                ok = subprocess.run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"], capture_output=True,
+                                    timeout=20).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                ok = False
+        _ROSETTA.append(ok)
+    return _ROSETTA[0]
+
+
 def supported(target=None):
     """None when ANX builds for this machine, else why not"""
     import platform
@@ -33,7 +50,7 @@ def supported(target=None):
         return f"{sys.platform}: ANX's linkers write ELF (Linux), PE (Windows) and Mach-O (macOS)"
     mach = platform.machine().lower()
     if sys.platform == "darwin" and mach == "arm64":
-        if os.path.exists("/Library/Apple/usr/share/rosetta/rosetta") or os.environ.get("APSI_ANX_ROSETTA") == "1":
+        if rosetta():
             return None                                     # (x86-64 programs: Rosetta 2 runs them)
         return ("arm64 Mac: ANX writes x86-64 programs, run by Rosetta 2 - install it once with "
                 "`softwareupdate --install-rosetta --agree-to-license`")

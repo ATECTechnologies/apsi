@@ -12,7 +12,12 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 X64 = platform.machine().lower() in ("x86_64", "amd64")
 ON_MAC = sys.platform == "darwin"
-HERE_RUNS = (ON_MAC and (X64 or os.path.exists("/Library/Apple/usr/share/rosetta/rosetta"))) or \
+def _rosetta():
+    from apsi.aot.anx_build import rosetta
+    return rosetta()
+
+
+HERE_RUNS = (ON_MAC and (X64 or _rosetta())) or \
     (sys.platform.startswith("linux") and X64)
 
 C_PROG = r"""

@@ -1,4 +1,8 @@
 /* Apsi native runtime (see apsi_rt.h). */
+#if defined(__APPLE__) && !defined(__ANXC__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 600                   /* (macOS's SDK hides getcontext / makecontext / swapcontext without it) */
+#define _DARWIN_C_SOURCE 1                  /* (and keeps everything else the SDK declares) */
+#endif
 #include "apsi_rt.h"
 #include <stdio.h>
 #include <errno.h>
