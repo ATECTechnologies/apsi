@@ -582,7 +582,7 @@ def _is_vsqrt(v):
 
 # ANX's vector operations: they use rax, rcx, rdx and xmm0-1 (the kernels save what else they use)
 _VEC_INTR = ("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.", "llvm.anx.vzero.", "llvm.anx.gemmk.",
-             "llvm.anx.vmuladd.", "llvm.anx.vdot.")
+             "llvm.anx.vmuladd.", "llvm.anx.vdot.", "llvm.anx.axpy.")
 
 # condition codes
 CC = {"o": 0, "no": 1, "b": 2, "ae": 3, "e": 4, "ne": 5, "be": 6, "a": 7, "s": 8, "ns": 9, "p": 10, "np": 11,
@@ -1490,7 +1490,8 @@ class FnGen:
                 if ins.opname == "call" and getattr(ins.callee, "name", "") == "llvm.anx.cpuid":
                     self.slots[("tmp", id(ins))] = self.alloc(32, 16)
                 if ins.opname == "call" and getattr(ins.callee, "name", "").startswith(("llvm.anx.gemmk.",
-                                                                                         "llvm.anx.vdot.")):
+                                                                                         "llvm.anx.vdot.",
+                                                                                         "llvm.anx.axpy.")):
                     self.slots[("tmp", id(ins))] = self.alloc(16 * 14, 16)
                 if ins.opname == "alloca":
                     if ins.operands:                          # a run-time size (C's VLAs, alloca()): below rsp
@@ -3705,6 +3706,44 @@ class FnGen:
         for k in (2, 3):
             a.raw_rm([0x0F, 0x10], k, RBP, t + 16 * (k - 2), w=False)
 
+    def axpy_kernel(self, ins, name, args):
+        """apsi_gemm.c's row update: y[0 .. 2 * VL * it) += x * b[...], two vectors a step, y and the vectors of b
+        streamed, x broadcast once into ymm2 (a fused multiply-add where the processor has FMA3)"""
+        a = self.a
+        dbl = name.endswith(".d")
+        it, py, pb, px, _unused = args
+        fma = os.environ.get("APSI_X64_FMA") != "0" and cpu_fma()
+        pp = 1 if dbl else 0
+        t = self.slots[("tmp", id(ins))]
+        for k in (2, 3):                                      # (the function's own values in xmm2-3 are kept)
+            a.raw_rm([0x0F, 0x11], k, RBP, t + 16 * (k - 2), w=False)
+        self.int_into(RAX, px)
+        a.vex(0x19 if dbl else 0x18, 2, 0, 0, L=1, mmmmm=2, pp=1, mem=(RAX, 0))   # vbroadcasts? ymm2, [x]
+        self.int_into(RCX, it)
+        self.int_into(RAX, py)
+        self.int_into(RDX, pb)
+        a.alu("test", RCX, RCX)
+        done, top = self.newlab(), self.newlab()
+        a.jcc(CC["le"], done)
+        a.align16()
+        a.label(top)
+        for acc, off in ((0, 0), (1, 32)):
+            a.vex(0x10, acc, 0, 0, L=1, pp=pp, mem=(RAX, off))            # vmovup? ymm, [y + off]
+            if fma:
+                a.vex(0xB8, acc, 2, 0, L=1, mmmmm=2, pp=1, W=1 if dbl else 0, mem=(RDX, off))   # += x * [b + off]
+            else:
+                a.vex(0x59, 3, 2, 0, L=1, pp=pp, mem=(RDX, off))
+                a.vex(0x58, acc, acc, 3, L=1, pp=pp)
+            a.vex(0x11, acc, 0, 0, L=1, pp=pp, mem=(RAX, off))            # vmovup? [y + off], ymm
+        a.alu_imm("add", RAX, 64)
+        a.alu_imm("add", RDX, 64)
+        a.alu_imm("sub", RCX, 1)
+        a.jcc(CC["ne"], top)
+        a.label(done)
+        a.vzeroupper()
+        for k in (2, 3):
+            a.raw_rm([0x0F, 0x10], k, RBP, t + 16 * (k - 2), w=False)
+
     def intrinsic(self, ins, name, args):
         a = self.a
         base = name.split(".")[1]
@@ -3728,6 +3767,8 @@ class FnGen:
             return self.gemm_kernel(ins, name, args)
         if base == "anx" and name.startswith("llvm.anx.vdot."):
             return self.dot_kernel(ins, name, args)
+        if base == "anx" and name.startswith("llvm.anx.axpy."):
+            return self.axpy_kernel(ins, name, args)
         if base == "anx" and name.startswith(("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.",
                                                "llvm.anx.vzero.", "llvm.anx.vmuladd.")):
             return self.vector_mem(name, args)

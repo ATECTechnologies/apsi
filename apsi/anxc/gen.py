@@ -1555,7 +1555,8 @@ class Gen:
         if name == "__builtin_alloca":
             sz = self.int_cast(self.expr(a[0]), I64, False)
             return self.b.alloca(I8, sz)
-        if name in ("__builtin_anx_gemmk", "__builtin_anx_vdot"):   # (ANX x64 with AVX: GEMM micro-kernel, dot)
+        if name in ("__builtin_anx_gemmk", "__builtin_anx_vdot", "__builtin_anx_axpy"):   # (ANX x64 with AVX:
+                                                                                         # GEMM kernel, dot, axpy)
             es = self.expr(a[0])
             kind = "d" if isinstance(es, ir.Constant) and es.constant == 8 else "f"
             f = intr(f"llvm.anx.{name[14:]}.{kind}", VOID, [I64, P8, P8, P8, P8])

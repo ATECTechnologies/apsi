@@ -154,6 +154,7 @@ void a_parallel(PoolFn fn, void *ctx, int64_t ntasks) {
 #define ANX_KERNEL 0
 #define __builtin_anx_gemmk(...) ((void)0)
 #define __builtin_anx_vdot(...) ((void)0)
+#define __builtin_anx_axpy(...) ((void)0)
 #endif
 typedef double vd_t __attribute__((vector_size(VB), aligned(8)));
 typedef float vf_t __attribute__((vector_size(VB), aligned(4)));
@@ -278,6 +279,12 @@ static void rows_task_##S(void *p, int64_t t) {                                 
             VT av[512 / VL_##S]; int64_t nv = w / VL_##S;                                                         \
             for (int64_t q = 0; q < nv; q++) av[q] = (VT){0};                                                    \
             const T *bk = (const T *)g->B + j0; int64_t k = 0;                                                    \
+            if (ANX_KERNEL && (nv & 1) == 0) {         /* ANX: its own loop, y and b streamed, x in a register */ \
+                for (; k < g->K; k++, bk += g->ldb) {                                                             \
+                    T x = at_a_##S(g, 0, k);                                                                      \
+                    __builtin_anx_axpy((int)sizeof(T), nv / 2, (T *)av, bk, &x, &x);                              \
+                }                                                                                                 \
+            }                                                                                                     \
             for (; k + 2 <= g->K; k += 2, bk += 2 * g->ldb) {                                                     \
                 VT x0 = (VT){0} + at_a_##S(g, 0, k), x1 = (VT){0} + at_a_##S(g, 0, k + 1);                         \
                 const T *bk1 = bk + g->ldb;                                                                       \
