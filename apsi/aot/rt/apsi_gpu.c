@@ -125,7 +125,14 @@ static int g_open(void) {
     int which = getenv("APSI_GPU") ? atoi(getenv("APSI_GPU")) : 0;
     if (cu.DeviceGet(&dev, which) || cu.DevicePrimaryCtxRetain(&ctx, dev) || cu.CtxSetCurrent(ctx)) { g_state = -1; snprintf(g_why, sizeof g_why, "the card could not be opened"); return 0; }
     cu.DeviceGetName(g_name, sizeof g_name, dev);
-    size_t total = 0; if (!cu.DeviceTotalMem(&total, dev) && total) { a_dev_limit = total / 6; cache_cap = total / 4; }
+    /* how much the card holds beyond the live tensors: garbage until the next collection (a_dev_limit) and the cache
+       of freed blocks (cache_cap). They were 1/6 and 1/4 of the card (about 5 GB of a 12 GB card on top of what a
+       program used); now 1/32 (128 MB to 512 MB) and 1/16 (at most 768 MB) */
+    size_t total = 0; if (!cu.DeviceTotalMem(&total, dev) && total) {
+        size_t lim = total / 32; if (lim < ((size_t)128 << 20)) lim = (size_t)128 << 20; if (lim > ((size_t)512 << 20)) lim = (size_t)512 << 20;
+        size_t cap = total / 16; if (cap > ((size_t)768 << 20)) cap = (size_t)768 << 20;
+        a_dev_limit = lim; cache_cap = cap; }
+    if (getenv("APSI_GPU_COLLECT_MB")) a_dev_limit = (size_t)atoll(getenv("APSI_GPU_COLLECT_MB")) << 20;
     if (getenv("APSI_GPU_CACHE_MB")) cache_cap = (size_t)atoll(getenv("APSI_GPU_CACHE_MB")) << 20;
     char log[4096] = ""; int opts[2] = {5, 6}; void *vals[2] = {log, (void *)(size_t)sizeof log};   /* CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES */
     CUresult r = cu.ModuleLoadDataEx(&g_mod, apsi_kernels_ptx, 2, opts, vals);
