@@ -561,7 +561,7 @@ def look_at_relative(eye, target, up):
 class Window:
     """a window drawn with Vulkan: `while win.open():` ... `win.present(vs, fs, vertices, resources)`"""
 
-    def __init__(self, title="Apsi", width=1280, height=720, vsync=True, aa=1, max_fps=0, scale=1.0):
+    def __init__(self, title="Apsi", width=1280, height=720, vsync=True, aa=1, max_fps=0, scale=1.0, fullscreen=False):
         self.aa = aa
         self.scale = _scale_bits(scale)
         self._max_fps_arg = max_fps
@@ -570,7 +570,8 @@ class Window:
         self._dt = 0.0
         self._ms = 0.0
         L = _load()
-        self.id = L.apsi_win_open(str(title).encode(), int(width), int(height), 1 if vsync else 0)
+        self.id = L.apsi_win_open(str(title).encode(), int(width), int(height),
+                                  (1 if vsync else 0) | (2 if fullscreen else 0))
         if self.id <= 0:
             msg = (L.apsi_vk_error() or b"").decode(errors="replace")
             raise RuntimeErr(f"gfx.window: {msg}")
@@ -695,14 +696,15 @@ def _scale_bits(scale):
     return (q << 13) if q > 4 else 0
 
 
-def window(title="Apsi", width=1280, height=720, vsync=True, aa=1, max_fps=0, scale=1.0):
+def window(title="Apsi", width=1280, height=720, vsync=True, aa=1, max_fps=0, scale=1.0, fullscreen=False):
     """aa=2/4/8/16: every frame anti-aliased (samples a pixel; the card's most if fewer); max_fps: frames paced to
     at most this rate (30, 60, 120, 144, 165, 240, ... steady frame times without vsync), or "screen": the screen's
     own rate (win.refresh_rate()); vsync=true follows the screen at any rate; win.dt() / win.fps() / win.frame_ms()
     measure it. The size is in 96-DPI units: sharp on a scaled (high-DPI) screen, win.size() gives the pixels.
     scale=1.5 or 2: supersampling, the picture drawn with that many more pixels each way and filtered down (finer
-    detail, shimmer-free thin lines and textures; costs scale squared in pixels)"""
-    return Window(title, width, height, vsync, aa, max_fps, scale)
+    detail, shimmer-free thin lines and textures; costs scale squared in pixels). fullscreen=true: borderless over
+    the whole screen at its own pixels (1920 x 1080 on a 1080p screen; Windows)"""
+    return Window(title, width, height, vsync, aa, max_fps, scale, fullscreen)
 
 
 # ---------------------------------------------------------------- 2D

@@ -7,7 +7,7 @@
 # steps). Hunters chase you on the ground and cannot climb. Crates are pushed and can be stood on.
 # Drawing: 1920 x 1080 (sharp on high-DPI screens), physically based sun with soft shadows that follow the player in
 # whole texels (drawn into the same texture every frame: nothing made, freed or waited for), hemisphere sky light,
-# contact darkening, a lantern, glowing gems, sky with the sun's disc, fog, filmic tone mapping, anti-aliasing aa=8
+# contact darkening, a lantern, glowing gems, sky with the sun's disc, fog, filmic tone mapping, anti-aliasing aa=4
 # (the card's most if fewer), frames paced to the screen's rate (30 / 60 / 120 / 144 / 165 / 240 Hz ...).
 # Physics: boxes against boxes one axis at a time, in steps no longer than a tenth of a body (nothing passes through
 # a wall however fast), landing and head bumps, coyote time and a jump buffer, platforms that carry you.
@@ -40,11 +40,10 @@ fn vs(pos: Vec3, normal: Vec3, color: Vec4, scene: Uniform[Scene]):
     let world = vec4(pos, 1.0)
     let hud = step(3.5, color.w) * (1.0 - step(4.5, color.w))
     let clip = mix(scene.view_proj * world, vec4(pos.x, pos.y, 0.0, 1.0), hud)
-    return (clip, normal, pos, scene.light_view_proj * world, scene.light_far_view_proj * world, color)
+    return (clip, normal, pos, color)
 
 @fragment
-fn fs(normal: Vec3, world: Vec3, light_clip: Vec4, far_clip: Vec4, color: Vec4, scene: Uniform[Scene], shadow_map: Texture,
-      shadow_far: Texture) -> Vec4:
+fn fs(normal: Vec3, world: Vec3, color: Vec4, scene: Uniform[Scene], shadow_map: Texture, shadow_far: Texture) -> Vec4:
     if color.w > 3.5 and color.w < 4.5:
         return vec4(color.xyz, 1.0)
     let sun = -normalize(scene.sun_dir)
@@ -92,11 +91,13 @@ fn fs(normal: Vec3, world: Vec3, light_clip: Vec4, far_clip: Vec4, color: Vec4, 
     let ao = mix(0.45, 1.0, smoothstep(0.0, 0.9, world.y + 0.15 * step(0.5, color.w)))
     # the sun, with soft shadows (outside the shadow map: in the sun; a face turned away is in its own shadow)
     # cascades: the near map (sharp, round the player) where it reaches, blending into the far one (the whole map)
-    # over its last tenth; every shadow on the map is there, near ones in fine detail
-    let sc = shadow_coord(light_clip)
-    let near_lit = shadow_pcss(shadow_map, sc, shadow_bias(n, sun, 0.0002, 0.001), 1.0 / 2048.0, 1.2)
-    let fc = shadow_coord(far_clip)
-    let far_lit = shadow_pcf(shadow_far, fc, shadow_bias(n, sun, 0.0006, 0.003), 1.0 / 2048.0)
+    # over its last tenth; every shadow on the map is there, near ones in fine detail. Normal-offset lookups: the
+    # point is moved along its normal by about a texel before it is looked up, so the bias can be tiny and the
+    # shadow starts exactly where the object meets the ground
+    let sc = shadow_coord(scene.light_view_proj * vec4(world + n * 0.025, 1.0))
+    let near_lit = shadow_soft(shadow_map, sc, 0.00015, 1.0 / 2048.0, 2.2, world.xz * 97.0)
+    let fc = shadow_coord(scene.light_far_view_proj * vec4(world + n * 0.06, 1.0))
+    let far_lit = shadow_soft(shadow_far, fc, 0.0004, 1.0 / 1024.0, 1.5, world.xz * 53.0)
     let edge = min(min(sc.x, 1.0 - sc.x), min(sc.y, 1.0 - sc.y))
     let near_w = smoothstep(0.0, 0.1, edge)
     let far_in = step(0.0, fc.x) * step(fc.x, 1.0) * step(0.0, fc.y) * step(fc.y, 1.0)
@@ -195,7 +196,9 @@ try:
 except PermissionError:
     max_frames = 0
 # frames paced to the screen; F toggles "as fast as it goes" (the title then shows what a frame really costs)
-let win = gfx.window("Gem Run - Apsi", 1920, 1080, vsync=false, aa=8, max_fps=0 if max_frames > 0 else "screen")
+# the whole screen at its own pixels (1920 x 1080 on a 1080p screen), 4 samples a pixel
+let win = gfx.window("Gem Run - Apsi", 1920, 1080, vsync=false, aa=4, max_fps=0 if max_frames > 0 else "screen",
+                     fullscreen=max_frames == 0)
 var unpaced = false
 
 fn new_game():
@@ -214,7 +217,7 @@ fn overlap(ax, ay, az, h, b):
 fn crate_box(c) = [c["x"], 0.5, c["z"], 0.5, 0.5, 0.5]
 
 var g = new_game()
-var aa = 8
+var aa = 4
 var scale = 1.0
 var paused = false
 var cam_yaw = 0.0
@@ -514,7 +517,7 @@ while win.open():
     # the shadow map: drawn into the same texture every frame (nothing made, freed or waited for)
     shadow = gfx.draw_depth(shadow_vs, verts, {"scene": scene}, shadow_res, shadow_res,
                             keep=shadow if shadow != none else true)
-    shadow_far = gfx.draw_depth(shadow_far_vs, verts, {"scene": scene}, 2048, 2048,
+    shadow_far = gfx.draw_depth(shadow_far_vs, verts, {"scene": scene}, 1024, 1024,
                                 keep=shadow_far if shadow_far != none else true)
     # the picture: only what the camera can see (the shadow maps above take everything: a thing out of sight still
     # casts its shadow into view)

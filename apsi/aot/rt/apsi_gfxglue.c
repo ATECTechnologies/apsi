@@ -299,7 +299,7 @@ BI(lb_gfx_sdf) {
    __gfx_win_mouse(id) -> (x, y, buttons, pressed, wheel); __gfx_win_size(id) -> (w, h); __gfx_win_title; __gfx_win_close */
 BI(lb_gfx_win_open) {
     (void)self; (void)kw; (void)n;
-    int id = apsi_win_open(STR(a[0])->s, (int)a[1].i, (int)a[2].i, a_truthy(a[3]));
+    int id = apsi_win_open(STR(a[0])->s, (int)a[1].i, (int)a[2].i, a[3].t == T_INT ? (int)a[3].i : a_truthy(a[3]));   /* (1 vsync, 2 full screen) */
     if (id <= 0) a_error("RuntimeError", "gfx.window: %s", apsi_vk_error());
     return a_int(id);
 }

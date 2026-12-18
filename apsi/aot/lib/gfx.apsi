@@ -321,7 +321,7 @@ fn sdf(mask) = __gfx_sdf(mask)
 
 # ---------------------------------------------------------------- windows (as apsi/gfx.py)
 class Window:
-    fn __init__(self, title="Apsi", width=1280, height=720, vsync=true, aa=1, max_fps=0, scale=1.0):
+    fn __init__(self, title="Apsi", width=1280, height=720, vsync=true, aa=1, max_fps=0, scale=1.0, fullscreen=false):
         self.aa = aa
         self.scale = _scale_bits(scale)
         self.max_fps = 0.0 if max_fps == "screen" or max_fps == "display" else float(max_fps if max_fps != none else 0)
@@ -329,7 +329,7 @@ class Window:
         self.t_next = 0
         self.dt_s = 0.0
         self.ms = 0.0
-        self.id = __gfx_win_open(str(title), int(width), int(height), vsync)
+        self.id = __gfx_win_open(str(title), int(width), int(height), (1 if vsync else 0) + (2 if fullscreen else 0))
         if max_fps == "screen" or max_fps == "display":
             self.max_fps = float(self.refresh_rate())
 
@@ -394,5 +394,5 @@ fn _scale_bits(scale):
     return q * 8192 if q > 4 else 0
 
 
-fn window(title="Apsi", width=1280, height=720, vsync=true, aa=1, max_fps=0, scale=1.0) = Window(title, width, height,
-                                                                                               vsync, aa, max_fps, scale)
+fn window(title="Apsi", width=1280, height=720, vsync=true, aa=1, max_fps=0, scale=1.0, fullscreen=false) = Window(
+    title, width, height, vsync, aa, max_fps, scale, fullscreen)

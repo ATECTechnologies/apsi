@@ -46,7 +46,7 @@ static const GKey gkeys[] = {
 #define GKEYS (sizeof gkeys / sizeof gkeys[0])
 
 typedef struct {
-    int used, closed, w, h, vsync;
+    int used, closed, w, h, vsync, fullscreen;
     unsigned char down[GKEYS], pressed[GKEYS], released[GKEYS];
     double mx, my, wheel;
     int buttons, buttons_pressed;
@@ -143,8 +143,19 @@ static int gwin_create(GWin *g, const char *title, int w, int h) {
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     wchar_t wt[256];
     MultiByteToWideChar(CP_UTF8, 0, title, -1, wt, 256);
-    HWND hw = CreateWindowExW(0, L"ApsiWindow", wt, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-                              r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
+    DWORD style = WS_OVERLAPPEDWINDOW;
+    int x = CW_USEDEFAULT, y = CW_USEDEFAULT, ww = r.right - r.left, wh = r.bottom - r.top;
+    if (g->fullscreen) {                               /* borderless over the whole primary screen: every pixel of it
+                                                          (1920 x 1080 on a 1080p screen), no frame, no taskbar */
+        HMODULE u = LoadLibraryA("user32.dll");
+        typedef int (*Metric)(int);
+        Metric gsm = u ? (Metric)GetProcAddress(u, "GetSystemMetrics") : NULL;
+        style = 0x80000000L;                           /* WS_POPUP */
+        x = 0; y = 0;
+        ww = gsm ? gsm(0) : w; wh = gsm ? gsm(1) : h;  /* SM_CXSCREEN, SM_CYSCREEN (physical: DPI aware) */
+        w = ww; h = wh;
+    }
+    HWND hw = CreateWindowExW(0, L"ApsiWindow", wt, style, x, y, ww, wh, NULL, NULL, inst, NULL);
     if (!hw) { snprintf(vk_err, sizeof vk_err, "window: CreateWindowEx failed"); return 0; }
     SetWindowLongPtrW(hw, GWLP_USERDATA, (LONG_PTR)g);
     ShowWindow(hw, SW_SHOW);
@@ -398,7 +409,8 @@ int apsi_win_open(const char *title, int w, int h, int vsync) {
     if (id == 8) { snprintf(vk_err, sizeof vk_err, "window: more than 7 windows"); return -1; }
     GWin *g = &gwins[id];
     memset(g, 0, sizeof *g);
-    g->vsync = vsync;
+    g->vsync = vsync & 1;
+    g->fullscreen = (vsync & 2) != 0;                  /* (bit 1: the whole screen, borderless, at its own pixels) */
     if (!gwin_create(g, title, w, h)) { gwin_destroy(g); return -1; }
     VkBool32 ok = 0;
     vkGetPhysicalDeviceSurfaceSupportKHR(vk_phys, (uint32_t)vk_gfam, g->surface, &ok);

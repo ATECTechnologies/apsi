@@ -288,3 +288,22 @@ fn detail_fade(p: Vec2) -> Float:
     # 1 where p's detail is several pixels wide, 0 where finer than a pixel: multiply fine noise by it (no sparkle)
     let w = fwidth(p)
     return clamp(1.5 - max(w.x, w.y) * 3.0, 0.0, 1.0)
+
+# ---- soft shadows at a fixed, small cost: 12 taps on a Poisson disc, turned by a per-pixel angle (the noise of the
+# turn replaces the banding of a grid); radius in texels. Pair with normal-offset coordinates (shadow_coord of the
+# position moved along the normal by about a texel): contact-tight shadows with a tiny bias, no acne
+fn shadow_soft(shadow_map: Texture, coord: Vec3, bias: Float, texel: Float, radius: Float, seed: Vec2) -> Float:
+    let a = hash2(seed) * 6.2831853
+    let c = cos(a)
+    let s = sin(a)
+    var lit = 0.0
+    for i in 0..12:
+        let fi = float(i)
+        # a golden-angle spiral: evenly filled disc
+        let r = sqrt((fi + 0.5) / 12.0)
+        let t = fi * 2.3999632
+        let o = vec2(cos(t), sin(t)) * r
+        let p = vec2(o.x * c - o.y * s, o.x * s + o.y * c) * (radius * texel)
+        let d = sample_lod(shadow_map, coord.xy + p, 0.0).x
+        lit += 1.0 if coord.z - bias <= d else 0.0
+    return lit / 12.0

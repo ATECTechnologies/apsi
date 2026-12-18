@@ -130,6 +130,10 @@ static int spv_vertex_inputs(const uint32_t *w, size_t nwords, uint32_t *comps, 
 #define GFX_BLEND 4         /* alpha blending (src * a + dst * (1 - a)) */
 #define GFX_ADD 8           /* additive blending (lights) */
 #define GFX_NO_DEPTH 16     /* no depth test or write (2D in drawing order) */
+#define GFX_HALF (1 << 18)  /* the picture in 16-bit floats (a window's frame: half the memory and bandwidth of
+                               32-bit, still HDR; nothing is read back from it) */
+#define GFX_DDIRECT (1 << 19) /* a depth-only draw kept on the card: drawn straight into the texture that is then
+                               sampled (no copy, no second image, no staging memory) */
 #define GFX_MSAA 32         /* several samples a pixel, resolved into the picture: smooth edges (anti-aliasing);
                                the count in bits 8..12 (2, 4, 8 or 16; none: 4), at most what the card draws */
 
@@ -200,7 +204,7 @@ static GPipe *gfx_pipe(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_
     int ms4 = samples > 1;
     VkAttachmentReference cref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, dref, rref = {2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     if (g->color) {
-        at[0].format = VK_FORMAT_R32G32B32A32_SFLOAT; at[0].samples = samples;
+        at[0].format = (cull & GFX_HALF) ? 97 /* R16G16B16A16_SFLOAT */ : VK_FORMAT_R32G32B32A32_SFLOAT; at[0].samples = samples;
         at[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         at[0].storeOp = ms4 ? 1 /* DONT_CARE: resolved */ : VK_ATTACHMENT_STORE_OP_STORE;
         at[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -213,10 +217,11 @@ static GPipe *gfx_pipe(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_
     at[na].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[na].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     at[na].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     at[na].finalLayout = ms4 ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    if (cull & GFX_DDIRECT) at[na].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;   /* sampled next */
     dref.attachment = na; dref.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     na++;
     if (ms4) {                                         /* the picture: the samples averaged at the end of the pass */
-        at[2].format = VK_FORMAT_R32G32B32A32_SFLOAT; at[2].samples = VK_SAMPLE_COUNT_1_BIT;
+        at[2].format = at[0].format; at[2].samples = VK_SAMPLE_COUNT_1_BIT;
         at[2].loadOp = 2 /* DONT_CARE */; at[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         at[2].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[2].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         at[2].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; at[2].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -235,6 +240,11 @@ static GPipe *gfx_pipe(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_
     VkSubpassDependency deps[2] = {dep, {~0u, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,      /* the previous frame's copies */
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, 0,
         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0}};
+    if (cull & GFX_DDIRECT) {                          /* written depth -> read by later fragment stages; and the
+                                                         frame before may still read it when this one clears it */
+        deps[0].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT; deps[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        deps[1].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    }
     VkRenderPassCreateInfo rpi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, na, at, 1, &sub, 2, deps};
     if (vkCreateRenderPass(vk_dev, &rpi, NULL, &g->rp) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: render pass"); return NULL; }
     VkPipelineShaderStageCreateInfo st[2];
@@ -372,7 +382,7 @@ static void gfx_drain(void) { for (int k = 0; k < GFX_FRAMES; k++) gfx_frame_ret
 /* ---- the render targets (float color, depth; the many-sample ones for anti-aliasing), kept per size: a frame that
    draws a shadow map (2048 x 2048) and then the picture (the window's size) switches between kept sets, nothing is
    made again, nothing waits (before: a new size freed and remade the targets, after waiting for every frame) */
-typedef struct { GImg color, depth, msc, msd; uint32_t w, h, ms; uint64_t gen, last; } GTargets;
+typedef struct { GImg color, depth, msc, msd; uint32_t w, h, ms; int32_t fmt; uint64_t gen, last; } GTargets;
 #define GFX_TSETS 4
 static GTargets gfx_ts[GFX_TSETS];
 static int gfx_ts_cur = -1;
@@ -380,20 +390,21 @@ static uint64_t gfx_ts_clock, gfx_gen_next = 1;
 static GImg gfx_rt_color, gfx_rt_depth, gfx_rt_mscolor, gfx_rt_msdepth;
 static uint32_t gfx_rt_ms_samples;
 static uint32_t gfx_rt_w, gfx_rt_h;
+static int32_t gfx_rt_fmt = VK_FORMAT_R32G32B32A32_SFLOAT;
 static uint64_t gfx_rt_gen;
 
 static void gfx_ts_save(void) {
     if (gfx_ts_cur < 0) return;
     GTargets *t = &gfx_ts[gfx_ts_cur];
     t->color = gfx_rt_color; t->depth = gfx_rt_depth; t->msc = gfx_rt_mscolor; t->msd = gfx_rt_msdepth;
-    t->ms = gfx_rt_ms_samples; t->w = gfx_rt_w; t->h = gfx_rt_h; t->gen = gfx_rt_gen;
+    t->ms = gfx_rt_ms_samples; t->w = gfx_rt_w; t->h = gfx_rt_h; t->gen = gfx_rt_gen; t->fmt = gfx_rt_fmt;
 }
 
 static void gfx_ts_load(int k) {
     GTargets *t = &gfx_ts[k];
     gfx_ts_cur = k;
     gfx_rt_color = t->color; gfx_rt_depth = t->depth; gfx_rt_mscolor = t->msc; gfx_rt_msdepth = t->msd;
-    gfx_rt_ms_samples = t->ms; gfx_rt_w = t->w; gfx_rt_h = t->h; gfx_rt_gen = t->gen;
+    gfx_rt_ms_samples = t->ms; gfx_rt_w = t->w; gfx_rt_h = t->h; gfx_rt_gen = t->gen; gfx_rt_fmt = t->fmt;
     t->last = ++gfx_ts_clock;
 }
 
@@ -406,7 +417,7 @@ static int gfx_ms_targets(uint32_t samples) {
     }
     gfx_rt_gen = gfx_gen_next++;                      /* (the framebuffers made with the old ones go) */
     gfx_rt_ms_samples = samples;
-    if (!gimg_new_ms(gfx_rt_w, gfx_rt_h, VK_FORMAT_R32G32B32A32_SFLOAT,
+    if (!gimg_new_ms(gfx_rt_w, gfx_rt_h, gfx_rt_fmt,
                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | 0x80 /* TRANSIENT */, VK_IMAGE_ASPECT_COLOR_BIT, samples,
                      &gfx_rt_mscolor) ||
         !gimg_new_ms(gfx_rt_w, gfx_rt_h, gfx_depth_fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | 0x80,
@@ -421,11 +432,11 @@ static int gfx_ms_targets(uint32_t samples) {
     return 1;
 }
 
-static int gfx_targets(uint32_t w, uint32_t h) {
-    if (gfx_ts_cur >= 0 && gfx_rt_color.img && gfx_rt_w == w && gfx_rt_h == h) { gfx_ts[gfx_ts_cur].last = ++gfx_ts_clock; return 1; }
+static int gfx_targets(uint32_t w, uint32_t h, int32_t fmt) {
+    if (gfx_ts_cur >= 0 && gfx_rt_color.img && gfx_rt_w == w && gfx_rt_h == h && gfx_rt_fmt == fmt) { gfx_ts[gfx_ts_cur].last = ++gfx_ts_clock; return 1; }
     gfx_ts_save();
     for (int k = 0; k < GFX_TSETS; k++)
-        if (gfx_ts[k].color.img && gfx_ts[k].w == w && gfx_ts[k].h == h) { gfx_ts_load(k); return 1; }
+        if (gfx_ts[k].color.img && gfx_ts[k].w == w && gfx_ts[k].h == h && gfx_ts[k].fmt == fmt) { gfx_ts_load(k); return 1; }
     int k = 0;                                        /* a free set, else the one used longest ago */
     for (int i = 0; i < GFX_TSETS; i++) {
         if (!gfx_ts[i].color.img) { k = i; break; }
@@ -437,8 +448,9 @@ static int gfx_targets(uint32_t w, uint32_t h) {
         gimg_free(&t->color); gimg_free(&t->depth); gimg_free(&t->msc); gimg_free(&t->msd);
     }
     memset(t, 0, sizeof *t);
+    t->fmt = fmt;
     gfx_ts_load(k);
-    if (!gimg_new(w, h, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+    if (!gimg_new(w, h, fmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                   VK_IMAGE_ASPECT_COLOR_BIT, &gfx_rt_color) ||
         !gimg_new(w, h, gfx_depth_fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                   VK_IMAGE_ASPECT_DEPTH_BIT, &gfx_rt_depth)) {
@@ -454,7 +466,8 @@ static int gfx_targets(uint32_t w, uint32_t h) {
 
 /* ---- textures kept on the card (handles): uploaded once, or a draw's color / depth kept without a trip to the
    processor. Rows are stored bottom-up so that v points up (v = 0 is the bottom row), as clip-space y does. */
-typedef struct { GImg im; uint32_t w, h; int fmt; int used; } GTex;
+typedef struct { GImg im; uint32_t w, h; int fmt; int used; VkFramebuffer fb; VkRenderPass fb_rp; } GTex;
+/* (fb: a depth texture drawn into directly, its framebuffer for the render pass fb_rp) */
 static GTex gfx_tex[256];
 
 static int gtex_slot(void) {
@@ -585,6 +598,7 @@ void apsi_vk_texture_free(int k) {
     if (k > 0 && k < 256 && gfx_tex[k].used) {
         if (vk_gqueue) { vkWaitForFences(vk_dev, 1, &gfx_fence, 1, ~0ULL); gfx_drain(); }   /* (frames in flight may
                                                                                                  still read it) */
+        if (gfx_tex[k].fb) vkDestroyFramebuffer(vk_dev, gfx_tex[k].fb, NULL);
         gimg_free(&gfx_tex[k].im);
         memset(&gfx_tex[k], 0, sizeof gfx_tex[k]);
     }
@@ -607,6 +621,12 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
                  const uint32_t *tex_w, const uint32_t *tex_h, uint32_t w, uint32_t h, const float *clear, int cull,
                  float *color_out, float *depth_out, int *color_keep, int *depth_keep) {
     if (!gfx_init()) return -1;
+    /* (drawing a kept depth texture directly, without the copy, is not right yet: off unless APSI_GFX_DDIRECT=1) */
+    static int dd_on = -1;
+    if (dd_on < 0) { const char *e = getenv("APSI_GFX_DDIRECT"); dd_on = e && e[0] == '1'; }
+    if (dd_on && !fs && depth_keep && !depth_out) cull |= GFX_DDIRECT; else cull &= ~GFX_DDIRECT;
+    if ((cull & GFX_HALF) && (color_out || color_keep || depth_out || depth_keep)) cull &= ~GFX_HALF;   /* (read back:
+                                                                                                    32-bit floats) */
     int mesh_ids[256], nmesh = gfx_draw_nmesh;
     for (int i = 0; i < nmesh; i++) mesh_ids[i] = gfx_draw_mesh_ids[i];
     gfx_draw_nmesh = 0;                               /* (a mesh list is for one draw) */
@@ -691,13 +711,14 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
         }
     }
     /* the render targets and the framebuffer are kept while the size stays the same (a game's frames) */
-    if (!gfx_targets(w, h)) goto done;
+    int ddirect = (cull & GFX_DDIRECT) != 0;
+    if (!ddirect && !gfx_targets(w, h, (cull & GFX_HALF) ? 97 : VK_FORMAT_R32G32B32A32_SFLOAT)) goto done;
     uint32_t nsamp = g->color ? gfx_samples(cull) : 1u;
     int ms4 = nsamp > 1;
     if (ms4 && !gfx_ms_targets(nsamp)) goto done;
     color = gfx_rt_color; depth = gfx_rt_depth;
-    if (g->fb && g->fb_gen != gfx_rt_gen) { gfx_drain(); vkDestroyFramebuffer(vk_dev, g->fb, NULL); g->fb = 0; }
-    if (!g->fb) {
+    if (!ddirect && g->fb && g->fb_gen != gfx_rt_gen) { gfx_drain(); vkDestroyFramebuffer(vk_dev, g->fb, NULL); g->fb = 0; }
+    if (!ddirect && !g->fb) {
         VkImageView views[3];
         uint32_t nview = 0;
         if (ms4) { views[0] = gfx_rt_mscolor.view; views[1] = gfx_rt_msdepth.view; views[2] = color.view; nview = 3; }
@@ -728,7 +749,26 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
         gfx_tex[ckslot].w = w; gfx_tex[ckslot].h = h; gfx_tex[ckslot].fmt = VK_FORMAT_R32G32B32A32_SFLOAT;
         if (cb) ck = cb; else if (!vbuf_get((size_t)w * h * 16, kind_keep, &ck)) goto done;
     }
-    if (depth_keep) {
+    if (ddirect) {                                    /* the texture is the depth target itself */
+        if (reuse_d > 0 && reuse_d < 256 && gfx_tex[reuse_d].used && gfx_tex[reuse_d].w == w && gfx_tex[reuse_d].h == h &&
+            gfx_tex[reuse_d].fmt == gfx_depth_fmt && gfx_tex[reuse_d].fb) {
+            dkslot = reuse_d; dk_reused = 1;
+        } else {
+            if ((dkslot = gtex_slot()) < 0) goto done;
+            gfx_tex[dkslot].used = 1;
+            if (!gimg_new(w, h, gfx_depth_fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                          VK_IMAGE_ASPECT_DEPTH_BIT, &gfx_tex[dkslot].im)) goto done;
+            gfx_tex[dkslot].w = w; gfx_tex[dkslot].h = h; gfx_tex[dkslot].fmt = gfx_depth_fmt;
+        }
+        GTex *dt = &gfx_tex[dkslot];
+        if (dt->fb && dt->fb_rp != g->rp) { gfx_drain(); vkDestroyFramebuffer(vk_dev, dt->fb, NULL); dt->fb = 0; }
+        if (!dt->fb) {
+            VkFramebufferCreateInfo fci = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, g->rp, 1, &dt->im.view, w, h, 1};
+            if (vkCreateFramebuffer(vk_dev, &fci, NULL, &dt->fb) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: framebuffer"); goto done; }
+            dt->fb_rp = g->rp;
+        }
+        fb = dt->fb;
+    } else if (depth_keep) {
         int32_t tf = gfx_depth_fmt == VK_FORMAT_D16_UNORM ? 70 /* R16_UNORM */ : VK_FORMAT_R32_SFLOAT;
         if (reuse_d > 0 && reuse_d < 256 && gfx_tex[reuse_d].used && gfx_tex[reuse_d].w == w && gfx_tex[reuse_d].h == h &&
             gfx_tex[reuse_d].fmt == tf) {
@@ -945,7 +985,7 @@ int apsi_win_present(int id, const uint32_t *vs, size_t vsn, const uint32_t *fs,
         if (rw > 16384 || rh > 16384) { rw = g->sw; rh = g->sh; }
     }
     int rc = apsi_vk_draw(vs, vsn, fs, fsn, verts, nverts, vfloats, nres, kinds, res_data, res_size, tex_w, tex_h,
-                          rw, rh, clear, flags & ~(31 << 13), NULL, NULL, NULL, NULL);
+                          rw, rh, clear, (flags & ~(31 << 13)) | GFX_HALF, NULL, NULL, NULL, NULL);
     gfx_present_to = NULL;
     return rc;
 }
