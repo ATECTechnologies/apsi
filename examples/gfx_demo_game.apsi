@@ -77,8 +77,11 @@ fn fs(normal: Vec3, world: Vec3, color: Vec4, scene: Uniform[Scene], shadow_map:
         rough = 0.08
     elif color.w < 3.5:
         # stone: blotches and fine grain
-        let sp = vec2(world.z - world.x, world.y) * 13.0
-        let nz = noise2(vec2(world.x + world.z, world.y) * 3.0) * 0.7 + (noise2(sp) * detail_fade(sp) + 0.5 * (1.0 - detail_fade(sp))) * 0.3
+        # the noise laid on the face it is on (side faces by their own axes, tops by x and z): no stretched streaks
+        let an = abs(n)
+        let fp = world.zy if an.x > 0.5 else (world.xy if an.z > 0.5 else world.xz)
+        let sp = fp * 9.0
+        let nz = fbm2(fp * 2.2) * 0.7 + (noise2(sp) * detail_fade(sp) + 0.5 * (1.0 - detail_fade(sp))) * 0.3
         albedo = albedo * (0.7 + 0.45 * nz)
         rough = 0.92
     elif color.w < 5.5:
@@ -96,9 +99,9 @@ fn fs(normal: Vec3, world: Vec3, color: Vec4, scene: Uniform[Scene], shadow_map:
     # point is moved along its normal by about a texel before it is looked up, so the bias can be tiny and the
     # shadow starts exactly where the object meets the ground
     let sc = shadow_coord(scene.light_view_proj * vec4(world + n * 0.025, 1.0))
-    let near_lit = shadow_soft(shadow_map, sc, 0.00015, 1.0 / 2048.0, 2.2, world.xz * 97.0)
+    let near_lit = shadow_smooth(shadow_map, sc, 0.00015, 2048.0)
     let fc = shadow_coord(scene.light_far_view_proj * vec4(world + n * 0.06, 1.0))
-    let far_lit = shadow_soft(shadow_far, fc, 0.0004, 1.0 / 1024.0, 1.5, world.xz * 53.0)
+    let far_lit = shadow_smooth(shadow_far, fc, 0.0004, 1024.0)
     let edge = min(min(sc.x, 1.0 - sc.x), min(sc.y, 1.0 - sc.y))
     let near_w = smoothstep(0.0, 0.1, edge)
     let far_in = step(0.0, fc.x) * step(fc.x, 1.0) * step(0.0, fc.y) * step(fc.y, 1.0)
@@ -154,6 +157,18 @@ fn rect(x0, y0, x1, y1, r, g, b):
     let d = [x0, y1, 0.0, 0.0, 0.0, 1.0, r, g, b, 4.0]
     return [a, bb, c, a, c, d]
 
+fn label(text, x, y, h, r, g, b, aspect):
+    # text on the display: a dark shadow one font pixel down-right, then the letters (sharp at any size)
+    var v = []
+    let px = h / 7.0
+    for q in gfx.text_rects(text, x + px * 0.6 / aspect, y - px * 0.6, h, aspect):
+        v = v + rect(q[0], q[1], q[2], q[3], 0.0, 0.0, 0.0)
+    for q in gfx.text_rects(text, x, y, h, aspect):
+        v = v + rect(q[0], q[1], q[2], q[3], r, g, b)
+    return v
+
+fn centered(text, y, h, r, g, b, aspect) = label(text, -gfx.text_width(text, h, aspect) / 2.0, y, h, r, g, b, aspect)
+
 fn bar(x0, y0, w, h, frac, r, g, b, aspect):
     let px = 0.003
     let py = px * aspect
@@ -163,30 +178,67 @@ fn bar(x0, y0, w, h, frac, r, g, b, aspect):
         v = v + rect(x0, y0, x0 + w * min(frac, 1.0), y0 + h, r, g, b)
     return v
 
-# ---- the level: solid boxes [center x, y, z, half x, y, z]
-let pillars = [[2.5, 1.0], [-3.0, -2.0], [-1.0, 4.5], [5.5, -5.0], [-6.5, 5.5], [3.5, 7.5], [-7.0, -7.5]]
-var solids = []
-for p in pillars:
-    solids.append([p[0], 1.6, p[1], 0.6, 1.6, 0.6])
-# steps up to the pillar at (5.5, -5): 0.8, 1.6, 2.4 high, then its top at 3.2
-solids.append([5.5, 0.4, -2.6, 0.6, 0.4, 0.6])
-solids.append([5.5, 0.8, -3.8, 0.6, 0.8, 0.6])
-solids.append([4.3, 1.2, -5.0, 0.6, 1.2, 0.6])
-# floating platforms
-solids.append([-4.5, 1.2, 1.5, 1.0, 0.15, 1.0])
-solids.append([-6.5, 2.2, 2.8, 0.8, 0.15, 0.8])
-solids.append([0.0, 1.4, -6.0, 1.2, 0.15, 0.8])
-let n_static = len(solids)
-var mover = [8.0, 2.0, 2.0, 1.0, 0.15, 1.0]            # the moving platform (its x goes back and forth)
+# ---- three levels: solid boxes [center x, y, z, half x, y, z], gems [x, y, z], hunters, turrets, crates, a shield
+fn pillar(x, z) = [x, 1.6, z, 0.6, 1.6, 0.6]
+fn stair(x, y, z) = [x, y / 2.0, z, 0.6, y / 2.0, 0.6]
+fn plat(x, y, z, hx, hz) = [x, y, z, hx, 0.15, hz]
+
+fn level_data(n):
+    if n == 1:
+        return {"solids": [pillar(2.5, 1.0), pillar(-3.0, -2.0), pillar(-1.0, 4.5), pillar(5.5, -5.0), pillar(-6.5, 5.5),
+                           pillar(3.5, 7.5), pillar(-7.0, -7.5), stair(5.5, 0.8, -2.6), stair(5.5, 1.6, -3.8),
+                           stair(4.3, 2.4, -5.0), plat(-4.5, 1.2, 1.5, 1.0, 1.0), plat(-6.5, 2.2, 2.8, 0.8, 0.8),
+                           plat(0.0, 1.4, -6.0, 1.2, 0.8)],
+                "mover": [8.0, 2.0, 2.0, 1.0, 0.15, 1.0],
+                "gems": [[4.0, 0.7, -9.0], [-5.0, 0.7, 9.0], [5.5, 3.9, -5.0], [-6.5, 3.0, 2.8], [0.0, 2.2, -6.0],
+                         [8.0, 2.8, 2.0], [-4.5, 2.0, 1.5]],
+                "hunters": [[-10.0, -10.0], [10.0, -10.0]], "turrets": [],
+                "crates": [[1.5, -2.0], [-2.0, 2.0], [3.0, 3.5], [-5.0, -4.5]], "shield": [-9.0, 0.6, 9.0]}
+    if n == 2:
+        # a ring of pillars, a stair to a bridge of platforms over the middle, two turrets
+        return {"solids": [pillar(6.0, 0.0), pillar(-6.0, 0.0), pillar(0.0, 6.0), pillar(0.0, -6.0), pillar(4.2, 4.2),
+                           pillar(-4.2, -4.2), stair(-2.0, 0.8, 9.0), stair(-3.2, 1.6, 9.0), stair(-4.4, 2.4, 9.0),
+                           plat(-6.6, 2.6, 7.5, 1.0, 1.0), plat(-8.5, 3.0, 4.5, 1.0, 1.0), plat(-8.5, 3.4, 1.0, 1.0, 1.0),
+                           plat(-8.5, 3.8, -2.5, 1.0, 1.0), plat(2.0, 1.6, -9.5, 1.5, 0.8)],
+                "mover": [9.0, 2.2, -4.0, 1.0, 0.15, 1.0],
+                "gems": [[0.0, 0.7, 0.0], [6.0, 3.9, 0.0], [-8.5, 4.6, -2.5], [-6.6, 3.4, 7.5], [9.0, 3.0, -4.0],
+                         [2.0, 2.4, -9.5], [11.0, 0.7, 11.0]],
+                "hunters": [[-11.0, -11.0], [11.0, -11.0], [11.0, 11.0]], "turrets": [[-11.0, 11.0], [11.0, 0.0]],
+                "crates": [[2.0, 2.0], [-2.0, -2.0], [8.0, 8.0]], "shield": [0.0, 0.6, -11.0]}
+    # level 3: a maze of short walls, high platforms, three turrets, four hunters
+    return {"solids": [[0.0, 0.8, 3.0, 4.0, 0.8, 0.3], [0.0, 0.8, -3.0, 4.0, 0.8, 0.3], [-7.0, 0.8, 0.0, 0.3, 0.8, 4.0],
+                       [7.0, 0.8, 0.0, 0.3, 0.8, 4.0], pillar(-10.0, 10.0), pillar(10.0, -10.0), stair(3.0, 0.8, 9.0),
+                       stair(4.2, 1.6, 9.0), stair(5.4, 2.4, 9.0), stair(6.6, 3.2, 9.0), plat(9.0, 3.6, 9.0, 1.2, 1.2),
+                       plat(9.0, 4.0, 5.5, 0.8, 0.8), plat(-3.0, 2.0, -8.0, 1.0, 1.0), plat(-6.0, 2.8, -9.5, 0.8, 0.8)],
+            "mover": [-2.0, 2.4, 9.0, 1.0, 0.15, 1.0],
+            "gems": [[0.0, 0.7, 0.0], [9.0, 4.4, 9.0], [9.0, 4.8, 5.5], [-6.0, 3.6, -9.5], [-10.0, 3.9, 10.0],
+                     [10.0, 3.9, -10.0], [-12.0, 0.7, -12.0]],
+            "hunters": [[-12.0, 12.0], [12.0, 12.0], [12.0, -12.0], [-12.0, -12.0]],
+            "turrets": [[0.0, 10.0], [-11.0, 0.0], [11.0, 0.0]],
+            "crates": [[3.0, 0.0], [-3.0, 0.0], [0.0, -8.0], [0.0, 8.0]], "shield": [0.0, 0.6, -0.1]}
 
 let ground = moved(box(15.0, 0.1, 15.0, 1.0, 1.0, 1.0, 0.0), gfx.translate(0.0, -0.1, 0.0))
 let sky = moved(box(1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 7.0), gfx.scale(-80.0, 80.0, 80.0))
-var static_parts = [ground, sky]
-for b in solids:
-    static_parts.append(moved(box(b[3], b[4], b[5], 0.30, 0.29, 0.27, 3.0), gfx.translate(b[0], b[1], b[2])))
-let still = gfx.mesh(concat(static_parts, 0))          # (kept on the card: never sent again)
+fn level_mesh(solids, turrets):
+    # what never moves in a level, as one mesh kept on the card
+    var static_parts = [ground, sky]
+    for b in solids:
+        static_parts.append(moved(box(b[3], b[4], b[5], 0.30, 0.29, 0.27, 3.0), gfx.translate(b[0], b[1], b[2])))
+    for tr in turrets:
+        static_parts.append(moved(box(0.45, 0.6, 0.45, 0.12, 0.12, 0.14, 5.0), gfx.translate(tr[0], 0.6, tr[1])))
+    return gfx.mesh(concat(static_parts, 0))
+
+var solids = []
+var n_static = 0
+var mover = [0.0, 0.0, 0.0, 1.0, 0.15, 1.0]
+var mover_x0 = 0.0
+var still = none
+var turrets = []
 let player_mesh = box(0.4, 0.4, 0.4, 0.95, 0.38, 0.06, 1.0)
 let gem_mesh = box(0.2, 0.2, 0.2, 0.10, 1.0, 0.40, 2.0)
+let spark_mesh = box(0.06, 0.06, 0.06, 0.5, 1.0, 0.7, 2.0)
+let shot_mesh = box(0.14, 0.14, 0.14, 1.0, 0.35, 0.05, 2.0)
+let shield_mesh = box(0.25, 0.25, 0.25, 0.25, 0.55, 1.0, 2.0)
 let hunter_mesh = box(0.35, 0.35, 0.35, 0.35, 0.03, 0.02, 5.0)
 let crate_mesh = box(0.5, 0.5, 0.5, 0.45, 0.28, 0.13, 6.0)
 let mover_mesh = box(1.0, 0.15, 1.0, 0.32, 0.22, 0.12, 6.0)
@@ -202,27 +254,43 @@ let win = gfx.window("Gem Run - Apsi", 1920, 1080, vsync=false, aa=4, max_fps=0 
                      fullscreen=max_frames == 0)
 var unpaced = false
 
-fn new_game():
-    return {"p": [0.0, 0.0, 6.0], "v": [0.0, 0.0, 0.0], "ground": false, "coyote": 0.0, "buffer": 0.0,
-            "health": 1.0, "hurt": 0.0, "dash": 1.0, "dashing": 0.0, "score": 0, "won": -1.0, "t": 0.0,
-            "gems": [[4.0, 0.7, -9.0], [-5.0, 0.7, 9.0], [5.5, 3.9, -5.0], [-6.5, 3.0, 2.8], [0.0, 2.2, -6.0],
-                     [8.0, 2.8, 2.0], [-4.5, 2.0, 1.5]],
-            "hunters": [{"x": -10.0, "z": -10.0, "stun": 0.0}, {"x": 10.0, "z": -10.0, "stun": 0.0},
-                        {"x": 10.0, "z": 10.0, "stun": 0.0}],
-            "crates": [{"x": 1.5, "z": -2.0, "vx": 0.0, "vz": 0.0}, {"x": -2.0, "z": 2.0, "vx": 0.0, "vz": 0.0},
-                       {"x": 3.0, "z": 3.5, "vx": 0.0, "vz": 0.0}, {"x": -5.0, "z": -4.5, "vx": 0.0, "vz": 0.0}]}
+fn new_game(level, keep_score):
+    let L = level_data(level)
+    var hunters = []
+    for h in L["hunters"]:
+        hunters.append({"x": h[0], "z": h[1], "stun": 0.0})
+    var crates = []
+    for c in L["crates"]:
+        crates.append({"x": c[0], "z": c[1], "vx": 0.0, "vz": 0.0})
+    var tur = []
+    for tr in L["turrets"]:
+        tur.append({"x": tr[0], "z": tr[1], "cool": 1.5 + 0.7 * len(tur)})
+    return {"level": level, "L": L, "p": [0.0, 0.0, 12.0], "v": [0.0, 0.0, 0.0], "ground": false, "coyote": 0.0,
+            "buffer": 0.0, "health": 1.0, "hurt": 0.0, "dash": 1.0, "dashing": 0.0, "score": 0, "won": -1.0,
+            "t": 0.0, "total": keep_score, "gems": L["gems"], "hunters": hunters, "crates": crates, "turrets": tur,
+            "shots": [], "sparks": [], "shield_at": L["shield"], "shield": 0.0, "next": -1.0, "seed": 1}
 
 fn overlap(ax, ay, az, h, b):
     return abs(ax - b[0]) < h + b[3] and abs(ay - b[1]) < h + b[4] and abs(az - b[2]) < h + b[5]
 
 fn crate_box(c) = [c["x"], 0.5, c["z"], 0.5, 0.5, 0.5]
 
-var g = new_game()
+var start_level = 1                                   # (a test: APSI_DEMO_LEVEL starts at another level)
+try:
+    start_level = int(getenv("APSI_DEMO_LEVEL") or "1")
+except PermissionError:
+    start_level = 1
+var g = new_game(start_level, 0)
+var loaded = false
 var aa = 4
 var scale = 1.0
 var paused = false
 var cam_yaw = 0.0
 var cam_yaw_goal = 0.0
+var cam_pitch = 0.58                                    # (radians above the horizon)
+var cam_dist = 11.9
+var cam_dist_goal = 11.9
+var last_mouse = [0.0, 0.0]
 var cam = [0.0, 8.0, 15.0]
 let sun_dir = [-0.55, -0.75, -0.4]
 let shadow_res = 2048
@@ -282,7 +350,21 @@ while win.open():
     if win.pressed("t"):
         scale = 1.5 if scale == 1.0 else (2.0 if scale == 1.5 else 1.0)
     if win.pressed("r"):
-        g = new_game()
+        g = new_game(1, 0)
+        loaded = false
+    # all seven gems: the next level two seconds later (after the third, the game is won)
+    if g["won"] >= 0.0 and g["level"] < 3 and g["t"] - g["won"] > 2.0:
+        g = new_game(g["level"] + 1, g["total"] + 7)
+        loaded = false
+    if not loaded:                                     # a new level: its still world becomes one mesh on the card
+        solids = g["L"]["solids"]
+        n_static = len(solids)
+        mover = [g["L"]["mover"][0], g["L"]["mover"][1], g["L"]["mover"][2], 1.0, 0.15, 1.0]
+        mover_x0 = mover[0]
+        if still != none:
+            still.free()
+        still = level_mesh(solids, g["L"]["turrets"])
+        loaded = true
     if win.pressed("q"):
         cam_yaw_goal -= pi / 2.0
     if win.pressed("e"):
@@ -290,11 +372,22 @@ while win.open():
     let dt = 0.0 if paused else win.dt()
     g["t"] = g["t"] + dt
     let t = g["t"]
-    cam_yaw += (cam_yaw_goal - cam_yaw) * min(dt * 8.0, 1.0)
+    # the camera: right mouse button drags it round the player and up and down, the wheel brings it nearer or
+    # further; every change eases in (no jumps)
+    let mp = win.mouse()
+    if win.button(2):
+        cam_yaw_goal -= (mp[0] - last_mouse[0]) * 0.006
+        cam_pitch = clip(cam_pitch + (mp[1] - last_mouse[1]) * 0.004, 0.12, 1.35)
+    last_mouse = [mp[0], mp[1]]
+    let wh = win.wheel()
+    if wh != 0:
+        cam_dist_goal = clip(cam_dist_goal - wh * 1.2, 4.0, 24.0)
+    cam_dist += (cam_dist_goal - cam_dist) * min(dt * 10.0, 1.0)
+    cam_yaw += (cam_yaw_goal - cam_yaw) * min(dt * 12.0, 1.0)
     let alive = g["health"] > 0.0 and g["score"] < 7
     # the moving platform; what stands on it goes with it
     let old_mx = mover[0]
-    mover[0] = 8.0 + 3.0 * sin(t * 0.7)
+    mover[0] = mover_x0 + 3.0 * sin(t * 0.7)
     let carry = mover[0] - old_mx
     var all = solids + [mover]
     for c in g["crates"]:
@@ -356,7 +449,7 @@ while win.open():
     if v[1] > 0.0 and not win.key("space") and max_frames == 0:
         v[1] = v[1] - 40.0 * dt
     v[1] = max(v[1] - 26.0 * dt, -30.0)
-    if g["ground"] and abs(p[0] - mover[0]) < 1.4 and abs(p[1] - 2.55) < 0.05 and abs(p[2] - mover[2]) < 1.4:
+    if g["ground"] and abs(p[0] - mover[0]) < 1.4 and abs(p[1] - (mover[1] + 0.55)) < 0.05 and abs(p[2] - mover[2]) < 1.4:
         p[0] = p[0] + carry
     # ---- move in steps no longer than a tenth of the body, one axis at a time: nothing passes through anything
     let h = 0.4
@@ -441,7 +534,7 @@ while win.open():
                 hn["stun"] = 3.0
                 hn["x"] = hn["x"] - dx / d * 2.0
                 hn["z"] = hn["z"] - dz / d * 2.0
-            elif hn["stun"] <= 0.0 and alive and p[1] < 1.0:
+            elif hn["stun"] <= 0.0 and alive and p[1] < 1.0 and g["shield"] <= 0.0:
                 g["health"] = max(g["health"] - 0.25, 0.0)
                 g["hurt"] = 0.35
                 v[0] = dx / d * 12.0
@@ -449,13 +542,70 @@ while win.open():
                 v[1] = 5.0
                 hn["stun"] = 1.0
     g["hurt"] = max(g["hurt"] - dt, 0.0)
+    g["shield"] = max(g["shield"] - dt, 0.0)
+    # ---- turrets: aim where the player will be (lead by the shot's flight time) and fire; shots fly straight, stop
+    # at walls, hurt on a hit unless shielded or dashing
+    for tr in g["turrets"]:
+        tr["cool"] = tr["cool"] - dt
+        let dx = p[0] - tr["x"]
+        let dz = p[2] - tr["z"]
+        let d = sqrt(dx * dx + dz * dz)
+        if tr["cool"] <= 0.0 and alive and d < 16.0:
+            let fly = d / 10.0
+            let tx = p[0] + v[0] * fly - tr["x"]
+            let ty = p[1] - 1.1
+            let tz = p[2] + v[2] * fly - tr["z"]
+            let tl = sqrt(tx * tx + ty * ty + tz * tz) + 0.0001
+            g["shots"].append({"x": tr["x"], "y": 1.1, "z": tr["z"], "vx": tx / tl * 10.0, "vy": ty / tl * 10.0,
+                               "vz": tz / tl * 10.0, "life": 3.0})
+            tr["cool"] = 2.4 - 0.3 * g["level"]
+    var shots = []
+    for sh in g["shots"]:
+        sh["life"] = sh["life"] - dt
+        sh["x"] = sh["x"] + sh["vx"] * dt
+        sh["y"] = sh["y"] + sh["vy"] * dt
+        sh["z"] = sh["z"] + sh["vz"] * dt
+        var gone = sh["life"] <= 0.0 or sh["y"] < 0.0
+        for b in solids:
+            if overlap(sh["x"], sh["y"], sh["z"], 0.14, b):
+                gone = true
+        if not gone and (sh["x"] - p[0]) ** 2 + (sh["y"] - p[1]) ** 2 + (sh["z"] - p[2]) ** 2 < 0.45:
+            gone = true
+            if g["shield"] <= 0.0 and g["dashing"] <= 0.0 and alive:
+                g["health"] = max(g["health"] - 0.2, 0.0)
+                g["hurt"] = 0.3
+                v[0] = v[0] + sh["vx"] * 0.6
+                v[2] = v[2] + sh["vz"] * 0.6
+        if not gone:
+            shots.append(sh)
+    g["shots"] = shots
+    # sparks: thrown up, pulled down, gone in under a second
+    var sparks = []
+    for sp in g["sparks"]:
+        sp["life"] = sp["life"] - dt
+        sp["vy"] = sp["vy"] - 18.0 * dt
+        sp["x"] = sp["x"] + sp["vx"] * dt
+        sp["y"] = max(sp["y"] + sp["vy"] * dt, 0.06)
+        sp["z"] = sp["z"] + sp["vz"] * dt
+        if sp["life"] > 0.0:
+            sparks.append(sp)
+    g["sparks"] = sparks
+    # the shield: picked up, six seconds of no harm
+    let sa = g["shield_at"]
+    if sa != none and (sa[0] - p[0]) ** 2 + (sa[1] - p[1]) ** 2 + (sa[2] - p[2]) ** 2 < 0.8:
+        g["shield"] = 6.0
+        g["shield_at"] = none
     var left = []
     for gm in g["gems"]:
         let gy = gm[1] + (carry * 0.0)
-        let gx = mover[0] if gm[0] == 8.0 and gm[1] == 2.8 else gm[0]
+        let gx = mover[0] if abs(gm[0] - mover_x0) < 0.01 and abs(gm[2] - mover[2]) < 0.01 else gm[0]
         if (gx - p[0]) ** 2 + (gy - p[1]) ** 2 + (gm[2] - p[2]) ** 2 < 0.8:
             g["score"] = g["score"] + 1
             g["health"] = min(g["health"] + 0.1, 1.0)
+            for k in range(16):                        # a burst of sparks
+                let a = float(k) * 2.39996 + t
+                g["sparks"].append({"x": gx, "y": gy, "z": gm[2], "vx": cos(a) * (2.0 + float(k % 4)),
+                                    "vy": 3.0 + float(k % 5), "vz": sin(a) * (2.0 + float(k % 3)), "life": 0.9})
         else:
             left.append(gm)
     g["gems"] = left
@@ -466,7 +616,7 @@ while win.open():
                  moved(player_mesh, gfx.translate(p[0], p[1], p[2]) @ gfx.rotate([0.0, 1.0, 0.0], t * 40.0))]
     var centers = [[0.0, 0.0, 0.0, -1.0], [mover[0], mover[1], mover[2], 1.5], [p[0], p[1], p[2], 0.7]]   # (x, y, z, radius)
     for gm in g["gems"]:
-        let gx = mover[0] if gm[0] == 8.0 and gm[1] == 2.8 else gm[0]
+        let gx = mover[0] if abs(gm[0] - mover_x0) < 0.01 and abs(gm[2] - mover[2]) < 0.01 else gm[0]
         centers.append([gx, gm[1], gm[2], 0.4])
         parts.append(moved(gem_mesh, gfx.translate(gx, gm[1] + 0.15 * sin(t * 3.0 + gm[0]), gm[2]) @
                                      gfx.rotate([0.3, 1.0, 0.2], t * 120.0)))
@@ -480,6 +630,20 @@ while win.open():
     for c in g["crates"]:
         centers.append([c["x"], 0.5, c["z"], 0.9])
         parts.append(moved(crate_mesh, gfx.translate(c["x"], 0.5, c["z"])))
+    for sh in g["shots"]:
+        centers.append([sh["x"], sh["y"], sh["z"], 0.3])
+        parts.append(moved(shot_mesh, gfx.translate(sh["x"], sh["y"], sh["z"]) @ gfx.rotate([1.0, 1.0, 0.0], t * 400.0)))
+    for sp in g["sparks"]:
+        centers.append([sp["x"], sp["y"], sp["z"], 0.1])
+        parts.append(moved(spark_mesh, gfx.translate(sp["x"], sp["y"], sp["z"]) @ gfx.scale(sp["life"] + 0.2)))
+    if sa != none:
+        centers.append([sa[0], sa[1], sa[2], 0.5])
+        parts.append(moved(shield_mesh, gfx.translate(sa[0], sa[1] + 0.15 * sin(t * 2.0), sa[2]) @ gfx.rotate([0.0, 1.0, 0.0], t * 90.0)))
+    if g["shield"] > 0.0:                              # four shards circling the player while it lasts
+        for k in range(4):
+            let a = t * 4.0 + float(k) * pi / 2.0
+            centers.append([p[0], p[1], p[2], 1.2])
+            parts.append(moved(spark_mesh, gfx.translate(p[0] + cos(a) * 0.8, p[1] + 0.2 * sin(t * 6.0 + float(k)), p[2] + sin(a) * 0.8) @ gfx.scale(1.6)))
     let (w, hh) = win.size()
     let aspect = float(w) / float(max(hh, 1))
     let health = g["health"]
@@ -496,19 +660,39 @@ while win.open():
         let e = 0.02
         hud = hud + rect(-1.0, -1.0, 1.0, -1.0 + e * aspect, 0.9, 0.02, 0.0) + rect(-1.0, 1.0 - e * aspect, 1.0, 1.0, 0.9, 0.02, 0.0)
         hud = hud + rect(-1.0, -1.0, -1.0 + e, 1.0, 0.9, 0.02, 0.0) + rect(1.0 - e, -1.0, 1.0, 1.0, 0.9, 0.02, 0.0)
+    # words: what each bar is, the gems, the frame's cost, the state and the keys
+    hud = hud + label("HEALTH", -0.96, 0.955, 0.035, 0.9, 0.9, 0.9, aspect)
+    hud = hud + label("DASH", -0.96, 0.81, 0.025, 0.6, 0.75, 1.0, aspect)
+    hud = hud + label(f"LEVEL {g['level']}/3  GEMS {g['score']}/7  TOTAL {g['total'] + g['score']}", 0.40, 0.975, 0.035, 0.7, 1.0, 0.8, aspect)
+    if g["shield"] > 0.0:
+        hud = hud + label(f"SHIELD {round(g['shield'], 1)}", -0.96, 0.76, 0.03, 0.4, 0.7, 1.0, aspect)
+    hud = hud + label(f"{round(win.fps())} FPS  {round(win.frame_ms(), 2)} MS", 0.62, 0.84, 0.025, 0.85, 0.85, 0.85, aspect)
     if health <= 0.0:
-        hud = hud + rect(-0.3, -0.05, 0.3, 0.05, 0.5, 0.02, 0.02)
+        hud = hud + rect(-0.42, -0.09, 0.42, 0.12, 0.25, 0.01, 0.01)
+        hud = hud + centered("CAUGHT", 0.09, 0.09, 1.0, 0.35, 0.3, aspect)
+        hud = hud + centered("PRESS R TO PLAY AGAIN", -0.03, 0.04, 0.9, 0.9, 0.9, aspect)
     if g["won"] >= 0.0:
         let k = min((t - g["won"]) * 2.0, 1.0)
-        hud = hud + rect(-0.3 * k, -0.05, 0.3 * k, 0.05, 1.0, 0.7, 0.05)
+        hud = hud + rect(-0.42 * k, -0.09, 0.42 * k, 0.12, 0.35, 0.22, 0.01)
+        if k >= 1.0:
+            if g["level"] < 3:
+                hud = hud + centered(f"LEVEL {g['level']} DONE", 0.09, 0.09, 1.0, 0.85, 0.2, aspect)
+                hud = hud + centered(f"TIME {round(g['won'], 1)} S  -  LEVEL {g['level'] + 1} NEXT", -0.03, 0.04, 0.95, 0.95, 0.95, aspect)
+            else:
+                hud = hud + centered("YOU WIN!", 0.09, 0.09, 1.0, 0.85, 0.2, aspect)
+                hud = hud + centered(f"ALL 21 GEMS  -  PRESS R", -0.03, 0.04, 0.95, 0.95, 0.95, aspect)
     if paused:
-        hud = hud + rect(-0.03, -0.08, -0.01, 0.08, 0.9, 0.9, 0.9) + rect(0.01, -0.08, 0.03, 0.08, 0.9, 0.9, 0.9)
+        hud = hud + centered("PAUSED", 0.05, 0.08, 0.95, 0.95, 0.95, aspect)
+    hud = hud + label("WASD MOVE  SPACE JUMP  SHIFT DASH  RIGHT MOUSE / Q E CAMERA  WHEEL ZOOM  P PAUSE  F11 SCREEN",
+                      -0.96, -0.935, 0.022, 0.8, 0.8, 0.8, aspect)
     parts.append(tensor(hud))
     centers.append([0.0, 0.0, 0.0, -1.0])                # (the display: always drawn)
     let verts = [still, concat(parts[1:], 0)]            # (the world kept on the card + what moves this frame)
     # the camera: behind the player at the chosen angle, following smoothly
-    let goal = [p[0] + sin(cam_yaw) * 10.0, p[1] + 6.5, p[2] + cos(cam_yaw) * 10.0]
-    let follow = min(dt * 6.0, 1.0) if frames > 1 else 1.0
+    let flat = cos(cam_pitch) * cam_dist
+    let goal = [p[0] + sin(cam_yaw) * flat, p[1] + sin(cam_pitch) * cam_dist, p[2] + cos(cam_yaw) * flat]
+    # critically damped follow (frame-rate independent): smooth, no overshoot, no shake
+    let follow = 1.0 - exp(-dt * 9.0) if frames > 1 else 1.0
     for i in range(3):
         cam[i] = cam[i] + (goal[i] - cam[i]) * follow
     let view_proj = gfx.perspective(50.0, aspect, 0.1, 250.0) @ gfx.look_at(cam, [p[0], p[1] + 0.3, p[2]], [0.0, 1.0, 0.0])

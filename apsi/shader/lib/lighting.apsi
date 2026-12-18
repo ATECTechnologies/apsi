@@ -256,12 +256,15 @@ fn fxaa(picture: Texture, uv: Vec2, texel: Vec2) -> Vec3:
 
 # ---- procedural surfaces (no textures): a hash and smooth value noise, 0..1
 fn hash2(p: Vec2) -> Float:
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453)
+    # a hash without sin: the same on every card, no stripes or blocks where sin loses precision at large inputs
+    var q = fract(vec3(p.x, p.y, p.x) * 0.1031)
+    q += vec3(dot(q, vec3(q.y, q.z, q.x) + vec3(33.33)))
+    return fract((q.x + q.y) * q.z)
 
 fn noise2(p: Vec2) -> Float:
     let i = floor(p)
     let f = fract(p)
-    let u = f * f * (vec2(3.0) - f * 2.0)
+    let u = f * f * f * (f * (f * 6.0 - vec2(15.0)) + vec2(10.0))   # (quintic: no creases at the cell edges)
     return mix(mix(hash2(i), hash2(i + vec2(1.0, 0.0)), u.x), mix(hash2(i + vec2(0.0, 1.0)), hash2(i + vec2(1.0, 1.0)), u.x), u.y)
 
 fn fbm2(p: Vec2) -> Float:
@@ -307,3 +310,27 @@ fn shadow_soft(shadow_map: Texture, coord: Vec3, bias: Float, texel: Float, radi
         let d = sample_lod(shadow_map, coord.xy + p, 0.0).x
         lit += 1.0 if coord.z - bias <= d else 0.0
     return lit / 12.0
+
+# ---- smooth shadow edges without noise: each tap compares the four nearest texels and blends the four answers by
+# where the point falls between them (what a hardware comparison sampler does), over a 3 x 3 grid of taps: edges as
+# soft as about two texels, no grain, no stair steps
+fn shadow_tap(shadow_map: Texture, uv: Vec2, z: Float, size: Float) -> Float:
+    let t = uv * size - vec2(0.5)
+    let b = floor(t)
+    let f = t - b
+    let c = (b + vec2(0.5)) / size
+    let d = 1.0 / size
+    let s00 = 1.0 if z <= sample_lod(shadow_map, c, 0.0).x else 0.0
+    let s10 = 1.0 if z <= sample_lod(shadow_map, c + vec2(d, 0.0), 0.0).x else 0.0
+    let s01 = 1.0 if z <= sample_lod(shadow_map, c + vec2(0.0, d), 0.0).x else 0.0
+    let s11 = 1.0 if z <= sample_lod(shadow_map, c + vec2(d, d), 0.0).x else 0.0
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y)
+
+fn shadow_smooth(shadow_map: Texture, coord: Vec3, bias: Float, size: Float) -> Float:
+    let z = coord.z - bias
+    var lit = 0.0
+    for j in 0..3:
+        for i in 0..3:
+            let o = vec2(float(i) - 1.0, float(j) - 1.0) / size
+            lit += shadow_tap(shadow_map, coord.xy + o, z, size)
+    return lit / 9.0

@@ -661,6 +661,8 @@ class Window:
         if self._t_last:
             ms = (now - self._t_last) / 1e6
             self._dt = min(ms / 1000.0, 0.1)
+            if self.max_fps > 0 and abs(ms - 1000.0 / self.max_fps) < 0.25 * 1000.0 / self.max_fps:
+                self._dt = 1.0 / self.max_fps          # (on the beat: the exact period, so motion has no jitter)
             self._ms = ms if self._ms == 0.0 else self._ms * 0.9 + ms * 0.1
         self._t_last = now
 
@@ -713,6 +715,40 @@ def ortho2d(width, height):
     return ortho(0.0, float(width), float(height), 0.0, -1.0, 1.0)
 
 
+
+# ---- text for on-screen displays: a 5 x 7 pixel font drawn as rectangles (no texture, sharp at any size; a run of
+# lit pixels in a row is one rectangle). Lower case is drawn in capitals.
+_FONT = {" ": [0, 0, 0, 0, 0, 0, 0], "0": [14, 17, 19, 21, 25, 17, 14], "1": [4, 12, 4, 4, 4, 4, 14], "2": [14, 17, 1, 2, 4, 8, 31], "3": [31, 2, 4, 2, 1, 17, 14], "4": [2, 6, 10, 18, 31, 2, 2], "5": [31, 16, 30, 1, 1, 17, 14], "6": [6, 8, 16, 30, 17, 17, 14], "7": [31, 1, 2, 4, 8, 8, 8], "8": [14, 17, 17, 14, 17, 17, 14], "9": [14, 17, 17, 15, 1, 2, 12], "A": [14, 17, 17, 31, 17, 17, 17], "B": [30, 17, 17, 30, 17, 17, 30], "C": [14, 17, 16, 16, 16, 17, 14], "D": [30, 17, 17, 17, 17, 17, 30], "E": [31, 16, 16, 30, 16, 16, 31], "F": [31, 16, 16, 30, 16, 16, 16], "G": [14, 17, 16, 23, 17, 17, 15], "H": [17, 17, 17, 31, 17, 17, 17], "I": [14, 4, 4, 4, 4, 4, 14], "J": [7, 2, 2, 2, 2, 18, 12], "K": [17, 18, 20, 24, 20, 18, 17], "L": [16, 16, 16, 16, 16, 16, 31], "M": [17, 27, 21, 21, 17, 17, 17], "N": [17, 17, 25, 21, 19, 17, 17], "O": [14, 17, 17, 17, 17, 17, 14], "P": [30, 17, 17, 30, 16, 16, 16], "Q": [14, 17, 17, 17, 21, 18, 13], "R": [30, 17, 17, 30, 20, 18, 17], "S": [15, 16, 16, 14, 1, 1, 30], "T": [31, 4, 4, 4, 4, 4, 4], "U": [17, 17, 17, 17, 17, 17, 14], "V": [17, 17, 17, 17, 17, 10, 4], "W": [17, 17, 17, 21, 21, 21, 10], "X": [17, 17, 10, 4, 10, 17, 17], "Y": [17, 17, 10, 4, 4, 4, 4], "Z": [31, 1, 2, 4, 8, 16, 31], ".": [0, 0, 0, 0, 0, 12, 12], ",": [0, 0, 0, 0, 12, 4, 8], ":": [0, 12, 12, 0, 12, 12, 0], "-": [0, 0, 0, 31, 0, 0, 0], "+": [0, 4, 4, 31, 4, 4, 0], "/": [1, 1, 2, 4, 8, 16, 16], "%": [24, 25, 2, 4, 8, 19, 3], "!": [4, 4, 4, 4, 4, 0, 4], "?": [14, 17, 1, 2, 4, 0, 4], "(": [2, 4, 8, 8, 8, 4, 2], ")": [8, 4, 2, 2, 2, 4, 8], "=": [0, 0, 31, 0, 31, 0, 0], "x": [0, 0, 17, 10, 4, 10, 17], "'": [4, 4, 8, 0, 0, 0, 0], "_": [0, 0, 0, 0, 0, 0, 31], "<": [2, 4, 8, 16, 8, 4, 2], ">": [8, 4, 2, 1, 2, 4, 8], "#": [10, 10, 31, 10, 31, 10, 10], "*": [0, 4, 21, 14, 21, 4, 0]}
+
+
+def text_rects(text, x, y, height, aspect=1.0):
+    """[x0, y0, x1, y1] rectangles (screen -1..1, y up) of text whose top-left corner is (x, y) and whose letters
+    are height tall; aspect = the screen's width / height (so the letters keep their shape)"""
+    px = float(height) / 7.0
+    pw = px / float(aspect)
+    out = []
+    cx = float(x)
+    for ch in str(text):
+        rows = _FONT.get(ch) or _FONT.get(ch.upper()) or _FONT["?"]
+        for r, bits in enumerate(rows):
+            c = 0
+            while c < 5:
+                if bits & (16 >> c):
+                    c0 = c
+                    while c < 5 and bits & (16 >> c):
+                        c += 1
+                    out.append([cx + c0 * pw, y - (r + 1) * px, cx + c * pw, y - r * px])
+                else:
+                    c += 1
+        cx += 6 * pw
+    return out
+
+
+def text_width(text, height, aspect=1.0):
+    """the width (screen units) text_rects takes for this text"""
+    return len(str(text)) * 6 * (float(height) / 7.0) / float(aspect)
+
+
 def sprite(x, y, w, h, u0=0.0, v0=0.0, u1=1.0, v1=1.0, *extra):
     """the 6 vertices (2 triangles) of a w x h rectangle at pixel (x, y), each [x, y, u, v, extra...]; the texture
     part from (u0, v0) to (u1, v1) with v = 0 the image's top row, as images are written (atlases, sprite sheets)"""
@@ -746,4 +782,5 @@ def module():
             "translate": translate, "scale": scale, "normal_matrix": normal_matrix, "rotate": rotate, "quat": quat, "quat_mul": quat_mul,
             "quat_normalize": quat_normalize, "quat_rotate": quat_rotate, "quat_matrix": quat_matrix,
             "slerp": slerp, "relative": relative, "look_at_relative": look_at_relative, "ortho2d": ortho2d,
-            "sprite": sprite, "sdf": sdf, "window": window, "mesh": mesh}
+            "sprite": sprite, "sdf": sdf, "window": window, "mesh": mesh, "text_rects": text_rects,
+            "text_width": text_width}
