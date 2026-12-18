@@ -1,0 +1,15 @@
+use space
+# Curtis example 5.2: r1 = (5000, 10000, 2100) km, r2 = (-14600, 2500, 7000) km, 1 h: v1 = (-5.9925, 1.9254, 3.2456) km/s
+let L = space.lambert([5.0e6, 1.0e7, 2.1e6], [-1.46e7, 2.5e6, 7.0e6], 3600.0)
+print("lambert v1 km/s", [round(float(x) / 1000.0, 4) for x in L.v1], "v2", [round(float(x) / 1000.0, 4) for x in L.v2])
+let inc = space.sun_synchronous_inclination(700e3)
+print("SSO inclination at 700 km deg", round(inc * 180.0 / pi, 3))
+let rates = space.j2_rates(space.R_EARTH + 700e3, 0.0, inc)
+print("node rate deg/day", round(rates.raan_dot * 180.0 / pi * 86400.0, 4))
+print("density 400 km", space.density(400e3))
+let alt = 400e3
+let v = space.circular_speed(alt)
+let run = space.propagate([space.R_EARTH + alt, 0.0, 0.0], [0.0, v * cos(51.6 * pi / 180.0), v * sin(51.6 * pi / 180.0)], 5560.0, forces=["j2", "drag"], every=556.0)
+print("after one orbit, radius km", round(sqrt(float(sum(run.r[-1] * run.r[-1]))) / 1000.0, 3))
+print("dv", round(space.delta_v(311.0, 549054.0, 25600.0), 1))
+print(space.geodetic([space.R_EARTH, 0.0, 0.0]))
