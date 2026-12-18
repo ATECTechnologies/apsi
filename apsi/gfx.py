@@ -233,6 +233,80 @@ class Texture:
         return f"<texture {self.width}x{self.height} on the card>"
 
 
+def image(path):
+    """a PNG file as an image (height, width, 4), values 0..1, rows top first (the same reader as compiled programs)"""
+    import zlib
+    data = open(path, "rb").read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RuntimeErr(f"gfx.image: {path}: not a PNG file")
+    pos, idat, pal, trns, w = 8, b"", None, None, 0
+    while pos + 12 <= len(data):
+        n = int.from_bytes(data[pos:pos + 4], "big"); kind = data[pos + 4:pos + 8]; d = data[pos + 8:pos + 8 + n]
+        if kind == b"IHDR":
+            w, h = int.from_bytes(d[0:4], "big"), int.from_bytes(d[4:8], "big"); depth, ctype, inter = d[8], d[9], d[12]
+        elif kind == b"PLTE":
+            pal = np.frombuffer(d, np.uint8).reshape(-1, 3)
+        elif kind == b"tRNS":
+            trns = d
+        elif kind == b"IDAT":
+            idat += d
+        elif kind == b"IEND":
+            break
+        pos += 12 + n
+    if not w:
+        raise RuntimeErr(f"gfx.image: {path}: a PNG without a valid size")
+    if inter:
+        raise RuntimeErr(f"gfx.image: {path}: interlaced PNG files are not read (save it without interlacing)")
+    ch = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype]
+    stride, bpp = (w * ch * depth + 7) // 8, max(1, ch * depth // 8)
+    raw = np.frombuffer(zlib.decompress(idat), np.uint8).reshape(h, stride + 1).astype(np.int32)
+    out = np.zeros((h, stride), np.int32)
+    for y in range(h):
+        ft, c = raw[y, 0], raw[y, 1:].copy()
+        up = out[y - 1] if y else np.zeros(stride, np.int32)
+        if ft == 2:
+            c = (c + up) & 255
+        elif ft in (1, 3, 4):
+            for i in range(stride):
+                a = c[i - bpp] if i >= bpp else 0
+                b = up[i]
+                cc = up[i - bpp] if i >= bpp else 0
+                if ft == 1:
+                    c[i] = (c[i] + a) & 255
+                elif ft == 3:
+                    c[i] = (c[i] + ((a + b) >> 1)) & 255
+                else:
+                    p = a + b - cc; pa, pb, pc = abs(p - a), abs(p - b), abs(p - cc)
+                    c[i] = (c[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else cc)) & 255
+        out[y] = c
+    if depth == 16:
+        v = (out[:, 0::2] << 8 | out[:, 1::2]).reshape(h, w, ch) >> 8
+    elif depth == 8:
+        v = out.reshape(h, w, ch)
+    else:
+        bits = np.unpackbits(out.astype(np.uint8), axis=1).reshape(h, -1)
+        idx = np.arange(w * ch) * depth
+        v = np.zeros((h, w * ch), np.int32)
+        for k in range(depth):
+            v = v << 1 | bits[:, idx + k]
+        v = v.reshape(h, w, ch)
+        if ctype != 3:
+            v = v * 255 // ((1 << depth) - 1)
+    rgba = np.full((h, w, 4), 255, np.int32)
+    if ctype == 3:
+        p4 = np.full((256, 4), 255, np.int32); p4[:len(pal), :3] = pal
+        if trns:
+            p4[:len(trns), 3] = np.frombuffer(trns, np.uint8)
+        rgba = p4[v[:, :, 0]]
+    elif ctype in (0, 4):
+        rgba[:, :, :3] = v[:, :, :1]
+        if ctype == 4:
+            rgba[:, :, 3] = v[:, :, 1]
+    else:
+        rgba[:, :, :ch] = v
+    return rgba.astype(np.float64) / 255.0
+
+
 def texture(image):
     """the image (height, width, 1..4 channels) as a texture on the card, uploaded once"""
     t, w, h = _texture(image, "image")
@@ -777,7 +851,7 @@ def sdf(mask):
 
 
 def module():
-    return {"draw": draw, "draw_depth": draw_depth, "texture": texture, "device": device, "perspective": perspective,
+    return {"draw": draw, "draw_depth": draw_depth, "texture": texture, "image": image, "device": device, "perspective": perspective,
             "ortho": ortho, "look_at": look_at, "perspective_reverse_z": perspective_reverse_z,
             "translate": translate, "scale": scale, "normal_matrix": normal_matrix, "rotate": rotate, "quat": quat, "quat_mul": quat_mul,
             "quat_normalize": quat_normalize, "quat_rotate": quat_rotate, "quat_matrix": quat_matrix,

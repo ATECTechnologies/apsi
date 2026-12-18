@@ -120,6 +120,11 @@ fn draw_depth(vs, vertices, resources=none, width=1024, height=1024, cull=false,
     return r
 
 
+fn image(path):
+    # a PNG file as an image (height, width, 4), values 0..1, rows top first (read by Apsi itself)
+    return __gfx_image(path)
+
+
 fn texture(image):
     let (h, w) = _shape_hw(image)
     return Texture(__gfx_texture(image), w, h)

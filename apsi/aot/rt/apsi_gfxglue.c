@@ -2,6 +2,8 @@
    @fragment function's value); what each binding is (a uniform block with its std140 fields, a texture) is read
    from the "apsi-resources" note Apsi's SPIR-V writer puts in every drawing stage (apsi/shader/spirv.py). */
 
+#include "apsi_png.c"
+
 typedef struct { char kind; char name[64]; int binding; int size; char fields[2048]; } GRes;
 
 static int gfx_note(const AStr *spv, GRes *res, int nmax, int *nres) {
@@ -274,6 +276,29 @@ BI(lb_gfx_mesh) {
     return a_int(h);
 }
 BI(lb_gfx_mesh_free) { (void)self; (void)kw; (void)n; if (a[0].t == T_INT) apsi_vk_mesh_free((int)a[0].i); return A_NONE; }
+/* __gfx_image(path): a PNG file as an image (height, width, 4), values 0..1, rows top first */
+BI(lb_gfx_image) {
+    (void)self; (void)kw; (void)n;
+    const char *path = STR(a_to_str(a[0]))->s;
+    FILE *f = fopen(a_fs_path(path, 1, "reading an image"), "rb");
+    if (!f) a_error("FileNotFoundError", "gfx.image: no such file: '%s'", path);
+    uint8_t *buf = NULL; size_t nb = 0, cap = 0, k;
+    for (;;) {
+        if (nb + 65536 > cap) { cap = cap ? cap * 2 : 1 << 17; buf = (uint8_t *)realloc(buf, cap); }
+        k = fread(buf + nb, 1, 65536, f); if (!k) break; nb += k;
+    }
+    fclose(f);
+    uint8_t *px = NULL; int w = 0, h = 0;
+    const char *err = png_read(buf, nb, &px, &w, &h);
+    free(buf);
+    if (err) a_error("ValueError", "gfx.image: %s: %s", path, err);
+    int64_t sh[3] = {h, w, 4};
+    ATensor *t = t_new(DT_F64, 3, sh);
+    for (int64_t i = 0; i < t->n; i++) ((double *)t->p)[i] = px[i] * (1.0 / 255.0);
+    free(px);
+    return a_obj(t);
+}
+
 BI(lb_gfx_texture_free) { (void)self; (void)kw; (void)n; if (a[0].t == T_INT) apsi_vk_texture_free((int)a[0].i); return A_NONE; }
 
 /* __gfx_sdf(mask) -> the signed distance field (pixels), a tensor (height, width) */
@@ -330,7 +355,7 @@ BI(lb_gfx_win_close) { (void)self; (void)kw; (void)n; apsi_win_close((int)a[0].i
 BI(lb_gfx_device) { (void)self; (void)kw; (void)n; (void)a; return a_str(apsi_vk_draw_device()); }
 
 static const TEnt gfx_builtins[] = {
-    {"__gfx_draw", lb_gfx_draw}, {"__gfx_texture", lb_gfx_texture}, {"__gfx_texture_free", lb_gfx_texture_free},
+    {"__gfx_draw", lb_gfx_draw}, {"__gfx_texture", lb_gfx_texture}, {"__gfx_texture_free", lb_gfx_texture_free}, {"__gfx_image", lb_gfx_image},
     {"__gfx_mesh", lb_gfx_mesh}, {"__gfx_mesh_free", lb_gfx_mesh_free},
     {"__gfx_device", lb_gfx_device}, {"__gfx_sdf", lb_gfx_sdf}, {"__gfx_win_open", lb_gfx_win_open},
     {"__gfx_win_poll", lb_gfx_win_poll}, {"__gfx_win_key", lb_gfx_win_key}, {"__gfx_win_mouse", lb_gfx_win_mouse},

@@ -1,0 +1,775 @@
+# Ember Caves - a 2D platformer in Apsi with the Kenney Pixel Platformer art (CC0, assets/kenney_pixel_platformer,
+# read by gfx.image), lit by the shader: lit by the sun (a day passes in four minutes,
+# shafts of light under overhangs), torches, lava, glowing
+# coins and the hero's lantern, with soft shadows cast by the rock (traced through a distance field of the level).
+#   A D / arrows  run        Space / W / up  jump (hold: higher; again against a wall: wall jump)
+#   Shift         dash       R  back to the last flag    N  a new cave (new seed)    P  pause    L  later in the day
+#   1 2 4 8       anti-aliasing    F  frames unpaced    F11  full screen / window    Escape  quit
+# Collect coins, stomp slimes and bats (land on them), avoid spikes and lava, touch flags to save, reach the gate.
+# Pixel-exact: one art pixel is a whole number of screen pixels (4 at 1080 lines), the camera moves in art pixels,
+# so nothing shimmers or swims. The world is one full-screen quad (tiles, background, light) plus the sprites; the
+# level and its distance field are textures uploaded once.
+#   apsi run examples/gfx_2d_platformer.apsi        (or: apsi build --native examples/gfx_2d_platformer.apsi)
+use gfx
+
+struct Scene:
+    proj: Mat4
+    cam: Vec4
+    lvl: Vec2
+    field: Vec2
+    time: Float
+    ambient: Float
+    sun: Vec4
+    sky_top: Vec4
+    sky_low: Vec4
+    l0: Vec4
+    l1: Vec4
+    l2: Vec4
+    l3: Vec4
+    l4: Vec4
+    l5: Vec4
+    l6: Vec4
+    l7: Vec4
+    c0: Vec4
+    c1: Vec4
+    c2: Vec4
+    c3: Vec4
+    c4: Vec4
+    c5: Vec4
+    c6: Vec4
+    c7: Vec4
+
+# kind: 0 the world quad, 1 a character from the characters sheet (24 px), 4 a tile from the tiles sheet (18 px),
+# 6 a particle, 7 a display rectangle (screen -1..1), 9 a display tile (screen -1..1)
+@vertex
+fn vs(pos: Vec2, uv: Vec2, kind: Float, extra: Vec4, scene: Uniform[Scene]):
+    let hud = step(6.5, kind) * (1.0 - step(7.5, kind)) + step(8.5, kind)
+    let clip = mix(scene.proj * vec4(pos, 0.0, 1.0), vec4(pos, 0.0, 1.0), hud)
+    return (clip, pos, uv, kind, extra)
+
+@fragment
+fn fs(world: Vec2, uv: Vec2, kind: Float, extra: Vec4, scene: Uniform[Scene], level: Texture, field: Texture,
+      tiles: Texture, chars: Texture, bgs: Texture) -> Vec4:
+    if kind > 6.5 and kind < 7.5:
+        return vec4(extra.yzw, 1.0)
+    let tsz = vec2(360.0, 162.0)                                 # the sheets (Kenney Pixel Platformer, CC0)
+    let csz = vec2(216.0, 72.0)
+    let bsz = vec2(192.0, 72.0)
+    if kind > 8.5:
+        let tp = floor(uv * 18.0)
+        return sample_lod(tiles, atlas_texel(extra.y, 20.0, 18.0, tp, tsz), 0.0)
+    let t = scene.time
+    var col = vec3(0.0)
+    var alpha = 1.0
+    var emit = vec3(0.0)
+    var solid = 0.0
+    if kind < 0.5:
+        # ---- the world: which tile of the sheet, which of its 18 x 18 art pixels
+        let cell = floor(world)
+        let ap = floor(fract(world) * 18.0)
+        let tx = sample_lod(level, (cell + vec2(0.5)) / scene.lvl, 0.0)
+        let idx = floor(tx.x * 255.0 + 0.5)
+        let deco = floor(tx.z * 255.0 + 0.5)
+        let under = sample_lod(level, world / scene.lvl, 0.0).y        # (filtered: the cave mouths blend in)
+        # behind: in a cave the earth's back wall (the dirt tiles, darkened); outside the sky picture of the
+        # backgrounds sheet at twice the art size, moving slower than the world (parallax), coloured by the time of day
+        let wallp = floor(fract(world) * 18.0)
+        let wall_t = 4.0 + floor(hash2(cell * 0.5) * 2.0) + 20.0 * step(0.5, hash2(cell + vec2(7.0)))
+        let back_wall = sample_lod(tiles, atlas_texel(wall_t, 20.0, 18.0, wallp, tsz), 0.0).xyz * vec3(0.32, 0.3, 0.34)
+        let bp = floor((world - scene.cam.xy * vec2(0.55, 0.75)) * 9.0)        # (9: half the art pixels a tile)
+        let by = bp.y
+        let band = floor(by / 24.0)
+        let brow = clamp(1.0 - band, 0.0, 2.0)
+        let bx = bp.x - floor(bp.x / 96.0) * 96.0
+        let bcell = floor(bx / 24.0) + brow * 8.0
+        let bpix = vec2(bx - floor(bx / 24.0) * 24.0, by - band * 24.0)
+        var sky = sample_lod(bgs, atlas_texel(bcell, 8.0, 24.0, bpix, bsz), 0.0).xyz
+        if band >= 1.0:
+            let sy = clamp((by - 24.0) / 260.0, 0.0, 1.0)
+            sky = mix(sky * scene.sky_low.xyz * 1.15, scene.sky_top.xyz, sy)
+        else:
+            sky = sky * mix(vec3(0.18, 0.2, 0.38), vec3(1.0), scene.sun.w) + vec3(0.25, 0.12, 0.0) * (1.0 - scene.sun.w) * scene.sky_low.x
+        let sun_at = vec2(world.x, scene.cam.y + scene.cam.w * 0.3) + vec2(scene.sun.x, scene.sun.y) * 9.0
+        let sd = length(floor(world * 9.0) / 9.0 - sun_at)
+        sky += vec3(1.0, 0.85, 0.55) * (step(sd, 1.1) * 1.4 + 0.3 * exp(-sd * 0.15)) * scene.sun.w * step(0.5, band)
+        col = mix(sky, back_wall, under)
+        if idx > 0.5:
+            let tc = sample_lod(tiles, atlas_texel(idx, 20.0, 18.0, ap, tsz), 0.0)
+            if (idx > 32.5 and idx < 35.5) or (idx > 52.5 and idx < 55.5):
+                # lava: the water tiles' shapes, re-coloured, alight
+                let lc = lava_tint(tc.xyz, t, world * 18.0)
+                col = mix(col, lc, tc.w)
+                emit = lc * 1.5 * tc.w
+            else:
+                col = mix(col, tc.xyz, tc.w)
+                solid = step(0.5, tc.w) * (1.0 - step(67.5, idx) * step(idx, 68.5))
+        elif deco > 0.5:
+            let dc = sample_lod(tiles, atlas_texel(deco, 20.0, 18.0, ap, tsz), 0.0)
+            col = mix(col, dc.xyz, dc.w)
+    else:
+        # ---- sprites: the characters sheet (24 px) or the tiles sheet (18 px), whole art pixels, flipped to face
+        let n = 24.0 if kind < 1.5 else 18.0
+        var q = floor(uv * n)
+        if extra.x < 0.0:
+            q.x = n - 1.0 - q.x
+        if kind < 1.5:
+            let c4 = sample_lod(chars, atlas_texel(extra.y, 9.0, 24.0, q, csz), 0.0)
+            col = c4.xyz
+            alpha = c4.w
+            if extra.z > 0.5:
+                col = mix(col, vec3(1.0), 0.6)                     # (hurt: a flash)
+        elif kind < 4.5:
+            let c4 = sample_lod(tiles, atlas_texel(extra.y, 20.0, 18.0, q, tsz), 0.0)
+            col = c4.xyz
+            alpha = c4.w
+            emit = col * extra.z                                   # (coins glow)
+        else:
+            # a particle: a soft square of its own colour, fading
+            alpha = extra.x
+            col = extra.yzw
+            emit = extra.yzw * 0.8
+    # ---- light: a little ambient, then each light with its shadow through the level's distance field
+    let fp = world * 4.0                                       # (the field has 4 pixels a tile)
+    var lp = fp
+    let dist = sample_lod(field, fp / scene.field, 0.0).x
+    if solid > 0.5:
+        # inside the earth: darker the deeper, in whole art pixels (light reaches only so far in, a smooth falloff
+        # over three tiles, warm at the edge, never a blurry halo)
+        let dq = floor(dist * 4.5) / 4.5
+        col = col * mix(vec3(0.0), vec3(1.0), smoothstep(-10.0, -0.5, dq))
+    elif kind < 0.5:
+        # ambient occlusion: the cave's back wall and the air next to the rock darken toward the rock (depth)
+        let ao = 0.45 + 0.55 * smoothstep(0.0, 5.0, floor(dist * 4.5) / 4.5)
+        col = col * mix(1.0, ao, 0.35 + 0.65 * sample_lod(level, (floor(world) + vec2(0.5)) / scene.lvl, 0.0).y)
+    var light = vec3(scene.ambient)
+    let soft = 6.0
+    # the sun: traced through the rock toward the sky; in the open air the same tracing makes the shafts of light
+    # between overhangs (haze lit only where the sun gets through)
+    let sundir = normalize(vec2(scene.sun.x, scene.sun.y))
+    let sunlit = sun_2d(field, scene.field, lp, sundir, 5.0) * scene.sun.z
+    light += vec3(1.0, 0.92, 0.78) * sunlit
+    if kind < 0.5 and solid < 0.5:
+        let under2 = sample_lod(level, (floor(world) + vec2(0.5)) / scene.lvl, 0.0).y
+        emit += vec3(1.0, 0.9, 0.7) * sunlit * 0.07 * under2 + scene.sky_low.xyz * 0.06 * sunlit * (1.0 - under2)
+    if kind < 0.5:
+        light += scene.c0.xyz * point_light_2d(field, scene.field, lp, scene.l0, soft)
+        light += scene.c1.xyz * point_light_2d(field, scene.field, lp, scene.l1, soft)
+        light += scene.c2.xyz * point_light_2d(field, scene.field, lp, scene.l2, soft)
+        light += scene.c3.xyz * point_light_2d(field, scene.field, lp, scene.l3, soft)
+        light += scene.c4.xyz * point_light_2d(field, scene.field, lp, scene.l4, soft)
+        light += scene.c5.xyz * point_light_2d(field, scene.field, lp, scene.l5, soft)
+        light += scene.c6.xyz * point_light_2d(field, scene.field, lp, scene.l6, soft)
+        light += scene.c7.xyz * point_light_2d(field, scene.field, lp, scene.l7, soft)
+    else:
+        # sprites: the same lights without tracing shadows (they stand in the open)
+        light += scene.c0.xyz * light_2d(fp, scene.l0.xy, scene.l0.z) * scene.l0.w
+        light += scene.c1.xyz * light_2d(fp, scene.l1.xy, scene.l1.z) * scene.l1.w
+        light += scene.c2.xyz * light_2d(fp, scene.l2.xy, scene.l2.z) * scene.l2.w
+        light += scene.c3.xyz * light_2d(fp, scene.l3.xy, scene.l3.z) * scene.l3.w
+        light += scene.c4.xyz * light_2d(fp, scene.l4.xy, scene.l4.z) * scene.l4.w
+        light += scene.c5.xyz * light_2d(fp, scene.l5.xy, scene.l5.z) * scene.l5.w
+        light += scene.c6.xyz * light_2d(fp, scene.l6.xy, scene.l6.z) * scene.l6.w
+        light += scene.c7.xyz * light_2d(fp, scene.l7.xy, scene.l7.z) * scene.l7.w
+    # the art's own colours where the light is ordinary (about 1), a soft roll-off above (no washed-out white)
+    var c = col * light + emit
+    # grading: shadows a little cool, highlights a little warm, colour a little richer; a soft vignette
+    let lum = dot(c, vec3(0.2126, 0.7152, 0.0722))
+    c = mix(vec3(lum), c, 1.15)
+    c = c * mix(vec3(0.94, 0.97, 1.06), vec3(1.0), smoothstep(0.0, 0.35, lum)) * mix(vec3(1.0), vec3(1.05, 1.02, 0.95), smoothstep(0.5, 1.0, lum))
+    let sv = (world - scene.cam.xy) / vec2(scene.cam.z, scene.cam.w) * 2.0
+    if kind < 6.5:
+        c = c * (1.0 - 0.32 * smoothstep(0.55, 1.6, length(sv * vec2(0.85, 1.0))))
+    c = max(c, vec3(0.0))
+    let over = max(c - vec3(0.8), vec3(0.0))
+    return vec4(c - over + over / (vec3(1.0) + over * 4.0), alpha)
+
+fn sgn(x) = 1.0 if x >= 0.0 else -1.0
+fn frac(x) = x - floor(x)
+fn snap(x) = round(x * 18.0) / 18.0                      # (sprites stand on whole art pixels: nothing shimmers)
+
+# ================================================================ the cave
+let W = 240
+let H = 40
+var seed = 7
+
+fn rnd():
+    # a small deterministic generator: the same cave for the same seed
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return float(seed) / 2147483648.0
+
+fn make_level():
+    # ground that rises and falls, pits with spikes or lava, ledges, floating rock, a ceiling; torches, coins,
+    # slimes, bats, flags and the gate
+    var lv = []
+    for y in range(H):
+        var row = []
+        for x in range(W):
+            row.append(0)
+        lv.append(row)
+    var torches = []
+    var coins = []
+    var slimes = []
+    var bats = []
+    var flags = []
+    var gy = 8
+    var x = 0
+    while x < W:
+        let seg = 6 + int(rnd() * 10)
+        let pit = x > 14 and x < W - 20 and rnd() < 0.35
+        if pit:
+            let pw = 2 + int(rnd() * 3)
+            let lava = rnd() < 0.4
+            for i in range(pw):
+                if x + i < W:
+                    for y in range(0, 2):
+                        lv[y][x + i] = 1
+                    lv[2][x + i] = 5 if lava else 3
+            for i in range(pw + 1):
+                coins.append([float(x + i) + 0.5, float(gy) + 2.5 + sin(float(i) / float(pw) * pi) * 2.0])
+            if lava:
+                torches.append([float(x) + float(pw) / 2.0, 3.0, 1])
+            x += pw
+            continue
+        gy = int(clip(float(gy + int(rnd() * 5) - 2), 4.0, 14.0))
+        for i in range(seg):
+            if x + i < W:
+                for y in range(0, gy):
+                    lv[y][x + i] = 1
+                lv[gy - 1][x + i] = 2
+        if rnd() < 0.6:
+            torches.append([floor(float(x) + float(seg) / 2.0) + 0.5, float(gy) + 0.95, 0])
+        if seg >= 8 and rnd() < 0.7:
+            slimes.append({"x": float(x) + float(seg) / 2.0, "y": float(gy), "vx": 2.0, "alive": true, "t": rnd() * 6.0})
+        # a ledge or a rock above, with coins on it
+        if rnd() < 0.55:
+            let ly = gy + 3 + int(rnd() * 2)
+            let lx = x + 1 + int(rnd() * float(max(seg - 4, 1)))
+            let wood = rnd() < 0.5
+            for i in range(3):
+                if lx + i < W and ly < H - 6:
+                    lv[ly][lx + i] = 4 if wood else 2
+                    if not wood:
+                        lv[ly - 1][lx + i] = 1
+                    coins.append([float(lx + i) + 0.5, float(ly) + 1.5])
+        if rnd() < 0.3:
+            bats.append({"x": float(x) + float(seg) / 2.0, "y": float(gy) + 5.0, "y0": float(gy) + 5.0, "alive": true,
+                         "t": rnd() * 6.0})
+        x += seg
+    # caves: stretches with a rock ceiling (uneven, with hanging points); between them the open sky
+    var caves = []
+    var cxs = 25
+    while cxs < W - 30:
+        let cw = 18 + int(rnd() * 20)
+        caves.append([cxs, cxs + cw])
+        cxs += cw + 20 + int(rnd() * 25)
+    for cv in caves:
+        for x2 in range(cv[0], min(cv[1], W)):
+            var top = 0                                # the ground here; the ceiling about eight tiles above it
+            while top < H - 1 and lv[top][x2] != 0:
+                top += 1
+            let ch = min(top + 8 + int(abs(sin(float(x2) * 0.13)) * 2.0 + rnd() * 1.5), H - 2)
+            for y in range(ch, min(ch + 4, H)):
+                lv[y][x2] = 1
+            if rnd() < 0.15:
+                lv[ch - 1][x2] = 1
+            cv.append(ch)
+    # flags every 60 tiles, on the ground
+    for fx in [60, 120, 180]:
+        var fy = H - 1
+        while fy > 0 and lv[fy - 1][fx] == 0:
+            fy -= 1
+        flags.append({"x": float(fx) + 0.5, "y": float(fy), "on": false})
+    # the gate at the end
+    var gx = W - 6
+    var gy2 = H - 1
+    while gy2 > 0 and lv[gy2 - 1][gx] == 0:
+        gy2 -= 1
+    # walls at both ends
+    for y in range(H):
+        lv[y][0] = 1
+        lv[y][W - 1] = 1
+    return {"lv": lv, "caves": caves, "torches": torches, "coins": coins, "slimes": slimes, "bats": bats, "flags": flags,
+            "gate": [float(gx) + 0.5, float(gy2)]}
+
+fn rock(lv, x, y):
+    if x < 0 or x >= W or y < 0:
+        return true
+    if y >= H:
+        return false
+    return lv[y][x] == 1 or lv[y][x] == 2
+
+fn tile_of(lv, x, y):
+    # which tile of the sheet a cell shows (joined to its neighbours: grass tops, edges, the underside)
+    let id = lv[y][x]
+    if id == 1 or id == 2:
+        let l = rock(lv, x - 1, y)
+        let r = rock(lv, x + 1, y)
+        let side = 0 if not l and not r else 1 if not l else 3 if not r else 2
+        if y + 1 >= H or lv[y + 1][x] == 0 or lv[y + 1][x] == 4:
+            return side if not rock(lv, x, y - 1) else 20 + side       # grass on top (a thin ledge or the ground)
+        let edge = 120 + side
+        return edge + 20 if not rock(lv, x, y - 1) else edge           # earth (its underside where air is below)
+    if id == 3:
+        return 68                                                      # spikes
+    if id == 4:
+        let l = x > 0 and lv[y][x - 1] == 4
+        let r = x < W - 1 and lv[y][x + 1] == 4
+        return 49 if l and r else 48 if r else 50 if l else 47         # a wooden bridge
+    if id == 5:
+        return 53 if y + 1 < H and lv[y + 1][x] == 5 else 33           # lava (its surface on top)
+    return 0
+
+fn level_images(lv, caves, torches):
+    # the tiles (red: the sheet's tile number / 255; blue: a plant or lamp standing in the air), the cave backdrop
+    # (green) and the distance field of solid rock (4 pixels a tile); row 0 is the top
+    var img = zeros(H, W, 4)
+    var mask = zeros(H * 4, W * 4)
+    for y in range(H):
+        for x in range(W):
+            let id = lv[y][x]
+            img[H - 1 - y, x, 0] = float(tile_of(lv, x, y)) / 255.0
+            if id == 1 or id == 2:
+                for sy in range(4):
+                    for sx in range(4):
+                        mask[(H - 1 - y) * 4 + sy, x * 4 + sx] = 1.0
+            elif id == 0 and y > 0 and (lv[y - 1][x] == 1 or lv[y - 1][x] == 2) and rnd() < 0.3:
+                let plants = [124, 125, 126, 128, 124, 125]
+                img[H - 1 - y, x, 2] = float(plants[int(rnd() * 5.99)]) / 255.0
+    for tc in torches:
+        if tc[2] == 0:
+            img[H - int(tc[1]), int(tc[0]), 2] = 129.0 / 255.0       # a lamp post under each flame
+    for cv in caves:
+        for x in range(cv[0], min(cv[1], W)):
+            var ch = H - 1
+            while ch > 0 and lv[ch][x] != 1:
+                ch -= 1
+            let edge = min(min(x - cv[0], cv[1] - 1 - x), 4)
+            for y in range(ch + 1):
+                img[H - 1 - y, x, 1] = (float(edge) + 1.0) / 5.0              # (a ramp at each mouth)
+    return [img, gfx.sdf(mask)]
+
+fn solid_at(lv, x, y):
+    let tx = int(floor(x))
+    let ty = int(floor(y))
+    if tx < 0 or tx >= W or ty < 0:
+        return 1
+    if ty >= H:
+        return 0
+    return lv[ty][tx]
+
+# ================================================================ the game
+var max_frames = 0                                   # (a test: stop after this many frames, --allow-env)
+try:
+    max_frames = int(getenv("APSI_DEMO_FRAMES") or "0")
+except PermissionError:
+    max_frames = 0
+let win = gfx.window("Ember Caves - Apsi", 1920, 1080, vsync=false, aa=4, max_fps=0 if max_frames > 0 else "screen",
+                     fullscreen=max_frames == 0)
+var L = make_level()
+var imgs = level_images(L["lv"], L["caves"], L["torches"])
+var level_tex = gfx.texture(imgs[0])
+let tiles_tex = gfx.texture(gfx.image("assets/kenney_pixel_platformer/tilemap_packed.png"))
+let chars_tex = gfx.texture(gfx.image("assets/kenney_pixel_platformer/tilemap-characters_packed.png"))
+let bgs_tex = gfx.texture(gfx.image("assets/kenney_pixel_platformer/tilemap-backgrounds_packed.png"))
+var field_tex = gfx.texture(imgs[1])
+
+fn new_run(L):
+    return {"x": 3.0, "y": 12.0, "vx": 0.0, "vy": 0.0, "ground": false, "wall": 0, "coyote": 0.0, "buffer": 0.0,
+            "face": 1.0, "dash": 0.0, "dash_cd": 0.0, "hp": 3, "inv": 0.0, "coins": 0, "spawn": [3.0, 12.0],
+            "won": -1.0, "t": 0.0, "anim": 0.0, "shake": 0.0, "dead": -1.0}
+
+var P = new_run(L)
+var taken = []
+for c in L["coins"]:
+    taken.append(false)
+var parts = []
+var cam = [P["x"], P["y"]]
+var look = 0.0
+var aa = 4
+var paused = false
+var tod = 0.3                                        # time of day: 0 midnight, 0.25 dawn, 0.5 noon, 0.75 dusk
+var unpaced = false
+var frames = 0
+
+fn burst(parts, x, y, n, r, g, b, speed):
+    for k in range(n):
+        let a = float(k) * 2.39996 + rnd()
+        parts.append({"x": x, "y": y, "vx": cos(a) * speed * (0.5 + rnd()), "vy": sin(a) * speed * (0.5 + rnd()) + 2.0,
+                      "life": 0.6 + rnd() * 0.4, "c": [r, g, b]})
+
+fn quad(out, x0, y0, x1, y1, kind, e0, e1, e2, e3):
+    # two triangles: pos, uv, kind, extra
+    out.append([x0, y0, 0.0, 0.0, kind, e0, e1, e2, e3])
+    out.append([x1, y0, 1.0, 0.0, kind, e0, e1, e2, e3])
+    out.append([x1, y1, 1.0, 1.0, kind, e0, e1, e2, e3])
+    out.append([x0, y0, 0.0, 0.0, kind, e0, e1, e2, e3])
+    out.append([x1, y1, 1.0, 1.0, kind, e0, e1, e2, e3])
+    out.append([x0, y1, 0.0, 1.0, kind, e0, e1, e2, e3])
+
+fn hud_rect(out, x0, y0, x1, y1, r, g, b):
+    quad(out, x0, y0, x1, y1, 7.0, 0.0, r, g, b)
+
+fn hud_text(out, text, x, y, h, r, g, b, aspect):
+    let px = h / 7.0
+    for q in gfx.text_rects(text, x + px * 0.6 / aspect, y - px * 0.6, h, aspect):
+        hud_rect(out, q[0], q[1], q[2], q[3], 0.0, 0.0, 0.0)
+    for q in gfx.text_rects(text, x, y, h, aspect):
+        hud_rect(out, q[0], q[1], q[2], q[3], r, g, b)
+
+fn hud_center(out, text, y, h, r, g, b, aspect):
+    hud_text(out, text, -gfx.text_width(text, h, aspect) / 2.0, y, h, r, g, b, aspect)
+
+while win.open():
+    if win.pressed("escape") or (max_frames > 0 and frames >= max_frames):
+        break
+    frames += 1
+    for k in ["1", "2", "4", "8"]:
+        if win.pressed(k):
+            aa = int(k)
+    if win.pressed("p"):
+        paused = not paused
+    if win.pressed("f"):
+        unpaced = not unpaced
+        win.max_fps = 0.0 if unpaced else float(win.refresh_rate())
+    if win.pressed("n"):                               # a new cave
+        seed = seed * 31 + 17
+        L = make_level()
+        imgs = level_images(L["lv"], L["caves"], L["torches"])
+        level_tex.free()
+        field_tex.free()
+        level_tex = gfx.texture(imgs[0])
+        field_tex = gfx.texture(imgs[1])
+        P = new_run(L)
+        taken = []
+        for c in L["coins"]:
+            taken.append(false)
+    if win.pressed("r"):
+        P["x"] = P["spawn"][0]
+        P["y"] = P["spawn"][1]
+        P["vx"] = 0.0
+        P["vy"] = 0.0
+        P["dead"] = -1.0
+        if P["hp"] <= 0:
+            P["hp"] = 3
+    let dt = 0.0 if paused else win.dt()
+    tod = tod + dt / 240.0                             # a day in four minutes
+    if win.pressed("l"):
+        tod = tod + 0.125
+    tod = tod - floor(tod)
+    P["t"] = P["t"] + dt
+    let t = P["t"]
+    let lv = L["lv"]
+    let alive = P["hp"] > 0 and P["won"] < 0.0
+    # ---- input
+    var ix = 0.0
+    if alive:
+        if win.key("a") or win.key("left"):
+            ix -= 1.0
+        if win.key("d") or win.key("right"):
+            ix += 1.0
+    let jump_key = win.pressed("space") or win.pressed("w") or win.pressed("up")
+    let jump_held = win.key("space") or win.key("w") or win.key("up")
+    if max_frames > 0:                                 # (the test runs right and jumps now and then)
+        ix = 1.0
+    if ix != 0.0:
+        P["face"] = ix
+    # ---- run: quick to start, quicker to stop, less grip in the air
+    let top = 8.0
+    let accel = (70.0 if P["ground"] else 40.0) if ix != 0.0 else (60.0 if P["ground"] else 12.0)
+    let want = ix * top
+    if P["dash"] > 0.0:
+        P["dash"] = P["dash"] - dt
+    else:
+        if P["vx"] < want:
+            P["vx"] = min(P["vx"] + accel * dt, want)
+        elif P["vx"] > want:
+            P["vx"] = max(P["vx"] - accel * dt, want)
+    P["dash_cd"] = max(P["dash_cd"] - dt, 0.0)
+    if alive and win.pressed("shift") and P["dash_cd"] <= 0.0:
+        P["vx"] = P["face"] * 22.0
+        P["vy"] = max(P["vy"], 0.0)
+        P["dash"] = 0.16
+        P["dash_cd"] = 0.6
+        burst(parts, P["x"], P["y"] + 0.5, 10, 0.9, 0.5, 0.3, 4.0)
+    # ---- jump: buffered 0.12 s, coyote 0.1 s, cut short on release; off a wall: up and away from it
+    if alive and (jump_key or (max_frames > 0 and frames % 50 == 0)):
+        P["buffer"] = 0.12
+    P["buffer"] = max(P["buffer"] - dt, 0.0)
+    P["coyote"] = 0.1 if P["ground"] else max(P["coyote"] - dt, 0.0)
+    if P["buffer"] > 0.0 and P["coyote"] > 0.0:
+        P["vy"] = 15.0
+        P["buffer"] = 0.0
+        P["coyote"] = 0.0
+        burst(parts, P["x"], P["y"], 6, 0.6, 0.55, 0.5, 2.0)
+    elif P["buffer"] > 0.0 and P["wall"] != 0 and not P["ground"]:
+        P["vy"] = 14.0
+        P["vx"] = -float(P["wall"]) * 10.0
+        P["face"] = -float(P["wall"])
+        P["buffer"] = 0.0
+        burst(parts, P["x"] + float(P["wall"]) * 0.4, P["y"] + 0.5, 6, 0.6, 0.55, 0.5, 2.0)
+    if P["vy"] > 0.0 and not jump_held and max_frames == 0:
+        P["vy"] = P["vy"] - 60.0 * dt
+    let grav = 0.0 if P["dash"] > 0.0 else 42.0
+    P["vy"] = max(P["vy"] - grav * dt, -24.0)
+    if P["wall"] != 0 and P["vy"] < -3.0 and not P["ground"]:
+        P["vy"] = -3.0                                 # sliding down a wall
+    # ---- move against the tiles: one axis at a time, steps of at most a fifth of a tile (nothing passes through)
+    let hw = 0.35
+    let hh = 0.45
+    let steps = max(1, int(ceil((abs(P["vx"]) + abs(P["vy"])) * dt / 0.2)))
+    let sdt = dt / float(steps)
+    P["ground"] = false
+    P["wall"] = 0
+    for s in range(steps):
+        let nx = P["x"] + P["vx"] * sdt
+        var hit = false
+        for cy in [P["y"] + 0.05, P["y"] + hh, P["y"] + 2.0 * hh - 0.05]:
+            let id = solid_at(lv, nx + hw * sgn(P["vx"]) if P["vx"] != 0.0 else nx, cy)
+            if id == 1 or id == 2:
+                hit = true
+        if hit:
+            P["wall"] = 1 if P["vx"] > 0.0 else -1
+            P["vx"] = 0.0
+        else:
+            P["x"] = nx
+        let ny = P["y"] + P["vy"] * sdt
+        var land = false
+        var bump = false
+        for cx in [P["x"] - hw + 0.05, P["x"] + hw - 0.05]:
+            if P["vy"] <= 0.0:
+                let id = solid_at(lv, cx, ny)
+                # a wooden ledge holds only from above
+                if id == 1 or id == 2 or (id == 4 and P["y"] >= floor(ny) + 1.0 - 0.01 and frac(ny) > 0.7):
+                    land = true
+            else:
+                let id = solid_at(lv, cx, ny + 2.0 * hh)
+                if id == 1 or id == 2:
+                    bump = true
+        if land:
+            P["y"] = floor(ny) + 1.0
+            P["vy"] = 0.0
+            P["ground"] = true
+        elif bump:
+            P["vy"] = 0.0
+        else:
+            P["y"] = ny
+    # wall contact for wall jumps (pushing into it, in the air)
+    if not P["ground"]:
+        for side in [-1, 1]:
+            let id = solid_at(lv, P["x"] + float(side) * (hw + 0.08), P["y"] + hh)
+            if (id == 1 or id == 2) and ix == float(side):
+                P["wall"] = side
+    # ---- hazards: spikes and lava hurt (lava sends you back to the flag)
+    let under = solid_at(lv, P["x"], P["y"] + 0.2)
+    P["inv"] = max(P["inv"] - dt, 0.0)
+    if alive and (under == 3 or under == 5) and P["inv"] <= 0.0:
+        P["hp"] = P["hp"] - 1
+        P["inv"] = 1.2
+        P["vy"] = 13.0
+        P["shake"] = 0.35
+        burst(parts, P["x"], P["y"] + 0.4, 14, 1.0, 0.3, 0.1, 6.0)
+        if under == 5:
+            P["x"] = P["spawn"][0]
+            P["y"] = P["spawn"][1]
+            P["vx"] = 0.0
+    if P["y"] < -5.0:
+        P["x"] = P["spawn"][0]
+        P["y"] = P["spawn"][1]
+    # ---- slimes: patrol, turn at edges and walls; landing on one squashes it, touching it hurts
+    for sl in L["slimes"]:
+        if not sl["alive"]:
+            continue
+        sl["t"] = sl["t"] + dt * 6.0
+        let ahead = sl["x"] + sgn(sl["vx"]) * 0.6
+        let wall = solid_at(lv, ahead, sl["y"] + 0.3)
+        let floor_ahead = solid_at(lv, ahead, sl["y"] - 0.3)
+        if wall == 1 or wall == 2 or floor_ahead == 0 or floor_ahead == 3 or floor_ahead == 5:
+            sl["vx"] = -sl["vx"]
+        sl["x"] = sl["x"] + sl["vx"] * dt
+        if abs(sl["x"] - P["x"]) < 0.7 and P["y"] - sl["y"] < 0.9 and P["y"] - sl["y"] > -0.8 and alive:
+            if P["vy"] < 0.0 and P["y"] - sl["y"] > 0.35:
+                sl["alive"] = false
+                P["vy"] = 12.0
+                burst(parts, sl["x"], sl["y"] + 0.4, 16, 0.3, 0.9, 0.4, 5.0)
+            elif P["inv"] <= 0.0:
+                P["hp"] = P["hp"] - 1
+                P["inv"] = 1.2
+                P["vx"] = sgn(P["x"] - sl["x"]) * 9.0
+                P["vy"] = 9.0
+                P["shake"] = 0.3
+    # ---- bats: hover, then swoop at the player when near
+    for bt in L["bats"]:
+        if not bt["alive"]:
+            continue
+        bt["t"] = bt["t"] + dt * 14.0
+        let dx = P["x"] - bt["x"]
+        let dy = P["y"] + 0.5 - bt["y"]
+        let d = sqrt(dx * dx + dy * dy) + 0.001
+        if d < 7.0 and alive:
+            bt["x"] = bt["x"] + dx / d * 3.2 * dt
+            bt["y"] = bt["y"] + dy / d * 3.2 * dt
+        else:
+            bt["y"] = bt["y"] + (bt["y0"] + sin(bt["t"] * 0.1) * 1.5 - bt["y"]) * min(dt * 2.0, 1.0)
+        if d < 0.75 and alive:
+            if P["vy"] < 0.0 and dy < -0.2:
+                bt["alive"] = false
+                P["vy"] = 12.0
+                burst(parts, bt["x"], bt["y"], 14, 0.5, 0.3, 0.6, 5.0)
+            elif P["inv"] <= 0.0:
+                P["hp"] = P["hp"] - 1
+                P["inv"] = 1.2
+                P["vx"] = sgn(dx) * 8.0
+                P["vy"] = 8.0
+                P["shake"] = 0.3
+    # ---- coins, flags, the gate
+    for i in range(len(L["coins"])):
+        if not taken[i]:
+            let c = L["coins"][i]
+            if abs(c[0] - P["x"]) < 0.6 and abs(c[1] - (P["y"] + 0.45)) < 0.8:
+                taken[i] = true
+                P["coins"] = P["coins"] + 1
+                burst(parts, c[0], c[1], 8, 1.0, 0.85, 0.3, 3.0)
+    for fl in L["flags"]:
+        if not fl["on"] and abs(fl["x"] - P["x"]) < 0.8 and abs(fl["y"] - P["y"]) < 1.5:
+            fl["on"] = true
+            P["spawn"] = [fl["x"], fl["y"] + 0.1]
+            burst(parts, fl["x"], fl["y"] + 1.5, 20, 0.3, 0.7, 1.0, 5.0)
+    let gt = L["gate"]
+    if P["won"] < 0.0 and abs(gt[0] - P["x"]) < 1.0 and abs(gt[1] + 1.0 - P["y"]) < 1.5:
+        P["won"] = t
+        burst(parts, gt[0], gt[1] + 1.0, 40, 0.6, 0.8, 1.0, 7.0)
+    # ---- particles
+    var live = []
+    for pt in parts:
+        pt["life"] = pt["life"] - dt
+        pt["vy"] = pt["vy"] - 20.0 * dt
+        pt["x"] = pt["x"] + pt["vx"] * dt
+        pt["y"] = pt["y"] + pt["vy"] * dt
+        if pt["life"] > 0.0:
+            live.append(pt)
+    parts = live
+    P["shake"] = max(P["shake"] - dt, 0.0)
+    if P["ground"] and abs(P["vx"]) > 0.5:
+        P["anim"] = P["anim"] + dt * abs(P["vx"]) * 1.6
+    # ---- the camera: a look ahead the way the hero runs, eased; in whole art pixels (no shimmer)
+    let (w, h) = win.size()
+    let art = max(1.0, round(float(h) / 270.0))          # screen pixels in one art pixel (4 at 1080 lines)
+    let tile_px = 18.0 * art
+    let view_w = float(w) / tile_px
+    let view_h = float(h) / tile_px
+    look += (P["face"] * 3.0 - look) * (1.0 - exp(-dt * 3.0))
+    let goal_x = clip(P["x"] + look, view_w / 2.0, float(W) - view_w / 2.0)
+    let goal_y = clip(P["y"] + 2.0, view_h / 2.0, float(H) - view_h / 2.0)
+    cam[0] = cam[0] + (goal_x - cam[0]) * (1.0 - exp(-dt * 8.0))
+    cam[1] = cam[1] + (goal_y - cam[1]) * (1.0 - exp(-dt * 5.0))
+    var sx = 0.0
+    var sy = 0.0
+    if P["shake"] > 0.0:
+        sx = sin(t * 90.0) * P["shake"] * 0.6
+        sy = cos(t * 77.0) * P["shake"] * 0.6
+    let cx = round((cam[0] + sx) * 18.0) / 18.0
+    let cy = round((cam[1] + sy) * 18.0) / 18.0
+    let x0 = cx - view_w / 2.0
+    let y0 = cy - view_h / 2.0
+    let proj = gfx.ortho(x0, x0 + view_w, y0, y0 + view_h, -1.0, 1.0)
+    # ---- lights: the hero's lantern, then the nearest torches and lava pools (flickering)
+    var lights = [[P["x"] * 4.0, (P["y"] + 0.8) * 4.0, 26.0, 0.9 - 0.6 * clip(sin((tod - 0.25) * 2.0 * pi) * 2.0, 0.0, 1.0), 1.0, 0.85, 0.6]]
+    var near = []
+    for tc in L["torches"]:
+        let d = abs(tc[0] - cx)
+        if d < view_w:
+            near.append([d, tc])
+    near = sorted(near, key=fn(e) => e[0])
+    for e in near:
+        if len(lights) < 8:
+            let tc = e[1]
+            let fl = 0.85 + 0.15 * sin(t * 11.0 + tc[0]) * sin(t * 7.3 + tc[0] * 2.0)
+            if tc[2] == 1:
+                lights.append([tc[0] * 4.0, tc[1] * 4.0, 40.0, 1.4 * fl, 1.0, 0.45, 0.12])
+            else:
+                lights.append([tc[0] * 4.0, tc[1] * 4.0, 34.0, 1.3 * fl, 1.0, 0.62, 0.3])
+    while len(lights) < 8:
+        lights.append([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+    # the sun crosses the sky from dawn to dusk; the sky's colours, the sunlight and the ambient follow it
+    let ang = (tod - 0.25) * 2.0 * pi
+    let day = clip(sin(ang) * 2.0 + 0.3, 0.0, 1.0)
+    let glow = clip(1.0 - abs(sin(ang)) * 3.0, 0.0, 1.0) * clip(cos(ang) * cos(ang) * 4.0, 0.0, 1.0)   # dawn, dusk
+    let top_c = [0.02 + 0.18 * day, 0.03 + 0.38 * day, 0.08 + 0.7 * day]
+    let low_c = [0.05 + 0.5 * day + 0.5 * glow, 0.06 + 0.6 * day + 0.2 * glow, 0.12 + 0.75 * day - 0.05 * glow]
+    var scene = {"proj": proj, "cam": [cx, cy, view_w, view_h], "lvl": [float(W), float(H)], "field": [float(W * 4), float(H * 4)], "time": t,
+                 "ambient": 0.1 + 0.2 * day,
+                 "sun": [cos(ang), max(sin(ang), 0.08), 0.8 * day, day],
+                 "sky_top": [top_c[0], top_c[1], top_c[2], 1.0], "sky_low": [low_c[0], low_c[1], low_c[2], 1.0]}
+    for i in range(8):
+        let l = lights[i]
+        scene[f"l{i}"] = [l[0], l[1], l[2], l[3]]
+        scene[f"c{i}"] = [l[4], l[5], l[6], 1.0]
+    # ---- the frame: the world quad, then the sprites in view, then the display
+    var v = []
+    quad(v, x0, y0, x0 + view_w, y0 + view_h, 0.0, 0.0, 0.0, 0.0, 0.0)
+    for tc in L["torches"]:
+        if abs(tc[0] - cx) < view_w and tc[2] == 0:     # the lamp's flame: a flickering particle
+            let fl = 0.5 + 0.5 * sin(t * 13.0 + tc[0])
+            quad(v, tc[0] - 0.12, tc[1] - 0.12, tc[0] + 0.12, tc[1] + 0.12 + 0.08 * fl, 6.0, 1.0, 1.0, 0.6 + 0.2 * fl, 0.2)
+    let spin = [151.0, 151.0, 152.0, 152.0]
+    for i in range(len(L["coins"])):
+        let c = L["coins"][i]
+        if not taken[i] and abs(c[0] - cx) < view_w:
+            let x = snap(c[0] - 0.5)
+            let y = snap(c[1] - 0.5 + 0.08 * sin(t * 3.0 + c[0]))
+            quad(v, x, y, x + 1.0, y + 1.0, 4.0, 1.0, spin[int(t * 6.0 + c[0]) % 4], 0.5, 0.0)
+    for fl in L["flags"]:
+        if abs(fl["x"] - cx) < view_w:
+            let x = snap(fl["x"] - 0.5)
+            quad(v, x, fl["y"], x + 1.0, fl["y"] + 1.0, 4.0, 1.0, 131.0, 0.0, 0.0)
+            quad(v, x, fl["y"] + 1.0, x + 1.0, fl["y"] + 2.0, 4.0, 1.0, 111.0 + float(int(t * 4.0) % 2), 0.35 if fl["on"] else 0.0, 0.0)
+    if abs(gt[0] - cx) < view_w:
+        let x = snap(gt[0] - 0.5)
+        quad(v, x, gt[1], x + 1.0, gt[1] + 1.0, 4.0, 1.0, 150.0, 0.0, 0.0)
+        quad(v, x, gt[1] + 1.0, x + 1.0, gt[1] + 2.0, 4.0, 1.0, 130.0, 0.0, 0.0)
+    let cs = 24.0 / 18.0                                 # (a character cell is 24 art pixels)
+    for sl in L["slimes"]:
+        if sl["alive"] and abs(sl["x"] - cx) < view_w:
+            let x = snap(sl["x"] - cs / 2.0)
+            quad(v, x, sl["y"], x + cs, sl["y"] + cs, 1.0, -sgn(sl["vx"]), 18.0 + float(int(sl["t"] * 0.5) % 2), 0.0, 0.0)
+    for bt in L["bats"]:
+        if bt["alive"] and abs(bt["x"] - cx) < view_w:
+            let x = snap(bt["x"] - cs / 2.0)
+            let y = snap(bt["y"] - cs / 2.0)
+            let wing = [24.0, 25.0, 26.0, 25.0]
+            quad(v, x, y, x + cs, y + cs, 1.0, 1.0, wing[int(bt["t"] * 0.4) % 4], 0.0, 0.0)
+    let blink = P["inv"] > 0.0 and frac(t * 10.0) < 0.5
+    if P["hp"] > 0 and not blink:
+        let x = snap(P["x"] - cs / 2.0)
+        let y = snap(P["y"] - 1.0 / 18.0)
+        let frame = 0.0 if not P["ground"] or abs(P["vx"]) < 0.5 else float(int(P["anim"] * 1.5) % 2)
+        quad(v, x, y, x + cs, y + cs, 1.0, P["face"], 1.0 if not P["ground"] else frame, 1.0 if P["inv"] > 0.9 else 0.0, 0.0)
+    for pt in parts:
+        let s = 0.06 + 0.06 * pt["life"]
+        quad(v, pt["x"] - s, pt["y"] - s, pt["x"] + s, pt["y"] + s, 6.0, min(pt["life"] * 2.0, 1.0), pt["c"][0],
+             pt["c"][1], pt["c"][2])
+    let aspect = float(w) / float(max(h, 1))
+    for i in range(3):                                   # hearts: the sheet's own (full, empty)
+        let hx = -0.965 + float(i) * 0.055
+        let hh2 = 0.05 * aspect
+        quad(v, hx, 0.955 - hh2, hx + 0.05, 0.955, 9.0, 1.0, 44.0 if i < P["hp"] else 46.0, 0.0, 0.0)
+    hud_text(v, f"COINS {P['coins']}", -0.76, 0.94, 0.045, 1.0, 0.85, 0.3, aspect)
+    hud_text(v, f"TIME {round(t, 1)}", -0.45, 0.94, 0.045, 0.85, 0.85, 0.9, aspect)
+    hud_text(v, f"{round(win.fps())} FPS {round(win.frame_ms(), 2)} MS", 0.55, 0.94, 0.035, 0.75, 0.75, 0.8, aspect)
+    if P["hp"] <= 0:
+        hud_rect(v, -0.4, -0.1, 0.4, 0.13, 0.25, 0.02, 0.02)
+        hud_center(v, "YOU FELL", 0.1, 0.09, 1.0, 0.35, 0.3, aspect)
+        hud_center(v, "PRESS R TO GO ON FROM THE FLAG", -0.03, 0.04, 0.9, 0.9, 0.9, aspect)
+    if P["won"] >= 0.0:
+        hud_rect(v, -0.45, -0.1, 0.45, 0.13, 0.1, 0.18, 0.35)
+        hud_center(v, "THE GATE!", 0.1, 0.09, 0.6, 0.85, 1.0, aspect)
+        hud_center(v, f"{P['coins']} COINS IN {round(P['won'], 1)} S  -  N FOR A NEW CAVE", -0.03, 0.04, 0.95, 0.95, 0.95, aspect)
+    if paused:
+        hud_center(v, "PAUSED", 0.05, 0.08, 0.95, 0.95, 0.95, aspect)
+    hud_text(v, "A D RUN  SPACE JUMP / WALL JUMP  SHIFT DASH  R FLAG  N NEW CAVE  L TIME OF DAY  P PAUSE  F11 SCREEN", -0.96, -0.93,
+             0.025, 0.75, 0.75, 0.8, aspect)
+    win.present(vs, fs, v, {"scene": scene, "level": level_tex, "field": field_tex, "tiles": tiles_tex,
+                            "chars": chars_tex, "bgs": bgs_tex}, clear=[0.0, 0.0, 0.0, 1.0],
+                blend="alpha", depth=false, aa=aa)
+win.close()
+print("coins", P["coins"], "hp", P["hp"], ",", frames, "frames,", round(win.fps()), "fps")

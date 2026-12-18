@@ -1,0 +1,13 @@
+# site.apsi — a premium white landing page served by Apsi's own web server
+# run: apsi run examples/web_site/site.apsi --allow-net --allow-read
+# open: http://127.0.0.1:8080
+use web
+
+let app = server(name="apsi-site")
+app.rate_limit(200, per=1[s], burst=400)   # per visitor
+
+@app.get("/api/stats")
+fn stats(req) = app.stats()
+
+app.static("/", ".")                        # this folder: index.html (paths outside it are refused)
+app.run(port=8080)

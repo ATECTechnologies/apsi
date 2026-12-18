@@ -130,9 +130,17 @@ static double gwin_dpi_scale(void) {
     typedef BOOL (*SetAware)(void);
     typedef UINT (*GetDpi)(void);
     SetCtx set_ctx = (SetCtx)GetProcAddress(u, "SetProcessDpiAwarenessContext");
-    if (!set_ctx || !set_ctx((HANDLE)(intptr_t)-4)) {         /* PER_MONITOR_AWARE_V2, else the older call */
-        SetAware set_aware = (SetAware)GetProcAddress(u, "SetProcessDPIAware");
-        if (set_aware) set_aware();
+    if (!set_ctx || !set_ctx((HANDLE)(intptr_t)-4)) {         /* PER_MONITOR_AWARE_V2, else Windows 8.1's, else
+                                                                 the oldest */
+        int done = 0;
+        HMODULE sh = LoadLibraryA("shcore.dll");
+        typedef long (*SetAw)(int);
+        SetAw set_aw = sh ? (SetAw)GetProcAddress(sh, "SetProcessDpiAwareness") : NULL;
+        if (set_aw && set_aw(2 /* PROCESS_PER_MONITOR_DPI_AWARE */) == 0) done = 1;
+        if (!done) {
+            SetAware set_aware = (SetAware)GetProcAddress(u, "SetProcessDPIAware");
+            if (set_aware) set_aware();
+        }
     }
     GetDpi get_dpi = (GetDpi)GetProcAddress(u, "GetDpiForSystem");
     if (get_dpi) { UINT d = get_dpi(); if (d >= 96 && d <= 960) scale = d / 96.0; }
@@ -200,6 +208,17 @@ static int gwin_create(GWin *g, const char *title, int w, int h) {
 static void gwin_poll(GWin *g) {
     MSG msg;
     while (PeekMessageW(&msg, (HWND)g->hwnd, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    /* the client area as it is now (maximised, restored, moved to a screen with another scale, F11): a size that
+       differs from the swap chain's rebuilds it at once, so the picture is never stretched */
+    static BOOL (*client_rect)(HWND, RECT *);
+    if (!client_rect) { HMODULE u = LoadLibraryA("user32.dll"); if (u) client_rect = (BOOL (*)(HWND, RECT *))GetProcAddress(u, "GetClientRect"); }
+    RECT cr;
+    if (client_rect && client_rect((HWND)g->hwnd, &cr)) {
+        int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
+        if (cw > 0 && ch > 0 && (cw != g->w || ch != g->h || (g->swap && ((uint32_t)cw != g->sw || (uint32_t)ch != g->sh)))) {
+            g->w = cw; g->h = ch; g->stale = 1;
+        }
+    }
 }
 
 static void gwin_destroy(GWin *g) { if (g->hwnd) DestroyWindow((HWND)g->hwnd); g->hwnd = NULL; }

@@ -334,3 +334,60 @@ fn shadow_smooth(shadow_map: Texture, coord: Vec3, bias: Float, size: Float) -> 
             let o = vec2(float(i) - 1.0, float(j) - 1.0) / size
             lit += shadow_tap(shadow_map, coord.xy + o, z, size)
     return lit / 9.0
+
+# ---- 2D lights for worlds with y up (p, light and size in the distance field's own pixels; the field's row 0 is
+# the top, as gfx.sdf gives it): the light's reach times a soft shadow traced through the field
+fn shadow_2d_up(sdf: Texture, size: Vec2, p: Vec2, light: Vec2, softness: Float) -> Float:
+    let to = light - p
+    let dist = length(to)
+    if dist < 0.001:
+        return 1.0
+    let dir = to / dist
+    var t = 1.0
+    var lit = 1.0
+    for i in 0..40:
+        if t < dist:
+            let q = p + dir * t
+            let d = sample_lod(sdf, vec2(q.x / size.x, q.y / size.y), 0.0).x
+            if d < 0.3:
+                lit = 0.0
+            lit = min(lit, softness * d / t)
+            t += max(d, 0.75)
+    return clamp(lit, 0.0, 1.0)
+
+fn point_light_2d(sdf: Texture, size: Vec2, p: Vec2, l: Vec4, softness: Float) -> Float:
+    # l: (x, y, radius, intensity) in the field's pixels; 0 where the light does not reach or is blocked
+    let reach = light_2d(p, l.xy, l.z) * l.w
+    if reach <= 0.001:
+        return 0.0
+    return reach * shadow_2d_up(sdf, size, p, l.xy, softness)
+
+fn sun_2d(sdf: Texture, size: Vec2, p: Vec2, dir: Vec2, softness: Float) -> Float:
+    # sunlight in 2D: traced from p toward the sun (dir, unit) until it leaves the distance field; 1 in the open,
+    # soft at the edges of what blocks it, 0 under rock
+    var t = 1.0
+    var lit = 1.0
+    for i in 0..48:
+        let q = p + dir * t
+        if q.y < size.y and q.x > 0.0 and q.x < size.x and lit > 0.0:
+            let d = sample_lod(sdf, vec2(q.x / size.x, q.y / size.y), 0.0).x
+            if d < 0.3:
+                lit = 0.0
+            lit = min(lit, softness * d / t)
+            t += max(d, 1.0)
+    return clamp(lit, 0.0, 1.0)
+
+fn atlas_texel(index: Float, cols: Float, cell: Float, p: Vec2, size: Vec2) -> Vec2:
+    # where art pixel p (x right, y up, 0..cell-1) of tile `index` lies in a sprite sheet of cols tiles a row,
+    # each cell pixels square, counted from the picture's top row (as in the PNG; a texture's v runs up from its
+    # last row): the coordinate of that texel's centre (sample it with sample_lod(..., 0.0): the centre of a
+    # texel reads exactly that texel, no blur)
+    let row = floor(index / cols)
+    let col = index - row * cols
+    let y = row * cell + cell - 1.0 - p.y + 0.5
+    return vec2((col * cell + p.x + 0.5) / size.x, 1.0 - y / size.y)
+
+fn lava_tint(c: Vec3, t: Float, p: Vec2) -> Vec3:
+    # water-coloured pixels re-coloured as glowing lava: the brightness picks a spot on a lava ramp that rolls
+    let l = clamp(dot(c, vec3(0.2, 0.5, 0.3)) + 0.25 * sin(p.x * 0.7 + p.y * 0.4 + t * 2.0), 0.0, 1.0)
+    return mix(mix(vec3(0.55, 0.06, 0.02), vec3(1.0, 0.42, 0.05), smoothstep(0.1, 0.55, l)), vec3(1.0, 0.9, 0.45), smoothstep(0.6, 0.95, l))

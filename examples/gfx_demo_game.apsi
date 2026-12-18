@@ -162,9 +162,9 @@ fn label(text, x, y, h, r, g, b, aspect):
     var v = []
     let px = h / 7.0
     for q in gfx.text_rects(text, x + px * 0.6 / aspect, y - px * 0.6, h, aspect):
-        v = v + rect(q[0], q[1], q[2], q[3], 0.0, 0.0, 0.0)
+        v.extend(rect(q[0], q[1], q[2], q[3], 0.0, 0.0, 0.0))
     for q in gfx.text_rects(text, x, y, h, aspect):
-        v = v + rect(q[0], q[1], q[2], q[3], r, g, b)
+        v.extend(rect(q[0], q[1], q[2], q[3], r, g, b))
     return v
 
 fn centered(text, y, h, r, g, b, aspect) = label(text, -gfx.text_width(text, h, aspect) / 2.0, y, h, r, g, b, aspect)
@@ -173,9 +173,9 @@ fn bar(x0, y0, w, h, frac, r, g, b, aspect):
     let px = 0.003
     let py = px * aspect
     var v = rect(x0 - px, y0 - py, x0 + w + px, y0 + h + py, 0.02, 0.02, 0.025)
-    v = v + rect(x0, y0, x0 + w, y0 + h, 0.06, 0.06, 0.07)
+    v.extend(rect(x0, y0, x0 + w, y0 + h, 0.06, 0.06, 0.07))
     if frac > 0.0:
-        v = v + rect(x0, y0, x0 + w * min(frac, 1.0), y0 + h, r, g, b)
+        v.extend(rect(x0, y0, x0 + w * min(frac, 1.0), y0 + h, r, g, b))
     return v
 
 # ---- three levels: solid boxes [center x, y, z, half x, y, z], gems [x, y, z], hunters, turrets, crates, a shield
@@ -648,43 +648,45 @@ while win.open():
     let aspect = float(w) / float(max(hh, 1))
     let health = g["health"]
     var hud = bar(-0.96, 0.88, 0.42, 0.04, health, 0.9 - 0.75 * health, 0.1 + 0.6 * health, 0.08, aspect)
-    hud = hud + bar(-0.96, 0.82, 0.25, 0.022, g["dash"], 0.15, 0.45, 1.0, aspect)
+    hud.extend(bar(-0.96, 0.82, 0.25, 0.022, g["dash"], 0.15, 0.45, 1.0, aspect))
     for i in range(7):
         let x0 = 0.62 + i * 0.048
-        hud = hud + rect(x0 - 0.003, 0.875 - 0.003 * aspect, x0 + 0.039, 0.93 + 0.003 * aspect, 0.02, 0.02, 0.025)
+        hud.extend(rect(x0 - 0.003, 0.875 - 0.003 * aspect, x0 + 0.039, 0.93 + 0.003 * aspect, 0.02, 0.02, 0.025))
         if i < g["score"]:
-            hud = hud + rect(x0, 0.875, x0 + 0.036, 0.93, 0.15, 1.0, 0.45)
+            hud.extend(rect(x0, 0.875, x0 + 0.036, 0.93, 0.15, 1.0, 0.45))
         else:
-            hud = hud + rect(x0, 0.875, x0 + 0.036, 0.93, 0.05, 0.07, 0.06)
+            hud.extend(rect(x0, 0.875, x0 + 0.036, 0.93, 0.05, 0.07, 0.06))
     if g["hurt"] > 0.0:
         let e = 0.02
-        hud = hud + rect(-1.0, -1.0, 1.0, -1.0 + e * aspect, 0.9, 0.02, 0.0) + rect(-1.0, 1.0 - e * aspect, 1.0, 1.0, 0.9, 0.02, 0.0)
-        hud = hud + rect(-1.0, -1.0, -1.0 + e, 1.0, 0.9, 0.02, 0.0) + rect(1.0 - e, -1.0, 1.0, 1.0, 0.9, 0.02, 0.0)
+        hud.extend(rect(-1.0, -1.0, 1.0, -1.0 + e * aspect, 0.9, 0.02, 0.0))
+        hud.extend(rect(-1.0, 1.0 - e * aspect, 1.0, 1.0, 0.9, 0.02, 0.0))
+        hud.extend(rect(-1.0, -1.0, -1.0 + e, 1.0, 0.9, 0.02, 0.0))
+        hud.extend(rect(1.0 - e, -1.0, 1.0, 1.0, 0.9, 0.02, 0.0))
     # words: what each bar is, the gems, the frame's cost, the state and the keys
-    hud = hud + label("HEALTH", -0.96, 0.955, 0.035, 0.9, 0.9, 0.9, aspect)
-    hud = hud + label("DASH", -0.96, 0.81, 0.025, 0.6, 0.75, 1.0, aspect)
-    hud = hud + label(f"LEVEL {g['level']}/3  GEMS {g['score']}/7  TOTAL {g['total'] + g['score']}", 0.40, 0.975, 0.035, 0.7, 1.0, 0.8, aspect)
+    hud.extend(label("HEALTH", -0.96, 0.955, 0.035, 0.9, 0.9, 0.9, aspect))
+    hud.extend(label("DASH", -0.96, 0.81, 0.025, 0.6, 0.75, 1.0, aspect))
+    hud.extend(label(f"LEVEL {g['level']}/3  GEMS {g['score']}/7  TOTAL {g['total'] + g['score']}", 0.40, 0.975, 0.035, 0.7, 1.0, 0.8, aspect))
     if g["shield"] > 0.0:
-        hud = hud + label(f"SHIELD {round(g['shield'], 1)}", -0.96, 0.76, 0.03, 0.4, 0.7, 1.0, aspect)
-    hud = hud + label(f"{round(win.fps())} FPS  {round(win.frame_ms(), 2)} MS", 0.62, 0.84, 0.025, 0.85, 0.85, 0.85, aspect)
+        hud.extend(label(f"SHIELD {round(g['shield'], 1)}", -0.96, 0.76, 0.03, 0.4, 0.7, 1.0, aspect))
+    hud.extend(label(f"{round(win.fps())} FPS  {round(win.frame_ms(), 2)} MS", 0.62, 0.84, 0.025, 0.85, 0.85, 0.85, aspect))
     if health <= 0.0:
-        hud = hud + rect(-0.42, -0.09, 0.42, 0.12, 0.25, 0.01, 0.01)
-        hud = hud + centered("CAUGHT", 0.09, 0.09, 1.0, 0.35, 0.3, aspect)
-        hud = hud + centered("PRESS R TO PLAY AGAIN", -0.03, 0.04, 0.9, 0.9, 0.9, aspect)
+        hud.extend(rect(-0.42, -0.09, 0.42, 0.12, 0.25, 0.01, 0.01))
+        hud.extend(centered("CAUGHT", 0.09, 0.09, 1.0, 0.35, 0.3, aspect))
+        hud.extend(centered("PRESS R TO PLAY AGAIN", -0.03, 0.04, 0.9, 0.9, 0.9, aspect))
     if g["won"] >= 0.0:
         let k = min((t - g["won"]) * 2.0, 1.0)
-        hud = hud + rect(-0.42 * k, -0.09, 0.42 * k, 0.12, 0.35, 0.22, 0.01)
+        hud.extend(rect(-0.42 * k, -0.09, 0.42 * k, 0.12, 0.35, 0.22, 0.01))
         if k >= 1.0:
             if g["level"] < 3:
-                hud = hud + centered(f"LEVEL {g['level']} DONE", 0.09, 0.09, 1.0, 0.85, 0.2, aspect)
-                hud = hud + centered(f"TIME {round(g['won'], 1)} S  -  LEVEL {g['level'] + 1} NEXT", -0.03, 0.04, 0.95, 0.95, 0.95, aspect)
+                hud.extend(centered(f"LEVEL {g['level']} DONE", 0.09, 0.09, 1.0, 0.85, 0.2, aspect))
+                hud.extend(centered(f"TIME {round(g['won'], 1)} S  -  LEVEL {g['level'] + 1} NEXT", -0.03, 0.04, 0.95, 0.95, 0.95, aspect))
             else:
-                hud = hud + centered("YOU WIN!", 0.09, 0.09, 1.0, 0.85, 0.2, aspect)
-                hud = hud + centered(f"ALL 21 GEMS  -  PRESS R", -0.03, 0.04, 0.95, 0.95, 0.95, aspect)
+                hud.extend(centered("YOU WIN!", 0.09, 0.09, 1.0, 0.85, 0.2, aspect))
+                hud.extend(centered(f"ALL 21 GEMS  -  PRESS R", -0.03, 0.04, 0.95, 0.95, 0.95, aspect))
     if paused:
-        hud = hud + centered("PAUSED", 0.05, 0.08, 0.95, 0.95, 0.95, aspect)
-    hud = hud + label("WASD MOVE  SPACE JUMP  SHIFT DASH  RIGHT MOUSE / Q E CAMERA  WHEEL ZOOM  P PAUSE  F11 SCREEN",
-                      -0.96, -0.935, 0.022, 0.8, 0.8, 0.8, aspect)
+        hud.extend(centered("PAUSED", 0.05, 0.08, 0.95, 0.95, 0.95, aspect))
+    hud.extend(label("WASD MOVE  SPACE JUMP  SHIFT DASH  RIGHT MOUSE / Q E CAMERA  WHEEL ZOOM  P PAUSE  F11 SCREEN",
+                     -0.96, -0.935, 0.022, 0.8, 0.8, 0.8, aspect))
     parts.append(tensor(hud))
     centers.append([0.0, 0.0, 0.0, -1.0])                # (the display: always drawn)
     let verts = [still, concat(parts[1:], 0)]            # (the world kept on the card + what moves this frame)
