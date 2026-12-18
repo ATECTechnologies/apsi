@@ -1,0 +1,419 @@
+# Gem Run - a small 3D game to try drawing and physics. Move the orange cube with W A S D (or the arrow keys),
+# Space jumps, Shift dashes. Collect the seven glowing gems; the red hunters chase you (touching one costs health),
+# the wooden crates are pushed around (mass, friction, they knock each other and stop at the pillars); a dash
+# through a hunter stuns it. R starts again. On screen: health, gems, the dash and a red flash when hit.
+# Light: the sun (physically based, soft shadows from a shadow map made every frame, slope-scaled bias), a lantern
+# that follows the cube (a point light with smooth falloff), glowing gems, rim light, fog, ACES tone mapping.
+# Anti-aliasing aa=8 (the card's most if fewer; keys 1 2 4 8 change it), frames paced to the screen's own rate
+# (30 / 60 / 120 / 144 / 165 / 240 Hz ...), sharp on high-DPI screens. Escape quits.
+#   apsi run examples/gfx_demo_game.apsi            (or: apsi build --native examples/gfx_demo_game.apsi)
+use gfx
+
+struct Scene:
+    view_proj: Mat4
+    light_view_proj: Mat4
+    sun_dir: Vec3
+    camera: Vec3
+    lantern: Vec3
+    time: Float
+
+# kind 4: the on-screen display (positions already -1..1 on the screen, drawn over everything, no light)
+@vertex
+fn shadow_vs(pos: Vec3, normal: Vec3, color: Vec4, scene: Uniform[Scene]):
+    let away = step(3.5, color.w) * (1.0 - step(4.5, color.w)) + step(6.5, color.w)   # (the display, the sky)
+    return mix(scene.light_view_proj * vec4(pos, 1.0), vec4(3.0, 3.0, 3.0, 1.0), away)
+
+@vertex
+fn vs(pos: Vec3, normal: Vec3, color: Vec4, scene: Uniform[Scene]):
+    let world = vec4(pos, 1.0)
+    let hud = step(3.5, color.w) * (1.0 - step(4.5, color.w))
+    let clip = mix(scene.view_proj * world, vec4(pos.x, pos.y, 0.0, 1.0), hud)
+    return (clip, normal, pos, scene.light_view_proj * world, color)
+
+@fragment
+fn fs(normal: Vec3, world: Vec3, light_clip: Vec4, color: Vec4, scene: Uniform[Scene], shadow_map: Texture) -> Vec4:
+    # color.w says what the surface is: 0 ground, 1 the cube, 2 a gem (glows), 3 stone, 4 on-screen display,
+    # 5 a hunter, 6 wood, 7 the sky
+    if color.w > 3.5 and color.w < 4.5:
+        return vec4(color.xyz, 1.0)
+    if color.w > 6.5:
+        # the sky: horizon haze to deep blue overhead, the sun's disc and its glow
+        let dir = normalize(world - scene.camera)
+        let up = clamp(dir.y, 0.0, 1.0)
+        var sky = mix(vec3(0.62, 0.70, 0.82), vec3(0.16, 0.34, 0.75), pow(up, 0.6))
+        let sd = max(dot(dir, -normalize(scene.sun_dir)), 0.0)
+        sky += vec3(1.0, 0.85, 0.6) * (pow(sd, 600.0) * 8.0 + pow(sd, 12.0) * 0.35)
+        return vec4(aces(sky), 1.0)
+    let n = normalize(normal)
+    let v = normalize(scene.camera - world)
+    let l = -normalize(scene.sun_dir)
+    var albedo = color.xyz
+    var rough = 0.9
+    var metal = 0.0
+    if color.w < 0.5:
+        # the ground: checker tiles with darker grout lines
+        let cell = floor(world.x * 0.5) + floor(world.z * 0.5)
+        let check = fract(cell * 0.5) * 2.0
+        albedo = mix(vec3(0.30, 0.42, 0.22), vec3(0.22, 0.33, 0.17), check)
+        let gx = abs(fract(world.x * 0.5) - 0.5)
+        let gz = abs(fract(world.z * 0.5) - 0.5)
+        albedo = albedo * (1.0 - 0.3 * smoothstep(0.47, 0.495, max(gx, gz)))
+        rough = 0.8
+    elif color.w < 1.5:
+        rough = 0.3
+        metal = 0.2
+    elif color.w < 2.5:
+        rough = 0.15
+    elif color.w > 4.5 and color.w < 5.5:
+        rough = 0.25
+        metal = 0.6
+    elif color.w > 5.5:
+        # wood: planks along x
+        let grain = 0.85 + 0.15 * sin(world.x * 18.0 + sin(world.z * 3.0) * 2.0)
+        albedo = albedo * grain
+        rough = 0.7
+    # the sun, with soft shadows
+    let sc = shadow_coord(light_clip)
+    let bias = shadow_bias(n, l, 0.00025, 0.0012)
+    var lit = shadow_pcss(shadow_map, sc, bias, 1.0 / 2048.0, 1.2)
+    let inside = step(0.0, sc.x) * step(sc.x, 1.0) * step(0.0, sc.y) * step(sc.y, 1.0)
+    lit = mix(1.0, lit, inside)                               # (outside the shadow map: in the sun)
+    lit = lit * smoothstep(-0.02, 0.15, dot(n, l))            # (a face turned away is in its own shadow)
+    var c = pbr(n, v, l, vec3(2.6, 2.3, 1.9), albedo, metal, rough) * lit
+    # the lantern above the cube: warm, falls off smoothly by 7 units
+    let to_lamp = scene.lantern - world
+    let d = length(to_lamp)
+    c += pbr(n, v, to_lamp / d, vec3(14.0, 7.0, 2.5) * attenuation(d, 7.0), albedo, metal, rough)
+    # sky light and a cool rim
+    c += ambient_ibl(n, v, albedo, metal, rough, vec3(0.07, 0.09, 0.13), 1.0)
+    c += vec3(0.25, 0.35, 0.5) * rim(n, v, 3.0) * 0.35
+    if color.w > 1.5 and color.w < 2.5:
+        c += albedo * (1.2 + 0.6 * sin(scene.time * 4.0))   # the gems glow
+    if color.w > 4.5 and color.w < 5.5:
+        c += vec3(0.9, 0.05, 0.02) * (0.4 + 0.4 * sin(scene.time * 9.0))   # the hunters' red pulse
+    c = fog(c, vec3(0.62, 0.70, 0.82), length(scene.camera - world), 0.008)
+    return vec4(aces(c * 0.85), 1.0)                          # (the window stores sRGB itself)
+
+# ---- meshes: [x, y, z, nx, ny, nz, r, g, b, kind] per vertex
+fn box(sx, sy, sz, r, g, b, kind):
+    var out = []
+    let faces = [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]],
+                 [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]], [[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]],
+                 [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]]
+    for f in faces:
+        let n = f[0]
+        let u = f[1]
+        let w = f[2]
+        var corners = []
+        for k in [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]:
+            let p = [(n[0] + u[0] * k[0] + w[0] * k[1]) * sx, (n[1] + u[1] * k[0] + w[1] * k[1]) * sy,
+                     (n[2] + u[2] * k[0] + w[2] * k[1]) * sz]
+            corners.append(p + n + [r, g, b, kind])
+        out = out + [corners[0], corners[1], corners[2], corners[0], corners[2], corners[3]]
+    return tensor(out)
+
+fn moved(mesh, m):
+    # the mesh's vertices carried by the 4 x 4 matrix m (positions and normals)
+    let k = shape(mesh)[0]
+    let mt = transpose(tensor(m))
+    let pos = concat([mesh[:, 0:3], ones([k, 1])], 1) @ mt
+    let nor = concat([mesh[:, 3:6], zeros([k, 1])], 1) @ mt
+    return concat([pos[:, 0:3], nor[:, 0:3], mesh[:, 6:10]], 1)
+
+fn sgn(x) = 1.0 if x >= 0.0 else -1.0
+
+fn rect(x0, y0, x1, y1, r, g, b):
+    # an on-screen rectangle, x and y -1..1 (y up), counter-clockwise
+    let a = [x0, y0, 0.0, 0.0, 0.0, 1.0, r, g, b, 4.0]
+    let bb = [x1, y0, 0.0, 0.0, 0.0, 1.0, r, g, b, 4.0]
+    let c = [x1, y1, 0.0, 0.0, 0.0, 1.0, r, g, b, 4.0]
+    let d = [x0, y1, 0.0, 0.0, 0.0, 1.0, r, g, b, 4.0]
+    return [a, bb, c, a, c, d]
+
+fn bar(x0, y0, w, h, frac, r, g, b, aspect):
+    # a framed bar filled to frac: the frame, the empty part, the filled part
+    let px = 0.004
+    let py = px * aspect
+    var v = rect(x0 - px, y0 - py, x0 + w + px, y0 + h + py, 0.05, 0.05, 0.06)
+    v = v + rect(x0, y0, x0 + w, y0 + h, 0.18, 0.18, 0.2)
+    if frac > 0.0:
+        v = v + rect(x0, y0, x0 + w * min(frac, 1.0), y0 + h, r, g, b)
+    return v
+
+let ground = moved(box(14.0, 0.1, 14.0, 0.4, 0.45, 0.4, 0.0), gfx.translate(0.0, -0.1, 0.0))
+let player_mesh = box(0.4, 0.4, 0.4, 1.0, 0.42, 0.08, 1.0)
+let gem_mesh = box(0.2, 0.2, 0.2, 0.15, 1.0, 0.45, 2.0)
+let hunter_mesh = box(0.35, 0.35, 0.35, 0.5, 0.06, 0.05, 5.0)
+let crate_mesh = box(0.5, 0.5, 0.5, 0.62, 0.42, 0.22, 6.0)
+let pillars = [[2.5, 1.0], [-3.0, -2.0], [-1.0, 4.5], [5.5, -5.0], [-6.5, 5.5], [3.5, 7.5], [-7.0, -7.5]]
+var stone = []
+for p in pillars:
+    stone.append(moved(box(0.6, 1.6, 0.6, 0.55, 0.53, 0.5, 3.0), gfx.translate(p[0], 1.6, p[1])))
+let sky = moved(box(1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 7.0), gfx.scale(-70.0, 70.0, 70.0))   # (inside out: seen from in it)
+let still = concat([ground, sky] + stone, 0)                # (what never moves: made once)
+
+let win = gfx.window("Gem Run - Apsi", 1280, 720, vsync=false, aa=8, max_fps="screen")
+var max_frames = 0                                    # (a test: stop after this many frames, --allow-env)
+try:
+    max_frames = int(getenv("APSI_DEMO_FRAMES") or "0")
+except PermissionError:
+    max_frames = 0
+
+# ---- the game's state
+var px = 0.0
+var pz = 0.0
+var py = 0.0
+var vx = 0.0
+var vz = 0.0
+var vy = 0.0
+var health = 1.0
+var hurt = 0.0                                        # the red flash (seconds left)
+var dash = 1.0                                        # the dash's charge 0..1
+var dashing = 0.0
+var t = 0.0
+var score = 0
+var gems = []
+var hunters = []
+var crates = []
+var won_at = -1.0
+
+fn start():
+    return {"gems": [[4.0, -3.0], [-5.0, 2.0], [6.0, 6.0], [-3.0, -7.0], [0.0, 8.0], [-8.0, -2.0], [8.0, -8.0]],
+            "hunters": [{"x": -10.0, "z": -10.0, "stun": 0.0}, {"x": 10.0, "z": -10.0, "stun": 0.0},
+                        {"x": 10.0, "z": 10.0, "stun": 0.0}],
+            "crates": [{"x": 1.5, "z": -2.0, "vx": 0.0, "vz": 0.0}, {"x": -2.0, "z": 2.0, "vx": 0.0, "vz": 0.0},
+                       {"x": 4.0, "z": 3.5, "vx": 0.0, "vz": 0.0}, {"x": -5.0, "z": -4.5, "vx": 0.0, "vz": 0.0}]}
+
+fn hits_pillar(x, z, r):
+    for p in pillars:
+        if abs(x - p[0]) < 0.6 + r and abs(z - p[1]) < 0.6 + r:
+            return true
+    return false
+
+var s0 = start()
+gems = s0["gems"]
+hunters = s0["hunters"]
+crates = s0["crates"]
+var aa = 8
+# the shadow map covers 24 x 24 units round the player (2048 texels: about 1.2 cm a texel), follows the player in
+# whole texels (the edges do not crawl as it moves) and reaches 60 units toward the sun (tall things far away still
+# cast into it)
+let sun_dir = [-0.55, -0.75, -0.4]
+let shadow_res = 2048
+let shadow_half = 12.0
+let light_proj = gfx.ortho(-shadow_half, shadow_half, -shadow_half, shadow_half, 0.1, 80.0)
+let light_base = gfx.look_at([0.0, 0.0, 0.0], sun_dir, [0.0, 1.0, 0.0])   # (the light's axes)
+fn light_view_at(cx, cz):
+    # the light's camera over (cx, cz), its position rounded to whole texels in the light's own x and y
+    let texel = 2.0 * shadow_half / float(shadow_res)
+    let c = tensor(light_base) @ tensor([cx, 0.0, cz, 1.0])
+    let sx = round(c[0] / texel) * texel
+    let sy = round(c[1] / texel) * texel
+    # back from light space to the world: the light's axes are the rows of light_base's 3 x 3 part
+    let m = tensor(light_base)
+    let wx = m[0, 0] * sx + m[1, 0] * sy + m[2, 0] * c[2]
+    let wy = m[0, 1] * sx + m[1, 1] * sy + m[2, 1] * c[2]
+    let wz = m[0, 2] * sx + m[1, 2] * sy + m[2, 2] * c[2]
+    let back = 40.0
+    return gfx.look_at([wx - sun_dir[0] * back, wy - sun_dir[1] * back, wz - sun_dir[2] * back], [wx, wy, wz],
+                       [0.0, 1.0, 0.0])
+var frames = 0
+while win.open():
+    if win.pressed("escape") or (max_frames > 0 and frames >= max_frames):
+        break
+    frames += 1
+    for k in ["1", "2", "4", "8"]:
+        if win.pressed(k):
+            aa = int(k)
+    let dt = win.dt()
+    t += dt
+    if win.pressed("r"):
+        let s = start()
+        gems = s["gems"]
+        hunters = s["hunters"]
+        crates = s["crates"]
+        px = 0.0
+        pz = 0.0
+        health = 1.0
+        score = 0
+        won_at = -1.0
+    let alive = health > 0.0 and score < 7
+    # ---- the player: acceleration from the keys, friction, a dash, gravity and a jump
+    var ax = 0.0
+    var az = 0.0
+    if alive:
+        if win.key("w") or win.key("up"):
+            az -= 1.0
+        if win.key("s") or win.key("down"):
+            az += 1.0
+        if win.key("a") or win.key("left"):
+            ax -= 1.0
+        if win.key("d") or win.key("right"):
+            ax += 1.0
+    if max_frames > 0:                                 # (the test walks in a circle)
+        ax = cos(t)
+        az = -sin(t)
+    let al = sqrt(ax * ax + az * az)
+    if al > 0.0:
+        ax = ax / al
+        az = az / al
+    if alive and win.pressed("shift") and dash >= 1.0 and al > 0.0:
+        vx = ax * 16.0
+        vz = az * 16.0
+        dash = 0.0
+        dashing = 0.25
+    dash = min(dash + dt * 0.4, 1.0)
+    dashing = max(dashing - dt, 0.0)
+    vx += ax * 40.0 * dt
+    vz += az * 40.0 * dt
+    let drag = 0.0001 ** dt                            # (friction: the same at any frame rate)
+    vx *= drag
+    vz *= drag
+    let sp = sqrt(vx * vx + vz * vz)
+    let top = 16.0 if dashing > 0.0 else 6.5
+    if sp > top:
+        vx = vx * top / sp
+        vz = vz * top / sp
+    var nx = clip(px + vx * dt, -13.4, 13.4)
+    var nz = clip(pz + vz * dt, -13.4, 13.4)
+    if hits_pillar(nx, pz, 0.4):
+        nx = px
+        vx = -vx * 0.3
+    if hits_pillar(nx, nz, 0.4):
+        nz = pz
+        vz = -vz * 0.3
+    px = nx
+    pz = nz
+    if alive and win.pressed("space") and py <= 0.0:
+        vy = 7.5
+    vy -= 22.0 * dt
+    py = max(py + vy * dt, 0.0)
+    if py <= 0.0:
+        vy = 0.0
+    # ---- crates: pushed by the player (by the overlap), slide with friction, knock each other, stop at pillars
+    for c in crates:
+        let dx = c["x"] - px
+        let dz = c["z"] - pz
+        if abs(dx) < 0.9 and abs(dz) < 0.9 and py < 1.0:
+            if abs(dx) > abs(dz):
+                c["vx"] = vx * 0.9 + (0.9 - abs(dx)) * sgn(dx) * 20.0
+            else:
+                c["vz"] = vz * 0.9 + (0.9 - abs(dz)) * sgn(dz) * 20.0
+        let cd = 0.02 ** dt
+        c["vx"] = c["vx"] * cd
+        c["vz"] = c["vz"] * cd
+        let cx = clip(c["x"] + c["vx"] * dt, -13.5, 13.5)
+        let cz = clip(c["z"] + c["vz"] * dt, -13.5, 13.5)
+        if hits_pillar(cx, c["z"], 0.5):
+            c["vx"] = -c["vx"] * 0.4
+        else:
+            c["x"] = cx
+        if hits_pillar(c["x"], cz, 0.5):
+            c["vz"] = -c["vz"] * 0.4
+        else:
+            c["z"] = cz
+    for i in range(len(crates)):
+        for j in range(i + 1, len(crates)):
+            let a = crates[i]
+            let b = crates[j]
+            let dx = b["x"] - a["x"]
+            let dz = b["z"] - a["z"]
+            if abs(dx) < 1.0 and abs(dz) < 1.0:       # equal masses: they trade their speeds along the hit
+                if abs(dx) > abs(dz):
+                    let m = (1.0 - abs(dx)) * 0.5 * sgn(dx)
+                    a["x"] = a["x"] - m
+                    b["x"] = b["x"] + m
+                    let s = a["vx"]
+                    a["vx"] = b["vx"] * 0.8
+                    b["vx"] = s * 0.8
+                else:
+                    let m = (1.0 - abs(dz)) * 0.5 * sgn(dz)
+                    a["z"] = a["z"] - m
+                    b["z"] = b["z"] + m
+                    let s = a["vz"]
+                    a["vz"] = b["vz"] * 0.8
+                    b["vz"] = s * 0.8
+    # ---- hunters: steer toward the player, slide round pillars, a dash stuns them, a touch hurts
+    for hn in hunters:
+        hn["stun"] = max(hn["stun"] - dt, 0.0)
+        let dx = px - hn["x"]
+        let dz = pz - hn["z"]
+        let d = sqrt(dx * dx + dz * dz) + 0.0001
+        if hn["stun"] <= 0.0 and alive:
+            let hs = 2.6 + 0.25 * score
+            let hx = hn["x"] + dx / d * hs * dt
+            let hz = hn["z"] + dz / d * hs * dt
+            if not hits_pillar(hx, hn["z"], 0.35):
+                hn["x"] = hx
+            if not hits_pillar(hn["x"], hz, 0.35):
+                hn["z"] = hz
+        if d < 0.8 and py < 0.9:
+            if dashing > 0.0:
+                hn["stun"] = 3.0
+                hn["x"] = hn["x"] - dx / d * 2.0
+                hn["z"] = hn["z"] - dz / d * 2.0
+            elif hn["stun"] <= 0.0 and alive:
+                health = max(health - 0.25, 0.0)
+                hurt = 0.35
+                vx = -dx / d * 12.0                    # knocked back
+                vz = -dz / d * 12.0
+                hn["stun"] = 1.0
+    hurt = max(hurt - dt, 0.0)
+    # ---- gems
+    var left = []
+    for g in gems:
+        if (g[0] - px) ** 2 + (g[1] - pz) ** 2 < 0.8 and py < 1.2:
+            score += 1
+            health = min(health + 0.1, 1.0)
+        else:
+            left.append(g)
+    gems = left
+    if score == 7 and won_at < 0.0:
+        won_at = t
+    # ---- the world this frame: one vertex list (one draw for the shadow, one for the picture)
+    var parts = [still, moved(player_mesh, gfx.translate(px, 0.4 + py, pz) @ gfx.rotate([0.0, 1.0, 0.0], t * 40.0))]
+    for g in gems:
+        parts.append(moved(gem_mesh, gfx.translate(g[0], 0.7 + 0.2 * sin(t * 3.0 + g[0]), g[1]) @
+                                     gfx.rotate([0.3, 1.0, 0.2], t * 120.0)))
+    for hn in hunters:
+        let wob = 0.0 if hn["stun"] > 0.0 else 0.15 * abs(sin(t * 10.0 + hn["x"]))
+        parts.append(moved(hunter_mesh, gfx.translate(hn["x"], 0.35 + wob, hn["z"]) @
+                                        gfx.rotate([0.0, 1.0, 0.0], t * (30.0 if hn["stun"] > 0.0 else 300.0))))
+    for c in crates:
+        parts.append(moved(crate_mesh, gfx.translate(c["x"], 0.5, c["z"])))
+    let (w, h) = win.size()
+    let aspect = float(w) / float(max(h, 1))
+    # ---- the on-screen display: health, the gems, the dash; red when hit, gold when all gems are in
+    var hud = bar(-0.95, 0.86, 0.5, 0.05, health, 0.85 - 0.6 * health, 0.15 + 0.7 * health, 0.15, aspect)
+    hud = hud + bar(-0.95, 0.78, 0.3, 0.03, dash, 0.3, 0.6, 1.0, aspect)
+    for i in range(7):
+        let x0 = 0.55 + i * 0.058
+        hud = hud + rect(x0 - 0.004, 0.855 - 0.004 * aspect, x0 + 0.044, 0.92 + 0.004 * aspect, 0.05, 0.05, 0.06)
+        if i < score:
+            hud = hud + rect(x0, 0.855, x0 + 0.04, 0.92, 0.2, 1.0, 0.5)
+        else:
+            hud = hud + rect(x0, 0.855, x0 + 0.04, 0.92, 0.15, 0.2, 0.18)
+    if hurt > 0.0:
+        let e = 0.03
+        hud = hud + rect(-1.0, -1.0, 1.0, -1.0 + e * aspect, 0.9, 0.05, 0.0) + rect(-1.0, 1.0 - e * aspect, 1.0, 1.0, 0.9, 0.05, 0.0)
+        hud = hud + rect(-1.0, -1.0, -1.0 + e, 1.0, 0.9, 0.05, 0.0) + rect(1.0 - e, -1.0, 1.0, 1.0, 0.9, 0.05, 0.0)
+    if health <= 0.0:
+        hud = hud + rect(-0.4, -0.08, 0.4, 0.08, 0.6, 0.05, 0.05)
+    if won_at >= 0.0:
+        let k = min((t - won_at) * 2.0, 1.0)
+        hud = hud + rect(-0.4 * k, -0.08, 0.4 * k, 0.08, 1.0, 0.75, 0.1)
+    parts.append(tensor(hud))
+    let verts = concat(parts, 0)
+    let eye = [px, 7.5 + py * 0.3, pz + 9.0]
+    # (the sky box goes with the camera: never reached)
+    let view_proj = gfx.perspective(55.0, aspect, 0.1, 200.0) @ gfx.look_at(eye, [px, 0.5, pz], [0.0, 1.0, 0.0])
+    let scene = {"view_proj": view_proj, "light_view_proj": light_proj @ light_view_at(px, pz), "sun_dir": sun_dir,
+                 "camera": eye, "lantern": [px, 1.6 + py, pz + 0.6], "time": t}
+    let shadow = gfx.draw_depth(shadow_vs, verts, {"scene": scene}, shadow_res, shadow_res, keep=true)
+    win.present(vs, fs, verts, {"scene": scene, "shadow_map": shadow}, clear=[0.50, 0.60, 0.75, 1.0], cull=true, aa=aa)
+    shadow.free()
+    if frames % 15 == 0:
+        let state = "YOU WIN - R plays again" if won_at >= 0.0 else ("CAUGHT - R plays again" if health <= 0.0 else f"health {round(health * 100)} %")
+        win.title(f"Gem Run - gems {score} / 7 - {state} - {round(win.fps())} fps ({win.refresh_rate()} Hz screen), {round(win.frame_ms(), 1)} ms, aa {aa} (1 2 4 8) - {w}x{h}")
+win.close()
+print("gems", score, "of 7, health", round(health, 2), ",", frames, "frames,", round(win.fps()), "fps")

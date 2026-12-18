@@ -23,13 +23,15 @@ fn _shape_hw(image):
 
 fn _flags(cull, reverse_z, blend, depth, aa=1):
     var f = 0
+    var n = 1
     if type(aa) == "Bool":
-        if aa:
-            f += 32
-    elif aa == 4:
-        f += 32
-    elif aa != 1 and aa != none:
-        raise ValueError(f"gfx: aa is 1 (off) or 4 (4 samples a pixel), not {aa}")
+        n = 4 if aa else 1
+    elif aa != none:
+        n = aa
+    if n != 1 and n != 2 and n != 4 and n != 8 and n != 16:
+        raise ValueError(f"gfx: aa is 1 (off), 2, 4, 8 or 16 samples a pixel (the card's most if fewer), not {aa}")
+    if n > 1:
+        f += 32 + n * 256
     if cull:
         f += 1
     if reverse_z:
@@ -265,12 +267,14 @@ fn sdf(mask) = __gfx_sdf(mask)
 class Window:
     fn __init__(self, title="Apsi", width=1280, height=720, vsync=true, aa=1, max_fps=0):
         self.aa = aa
-        self.max_fps = float(max_fps if max_fps != none else 0)
+        self.max_fps = 0.0 if max_fps == "screen" or max_fps == "display" else float(max_fps if max_fps != none else 0)
         self.t_last = 0
         self.t_next = 0
         self.dt_s = 0.0
         self.ms = 0.0
         self.id = __gfx_win_open(str(title), int(width), int(height), vsync)
+        if max_fps == "screen" or max_fps == "display":
+            self.max_fps = float(self.refresh_rate())
 
     fn open(self) = self.id > 0 and __gfx_win_poll(self.id)
     fn key(self, name) = __gfx_win_key(self.id, str(name).lower(), 0)
@@ -284,7 +288,13 @@ class Window:
     fn button(self, n=1) = (__gfx_win_mouse(self.id)[2] >> (n - 1)) % 2 == 1
     fn clicked(self, n=1) = (__gfx_win_mouse(self.id)[3] >> (n - 1)) % 2 == 1
     fn wheel(self) = __gfx_win_mouse(self.id)[4]
-    fn size(self) = __gfx_win_size(self.id)
+    fn size(self):
+        let s = __gfx_win_size(self.id)
+        return (s[0], s[1])
+
+    fn refresh_rate(self):
+        let hz = __gfx_win_size(self.id)[2]
+        return hz if hz > 0 else 60
     fn title(self, text) = __gfx_win_title(self.id, str(text))
 
     fn present(self, vs, fs, vertices, resources=none, clear=none, cull=false, reverse_z=false, blend=none,

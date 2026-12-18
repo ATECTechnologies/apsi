@@ -63,8 +63,11 @@ def supported(target=None):
 
 def _tool_hash():
     """the ANX sources: a change to the compiler rebuilds what it compiled"""
+    def same_as_host(k, v):                               # (APSI_ANX_TARGET=linux on Linux is no cross build)
+        return (k == "APSI_ANX_TARGET" and v == HOST) or (k == "APSI_ANX_ARCH" and v == _HOST_ARCH)
     h = hashlib.sha256("".join(f"{k}={v};" for k, v in sorted(os.environ.items())
-                               if k.startswith("APSI_X64_") or k in ("APSI_PORTABLE", "APSI_ANX_TARGET", "APSI_ANX_ARCH")).encode()
+                               if (k.startswith("APSI_X64_") or k in ("APSI_PORTABLE", "APSI_ANX_TARGET", "APSI_ANX_ARCH"))
+                               and not same_as_host(k, v)).encode()
                        + (b"avx" if _avx() else b""))          # (the code generator's knobs, the processor)
     for d in (os.path.join(ANX, "anxc"), os.path.join(ANX, "native"), os.path.join(ANX, "anxld")):
         for root, _, files in sorted(os.walk(d)):
@@ -172,8 +175,8 @@ def compile_c_file(path, out, defines=None, quick=False):
     return out
 
 
-def runtime_objects(cache_root, report=None):
-    """the runtime compiled by ANX once (side by side, one process per file) and kept by its sources and ANX's"""
+def _runtime_plan(cache_root):
+    """(objects, [(source, object) still to compile]) of the runtime for the current target"""
     h = hashlib.sha256(_tool_hash().encode())
     for f in sorted(os.listdir(RT)):
         if f.endswith((".c", ".h")):
@@ -183,7 +186,12 @@ def runtime_objects(cache_root, report=None):
     os.makedirs(d, exist_ok=True)
     srcs = [os.path.join(RT, s) for s in RT_SRC] + [SUPPORT]
     outs = [os.path.join(d, os.path.splitext(os.path.basename(s))[0] + ".o") for s in srcs]
-    todo = [(s, o) for s, o in zip(srcs, outs) if not os.path.isfile(o)]
+    return outs, [(s, o) for s, o in zip(srcs, outs) if not os.path.isfile(o)]
+
+
+def runtime_objects(cache_root, report=None):
+    """the runtime compiled by ANX once (side by side, one process per file) and kept by its sources and ANX's"""
+    outs, todo = _runtime_plan(cache_root)
     if todo:
         if report is not None:
             report.append(("runtime (ANX, once)", "building", 0.0))
@@ -194,16 +202,43 @@ def runtime_objects(cache_root, report=None):
     return outs
 
 
+def warm(cache_root, targets=None):
+    """the runtime for several systems at once (linux, windows, macos), every file of every one side by side: the
+    first build for each system is then only the program's own code. Returns {target: seconds or error}"""
+    import time as _t
+    host_target, host_arch = TARGET, ARCH
+    jobs = []
+    try:
+        for t in targets or [TARGET]:
+            set_target(t, host_arch)
+            _, todo = _runtime_plan(cache_root)
+            env = {k: v for k, v in os.environ.items() if k in ("APSI_ANX_TARGET", "APSI_ANX_ARCH")}
+            jobs += [(src, obj, dict(env, APSI_ANX_TARGET=t)) for src, obj in todo]
+    finally:
+        set_target(host_target, host_arch)
+    t0 = _t.time()
+    if jobs:
+        # the biggest files first: the run ends when the longest one does
+        jobs.sort(key=lambda j: -os.path.getsize(j[0]))
+        _compile_many(jobs, quick=True)
+    return _t.time() - t0, len(jobs)
+
+
 def _compile_many(jobs, quick=False):
-    """[(C file, object)] compiled side by side, one process each (as many at once as there are cores)"""
+    """[(C file, object[, extra environment])] compiled side by side, one process each (as many at once as there
+    are cores)"""
     env = dict(os.environ, PYTHONPATH=os.path.dirname(ANX) + os.pathsep + os.environ.get("PYTHONPATH", ""))
     width = max(1, os.cpu_count() or 1)
     errs, full, running, todo = [], [], [], list(jobs)
     while todo or running:
         while todo and len(running) < width:
-            src, obj = todo.pop(0)
+            job = todo.pop(0)
+            src, obj = job[0], job[1]
+            e = dict(env, **job[2]) if len(job) > 2 else env
+            if len(job) > 2 and job[2].get("APSI_ANX_TARGET") == HOST:
+                e.pop("APSI_ANX_TARGET", None)
             cmd = [sys.executable, "-m", "apsi.aot.anx_build", "compile", src, obj] + (["quick"] if quick else [])
-            running.append((src, subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            running.append((src, subprocess.Popen(cmd, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                                   text=True)))
         src, p = running.pop(0)
         _, err = p.communicate()

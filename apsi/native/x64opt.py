@@ -833,14 +833,19 @@ def simplify(f):
         users = None
         touched = set()
         for b in f.blocks:
-            for i in list(b.instructions):
+            out = None                                    # (the block's new list, made only when something changes:
+            for k, i in enumerate(b.instructions):        # no O(n) insert / remove per fold in a long block)
                 if dirty is not None and id(i) not in dirty:
+                    if out is not None:
+                        out.append(i)
                     continue
                 r = _fold(i)
                 if isinstance(r, tuple):                  # a new instruction in its place
                     n = r[1]
                     n.parent = b
-                    b.instructions.insert(b.instructions.index(i), n)
+                    if out is None:
+                        out = b.instructions[:k]
+                    out.append(n)
                     r = n
                     touched.add(id(n))
                 if r is not None and r is not i:
@@ -849,8 +854,13 @@ def simplify(f):
                     for u in users.get(id(i), ()):
                         touched.add(id(u))
                     replace_all(f, i, r, users)
-                    b.instructions.remove(i)
+                    if out is None:
+                        out = b.instructions[:k]
                     changed = True
+                elif out is not None:
+                    out.append(i)
+            if out is not None:
+                b.instructions = out
         # branches on constants
         for b in f.blocks:
             t = b.instructions[-1] if b.instructions else None
@@ -929,7 +939,7 @@ def jump_thread(f):
     """a block that only decides where to go from its phis (`phi; icmp phi, constant; br`): a predecessor whose
     phi value makes the decision known jumps straight to that target (the arena free loops that start empty)"""
     changed = False
-    preds = preds_map(f)
+    preds = None                                          # (made only when a block has the shape: most have not)
     users = None
     for b in list(f.blocks):
         ins = b.instructions
@@ -942,6 +952,10 @@ def jump_thread(f):
         x, y = cmp.operands
         if not any(x is p for p in phis) or const_int(y) is None:
             continue
+        if not any(const_int(v) is not None for v, _ in x.incomings):
+            continue                                      # (no predecessor gives a known value: nothing to thread)
+        if preds is None:
+            preds = preds_map(f)
         if users is None:
             users = users_map(f)
         if len(users.get(id(cmp), [])) != 1:

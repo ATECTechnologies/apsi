@@ -9,7 +9,7 @@ fn fs() -> Vec4:
     return vec4(1.0, 1.0, 1.0, 1.0)
 
 let tri = [[-0.9, -0.7], [0.8, -0.9], [0.1, 0.85]]
-for aa in [1, 4]:
+for aa in [1, 2, 4, 8]:
     let img = gfx.draw(vs, fs, tri, {}, 16, 16, clear=[0.0, 0.0, 0.0, 1.0], aa=aa)
     var part = 0
     for y in range(16):

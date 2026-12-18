@@ -219,11 +219,20 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
         LAST_REPORT.append(("C code", "rebuilt", _t.perf_counter() - t0))
     if perms is not None:                       # the permissions the program starts with
         c = c.replace("    a_init(argc, argv);", f"    a_perm = {int(perms)};\n    a_init(argc, argv);", 1)
+    # the system the program is for: the target asked for, else APSI_ANX_TARGET, else this one (a Linux or macOS
+    # program built on Windows has no .exe; a Windows program built elsewhere has one)
+    if target:
+        for_windows = "windows" in target or "mingw" in target
+    elif os.environ.get("APSI_ANX_TARGET"):
+        for_windows = os.environ["APSI_ANX_TARGET"].lower().startswith("win")
+    else:
+        for_windows = os.name == "nt"
     if out is None:
-        out = os.path.splitext(path)[0] + (".exe" if os.name == "nt" or (target or "").endswith("windows-msvc")
-                                           else "")
-    if (os.name == "nt" or "windows" in (target or "") or "mingw" in (target or "")) and not out.lower().endswith(".exe"):
+        out = os.path.splitext(path)[0] + (".exe" if for_windows else "")
+    if for_windows and not out.lower().endswith(".exe"):
         out += ".exe"                       # Windows runs programs by their .exe name
+    elif not for_windows and out.lower().endswith(".exe") and os.name == "nt":
+        out = out[:-4]
     work = tempfile.mkdtemp(prefix="apsi-native-")
     cfile = os.path.join(work, "program.c")
     with open(cfile, "w", encoding="utf-8") as f:

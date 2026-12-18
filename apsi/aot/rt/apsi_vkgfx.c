@@ -130,7 +130,27 @@ static int spv_vertex_inputs(const uint32_t *w, size_t nwords, uint32_t *comps, 
 #define GFX_BLEND 4         /* alpha blending (src * a + dst * (1 - a)) */
 #define GFX_ADD 8           /* additive blending (lights) */
 #define GFX_NO_DEPTH 16     /* no depth test or write (2D in drawing order) */
-#define GFX_MSAA 32         /* 4 samples a pixel, resolved into the picture: smooth edges (anti-aliasing) */
+#define GFX_MSAA 32         /* several samples a pixel, resolved into the picture: smooth edges (anti-aliasing);
+                               the count in bits 8..12 (2, 4, 8 or 16; none: 4), at most what the card draws */
+
+/* the samples a pixel a draw with these flags uses: the count asked for, lowered to one the card has for both
+   color and depth (limits.framebufferColorSampleCounts / DepthSampleCounts, at bytes 376 and 380) */
+static uint32_t gfx_samples(int cull) {
+    if (!(cull & GFX_MSAA)) return 1;
+    uint32_t want = (uint32_t)(cull >> 8) & 31u;
+    if (!want) want = 4;
+    const unsigned char *lim = (const unsigned char *)&vk_props.limits;
+    uint32_t cc, dc;
+    memcpy(&cc, lim + 376, 4); memcpy(&dc, lim + 380, 4);
+    uint32_t ok = cc & dc;
+    if (!ok) ok = 1 | 4;                              /* (4 is required of every Vulkan device) */
+    uint32_t asked = want;
+    while (want > 1 && !(ok & want)) want >>= 1;
+    if (want <= 1)                                     /* none as low: the fewest the card has above one */
+        for (want = 2; want <= 64 && !(ok & want); want <<= 1) {}
+    (void)asked;
+    return want <= 64 ? want : 1;
+}
 typedef struct { uint64_t hv, hf; size_t nv, nf; uint32_t vfloats; int nres; int kinds[32]; int cull, color;
                  VkShaderModule vm, fm; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkRenderPass rp;
                  VkPipeline pipe; VkDescriptorPool dpool; VkFramebuffer fb; uint64_t fb_gen; } GPipe;
@@ -176,8 +196,8 @@ static GPipe *gfx_pipe(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_
     VkAttachmentDescription at[3];
     memset(at, 0, sizeof at);
     uint32_t na = 0;
-    int ms4 = g->color && (cull & GFX_MSAA);
-    uint32_t samples = ms4 ? 4u : (uint32_t)VK_SAMPLE_COUNT_1_BIT;
+    uint32_t samples = g->color ? gfx_samples(cull) : 1u;
+    int ms4 = samples > 1;
     VkAttachmentReference cref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, dref, rref = {2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     if (g->color) {
         at[0].format = VK_FORMAT_R32G32B32A32_SFLOAT; at[0].samples = samples;
@@ -351,19 +371,26 @@ static void gfx_drain(void) { for (int k = 0; k < GFX_FRAMES; k++) gfx_frame_ret
 
 /* ---- the render targets (float color, depth), kept while draws keep their size */
 static GImg gfx_rt_color, gfx_rt_depth, gfx_rt_mscolor, gfx_rt_msdepth;
+static uint32_t gfx_rt_ms_samples;
 static uint32_t gfx_rt_w, gfx_rt_h;
 static uint64_t gfx_rt_gen;
 
 /* the 4-sample color and depth targets (anti-aliasing): made the first time a draw asks, at the current size */
-static int gfx_ms_targets(void) {
-    if (gfx_rt_mscolor.img) return 1;
+static int gfx_ms_targets(uint32_t samples) {
+    if (gfx_rt_mscolor.img && gfx_rt_ms_samples == samples) return 1;
+    if (gfx_rt_mscolor.img) {                          /* another count: the frames in flight finish first */
+        gfx_drain();
+        gimg_free(&gfx_rt_mscolor); gimg_free(&gfx_rt_msdepth);
+        gfx_rt_gen++;                                 /* (the framebuffers made with the old ones go) */
+    }
+    gfx_rt_ms_samples = samples;
     if (!gimg_new_ms(gfx_rt_w, gfx_rt_h, VK_FORMAT_R32G32B32A32_SFLOAT,
-                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | 0x80 /* TRANSIENT */, VK_IMAGE_ASPECT_COLOR_BIT, 4,
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | 0x80 /* TRANSIENT */, VK_IMAGE_ASPECT_COLOR_BIT, samples,
                      &gfx_rt_mscolor) ||
         !gimg_new_ms(gfx_rt_w, gfx_rt_h, gfx_depth_fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | 0x80,
-                     VK_IMAGE_ASPECT_DEPTH_BIT, 4, &gfx_rt_msdepth)) {
+                     VK_IMAGE_ASPECT_DEPTH_BIT, samples, &gfx_rt_msdepth)) {
         gimg_free(&gfx_rt_mscolor); gimg_free(&gfx_rt_msdepth);
-        snprintf(vk_err, sizeof vk_err, "Vulkan: 4-sample targets (anti-aliasing) on %.120s", vk_props.deviceName);
+        snprintf(vk_err, sizeof vk_err, "Vulkan: %u-sample targets (anti-aliasing) on %.120s", samples, vk_props.deviceName);
         return 0;
     }
     return 1;
@@ -461,7 +488,8 @@ int apsi_vk_texture(const float *texels, uint32_t w, uint32_t h, int channels) {
 
 void apsi_vk_texture_free(int k) {
     if (k > 0 && k < 256 && gfx_tex[k].used) {
-        if (vk_gqueue) vkWaitForFences(vk_dev, 1, &gfx_fence, 1, ~0ULL);
+        if (vk_gqueue) { vkWaitForFences(vk_dev, 1, &gfx_fence, 1, ~0ULL); gfx_drain(); }   /* (frames in flight may
+                                                                                                 still read it) */
         gimg_free(&gfx_tex[k].im);
         memset(&gfx_tex[k], 0, sizeof gfx_tex[k]);
     }
@@ -553,8 +581,9 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     }
     /* the render targets and the framebuffer are kept while the size stays the same (a game's frames) */
     if (!gfx_targets(w, h)) goto done;
-    int ms4 = g->color && (cull & GFX_MSAA);
-    if (ms4 && !gfx_ms_targets()) goto done;
+    uint32_t nsamp = g->color ? gfx_samples(cull) : 1u;
+    int ms4 = nsamp > 1;
+    if (ms4 && !gfx_ms_targets(nsamp)) goto done;
     color = gfx_rt_color; depth = gfx_rt_depth;
     if (g->fb && g->fb_gen != gfx_rt_gen) { vkDestroyFramebuffer(vk_dev, g->fb, NULL); g->fb = 0; }
     if (!g->fb) {

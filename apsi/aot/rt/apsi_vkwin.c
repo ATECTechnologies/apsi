@@ -86,9 +86,51 @@ static LRESULT CALLBACK gwin_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, m, wp, lp);
 }
 
+/* sharp on every screen: the process says it draws per-monitor DPI itself (Windows 10 1703+; else system DPI),
+   so Windows does not stretch a small picture; the window's size is in 96-DPI units, as on a 100 % screen, and
+   becomes that many more pixels on a scaled one (win.size() gives the pixels) */
+static double gwin_dpi_scale(void) {
+    static double scale;
+    if (scale > 0) return scale;
+    scale = 1.0;
+    HMODULE u = LoadLibraryA("user32.dll");
+    if (!u) return scale;
+    typedef BOOL (*SetCtx)(HANDLE);
+    typedef BOOL (*SetAware)(void);
+    typedef UINT (*GetDpi)(void);
+    SetCtx set_ctx = (SetCtx)GetProcAddress(u, "SetProcessDpiAwarenessContext");
+    if (!set_ctx || !set_ctx((HANDLE)(intptr_t)-4)) {         /* PER_MONITOR_AWARE_V2, else the older call */
+        SetAware set_aware = (SetAware)GetProcAddress(u, "SetProcessDPIAware");
+        if (set_aware) set_aware();
+    }
+    GetDpi get_dpi = (GetDpi)GetProcAddress(u, "GetDpiForSystem");
+    if (get_dpi) { UINT d = get_dpi(); if (d >= 96 && d <= 960) scale = d / 96.0; }
+    return scale;
+}
+
+/* the screen's refresh rate (Hz) where the window is, or 0 */
+static int gwin_refresh(GWin *g) {
+    HMODULE u = LoadLibraryA("user32.dll"), gd = LoadLibraryA("gdi32.dll");
+    if (!u || !gd) return 0;
+    typedef HDC (*GetDCf)(HWND);
+    typedef int (*RelDCf)(HWND, HDC);
+    typedef int (*Capsf)(HDC, int);
+    GetDCf getdc = (GetDCf)GetProcAddress(u, "GetDC");
+    RelDCf reldc = (RelDCf)GetProcAddress(u, "ReleaseDC");
+    Capsf caps = (Capsf)GetProcAddress(gd, "GetDeviceCaps");
+    if (!getdc || !reldc || !caps) return 0;
+    HDC dc = getdc((HWND)g->hwnd);
+    if (!dc) return 0;
+    int hz = caps(dc, 116 /* VREFRESH */);
+    reldc((HWND)g->hwnd, dc);
+    return hz > 1 ? hz : 0;
+}
+
 static int gwin_create(GWin *g, const char *title, int w, int h) {
     static int registered;
     HINSTANCE inst = GetModuleHandleW(NULL);
+    double ds = gwin_dpi_scale();
+    w = (int)(w * ds + 0.5); h = (int)(h * ds + 0.5);
     if (!registered) {
         WNDCLASSEXW wc;
         memset(&wc, 0, sizeof wc);
@@ -389,6 +431,17 @@ void apsi_win_mouse(int id, double *x, double *y, int *buttons, int *pressed, do
 }
 
 void apsi_win_size(int id, int *w, int *h) { GWin *g = gwin_get(id); *w = g ? g->w : 0; *h = g ? g->h : 0; }
+
+/* the refresh rate (Hz) of the screen the window is on, 0 when the system does not say (then 60 is assumed) */
+int apsi_win_refresh(int id) {
+    GWin *g = gwin_get(id);
+    if (!g) return 0;
+#if defined(_WIN32)
+    return gwin_refresh(g);
+#else
+    return 0;
+#endif
+}
 
 void apsi_win_title(int id, const char *t) { GWin *g = gwin_get(id); if (g) gwin_title(g, t); }
 

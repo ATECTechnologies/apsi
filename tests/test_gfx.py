@@ -101,13 +101,14 @@ def test_kept_shadow_map_matches_the_read_back_one():
 
 def test_reverse_z_keeps_far_surfaces_apart():
     r = run(os.path.join(HERE, "zfight.apsi"))
-    assert "standard: wrong pixels 4096" in r.stdout and "reverse-z: wrong pixels 0" in r.stdout
+    assert r.returncode == 0, r.stderr
+    assert "reverse-z: wrong pixels 0" in r.stdout, r.stdout             # (how wrong standard depth is varies by card)
 
 
 def test_3d_math():
     r = run(os.path.join(HERE, "m3d.apsi"))
     assert r.returncode == 0, r.stderr
-    out = r.stdout.splitlines()
+    out = r.stdout.replace("-0.,", "0.,").replace("[-0.", "[0.").replace(" -0.]", " 0.]").splitlines()   # (-0 = 0)
     assert out[0] == "[0., 1., 0.]" and out[1] == "[0., 0., 1.]" and out[4] == "[5., 4., -3., 1.]"
     assert out[5] == "1.0 1e-06"
 

@@ -67,6 +67,12 @@ def main():
     t0 = time.time()
     print(f"Apsi quick check - {sys.platform} - Python {sys.version.split()[0]} - {ROOT}", flush=True)
 
+    @item("warm: the runtime for Linux, Windows, macOS at once")
+    def _():
+        r = run([PY, "-m", "apsi", "native", "warm", "all"], timeout=1800)
+        assert r.returncode == 0, r.stderr[-800:]
+        return r.stdout.strip().replace("apsi native warm: ", "")
+
     @item("smoke: run = run --python = native")
     def _():
         p = os.path.join(tmp, "smoke.apsi")

@@ -300,8 +300,8 @@ BI(lb_gfx_win_size) {
     (void)self; (void)kw; (void)n;
     int w, h;
     apsi_win_size((int)a[0].i, &w, &h);
-    AV items[2] = {a_int(w), a_int(h)};
-    return a_tuple(2, items);
+    AV items[3] = {a_int(w), a_int(h), a_int(apsi_win_refresh((int)a[0].i))};   /* (the screen's Hz third) */
+    return a_tuple(3, items);
 }
 BI(lb_gfx_win_title) { (void)self; (void)kw; (void)n; apsi_win_title((int)a[0].i, STR(a[1])->s); return A_NONE; }
 BI(lb_gfx_win_close) { (void)self; (void)kw; (void)n; apsi_win_close((int)a[0].i); return A_NONE; }

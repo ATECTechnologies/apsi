@@ -168,13 +168,17 @@ class Asm:
     def label(self, name, keep=False):
         j = getattr(self, "last_jmp", None)            # a jump to the very next instruction: dropped
         if j is not None and j[0] + 5 == len(self.b) and j[1] == name and self.fix and self.fix[-1][0] == j[0] + 1:
+            end = j[0] + 5
             del self.b[j[0]:]
             self.fix.pop()
-            for k, v in self.labels.items():           # labels placed after the jump's start now point here
-                if v > j[0]:
+            by_pos = self.__dict__.setdefault("by_pos", {})
+            for k in by_pos.pop(end, ()):                # labels placed after the jump's start (only at its end:
+                if self.labels.get(k) == end:            # nothing is inside a jump) now point here
                     self.labels[k] = j[0]
+                    by_pos.setdefault(j[0], []).append(k)
         self.last_jmp = None
         self.labels[name] = len(self.b)
+        self.__dict__.setdefault("by_pos", {}).setdefault(len(self.b), []).append(name)
         if not keep:
             self.nlabels = getattr(self, "nlabels", 0) + 1   # a register's value from before a label is not known
 

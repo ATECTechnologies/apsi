@@ -637,6 +637,17 @@ def cmd_native(args):
     import json
     from . import native as nat
     action = args.action
+    if action == "warm":                    # the runtime for this system (or all three) built now, side by side
+        from .aot import anx_build as AB
+        from .aot.build import _cache_root
+        names = [args.file] if args.file else []
+        if args.function:
+            names.append(args.function)
+        targets = ["linux", "windows", "macos"] if names[:1] == ["all"] else (names or None)
+        secs, n = AB.warm(_cache_root(), targets)
+        print(f"apsi native warm: {n} runtime files built in {secs:.1f} s" if n else
+              "apsi native warm: the runtime is already built")
+        return 0
     if action == "info":
         from .native.gpu import info as ginfo
         out = nat.info()
@@ -1345,9 +1356,10 @@ def _parser(light=False):
     p.set_defaults(fn=lambda a: __import__("apsi.debugger", fromlist=["cmd_debug"]).cmd_debug(a))
     p = sub.add_parser("dap", help="the Debug Adapter Protocol server (VS Code starts it for F5)")
     p.set_defaults(fn=lambda a: __import__("apsi.debugger", fromlist=["cmd_dap"]).cmd_dap(a))
-    p = sub.add_parser("native", help="native compiler: info, explain FILE, ir FILE [FN], asm FILE [FN], clear-cache")
-    p.add_argument("action", choices=["info", "explain", "ir", "asm", "clear-cache"])
-    p.add_argument("file", nargs="?", help="program to run (explain / ir / asm)")
+    p = sub.add_parser("native", help="native compiler: info, explain FILE, ir FILE [FN], asm FILE [FN], clear-cache, "
+                                      "warm [all | linux windows macos]")
+    p.add_argument("action", choices=["info", "explain", "ir", "asm", "clear-cache", "warm"])
+    p.add_argument("file", nargs="?", help="program to run (explain / ir / asm); warm: all, or a system")
     p.add_argument("function", nargs="?", help="function name (ir / asm; default: the first one)")
     p.add_argument("--all", action="store_true", help="try every function, as apsi run --native does")
     p.add_argument("--json", action="store_true", help="machine-readable output (info)")

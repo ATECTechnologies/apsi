@@ -88,6 +88,8 @@ def _setup(L):
     L.apsi_win_key.restype = i32
     L.apsi_win_mouse.argtypes = [i32, P, P, P, P, P]
     L.apsi_win_size.argtypes = [i32, P, P]
+    L.apsi_win_refresh.argtypes = [i32]
+    L.apsi_win_refresh.restype = i32
     L.apsi_win_title.argtypes = [i32, ctypes.c_char_p]
     L.apsi_win_close.argtypes = [i32]
     L.apsi_win_present.argtypes = [i32, P, sz, P, sz, P, u32, u32, i32, P, P, P, P, P, P, i32]
@@ -241,11 +243,11 @@ GFX_CULL, GFX_REVERSE_Z, GFX_BLEND, GFX_ADD, GFX_NO_DEPTH, GFX_MSAA = 1, 2, 4, 8
 
 
 def _flags(cull, reverse_z, blend, depth, aa=1):
-    on = aa is True or (not isinstance(aa, bool) and aa == 4)          # (1 == True in Python: aa=1 is off)
-    if not on and not (aa is None or aa is False or aa == 1):
-        raise RuntimeErr(f"gfx: aa is 1 (off) or 4 (4 samples a pixel), not {aa!r}")
+    n = 4 if aa is True else 1 if aa is None or aa is False else aa     # (1 == True in Python: aa=1 is off)
+    if n not in (1, 2, 4, 8, 16):
+        raise RuntimeErr(f"gfx: aa is 1 (off), 2, 4, 8 or 16 samples a pixel (the card's most if fewer), not {aa!r}")
     f = (GFX_CULL if cull else 0) | (GFX_REVERSE_Z if reverse_z else 0) | (0 if depth else GFX_NO_DEPTH) | \
-        (GFX_MSAA if on else 0)
+        ((GFX_MSAA | (n << 8)) if n > 1 else 0)
     if blend in (None, False, "none"):
         return f
     if blend in ("alpha", True):
@@ -501,7 +503,8 @@ class Window:
 
     def __init__(self, title="Apsi", width=1280, height=720, vsync=True, aa=1, max_fps=0):
         self.aa = aa
-        self.max_fps = float(max_fps or 0)
+        self._max_fps_arg = max_fps
+        self.max_fps = 0.0 if max_fps in ("screen", "display") else float(max_fps or 0)
         self._t_last = self._t_next = 0
         self._dt = 0.0
         self._ms = 0.0
@@ -511,6 +514,8 @@ class Window:
             msg = (L.apsi_vk_error() or b"").decode(errors="replace")
             raise RuntimeErr(f"gfx.window: {msg}")
         self._frames = 0
+        if self._max_fps_arg in ("screen", "display"):         # paced to the screen's own rate, whatever it is
+            self.max_fps = float(self.refresh_rate())
 
     def open(self):
         """handles the window's events; false once it was closed"""
@@ -559,6 +564,12 @@ class Window:
         w, h = ctypes.c_int(), ctypes.c_int()
         _lib.apsi_win_size(self.id, ctypes.byref(w), ctypes.byref(h))
         return (w.value, h.value)
+
+    def refresh_rate(self):
+        """the Hz of the screen the window is on (30, 60, 90, 120, 144, 165, 240, ...); 60 when the system does
+        not say"""
+        hz = _lib.apsi_win_refresh(self.id)
+        return hz if hz > 0 else 60
 
     def title(self, text):
         _lib.apsi_win_title(self.id, str(text).encode())
@@ -615,8 +626,10 @@ class Window:
 
 
 def window(title="Apsi", width=1280, height=720, vsync=True, aa=1, max_fps=0):
-    """aa=4: every frame anti-aliased (4 samples a pixel); max_fps: frames paced to at most this rate (steady frame
-    times without vsync); win.dt() / win.fps() / win.frame_ms() measure it"""
+    """aa=2/4/8/16: every frame anti-aliased (samples a pixel; the card's most if fewer); max_fps: frames paced to
+    at most this rate (30, 60, 120, 144, 165, 240, ... steady frame times without vsync), or "screen": the screen's
+    own rate (win.refresh_rate()); vsync=true follows the screen at any rate; win.dt() / win.fps() / win.frame_ms()
+    measure it. The size is in 96-DPI units: sharp on a scaled (high-DPI) screen, win.size() gives the pixels"""
     return Window(title, width, height, vsync, aa, max_fps)
 
 

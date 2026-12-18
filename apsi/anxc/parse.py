@@ -1495,6 +1495,7 @@ class Parser:
                 return self.num(0, self.t_int)
             o = self.string_obj(data)
             o.ty = self.tgt.array(self.tgt.make("short" if wide == 2 else "int", True), len(data) // wide)
+            o.align = max(getattr(o, "align", 1) or 1, wide)   # (Windows refuses a wide string at an odd address: 998)
             return N("var", o.ty, tok=t, val=o)
         if k == "str":
             self.pos -= 1
