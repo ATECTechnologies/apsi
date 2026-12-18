@@ -130,6 +130,7 @@ static int spv_vertex_inputs(const uint32_t *w, size_t nwords, uint32_t *comps, 
 #define GFX_BLEND 4         /* alpha blending (src * a + dst * (1 - a)) */
 #define GFX_ADD 8           /* additive blending (lights) */
 #define GFX_NO_DEPTH 16     /* no depth test or write (2D in drawing order) */
+#define GFX_MSAA 32         /* 4 samples a pixel, resolved into the picture: smooth edges (anti-aliasing) */
 typedef struct { uint64_t hv, hf; size_t nv, nf; uint32_t vfloats; int nres; int kinds[32]; int cull, color;
                  VkShaderModule vm, fm; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkRenderPass rp;
                  VkPipeline pipe; VkDescriptorPool dpool; VkFramebuffer fb; uint64_t fb_gen; } GPipe;
@@ -172,27 +173,40 @@ static GPipe *gfx_pipe(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_
     vkCreatePipelineLayout(vk_dev, &pli, NULL, &g->pl);
     /* the render pass: a float RGBA color target (when there is a fragment stage) and a depth target, both kept
        for reading back */
-    VkAttachmentDescription at[2];
+    VkAttachmentDescription at[3];
     memset(at, 0, sizeof at);
     uint32_t na = 0;
-    VkAttachmentReference cref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, dref;
+    int ms4 = g->color && (cull & GFX_MSAA);
+    uint32_t samples = ms4 ? 4u : (uint32_t)VK_SAMPLE_COUNT_1_BIT;
+    VkAttachmentReference cref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, dref, rref = {2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     if (g->color) {
-        at[0].format = VK_FORMAT_R32G32B32A32_SFLOAT; at[0].samples = VK_SAMPLE_COUNT_1_BIT;
-        at[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; at[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        at[0].format = VK_FORMAT_R32G32B32A32_SFLOAT; at[0].samples = samples;
+        at[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        at[0].storeOp = ms4 ? 1 /* DONT_CARE: resolved */ : VK_ATTACHMENT_STORE_OP_STORE;
         at[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        at[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; at[0].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        at[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        at[0].finalLayout = ms4 ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         na = 1;
     }
-    at[na].format = gfx_depth_fmt; at[na].samples = VK_SAMPLE_COUNT_1_BIT;
-    at[na].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; at[na].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    at[na].format = gfx_depth_fmt; at[na].samples = samples;
+    at[na].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; at[na].storeOp = ms4 ? 1 : VK_ATTACHMENT_STORE_OP_STORE;
     at[na].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[na].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    at[na].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; at[na].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    at[na].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    at[na].finalLayout = ms4 ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     dref.attachment = na; dref.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     na++;
+    if (ms4) {                                         /* the picture: the samples averaged at the end of the pass */
+        at[2].format = VK_FORMAT_R32G32B32A32_SFLOAT; at[2].samples = VK_SAMPLE_COUNT_1_BIT;
+        at[2].loadOp = 2 /* DONT_CARE */; at[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        at[2].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[2].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        at[2].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; at[2].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        na = 3;
+    }
     VkSubpassDescription sub;
     memset(&sub, 0, sizeof sub);
     sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     sub.colorAttachmentCount = g->color ? 1 : 0; sub.pColorAttachments = g->color ? &cref : NULL;
+    sub.pResolveAttachments = ms4 ? &rref : NULL;
     sub.pDepthStencilAttachment = &dref;
     VkSubpassDependency dep = {0, ~0u, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                                VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -228,7 +242,7 @@ static GPipe *gfx_pipe(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_
     rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo ms;
     memset(&ms, 0, sizeof ms);
-    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO; ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO; ms.rasterizationSamples = samples;
     VkPipelineDepthStencilStateCreateInfo ds;
     memset(&ds, 0, sizeof ds);
     ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
@@ -272,13 +286,17 @@ static GPipe *gfx_pipe(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_
 
 typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; } GImg;
 
+static int gimg_new_ms(uint32_t w, uint32_t h, int32_t fmt, VkFlags usage, VkFlags aspect, uint32_t samples, GImg *o);
 static int gimg_new(uint32_t w, uint32_t h, int32_t fmt, VkFlags usage, VkFlags aspect, GImg *o) {
+    return gimg_new_ms(w, h, fmt, usage, aspect, VK_SAMPLE_COUNT_1_BIT, o);
+}
+static int gimg_new_ms(uint32_t w, uint32_t h, int32_t fmt, VkFlags usage, VkFlags aspect, uint32_t samples, GImg *o) {
     memset(o, 0, sizeof *o);
     VkImageCreateInfo ici;
     memset(&ici, 0, sizeof ici);
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO; ici.imageType = VK_IMAGE_TYPE_2D; ici.format = fmt;
     ici.extent.width = w; ici.extent.height = h; ici.extent.depth = 1; ici.mipLevels = 1; ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT; ici.tiling = VK_IMAGE_TILING_OPTIMAL; ici.usage = usage;
+    ici.samples = samples; ici.tiling = VK_IMAGE_TILING_OPTIMAL; ici.usage = usage;
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(vk_dev, &ici, NULL, &o->img) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: a %ux%u image", w, h); return 0; }
     VkMemoryRequirements mr;
@@ -332,14 +350,29 @@ static void gfx_frame_retire(GFrame *f) {
 static void gfx_drain(void) { for (int k = 0; k < GFX_FRAMES; k++) gfx_frame_retire(&gfx_fr[k]); }
 
 /* ---- the render targets (float color, depth), kept while draws keep their size */
-static GImg gfx_rt_color, gfx_rt_depth;
+static GImg gfx_rt_color, gfx_rt_depth, gfx_rt_mscolor, gfx_rt_msdepth;
 static uint32_t gfx_rt_w, gfx_rt_h;
 static uint64_t gfx_rt_gen;
+
+/* the 4-sample color and depth targets (anti-aliasing): made the first time a draw asks, at the current size */
+static int gfx_ms_targets(void) {
+    if (gfx_rt_mscolor.img) return 1;
+    if (!gimg_new_ms(gfx_rt_w, gfx_rt_h, VK_FORMAT_R32G32B32A32_SFLOAT,
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | 0x80 /* TRANSIENT */, VK_IMAGE_ASPECT_COLOR_BIT, 4,
+                     &gfx_rt_mscolor) ||
+        !gimg_new_ms(gfx_rt_w, gfx_rt_h, gfx_depth_fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | 0x80,
+                     VK_IMAGE_ASPECT_DEPTH_BIT, 4, &gfx_rt_msdepth)) {
+        gimg_free(&gfx_rt_mscolor); gimg_free(&gfx_rt_msdepth);
+        snprintf(vk_err, sizeof vk_err, "Vulkan: 4-sample targets (anti-aliasing) on %.120s", vk_props.deviceName);
+        return 0;
+    }
+    return 1;
+}
 
 static int gfx_targets(uint32_t w, uint32_t h) {
     if (gfx_rt_color.img && gfx_rt_w == w && gfx_rt_h == h) return 1;
     gfx_drain();
-    gimg_free(&gfx_rt_color); gimg_free(&gfx_rt_depth);
+    gimg_free(&gfx_rt_color); gimg_free(&gfx_rt_depth); gimg_free(&gfx_rt_mscolor); gimg_free(&gfx_rt_msdepth);
     gfx_rt_gen++;
     gfx_rt_w = gfx_rt_h = 0;
     if (!gimg_new(w, h, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -506,13 +539,21 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     }
     /* the render targets and the framebuffer are kept while the size stays the same (a game's frames) */
     if (!gfx_targets(w, h)) goto done;
+    int ms4 = g->color && (cull & GFX_MSAA);
+    if (ms4 && (depth_out || depth_keep)) {
+        snprintf(vk_err, sizeof vk_err, "draw: anti-aliasing (aa=4) keeps no depth; draw the depth without it"); goto done;
+    }
+    if (ms4 && !gfx_ms_targets()) goto done;
     color = gfx_rt_color; depth = gfx_rt_depth;
     if (g->fb && g->fb_gen != gfx_rt_gen) { vkDestroyFramebuffer(vk_dev, g->fb, NULL); g->fb = 0; }
     if (!g->fb) {
-        VkImageView views[2];
+        VkImageView views[3];
         uint32_t nview = 0;
+        if (ms4) { views[0] = gfx_rt_mscolor.view; views[1] = gfx_rt_msdepth.view; views[2] = color.view; nview = 3; }
+        else {
         if (g->color) views[nview++] = color.view;
         views[nview++] = depth.view;
+        }
         VkFramebufferCreateInfo fci = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, g->rp, nview, views, w, h, 1};
         if (vkCreateFramebuffer(vk_dev, &fci, NULL, &g->fb) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: framebuffer"); goto done; }
         g->fb_gen = gfx_rt_gen;

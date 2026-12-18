@@ -119,7 +119,7 @@ def test_2d_light_with_soft_shadows_from_a_distance_field():
                                      "open side lit true", "soft penumbra true"]
 
 
-@pytest.mark.parametrize("prog", ["triangle", "shadow", "texture", "zfight", "m3d", "light2d"])
+@pytest.mark.parametrize("prog", ["triangle", "shadow", "texture", "zfight", "m3d", "light2d", "aa"])
 def test_compiled_programs_draw_the_same(tmp_path, prog):
     """apsi build --native: the C runtime reads each binding from Apsi's SPIR-V; same output as apsi run"""
     want = run(os.path.join(HERE, f"{prog}.apsi"))
@@ -130,3 +130,33 @@ def test_compiled_programs_draw_the_same(tmp_path, prog):
     got = subprocess.run([str(out / prog)], capture_output=True, text=True, timeout=300)
     assert got.returncode == 0, got.stderr
     assert got.stdout == want.stdout
+
+
+AA = """use gfx
+@vertex
+fn vs(pos: Vec2):
+    return vec4(pos, 0.5, 1.0)
+@fragment
+fn fs() -> Vec4:
+    return vec4(1.0, 1.0, 1.0, 1.0)
+let tri = [[-0.9, -0.7], [0.8, -0.9], [0.1, 0.85]]
+for aa in [1, 4]:
+    let img = gfx.draw(vs, fs, tri, {}, 64, 64, clear=[0.0, 0.0, 0.0, 1.0], aa=aa)
+    var part = 0
+    var levels = {}
+    for y in range(64):
+        for x in range(64):
+            let r = img[y, x, 0]
+            if r > 0.01 and r < 0.99:
+                part += 1
+                levels[round(r * 4)] = 1
+    print(aa, part > 0, sorted(levels.keys()))
+"""
+
+
+def test_anti_aliasing_smooths_edges(tmp_path):
+    r = run(AA, tmp_path)
+    assert r.returncode == 0, r.stderr
+    off, on = r.stdout.splitlines()
+    assert off == "1 false []"                                     # every pixel in or out
+    assert on.startswith("4 true") and set(eval(on.split(" ", 2)[2])) <= {1, 2, 3}   # 1/4, 2/4, 3/4 covered

@@ -237,11 +237,15 @@ def texture(image):
     return Texture(k, w, h)
 
 
-GFX_CULL, GFX_REVERSE_Z, GFX_BLEND, GFX_ADD, GFX_NO_DEPTH = 1, 2, 4, 8, 16
+GFX_CULL, GFX_REVERSE_Z, GFX_BLEND, GFX_ADD, GFX_NO_DEPTH, GFX_MSAA = 1, 2, 4, 8, 16, 32
 
 
-def _flags(cull, reverse_z, blend, depth):
-    f = (GFX_CULL if cull else 0) | (GFX_REVERSE_Z if reverse_z else 0) | (0 if depth else GFX_NO_DEPTH)
+def _flags(cull, reverse_z, blend, depth, aa=1):
+    on = aa is True or (not isinstance(aa, bool) and aa == 4)          # (1 == True in Python: aa=1 is off)
+    if not on and not (aa is None or aa is False or aa == 1):
+        raise RuntimeErr(f"gfx: aa is 1 (off) or 4 (4 samples a pixel), not {aa!r}")
+    f = (GFX_CULL if cull else 0) | (GFX_REVERSE_Z if reverse_z else 0) | (0 if depth else GFX_NO_DEPTH) | \
+        (GFX_MSAA if on else 0)
     if blend in (None, False, "none"):
         return f
     if blend in ("alpha", True):
@@ -329,12 +333,12 @@ def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color, k
 
 
 def draw(vs, fs, vertices, resources=None, width=256, height=256, clear=None, cull=False, keep=False,
-         reverse_z=False, blend=None, depth=True):
+         reverse_z=False, blend=None, depth=True, aa=1):
     """the picture (height, width, 4 floats, HDR kept) of triangles drawn with the stages vs and fs;
     keep=true: a Texture on the card instead (for a next pass), nothing comes back to the processor;
     reverse_z=true: with perspective_reverse_z (depth 1 near .. 0 far); blend="alpha" / "add"; depth=false: 2D,
-    in drawing order"""
-    return _draw(vs, fs, vertices, resources or {}, width, height, clear, _flags(cull, reverse_z, blend, depth),
+    in drawing order; aa=4: anti-aliasing, 4 samples a pixel (smooth edges; the card averages them)"""
+    return _draw(vs, fs, vertices, resources or {}, width, height, clear, _flags(cull, reverse_z, blend, depth, aa),
                  True, keep)
 
 
@@ -477,7 +481,8 @@ def look_at_relative(eye, target, up):
 class Window:
     """a window drawn with Vulkan: `while win.open():` ... `win.present(vs, fs, vertices, resources)`"""
 
-    def __init__(self, title="Apsi", width=1280, height=720, vsync=True):
+    def __init__(self, title="Apsi", width=1280, height=720, vsync=True, aa=1):
+        self.aa = aa
         L = _load()
         self.id = L.apsi_win_open(str(title).encode(), int(width), int(height), 1 if vsync else 0)
         if self.id <= 0:
@@ -537,10 +542,10 @@ class Window:
         _lib.apsi_win_title(self.id, str(text).encode())
 
     def present(self, vs, fs, vertices, resources=None, clear=None, cull=False, reverse_z=False, blend=None,
-                depth=True):
-        """draw a frame at the window's size and show it"""
-        _draw(vs, fs, vertices, resources or {}, 0, 0, clear, _flags(cull, reverse_z, blend, depth), True,
-              window=self.id)
+                depth=True, aa=None):
+        """draw a frame at the window's size and show it (aa=4: anti-aliased; the window's own aa otherwise)"""
+        _draw(vs, fs, vertices, resources or {}, 0, 0, clear,
+              _flags(cull, reverse_z, blend, depth, self.aa if aa is None else aa), True, window=self.id)
         self._frames += 1
 
     def close(self):
@@ -555,8 +560,9 @@ class Window:
             pass
 
 
-def window(title="Apsi", width=1280, height=720, vsync=True):
-    return Window(title, width, height, vsync)
+def window(title="Apsi", width=1280, height=720, vsync=True, aa=1):
+    """aa=4: every frame anti-aliased (4 samples a pixel)"""
+    return Window(title, width, height, vsync, aa)
 
 
 # ---------------------------------------------------------------- 2D

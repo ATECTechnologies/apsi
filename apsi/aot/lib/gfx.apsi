@@ -21,8 +21,15 @@ fn _shape_hw(image):
     return (shape(t)[0], shape(t)[1])
 
 
-fn _flags(cull, reverse_z, blend, depth):
+fn _flags(cull, reverse_z, blend, depth, aa=1):
     var f = 0
+    if type(aa) == "Bool":
+        if aa:
+            f += 32
+    elif aa == 4:
+        f += 32
+    elif aa != 1 and aa != none:
+        raise ValueError(f"gfx: aa is 1 (off) or 4 (4 samples a pixel), not {aa}")
     if cull:
         f += 1
     if reverse_z:
@@ -39,9 +46,9 @@ fn _flags(cull, reverse_z, blend, depth):
 
 
 fn draw(vs, fs, vertices, resources=none, width=256, height=256, clear=none, cull=false, keep=false,
-        reverse_z=false, blend=none, depth=true):
+        reverse_z=false, blend=none, depth=true, aa=1):
     let r = __gfx_draw(vs, fs, vertices, resources if resources != none else {}, width, height, clear,
-                       _flags(cull, reverse_z, blend, depth), keep)
+                       _flags(cull, reverse_z, blend, depth, aa), keep)
     if keep:
         return Texture(r, width, height)
     return r
@@ -238,7 +245,8 @@ fn sdf(mask) = __gfx_sdf(mask)
 
 # ---------------------------------------------------------------- windows (as apsi/gfx.py)
 class Window:
-    fn __init__(self, title="Apsi", width=1280, height=720, vsync=true):
+    fn __init__(self, title="Apsi", width=1280, height=720, vsync=true, aa=1):
+        self.aa = aa
         self.id = __gfx_win_open(str(title), int(width), int(height), vsync)
 
     fn open(self) = self.id > 0 and __gfx_win_poll(self.id)
@@ -257,9 +265,9 @@ class Window:
     fn title(self, text) = __gfx_win_title(self.id, str(text))
 
     fn present(self, vs, fs, vertices, resources=none, clear=none, cull=false, reverse_z=false, blend=none,
-               depth=true):
+               depth=true, aa=none):
         __gfx_draw(vs, fs, vertices, resources if resources != none else {}, 0, 0, clear,
-                   _flags(cull, reverse_z, blend, depth), false, self.id)
+                   _flags(cull, reverse_z, blend, depth, self.aa if aa == none else aa), false, self.id)
 
     fn close(self):
         if self.id > 0:
@@ -267,4 +275,4 @@ class Window:
         self.id = 0
 
 
-fn window(title="Apsi", width=1280, height=720, vsync=true) = Window(title, width, height, vsync)
+fn window(title="Apsi", width=1280, height=720, vsync=true, aa=1) = Window(title, width, height, vsync, aa)

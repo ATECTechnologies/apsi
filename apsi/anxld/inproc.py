@@ -326,11 +326,27 @@ def _pc32(v, target):
 _LOADED = {}
 
 
+def _source_with_includes(path, seen=None):
+    """the text of a C file and of every #include "file" it reaches (the cache key: a changed header rebuilds)"""
+    import re
+    seen = set() if seen is None else seen
+    path = os.path.abspath(path)
+    if path in seen or not os.path.isfile(path):
+        return b""
+    seen.add(path)
+    with open(path, "rb") as fh:
+        src = fh.read()
+    out = [src]
+    for m in re.finditer(rb'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', src, re.M):
+        out.append(_source_with_includes(os.path.join(os.path.dirname(path), m.group(1).decode(errors="replace")),
+                                         seen))
+    return b"\0".join(out)
+
+
 def load_c(path, cache_root=None, defines=None):
     """compile one C file with ANX (once: kept by its text) and load it into this process"""
     from ..aot import anx_build
-    with open(path, "rb") as fh:
-        src = fh.read()
+    src = _source_with_includes(path)
     key = hashlib.sha256(anx_build._tool_hash().encode() + src + repr(sorted((defines or {}).items())).encode()
                          ).hexdigest()[:24]
     if key in _LOADED:
