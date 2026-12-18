@@ -174,8 +174,17 @@ def stored_token(registry):
     return os.environ.get("APSI_TOKEN") or _load_cred().get("tokens", {}).get(registry)
 
 
+def _venv():
+    """the active environment: $VIRTUAL_ENV (a Python-style .venv that is switched on), else none"""
+    v = os.environ.get("VIRTUAL_ENV") or os.environ.get("APSI_ENV")
+    return v if v and os.path.isdir(v) else None
+
+
 def package_roots(project_dir=None, include_global=True):
     roots = []
+    venv = _venv()
+    if venv:                                       # an environment switched on: its own folder of libraries first
+        roots.append(os.path.join(venv, "apsi_packages"))
     if project_dir:
         roots.append(os.path.join(project_dir, "apsi_packages"))
     if include_global:
@@ -332,7 +341,14 @@ def pack(root=".", out_dir=None, check=True, quiet=False):
         info = zipfile.ZipInfo("apsil.json", ZIP_TIME)
         info.compress_type = zipfile.ZIP_DEFLATED
         info.external_attr = 0o644 << 16
-        z.writestr(info, json.dumps(manifest, indent=1, sort_keys=True))
+        raw = json.dumps(manifest, indent=1, sort_keys=True)
+        z.writestr(info, raw)
+        sig = _sign_manifest(raw.encode("utf-8"))        # (with your publishing key, when you have one)
+        if sig:
+            info = zipfile.ZipInfo("apsil.sig", ZIP_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            z.writestr(info, sig)
         for f in manifest["files"]:
             info = zipfile.ZipInfo(f["path"], ZIP_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED
@@ -342,7 +358,8 @@ def pack(root=".", out_dir=None, check=True, quiet=False):
     os.replace(tmp, target)
     if not quiet:
         print(f"built {os.path.relpath(target)}  ({_human(os.path.getsize(target))}, {len(manifest['files'])} files, "
-              f"sha256 {_sha256_file(target)[:16]}…)")
+              f"sha256 {_sha256_file(target)[:16]}…" + (f", signed by key {key_id(publisher_key()[0])})" if sig else
+              ", not signed: apsi lib keygen makes a publishing key)"))
     return target
 
 
@@ -399,7 +416,7 @@ def read_manifest(path):
         except (UnicodeDecodeError, ValueError):
             raise PackageError("apsil.json is not valid JSON")
         validate_manifest(man)
-        names = {i.filename for i in z.infolist() if not i.is_dir()} - {"apsil.json"}
+        names = {i.filename for i in z.infolist() if not i.is_dir()} - {"apsil.json", "apsil.sig"}
         listed = {f["path"] for f in man["files"]}
         if names != listed:
             raise PackageError("the archive's files do not match the manifest")
@@ -433,6 +450,169 @@ def validate_manifest(man):
     if not isinstance(man.get("dependencies", {}), dict):
         raise PackageError("dependencies must be a table")
     return man
+
+
+# =============================================================================== security
+# Levels (apsi.toml [security] level, APSI_SECURITY, or --security):
+#   off       the registry's SHA-256 of the file and every file's SHA-256 (as PyPI and npm check)
+#   standard  and: Apsi Guard on the sources, signatures checked when present, a library's publisher key pinned
+#             on first install (a later version signed by another key is refused), names close to a known
+#             library's name refused unless asked for exactly (typosquatting), the lock file's hashes enforced
+#   strict    and: unsigned libraries refused, versions younger than min_age (default 3 days) skipped: a hijacked
+#             publishing token or a worm's release is usually found and pulled within hours
+LEVELS = ("off", "standard", "strict")
+_KNOWN = ("gfx", "web", "nn", "layers", "data", "models", "crypto", "pqc", "rt", "physics", "linalg", "stats", "sci",
+          "signal", "precision", "parallel", "db", "net", "hub", "llm", "gpu", "config", "env", "log", "dataframe",
+          "quantum", "mechanics", "pde", "medical", "special", "memory", "lab", "tokens", "torch", "rl", "assets")
+
+
+def security_settings(project_dir=None, level=None):
+    """(level, min_age seconds, allow) from the argument, APSI_SECURITY, apsi.toml [security], or 'standard'"""
+    sec = {}
+    if project_dir and os.path.isfile(os.path.join(project_dir, "apsi.toml")):
+        try:
+            from .project import read_toml
+            sec = read_toml(os.path.join(project_dir, "apsi.toml")).get("security", {}) or {}
+        except Exception:                          # noqa: BLE001 - an unreadable file: the defaults
+            sec = {}
+    lv = str(level or os.environ.get("APSI_SECURITY") or sec.get("level") or "standard").lower()
+    if lv not in LEVELS:
+        raise PackageError(f"security level '{lv}': choose off, standard or strict")
+    age = sec.get("min_age", "3d" if lv == "strict" else "0")
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*", str(age))
+    if not m:
+        raise PackageError(f"[security] min_age '{age}': a time like 12h or 3d")
+    secs = float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+    return lv, secs, set(sec.get("allow", []) or [])
+
+
+def _distance(a, b):
+    """Damerau-Levenshtein distance (letters swapped count once): how typosquatted names sit next to real ones"""
+    d = {}
+    for i in range(-1, len(a) + 1):
+        d[(i, -1)] = i + 1
+    for j in range(-1, len(b) + 1):
+        d[(-1, j)] = j + 1
+    for i in range(len(a)):
+        for j in range(len(b)):
+            cost = 0 if a[i] == b[j] else 1
+            d[(i, j)] = min(d[(i - 1, j)] + 1, d[(i, j - 1)] + 1, d[(i - 1, j - 1)] + cost)
+            if i and j and a[i] == b[j - 1] and a[i - 1] == b[j]:
+                d[(i, j)] = min(d[(i, j)], d[(i - 2, j - 2)] + 1)
+    return d[(len(a) - 1, len(b) - 1)]
+
+
+def _norm(n):
+    return re.sub(r"[-_.0]", "", n.lower().replace("1", "l").replace("rn", "m"))
+
+
+def lookalike(name, known):
+    """the known name `name` imitates (one letter off, swapped, a dash or a 1-for-l added), or None"""
+    for k in known:
+        if k == name:
+            return None
+    for k in known:
+        if _norm(k) == _norm(name) or (len(k) >= 4 and _distance(name, k) <= (1 if len(k) < 8 else 2)):
+            return k
+    return None
+
+
+def _keys_dir():
+    d = os.path.join(_config_dir(), "keys")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def publisher_key(create=False):
+    """(public, secret) of your ML-DSA-65 publishing key (made with `apsi lib keygen`), or None"""
+    import base64
+    pub, sec = os.path.join(_keys_dir(), "publisher.pub"), os.path.join(_keys_dir(), "publisher.key")
+    if not os.path.isfile(sec):
+        if not create:
+            return None
+        from . import pqc
+        pk, sk = pqc.sign_keypair(3)
+        fd = os.open(sec, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(base64.b64encode(sk).decode())
+        with open(pub, "w") as fh:
+            fh.write(base64.b64encode(pk).decode())
+    return base64.b64decode(open(pub).read()), base64.b64decode(open(sec).read())
+
+
+def key_id(public):
+    return hashlib.sha256(public).hexdigest()[:16]
+
+
+def _sign_manifest(raw):
+    """apsil.sig for the manifest's bytes (the manifest holds every other file's SHA-256: one signature covers all)"""
+    import base64
+    k = publisher_key()
+    if k is None:
+        return None
+    from . import pqc
+    sig = pqc.sign(k[1], hashlib.sha256(raw).digest(), "apsil")
+    return json.dumps({"algorithm": "ML-DSA-65", "public_key": base64.b64encode(k[0]).decode(),
+                       "key_id": key_id(k[0]), "signature": base64.b64encode(sig).decode()}, sort_keys=True)
+
+
+def read_signature(path):
+    """(key_id, public key) when the .apsil is signed and its signature holds; None when unsigned; an error when
+    a signature is there but does not hold"""
+    import base64
+    with zipfile.ZipFile(path) as z:
+        if "apsil.sig" not in z.namelist():
+            return None
+        raw, sig = z.read("apsil.json"), json.loads(z.read("apsil.sig").decode("utf-8"))
+    from . import pqc
+    pk = base64.b64decode(sig.get("public_key", ""))
+    if not pqc.verify(pk, hashlib.sha256(raw).digest(), base64.b64decode(sig.get("signature", "")), "apsil"):
+        raise PackageError(f"{os.path.basename(path)}: the signature does not match the contents (modified after signing)")
+    return key_id(pk), pk
+
+
+def _pins_path():
+    return os.path.join(_config_dir(), "publishers.json")
+
+
+def check_publisher(name, path, level):
+    """the signature, and the publisher pinned on first install: a new key for a known library is refused"""
+    sig = read_signature(path) if level != "off" else None
+    if sig is None:
+        if level == "strict":
+            raise PackageError(f"{name} is not signed (security level strict: only signed libraries)")
+        return None
+    kid = sig[0]
+    try:
+        pins = json.load(open(_pins_path(), encoding="utf-8"))
+    except (OSError, ValueError):
+        pins = {}
+    was = pins.get(name)
+    if was and was != kid:
+        raise PackageError(f"{name} is signed by key {kid}, but earlier versions were signed by {was}: refused (a "
+                           f"stolen publishing token cannot sign with the author's key). If the author changed keys "
+                           f"on purpose: apsi lib trust {name} {kid}")
+    if not was:
+        pins[name] = kid
+        os.makedirs(os.path.dirname(_pins_path()), exist_ok=True)
+        with open(_pins_path(), "w", encoding="utf-8") as fh:
+            json.dump(pins, fh, indent=1, sort_keys=True)
+    return kid
+
+
+def _age_ok(meta, min_age):
+    """a version old enough for the cool-off (no time known: accepted)"""
+    if min_age <= 0:
+        return True
+    ts = meta.get("published") or meta.get("created_at") or meta.get("uploaded")
+    if not ts:
+        return True
+    try:
+        import datetime
+        t = datetime.datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return True
+    return time.time() - t >= min_age
 
 
 # =============================================================================== installing
@@ -482,10 +662,14 @@ def _guard(folder, quiet):
             print(f"    {os.path.basename(f)}:{x.line}: {x.message}")
 
 
-def install_file(path, project_dir=None, global_=False, quiet=False, expected_sha=None):
+def install_file(path, project_dir=None, global_=False, quiet=False, expected_sha=None, level=None):
     man = read_manifest(path)
     if expected_sha and _sha256_file(path) != expected_sha:
         raise PackageError(f"{os.path.basename(path)} does not match the registry's SHA-256 (download damaged)")
+    lv = level or security_settings(project_dir)[0]
+    kid = check_publisher(man["name"], path, lv)
+    if not quiet and lv != "off":
+        print(f"  {man['name']} {man['version']}: " + (f"signed, key {kid}" if kid else "not signed"))
     from . import __version__
     if man.get("apsi") and not satisfies(__version__, man["apsi"]):
         raise PackageError(f"{man['name']} {man['version']} needs Apsi {man['apsi']} (this is {__version__})")
@@ -495,7 +679,8 @@ def install_file(path, project_dir=None, global_=False, quiet=False, expected_sh
     _extract(path, man, dest)
     with open(os.path.join(root, man["name"], "current"), "w", encoding="utf-8") as fh:
         fh.write(man["version"])
-    _guard(dest, quiet)
+    if lv != "off":
+        _guard(dest, quiet)
     if not quiet:
         print(f"installed {man['name']} {man['version']}  →  use {module_name(man['name'])}")
     return man
@@ -539,18 +724,26 @@ def _download(url, dest, size=None, quiet=False):
             sys.stderr.write("\n")
 
 
-def install(requirements, project_dir=None, global_=False, registry=None, upgrade=False, quiet=False, _seen=None):
+def install(requirements, project_dir=None, global_=False, registry=None, upgrade=False, quiet=False, _seen=None,
+            level=None, exact=False):
     """Install requirements ('name', 'name@^1.2', local .apsil paths) and their dependencies."""
     seen = {} if _seen is None else _seen
+    lv, min_age, allow = security_settings(project_dir, level)
+    lock = {}
+    if project_dir and os.path.isfile(os.path.join(project_dir, "apsi-packages.lock")) and lv != "off":
+        try:
+            lock = json.load(open(os.path.join(project_dir, "apsi-packages.lock"), encoding="utf-8")).get("packages", {})
+        except (OSError, ValueError):
+            lock = {}
     have = installed(None if global_ else project_dir, include_global=global_ or not project_dir)
     done = []
     for req in requirements:
         if req.endswith(".apsil") and os.path.isfile(req):
-            man = install_file(req, project_dir, global_, quiet)
+            man = install_file(req, project_dir, global_, quiet, level=lv)
             seen[man["name"]] = man["version"]
             done.append(man)
             done += install([f"{k}@{v}" for k, v in man.get("dependencies", {}).items()], project_dir, global_,
-                            registry, False, quiet, seen)
+                            registry, False, quiet, seen, lv)
             continue
         name, spec = split_requirement(req)
         if name in seen:
@@ -562,8 +755,22 @@ def install(requirements, project_dir=None, global_=False, registry=None, upgrad
             if not quiet:
                 print(f"{name} {have[name][0]} is already installed")
             continue
+        if lv != "off" and name not in have and name not in allow and not exact:
+            twin = lookalike(name, set(_KNOWN) | set(have) | set(lock))
+            if twin:
+                raise PackageError(f"'{name}' looks like '{twin}' (a typosquatted name?). If you really mean {name}: "
+                                   f"apsi install --exact {name}, or [security] allow = [\"{name}\"]")
         info = package_info(name, registry)
         versions = {v["version"]: v for v in info.get("versions", []) if not v.get("yanked")}
+        if name in lock and not upgrade and lv != "off":   # the lock file decides: the same version and contents
+            spec = "=" + lock[name]["version"] if "version" in lock[name] else spec
+        if min_age > 0:                            # the cool-off: versions too young to have been checked by anyone
+            young = [k for k, m in versions.items() if not _age_ok(m, min_age)]
+            for k in young:
+                versions.pop(k)
+            if young and not quiet:
+                print(f"  {name}: skipping {', '.join(sorted(young, key=_key))} (published less than "
+                      f"{min_age / 3600:.0f} h ago; security min_age)")
         v = best_version(list(versions), spec)
         if v is None:
             raise PackageError(f"no version of {name} matches {spec} (available: "
@@ -578,11 +785,17 @@ def install(requirements, project_dir=None, global_=False, registry=None, upgrad
             if not quiet:
                 print(f"downloading {name} {v} ({_human(int(meta.get('size') or 0))})")
             _download(dl, f, meta.get("size"), quiet)
-            man = install_file(f, project_dir, global_, quiet, expected_sha=meta.get("sha256"))
+            man = install_file(f, project_dir, global_, quiet, expected_sha=meta.get("sha256"), level=lv)
+        if name in lock and lv != "off" and lock[name].get("version") == v and lock[name].get("files_sha256"):
+            got = hashlib.sha256(json.dumps(man["files"], sort_keys=True).encode()).hexdigest()
+            if got != lock[name]["files_sha256"]:
+                uninstall(name, project_dir, global_)
+                raise PackageError(f"{name} {v} differs from the version in apsi-packages.lock (same number, other "
+                                   f"contents: refused)")
         seen[name] = v
         done.append(man)
         done += install([f"{k}@{s}" for k, s in man.get("dependencies", {}).items()], project_dir, global_,
-                        registry, False, quiet, seen)
+                        registry, False, quiet, seen, lv)
     return done
 
 
@@ -751,7 +964,8 @@ def cmd_install(args):
             if not reqs:
                 print("apsi.toml has no [dependencies]")
                 return 0
-        install(reqs, proj, args.global_, args.registry, args.upgrade)
+        install(reqs, proj, args.global_, args.registry, args.upgrade, level=args.security,
+                exact=getattr(args, "exact", False))
         if proj and not args.global_:
             write_lock(proj)
         return 0
@@ -803,6 +1017,22 @@ def cmd_search(args):
 def cmd_lib(args):
     try:
         a = args.lib_cmd
+        if a == "keygen":
+            had = publisher_key() is not None
+            pk, _ = publisher_key(create=True)
+            print(("your publishing key is " if had else "made your publishing key: ") + key_id(pk) +
+                  f"  ({os.path.join(_keys_dir(), 'publisher.key')}, keep it private; apsi pack signs with it)")
+            return 0
+        if a == "trust":
+            try:
+                pins = json.load(open(_pins_path(), encoding="utf-8"))
+            except (OSError, ValueError):
+                pins = {}
+            pins[args.name] = args.key_id
+            with open(_pins_path(), "w", encoding="utf-8") as fh:
+                json.dump(pins, fh, indent=1, sort_keys=True)
+            print(f"{args.name}: key {args.key_id} trusted")
+            return 0
         if a == "list":
             pk = installed(_project_dir())
             if not pk:
@@ -849,6 +1079,8 @@ def add_parser(sub):
     p.add_argument("-g", "--global", dest="global_", action="store_true", help="install for your user, not the project")
     p.add_argument("-U", "--upgrade", action="store_true", help="install the newest matching version")
     p.add_argument("--registry", help="registry address (default: https://apsi.dev, or `apsi lib registry`)")
+    p.add_argument("--security", choices=LEVELS, help="off, standard (default) or strict (apsi.toml [security] level)")
+    p.add_argument("--exact", action="store_true", help="the name as given, even if it looks like a known library's")
     p.set_defaults(fn=cmd_install)
     p = sub.add_parser("uninstall", help="remove installed Apsi libraries")
     p.add_argument("packages", nargs="+")
@@ -881,4 +1113,8 @@ def add_parser(sub):
     q.add_argument("--registry")
     q = ls.add_parser("logout", help="forget the stored API token")
     q.add_argument("--registry")
+    ls.add_parser("keygen", help="make your publishing key (ML-DSA-65): apsi pack signs with it")
+    q = ls.add_parser("trust", help="accept a new publisher key for a library (after the author changed keys)")
+    q.add_argument("name")
+    q.add_argument("key_id")
     p.set_defaults(fn=cmd_lib)

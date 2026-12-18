@@ -1585,6 +1585,11 @@ class Gen:
             self.b.call(f, [self.int_cast(self.expr(a[0]), I32, False), self.int_cast(self.expr(a[1]), I32, False),
                             self.b.bitcast(self.expr(a[2]), P8)])
             return ir.Constant(I32, 0)
+        if name == "__builtin_anx_sha256":                      # (ANX x64: SHA-256 blocks with the SHA extensions)
+            f = intr("llvm.anx.sha256", VOID, [P8, P8, I64])
+            self.b.call(f, [self.b.bitcast(self.expr(a[0]), P8), self.b.bitcast(self.expr(a[1]), P8),
+                            self.int_cast(self.expr(a[2]), I64, True)])
+            return ir.Constant(I32, 0)
         if name == "__builtin_anx_pause":                       # (ANX x64: the spin-wait hint)
             self.b.call(intr("llvm.anx.pause", VOID, []), [])
             return ir.Constant(I32, 0)

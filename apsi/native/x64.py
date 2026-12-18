@@ -1488,6 +1488,8 @@ class FnGen:
                     self.slots[("tmp", id(ins))] = self.alloc(16, 16)
                 if _i128_call(ins):
                     self.slots[("tmp", id(ins))] = self.alloc(48, 16)
+                if ins.opname == "call" and getattr(ins.callee, "name", "") == "llvm.anx.sha256":
+                    self.slots[("tmp", id(ins))] = self.alloc(512, 16)
                 if ins.opname == "call" and getattr(ins.callee, "name", "") == "llvm.anx.cpuid":
                     self.slots[("tmp", id(ins))] = self.alloc(32, 16)
                 if ins.opname == "call" and getattr(ins.callee, "name", "").startswith(("llvm.anx.gemmk.",
@@ -3701,6 +3703,105 @@ class FnGen:
         for k in range(2, 16):
             a.raw_rm([0x0F, 0x10], k, RBP, t + 16 * (k - 2), w=False)
 
+    _K256 = (0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+             0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+             0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+             0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+             0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+             0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+             0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+             0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2)
+
+    def sha256_kernel(self, ins, args):
+        """SHA-256 of n 64-byte blocks with the processor's SHA extensions (sha256rnds2 / msg1 / msg2): the state's
+        8 words, then the blocks; the round constants and the byte-order mask are laid out in the slot first.
+        xmm0 the message words (sha256rnds2 takes them there), xmm1-2 the state, xmm3-6 the schedule, xmm7 a
+        temporary, xmm8 the mask, xmm9-10 the state at the block's start (xmm2-10 kept for the function)."""
+        a = self.a
+        if a.pending is not None:
+            a.flush()
+        st, data, nb = args
+        t = self.slots[("tmp", id(ins))]
+        save, kt, mk = t, t + 160, t + 160 + 256
+        for k in range(2, 11):
+            a.raw_rm([0x0F, 0x11], k, RBP, save + 16 * (k - 2), w=False)
+        K = self._K256
+        for i in range(0, 64, 2):
+            a.mov_imm(RAX, K[i] | (K[i + 1] << 32))
+            a.store(RBP, kt + 4 * i, RAX)
+        a.mov_imm(RAX, 0x0405060700010203)
+        a.store(RBP, mk, RAX)
+        a.mov_imm(RAX, 0x0c0d0e0f08090a0b)
+        a.store(RBP, mk + 8, RAX)
+        def op(pre, ops, x, y, imm=None):
+            a._rr(ops, x, y, w=False, pre=pre)
+            if imm is not None:
+                a.b.append(imm)
+        def opm(pre, ops, x, base, disp):
+            a._rm(ops, x, base, disp, w=False, pre=pre)
+        pshufb = lambda x, y: op((0x66,), [0x0F, 0x38, 0x00], x, y)
+        paddd = lambda x, y: op((0x66,), [0x0F, 0xFE], x, y)
+        pshufd = lambda x, y, i: op((0x66,), [0x0F, 0x70], x, y, i)
+        palignr = lambda x, y, i: op((0x66,), [0x0F, 0x3A, 0x0F], x, y, i)
+        pblendw = lambda x, y, i: op((0x66,), [0x0F, 0x3A, 0x0E], x, y, i)
+        movdqa = lambda x, y: op((0x66,), [0x0F, 0x6F], x, y)
+        rnds2 = lambda x, y: op((), [0x0F, 0x38, 0xCB], x, y)
+        msg1 = lambda x, y: op((), [0x0F, 0x38, 0xCC], x, y)
+        msg2 = lambda x, y: op((), [0x0F, 0x38, 0xCD], x, y)
+        load = lambda x, b, d: opm((0xF3,), [0x0F, 0x6F], x, b, d)
+        store = lambda x, b, d: opm((0xF3,), [0x0F, 0x7F], x, b, d)
+        MSG, S0, S1, M, TMP, MASK, SA, SB = 0, 1, 2, (3, 4, 5, 6), 7, 8, 9, 10
+        self.int_into(RAX, st)
+        self.int_into(RDX, data)
+        self.int_into(RCX, nb)
+        load(MASK, RBP, mk)
+        load(S0, RAX, 0)
+        load(S1, RAX, 16)
+        pshufd(TMP, S0, 0xB1)                             # CDAB
+        pshufd(S1, S1, 0x1B)                              # EFGH
+        movdqa(S0, TMP)
+        palignr(S0, S1, 8)                                # ABEF
+        pblendw(S1, TMP, 0xF0)                            # CDGH
+        done, top = self.newlab(), self.newlab()
+        a.alu("test", RCX, RCX)
+        a.jcc(CC["le"], done)
+        a.align16()
+        a.label(top)
+        movdqa(SA, S0)
+        movdqa(SB, S1)
+        for g in range(16):
+            cur, nxt, prv = M[g % 4], M[(g + 1) % 4], M[(g + 3) % 4]
+            if g < 4:
+                load(cur, RDX, 16 * g)
+                pshufb(cur, MASK)
+            movdqa(MSG, cur)
+            opm((0x66,), [0x0F, 0xFE], MSG, RBP, kt + 16 * g)   # paddd xmm0, K[4g..4g+3]
+            rnds2(S1, S0)
+            if 3 <= g <= 14:
+                movdqa(TMP, cur)
+                palignr(TMP, prv, 4)
+                paddd(nxt, TMP)
+                msg2(nxt, cur)
+            pshufd(MSG, MSG, 0x0E)
+            rnds2(S0, S1)
+            if 1 <= g <= 12:
+                msg1(prv, cur)
+        paddd(S0, SA)
+        paddd(S1, SB)
+        a.alu_imm("add", RDX, 64)
+        a.alu_imm("sub", RCX, 1)
+        a.jcc(CC["ne"], top)
+        a.label(done)
+        pshufd(TMP, S0, 0x1B)                             # FEBA
+        pshufd(S1, S1, 0xB1)                              # DCHG
+        movdqa(S0, TMP)
+        pblendw(S0, S1, 0xF0)                             # DCBA
+        palignr(S1, TMP, 8)                               # HGFE
+        store(S0, RAX, 0)
+        store(S1, RAX, 16)
+        for k in range(2, 11):
+            a.raw_rm([0x0F, 0x10], k, RBP, save + 16 * (k - 2), w=False)
+
     def dot_kernel(self, ins, name, args):
         """apsi_gemm.c's dot loop: v0 += a[k..] * b[k..], v1 += a[k+VL..] * b[k+VL..] for `it` steps of two vectors,
         v0 and v1 in ymm0 / ymm1 the whole time (a fused multiply-add where the processor has FMA3)"""
@@ -3814,6 +3915,8 @@ class FnGen:
         if base == "anx" and name.startswith(("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.",
                                                "llvm.anx.vzero.", "llvm.anx.vmuladd.")):
             return self.vector_mem(name, args)
+        if base == "anx" and name == "llvm.anx.sha256":
+            return self.sha256_kernel(ins, args)
         if base == "anx" and name == "llvm.anx.pause":
             if a.pending is not None:
                 a.flush()

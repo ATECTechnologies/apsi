@@ -89,23 +89,30 @@ static const uint32_t k256[64] = {
     0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
     0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
     0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
-static void sha256_block(uint32_t *h, const uint8_t *p) {
-    uint32_t w[64], s[8];
+/* the 64 rounds written out on eight named words (no array shifted each round: they stay in registers), the
+   message schedule kept in a 16-word ring */
+#define S256_R(a, b, c, d, e, f, g, h, i) do { \
+    uint32_t t1_ = h + (ROR32(e, 6) ^ ROR32(e, 11) ^ ROR32(e, 25)) + ((e & f) ^ (~e & g)) + k256[i] + w[(i) & 15]; \
+    uint32_t t2_ = (ROR32(a, 2) ^ ROR32(a, 13) ^ ROR32(a, 22)) + ((a & b) ^ (a & c) ^ (b & c)); \
+    d += t1_; h = t1_ + t2_; } while (0)
+#define S256_W(i) (w[(i) & 15] += (ROR32(w[((i) - 2) & 15], 17) ^ ROR32(w[((i) - 2) & 15], 19) ^ (w[((i) - 2) & 15] >> 10)) \
+    + w[((i) - 7) & 15] + (ROR32(w[((i) - 15) & 15], 7) ^ ROR32(w[((i) - 15) & 15], 18) ^ (w[((i) - 15) & 15] >> 3)))
+static void sha256_block(uint32_t *hs, const uint8_t *p) {
+    uint32_t w[16];
     for (int i = 0; i < 16; i++) w[i] = be32(p + 4 * i);
-    for (int i = 16; i < 64; i++) {
-        uint32_t s0 = ROR32(w[i - 15], 7) ^ ROR32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        uint32_t s1 = ROR32(w[i - 2], 17) ^ ROR32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    uint32_t a = hs[0], b = hs[1], c = hs[2], d = hs[3], e = hs[4], f = hs[5], g = hs[6], h = hs[7];
+    for (int i = 0; i < 64; i += 8) {
+        if (i >= 16) { S256_W(i); S256_W(i + 1); S256_W(i + 2); S256_W(i + 3); S256_W(i + 4); S256_W(i + 5); S256_W(i + 6); S256_W(i + 7); }
+        S256_R(a, b, c, d, e, f, g, h, i);
+        S256_R(h, a, b, c, d, e, f, g, i + 1);
+        S256_R(g, h, a, b, c, d, e, f, i + 2);
+        S256_R(f, g, h, a, b, c, d, e, i + 3);
+        S256_R(e, f, g, h, a, b, c, d, i + 4);
+        S256_R(d, e, f, g, h, a, b, c, i + 5);
+        S256_R(c, d, e, f, g, h, a, b, i + 6);
+        S256_R(b, c, d, e, f, g, h, a, i + 7);
     }
-    memcpy(s, h, sizeof s);
-    for (int i = 0; i < 64; i++) {
-        uint32_t S1 = ROR32(s[4], 6) ^ ROR32(s[4], 11) ^ ROR32(s[4], 25), ch = (s[4] & s[5]) ^ (~s[4] & s[6]);
-        uint32_t t1 = s[7] + S1 + ch + k256[i] + w[i];
-        uint32_t S0 = ROR32(s[0], 2) ^ ROR32(s[0], 13) ^ ROR32(s[0], 22), mj = (s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]);
-        uint32_t t2 = S0 + mj;
-        s[7] = s[6]; s[6] = s[5]; s[5] = s[4]; s[4] = s[3] + t1; s[3] = s[2]; s[2] = s[1]; s[1] = s[0]; s[0] = t1 + t2;
-    }
-    for (int i = 0; i < 8; i++) h[i] += s[i];
+    hs[0] += a; hs[1] += b; hs[2] += c; hs[3] += d; hs[4] += e; hs[5] += f; hs[6] += g; hs[7] += h;
 }
 /* ---- SHA-512 */
 static const uint64_t k512[80] = {
@@ -208,6 +215,19 @@ static void b2s_compress(uint32_t *h, const uint8_t *p, uint32_t t0, uint32_t t1
     for (int i = 0; i < 8; i++) h[i] ^= v[i] ^ v[i + 8];
 }
 
+#if defined(__ANXC__) && defined(__x86_64__)
+/* SHA extensions (cpuid 7: ebx bit 29) with SSSE3 and SSE4.1 (cpuid 1: ecx bits 9 and 19); APSI_SHA_NI=0: never */
+static int sha_ni(void) {
+    static int have = -1;
+    if (have < 0) {
+        uint32_t r[4] = {0}, r7[4] = {0};
+        __builtin_anx_cpuid(1, 0, r); __builtin_anx_cpuid(7, 0, r7);
+        const char *e = getenv("APSI_SHA_NI");
+        have = ((r7[1] >> 29) & 1) && ((r[2] >> 9) & 1) && ((r[2] >> 19) & 1) && !(e && e[0] == '0');
+    }
+    return have;
+}
+#endif
 static void h_init(HCtx *c, int algo) {
     memset(c, 0, sizeof *c); c->algo = algo;
     switch (algo) {
@@ -246,6 +266,11 @@ static void h_update(HCtx *c, const void *data, size_t n) {
     }
     c->total += n;
     if (c->blen) { size_t k = B - c->blen; if (k > n) k = n; memcpy(c->buf + c->blen, p, k); c->blen += k; p += k; n -= k; if (c->blen == B) { h_block(c, c->buf); c->blen = 0; } }
+#if defined(__ANXC__) && defined(__x86_64__)
+    if (c->algo == H_SHA256 && n >= B && sha_ni()) {      /* the processor's SHA extensions: all whole blocks at once */
+        size_t nb = n / B; __builtin_anx_sha256(c->st.s32, p, (int64_t)nb); p += nb * B; n -= nb * B;
+    }
+#endif
     while (n >= B) { h_block(c, p); p += B; n -= B; }
     if (n) { memcpy(c->buf, p, n); c->blen = n; }
 }
