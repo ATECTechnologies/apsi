@@ -53,7 +53,7 @@ typedef struct {
     void *dpy; unsigned long xwin; unsigned long wm_delete;          /* X11 */
     void *hwnd;                                                      /* Win32 */
     VkSurfaceKHR surface; VkSwapchainKHR swap; VkImage imgs[8]; uint32_t nimg; int32_t fmt; uint32_t sw, sh;
-    VkSemaphore acquired[2], done[8]; int stale;          /* per frame in flight; per window image */
+    VkSemaphore acquired[8], done[8]; int stale;          /* per frame in flight; per window image */
 } GWin;
 static GWin gwins[8];
 
@@ -337,7 +337,7 @@ static int gwin_swapchain(GWin *g) {
     vkGetSwapchainImagesKHR(vk_dev, sc, &g->nimg, g->imgs);
     if (!g->acquired[0]) {
         VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0};
-        for (int k = 0; k < 2; k++) vkCreateSemaphore(vk_dev, &si, NULL, &g->acquired[k]);
+        for (int k = 0; k < 8; k++) vkCreateSemaphore(vk_dev, &si, NULL, &g->acquired[k]);
         for (int k = 0; k < 8; k++) vkCreateSemaphore(vk_dev, &si, NULL, &g->done[k]);
     }
     return 1;
@@ -370,8 +370,10 @@ static void gwin_record_blit(GWin *g, VkImage src, uint32_t w, uint32_t h) {
     b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
     b.srcOffsets[1].x = (int32_t)w; b.srcOffsets[1].y = (int32_t)h; b.srcOffsets[1].z = 1;
     b.dstOffsets[1].x = (int32_t)g->sw; b.dstOffsets[1].y = (int32_t)g->sh; b.dstOffsets[1].z = 1;
+    /* the same size: copied as it is; drawn larger (supersampling): filtered down, each window pixel the mean of
+       the pixels it covers (exact at 2x) */
     vkCmdBlitImage(gfx_cbuf, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
-                   VK_FILTER_NEAREST);
+                   (w == g->sw && h == g->sh) ? VK_FILTER_NEAREST : 1 /* LINEAR */);
     gfx_layout(dst, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 }
@@ -451,7 +453,7 @@ void apsi_win_close(int id) {
     vkDeviceWaitIdle(vk_dev);
     if (g->swap) vkDestroySwapchainKHR(vk_dev, g->swap, NULL);
     gfx_drain();
-    for (int k = 0; k < 2; k++) if (g->acquired[k]) vkDestroySemaphore(vk_dev, g->acquired[k], NULL);
+    for (int k = 0; k < 8; k++) if (g->acquired[k]) vkDestroySemaphore(vk_dev, g->acquired[k], NULL);
     for (int k = 0; k < 8; k++) if (g->done[k]) vkDestroySemaphore(vk_dev, g->done[k], NULL);
     if (g->surface) vkDestroySurfaceKHR(vk_inst, g->surface, NULL);
     gwin_destroy(g);

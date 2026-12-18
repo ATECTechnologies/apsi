@@ -156,7 +156,7 @@ fn vs(pos: Vec2):
 fn fs() -> Vec4:
     return vec4(1.0, 1.0, 1.0, 1.0)
 
-let win = gfx.window("paced", 160, 120, vsync=false, aa=4, max_fps=50)
+let win = gfx.window("paced", 160, 120, vsync=false, aa=4, max_fps=50, scale=1.5)
 let tri = [[-0.8, -0.8], [0.8, -0.8], [0.0, 0.8]]
 var frames = 0
 while win.open() and frames < 40:

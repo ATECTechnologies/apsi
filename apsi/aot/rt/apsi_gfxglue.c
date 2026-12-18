@@ -210,7 +210,7 @@ BI(lb_gfx_draw) {
         if (depth_only) depth = (float *)malloc((size_t)(w * h * 4));
         else color = (float *)malloc((size_t)(w * h * 16));
     }
-    int kept = 0;
+    int kept = a[8].t == T_INT && a[8].i > 0 ? (int)a[8].i : 0;    /* (a texture handle: drawn into again) */
     int rc = apsi_vk_draw((const uint32_t *)vs->s, (size_t)vs->len, fs ? (const uint32_t *)fs->s : NULL,
                           fs ? (size_t)fs->len : 0, verts, (uint32_t)nverts, vfloats, nres, kinds, datas, sizes,
                           tw, th, (uint32_t)w, (uint32_t)h, clear, cull, color, depth,

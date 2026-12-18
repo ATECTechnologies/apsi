@@ -37,9 +37,9 @@ static int gfx_state;                                  /* 0 not tried, 1 ready, 
 static VkCommandPool gfx_pool;
 static VkCommandBuffer gfx_cbuf, gfx_cbuf_main;    /* (gfx_cbuf: the one being recorded) */
 
-/* frames in flight: a window's frame is submitted and presented without waiting for it; its buffers, descriptor
-   set and uploaded textures stay alive until the frame two presents later reuses the slot */
-#define GFX_FRAMES 2
+/* frames in flight: a window's frame, and a draw kept on the card (keep=), is submitted without waiting for it; its
+   buffers, descriptor set and uploaded textures stay alive until the slot comes round again */
+#define GFX_FRAMES 4                                    /* (a frame may submit twice: a shadow map, then the picture) */
 typedef struct { VkCommandBuffer cb; VkFence fence; int pending; void *bufs[72]; int nbufs; VkDescriptorSet set;
                  VkDescriptorPool pool; void *tex; int ntex; } GFrame;
 static GFrame gfx_fr[GFX_FRAMES];
@@ -369,20 +369,42 @@ static void gfx_frame_retire(GFrame *f) {
 
 static void gfx_drain(void) { for (int k = 0; k < GFX_FRAMES; k++) gfx_frame_retire(&gfx_fr[k]); }
 
-/* ---- the render targets (float color, depth), kept while draws keep their size */
+/* ---- the render targets (float color, depth; the many-sample ones for anti-aliasing), kept per size: a frame that
+   draws a shadow map (2048 x 2048) and then the picture (the window's size) switches between kept sets, nothing is
+   made again, nothing waits (before: a new size freed and remade the targets, after waiting for every frame) */
+typedef struct { GImg color, depth, msc, msd; uint32_t w, h, ms; uint64_t gen, last; } GTargets;
+#define GFX_TSETS 4
+static GTargets gfx_ts[GFX_TSETS];
+static int gfx_ts_cur = -1;
+static uint64_t gfx_ts_clock, gfx_gen_next = 1;
 static GImg gfx_rt_color, gfx_rt_depth, gfx_rt_mscolor, gfx_rt_msdepth;
 static uint32_t gfx_rt_ms_samples;
 static uint32_t gfx_rt_w, gfx_rt_h;
 static uint64_t gfx_rt_gen;
 
-/* the 4-sample color and depth targets (anti-aliasing): made the first time a draw asks, at the current size */
+static void gfx_ts_save(void) {
+    if (gfx_ts_cur < 0) return;
+    GTargets *t = &gfx_ts[gfx_ts_cur];
+    t->color = gfx_rt_color; t->depth = gfx_rt_depth; t->msc = gfx_rt_mscolor; t->msd = gfx_rt_msdepth;
+    t->ms = gfx_rt_ms_samples; t->w = gfx_rt_w; t->h = gfx_rt_h; t->gen = gfx_rt_gen;
+}
+
+static void gfx_ts_load(int k) {
+    GTargets *t = &gfx_ts[k];
+    gfx_ts_cur = k;
+    gfx_rt_color = t->color; gfx_rt_depth = t->depth; gfx_rt_mscolor = t->msc; gfx_rt_msdepth = t->msd;
+    gfx_rt_ms_samples = t->ms; gfx_rt_w = t->w; gfx_rt_h = t->h; gfx_rt_gen = t->gen;
+    t->last = ++gfx_ts_clock;
+}
+
+/* the many-sample color and depth targets (anti-aliasing) of the current size: made the first time a draw asks */
 static int gfx_ms_targets(uint32_t samples) {
     if (gfx_rt_mscolor.img && gfx_rt_ms_samples == samples) return 1;
     if (gfx_rt_mscolor.img) {                          /* another count: the frames in flight finish first */
         gfx_drain();
         gimg_free(&gfx_rt_mscolor); gimg_free(&gfx_rt_msdepth);
-        gfx_rt_gen++;                                 /* (the framebuffers made with the old ones go) */
     }
+    gfx_rt_gen = gfx_gen_next++;                      /* (the framebuffers made with the old ones go) */
     gfx_rt_ms_samples = samples;
     if (!gimg_new_ms(gfx_rt_w, gfx_rt_h, VK_FORMAT_R32G32B32A32_SFLOAT,
                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | 0x80 /* TRANSIENT */, VK_IMAGE_ASPECT_COLOR_BIT, samples,
@@ -390,26 +412,43 @@ static int gfx_ms_targets(uint32_t samples) {
         !gimg_new_ms(gfx_rt_w, gfx_rt_h, gfx_depth_fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | 0x80,
                      VK_IMAGE_ASPECT_DEPTH_BIT, samples, &gfx_rt_msdepth)) {
         gimg_free(&gfx_rt_mscolor); gimg_free(&gfx_rt_msdepth);
+        gfx_rt_ms_samples = 0;
+        gfx_ts_save();
         snprintf(vk_err, sizeof vk_err, "Vulkan: %u-sample targets (anti-aliasing) on %.120s", samples, vk_props.deviceName);
         return 0;
     }
+    gfx_ts_save();
     return 1;
 }
 
 static int gfx_targets(uint32_t w, uint32_t h) {
-    if (gfx_rt_color.img && gfx_rt_w == w && gfx_rt_h == h) return 1;
-    gfx_drain();
-    gimg_free(&gfx_rt_color); gimg_free(&gfx_rt_depth); gimg_free(&gfx_rt_mscolor); gimg_free(&gfx_rt_msdepth);
-    gfx_rt_gen++;
-    gfx_rt_w = gfx_rt_h = 0;
+    if (gfx_ts_cur >= 0 && gfx_rt_color.img && gfx_rt_w == w && gfx_rt_h == h) { gfx_ts[gfx_ts_cur].last = ++gfx_ts_clock; return 1; }
+    gfx_ts_save();
+    for (int k = 0; k < GFX_TSETS; k++)
+        if (gfx_ts[k].color.img && gfx_ts[k].w == w && gfx_ts[k].h == h) { gfx_ts_load(k); return 1; }
+    int k = 0;                                        /* a free set, else the one used longest ago */
+    for (int i = 0; i < GFX_TSETS; i++) {
+        if (!gfx_ts[i].color.img) { k = i; break; }
+        if (gfx_ts[i].last < gfx_ts[k].last) k = i;
+    }
+    GTargets *t = &gfx_ts[k];
+    if (t->color.img) {                               /* (frames in flight may still draw into it) */
+        gfx_drain();
+        gimg_free(&t->color); gimg_free(&t->depth); gimg_free(&t->msc); gimg_free(&t->msd);
+    }
+    memset(t, 0, sizeof *t);
+    gfx_ts_load(k);
     if (!gimg_new(w, h, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                   VK_IMAGE_ASPECT_COLOR_BIT, &gfx_rt_color) ||
         !gimg_new(w, h, gfx_depth_fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                   VK_IMAGE_ASPECT_DEPTH_BIT, &gfx_rt_depth)) {
         gimg_free(&gfx_rt_color); gimg_free(&gfx_rt_depth);
+        gfx_rt_w = gfx_rt_h = 0;
+        gfx_ts_save();
         return 0;
     }
-    gfx_rt_w = w; gfx_rt_h = h;
+    gfx_rt_w = w; gfx_rt_h = h; gfx_rt_gen = gfx_gen_next++;
+    gfx_ts_save();
     return 1;
 }
 
@@ -437,7 +476,7 @@ static int gtex_fill(VkCommandBuffer cb, VkBuffer src, VkImage img, uint32_t w, 
         rg[r].imageExtent.width = w; rg[r].imageExtent.height = 1; rg[r].imageExtent.depth = 1;
     }
     gfx_layout(img, VK_IMAGE_ASPECT_COLOR_BIT, from, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-               0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+               0, VK_ACCESS_TRANSFER_WRITE_BIT, 0x00010000 /* ALL_COMMANDS: a frame before may still sample it */,
                VK_PIPELINE_STAGE_TRANSFER_BIT);
     vkCmdCopyBufferToImage(gfx_cbuf, src, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, h, rg);
     free(rg);
@@ -534,11 +573,14 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
             snprintf(vk_err, sizeof vk_err, "draw: resource %d is a texture that was freed", i); return -1;
         }
     }
+    /* keep=: a handle given in *color_keep / *depth_keep (> 0) is drawn into again (same size: no new image, no
+       waiting to free the old one); 0 makes a new texture */
+    int reuse_c = color_keep ? *color_keep : 0, reuse_d = depth_keep ? *depth_keep : 0;
     if (color_keep) *color_keep = 0;
     if (depth_keep) *depth_keep = 0;
     /* a window's frame with nothing to read back goes without waiting (frames in flight); anything else waits for
        the frames before it and for itself */
-    int async = gfx_present_to && !color_out && !depth_out && !color_keep && !depth_keep;
+    int async = !color_out && !depth_out && (gfx_present_to || color_keep || depth_keep);   /* nothing to read back */
     GFrame *fr = async ? &gfx_fr[gfx_fr_next] : NULL;
     if (fr) gfx_frame_retire(fr); else gfx_drain();
     gfx_cbuf = fr ? fr->cb : gfx_cbuf_main;
@@ -562,7 +604,7 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     memset(tex, 0, sizeof tex); memset(&color, 0, sizeof color); memset(&depth, 0, sizeof depth);
     VkFramebuffer fb = 0;
     VkDescriptorSet set = 0;
-    int ok = 0, ckslot = -1, dkslot = -1;
+    int ok = 0, ckslot = -1, dkslot = -1, ck_reused = 0, dk_reused = 0;
     VBuf *ck = NULL, *dk = NULL;
     size_t vbytes = (size_t)nverts * vfloats * 4;
     if (vbytes) { if (!vbuf_get(vbytes, 2, &vb)) goto done; memcpy(vb->map, verts, vbytes); }
@@ -585,7 +627,7 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     int ms4 = nsamp > 1;
     if (ms4 && !gfx_ms_targets(nsamp)) goto done;
     color = gfx_rt_color; depth = gfx_rt_depth;
-    if (g->fb && g->fb_gen != gfx_rt_gen) { vkDestroyFramebuffer(vk_dev, g->fb, NULL); g->fb = 0; }
+    if (g->fb && g->fb_gen != gfx_rt_gen) { gfx_drain(); vkDestroyFramebuffer(vk_dev, g->fb, NULL); g->fb = 0; }
     if (!g->fb) {
         VkImageView views[3];
         uint32_t nview = 0;
@@ -605,19 +647,29 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     int kind_keep = mem_device >= 0 ? 1 : 2;
     if (color_keep) {
         if (!g->color) { snprintf(vk_err, sizeof vk_err, "draw: a depth-only draw has no color to keep"); goto done; }
+        if (reuse_c > 0 && reuse_c < 256 && gfx_tex[reuse_c].used && gfx_tex[reuse_c].w == w && gfx_tex[reuse_c].h == h &&
+            gfx_tex[reuse_c].fmt == VK_FORMAT_R32G32B32A32_SFLOAT) {
+            ckslot = reuse_c; ck_reused = 1;
+        } else {
         if ((ckslot = gtex_slot()) < 0) goto done;
         gfx_tex[ckslot].used = 1;
         if (!gimg_new(w, h, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                       VK_IMAGE_ASPECT_COLOR_BIT, &gfx_tex[ckslot].im)) goto done;
+        }
         gfx_tex[ckslot].w = w; gfx_tex[ckslot].h = h; gfx_tex[ckslot].fmt = VK_FORMAT_R32G32B32A32_SFLOAT;
         if (cb) ck = cb; else if (!vbuf_get((size_t)w * h * 16, kind_keep, &ck)) goto done;
     }
     if (depth_keep) {
         int32_t tf = gfx_depth_fmt == VK_FORMAT_D16_UNORM ? 70 /* R16_UNORM */ : VK_FORMAT_R32_SFLOAT;
+        if (reuse_d > 0 && reuse_d < 256 && gfx_tex[reuse_d].used && gfx_tex[reuse_d].w == w && gfx_tex[reuse_d].h == h &&
+            gfx_tex[reuse_d].fmt == tf) {
+            dkslot = reuse_d; dk_reused = 1;
+        } else {
         if ((dkslot = gtex_slot()) < 0) goto done;
         gfx_tex[dkslot].used = 1;
         if (!gimg_new(w, h, tf, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
                       &gfx_tex[dkslot].im)) goto done;
+        }
         gfx_tex[dkslot].w = w; gfx_tex[dkslot].h = h; gfx_tex[dkslot].fmt = tf;
         if (db) dk = db; else if (!vbuf_get(dsize, kind_keep, &dk)) goto done;
     }
@@ -697,6 +749,8 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
         fr->pending = 1;
         if (vb) fr->bufs[fr->nbufs++] = vb;
         for (int i = 0; i < nres; i++) { if (ub[i]) fr->bufs[fr->nbufs++] = ub[i]; if (tb[i]) fr->bufs[fr->nbufs++] = tb[i]; }
+        if (ck && ck != cb) { fr->bufs[fr->nbufs++] = ck; ck = NULL; }     /* (the copies to kept textures) */
+        if (dk && dk != db) { fr->bufs[fr->nbufs++] = dk; dk = NULL; }
         fr->set = set; fr->pool = g->dpool;
         int nt = 0;
         for (int i = 0; i < nres; i++) if (tex[i].img) nt++;
@@ -722,8 +776,8 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     if (depth_keep) *depth_keep = dkslot;
 done:
     if (!ok) {                                        /* nothing half-made stays behind */
-        if (ckslot > 0) { gimg_free(&gfx_tex[ckslot].im); memset(&gfx_tex[ckslot], 0, sizeof gfx_tex[ckslot]); }
-        if (dkslot > 0) { gimg_free(&gfx_tex[dkslot].im); memset(&gfx_tex[dkslot], 0, sizeof gfx_tex[dkslot]); }
+        if (ckslot > 0 && !ck_reused) { gimg_free(&gfx_tex[ckslot].im); memset(&gfx_tex[ckslot], 0, sizeof gfx_tex[ckslot]); }
+        if (dkslot > 0 && !dk_reused) { gimg_free(&gfx_tex[dkslot].im); memset(&gfx_tex[dkslot], 0, sizeof gfx_tex[dkslot]); }
     }
     if (ck && ck != cb) ck->busy = 0;
     if (dk && dk != db) dk->busy = 0;
@@ -807,8 +861,16 @@ int apsi_win_present(int id, const uint32_t *vs, size_t vsn, const uint32_t *fs,
     if (!fs) { snprintf(vk_err, sizeof vk_err, "window: present needs a @fragment stage"); return -1; }
     if (!gwin_swapchain(g)) return g->w && g->h ? -1 : 0;   /* (minimised: skip the frame) */
     gfx_present_to = g;
+    /* supersampling: bits 13..17 hold the render scale in quarters (6 = 1.5x, 8 = 2x): the picture is drawn with
+       that many more pixels each way and filtered down to the window (finer detail, edges inside textures and
+       shaders smooth too); 0 or 4: the window's own pixels */
+    uint32_t q = (uint32_t)(flags >> 13) & 31u, rw = g->sw, rh = g->sh;
+    if (q > 4) {
+        rw = g->sw * q / 4; rh = g->sh * q / 4;
+        if (rw > 16384 || rh > 16384) { rw = g->sw; rh = g->sh; }
+    }
     int rc = apsi_vk_draw(vs, vsn, fs, fsn, verts, nverts, vfloats, nres, kinds, res_data, res_size, tex_w, tex_h,
-                          g->sw, g->sh, clear, flags, NULL, NULL, NULL, NULL);
+                          rw, rh, clear, flags & ~(31 << 13), NULL, NULL, NULL, NULL);
     gfx_present_to = NULL;
     return rc;
 }

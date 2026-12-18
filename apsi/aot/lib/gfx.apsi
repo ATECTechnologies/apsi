@@ -49,16 +49,26 @@ fn _flags(cull, reverse_z, blend, depth, aa=1):
 
 fn draw(vs, fs, vertices, resources=none, width=256, height=256, clear=none, cull=false, keep=false,
         reverse_z=false, blend=none, depth=true, aa=1):
+    let again = isinstance(keep, Texture)
     let r = __gfx_draw(vs, fs, vertices, resources if resources != none else {}, width, height, clear,
-                       _flags(cull, reverse_z, blend, depth, aa), keep)
+                       _flags(cull, reverse_z, blend, depth, aa), keep.handle if again else keep)
+    if again:
+        keep.handle = r
+        return keep
     if keep:
         return Texture(r, width, height)
     return r
 
 
 fn draw_depth(vs, vertices, resources=none, width=1024, height=1024, cull=false, keep=false, reverse_z=false):
+    # keep=true: a new texture on the card; keep=a texture of the same size: drawn into again (a shadow map each
+    # frame without making or freeing anything, and without waiting for the card)
+    let again = isinstance(keep, Texture)
     let r = __gfx_draw(vs, none, vertices, resources if resources != none else {}, width, height, none,
-                       _flags(cull, reverse_z, none, true), keep)
+                       _flags(cull, reverse_z, none, true), keep.handle if again else keep)
+    if again:
+        keep.handle = r
+        return keep
     if keep:
         return Texture(r, width, height)
     return r
@@ -265,8 +275,9 @@ fn sdf(mask) = __gfx_sdf(mask)
 
 # ---------------------------------------------------------------- windows (as apsi/gfx.py)
 class Window:
-    fn __init__(self, title="Apsi", width=1280, height=720, vsync=true, aa=1, max_fps=0):
+    fn __init__(self, title="Apsi", width=1280, height=720, vsync=true, aa=1, max_fps=0, scale=1.0):
         self.aa = aa
+        self.scale = _scale_bits(scale)
         self.max_fps = 0.0 if max_fps == "screen" or max_fps == "display" else float(max_fps if max_fps != none else 0)
         self.t_last = 0
         self.t_next = 0
@@ -298,9 +309,10 @@ class Window:
     fn title(self, text) = __gfx_win_title(self.id, str(text))
 
     fn present(self, vs, fs, vertices, resources=none, clear=none, cull=false, reverse_z=false, blend=none,
-               depth=true, aa=none):
+               depth=true, aa=none, scale=none):
         __gfx_draw(vs, fs, vertices, resources if resources != none else {}, 0, 0, clear,
-                   _flags(cull, reverse_z, blend, depth, self.aa if aa == none else aa), false, self.id)
+                   _flags(cull, reverse_z, blend, depth, self.aa if aa == none else aa) +
+                   (self.scale if scale == none else _scale_bits(scale)), false, self.id)
         self._pace()
 
     fn _pace(self):
@@ -328,5 +340,12 @@ class Window:
         self.id = 0
 
 
-fn window(title="Apsi", width=1280, height=720, vsync=true, aa=1, max_fps=0) = Window(title, width, height, vsync, aa,
-                                                                                    max_fps)
+fn _scale_bits(scale):
+    let q = int(round(float(scale if scale != none else 1.0) * 4.0))
+    if q < 4 or q > 16:
+        raise ValueError(f"gfx: scale is 1 .. 4 (1.5 or 2: supersampling for finer detail), not {scale}")
+    return q * 8192 if q > 4 else 0
+
+
+fn window(title="Apsi", width=1280, height=720, vsync=true, aa=1, max_fps=0, scale=1.0) = Window(title, width, height,
+                                                                                               vsync, aa, max_fps, scale)

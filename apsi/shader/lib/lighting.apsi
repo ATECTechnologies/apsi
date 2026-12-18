@@ -253,3 +253,17 @@ fn fxaa(picture: Texture, uv: Vec2, texel: Vec2) -> Vec3:
     if lb < l_min or lb > l_max:
         return a
     return b
+
+# ---- procedural surfaces (no textures): a hash and smooth value noise, 0..1
+fn hash2(p: Vec2) -> Float:
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453)
+
+fn noise2(p: Vec2) -> Float:
+    let i = floor(p)
+    let f = fract(p)
+    let u = f * f * (vec2(3.0) - f * 2.0)
+    return mix(mix(hash2(i), hash2(i + vec2(1.0, 0.0)), u.x), mix(hash2(i + vec2(0.0, 1.0)), hash2(i + vec2(1.0, 1.0)), u.x), u.y)
+
+fn fbm2(p: Vec2) -> Float:
+    # three octaves of noise: blotches with grain in them
+    return noise2(p) * 0.55 + noise2(p * 2.03) * 0.3 + noise2(p * 4.01) * 0.15

@@ -310,7 +310,10 @@ def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color, k
     w, h = int(width), int(height)
     color = np.empty((h, w, 4), dtype=np.float32) if want_color and not keep else None
     depth = np.empty((h, w), dtype=np.float32) if not want_color and not keep else None
-    kept = ctypes.c_int(0)
+    again = isinstance(keep, Texture)
+    if again and keep.handle <= 0:
+        raise RuntimeErr("gfx: keep= names a texture that was freed")
+    kept = ctypes.c_int(keep.handle if again else 0)          # (a texture of the same size: drawn into again)
     cl = np.asarray(list(clear) if clear is not None else [0.0, 0.0, 0.0, 1.0], dtype=np.float32)
     if cl.size != 4:
         raise RuntimeErr("gfx: clear is 4 numbers (red, green, blue, alpha)")
@@ -329,6 +332,9 @@ def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color, k
         hint = " (install a GPU driver, or Mesa's lavapipe to draw on the processor)" if "loader" in msg or \
             "no device" in msg else ""
         raise RuntimeErr(f"gfx: {msg}{hint}")
+    if again:
+        keep.handle = kept.value
+        return keep
     if keep:
         return Texture(kept.value, w, h)
     return color.astype(np.float64) if want_color else depth.astype(np.float64)
@@ -346,7 +352,8 @@ def draw(vs, fs, vertices, resources=None, width=256, height=256, clear=None, cu
 
 def draw_depth(vs, vertices, resources=None, width=1024, height=1024, cull=False, keep=False, reverse_z=False):
     """the depth (height, width; 0 near .. 1 far) of the triangles seen through vs: a shadow map;
-    keep=true: the shadow map stays on the card as a Texture"""
+    keep=true: the shadow map stays on the card as a Texture; keep=that Texture: drawn into again (each frame: nothing
+    made or freed, nothing waited for)"""
     return _draw(vs, None, vertices, resources or {}, width, height, None, _flags(cull, reverse_z, None, True),
                  False, keep)
 
@@ -501,8 +508,9 @@ def look_at_relative(eye, target, up):
 class Window:
     """a window drawn with Vulkan: `while win.open():` ... `win.present(vs, fs, vertices, resources)`"""
 
-    def __init__(self, title="Apsi", width=1280, height=720, vsync=True, aa=1, max_fps=0):
+    def __init__(self, title="Apsi", width=1280, height=720, vsync=True, aa=1, max_fps=0, scale=1.0):
         self.aa = aa
+        self.scale = _scale_bits(scale)
         self._max_fps_arg = max_fps
         self.max_fps = 0.0 if max_fps in ("screen", "display") else float(max_fps or 0)
         self._t_last = self._t_next = 0
@@ -575,10 +583,11 @@ class Window:
         _lib.apsi_win_title(self.id, str(text).encode())
 
     def present(self, vs, fs, vertices, resources=None, clear=None, cull=False, reverse_z=False, blend=None,
-                depth=True, aa=None):
+                depth=True, aa=None, scale=None):
         """draw a frame at the window's size and show it (aa=4: anti-aliased; the window's own aa otherwise)"""
         _draw(vs, fs, vertices, resources or {}, 0, 0, clear,
-              _flags(cull, reverse_z, blend, depth, self.aa if aa is None else aa), True, window=self.id)
+              _flags(cull, reverse_z, blend, depth, self.aa if aa is None else aa) |
+              (self.scale if scale is None else _scale_bits(scale)), True, window=self.id)
         self._frames += 1
         self._pace()
 
@@ -625,12 +634,22 @@ class Window:
             pass
 
 
-def window(title="Apsi", width=1280, height=720, vsync=True, aa=1, max_fps=0):
+def _scale_bits(scale):
+    """render scale 1..4 (supersampling: 1.5 or 2 draws that many more pixels each way, filtered down) as draw flags"""
+    q = int(round(float(scale or 1.0) * 4))
+    if not 4 <= q <= 16:
+        raise RuntimeErr(f"gfx: scale is 1 .. 4 (1.5 or 2: supersampling for finer detail), not {scale!r}")
+    return (q << 13) if q > 4 else 0
+
+
+def window(title="Apsi", width=1280, height=720, vsync=True, aa=1, max_fps=0, scale=1.0):
     """aa=2/4/8/16: every frame anti-aliased (samples a pixel; the card's most if fewer); max_fps: frames paced to
     at most this rate (30, 60, 120, 144, 165, 240, ... steady frame times without vsync), or "screen": the screen's
     own rate (win.refresh_rate()); vsync=true follows the screen at any rate; win.dt() / win.fps() / win.frame_ms()
-    measure it. The size is in 96-DPI units: sharp on a scaled (high-DPI) screen, win.size() gives the pixels"""
-    return Window(title, width, height, vsync, aa, max_fps)
+    measure it. The size is in 96-DPI units: sharp on a scaled (high-DPI) screen, win.size() gives the pixels.
+    scale=1.5 or 2: supersampling, the picture drawn with that many more pixels each way and filtered down (finer
+    detail, shimmer-free thin lines and textures; costs scale squared in pixels)"""
+    return Window(title, width, height, vsync, aa, max_fps, scale)
 
 
 # ---------------------------------------------------------------- 2D
