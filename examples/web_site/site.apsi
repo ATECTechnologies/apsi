@@ -1,13 +1,272 @@
-# site.apsi — a premium white landing page served by Apsi's own web server
-# run: apsi run examples/web_site/site.apsi --allow-net --allow-read
-# open: http://127.0.0.1:8080
+# site.apsi — the Apsi website, written in Apsi: the page is built from Apsi data and functions and served by
+# Apsi's own web server (use web), with live numbers from the server itself.
+#   apsi run site.apsi --allow-net --allow-read                 serve it: http://127.0.0.1:8080
+#   APSI_SITE=export apsi run site.apsi --allow-env --allow-write   write it out as index.html (a static copy)
+#   apsi build --native site.apsi                               one executable that serves it
 use web
 
-let app = server(name="apsi-site")
-app.rate_limit(200, per=1[s], burst=400)   # per visitor
+let VERSION = "3.09.5"
 
-@app.get("/api/stats")
-fn stats(req) = app.stats()
+# ---------------------------------------------------------------- content (edit here)
+let NAV = [["Features", "#features"], ["Speed", "#speed"], ["Web", "#web"], ["Start", "#start"]]
 
-app.static("/", ".")                        # this folder: index.html (paths outside it are refused)
-app.run(port=8080)
+let FEATURES = [
+    ["M4 17l6-6-6-6M12 19h8", "Native by default",
+     "ANX, Apsi's own compiler, turns programs into machine code for x86-64 and ARM64 — no C toolchain."],
+    ["M4 4h16v16H4zM9 9h6v6H9z", "GPU when you ask",
+     "Mark a function <code>@gpu</code> or draw with <code>use gfx</code>: Vulkan kernels and shaders written in Apsi itself."],
+    ["M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16M4 12h16M12 4c3 3 3 13 0 16M12 4c-3 3-3 13 0 16", "Web, built in",
+     "A hardened HTTP server with rate limits, JWT, static files and metrics — this page is built and served by it."],
+    ["M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12L4 7.5", "Games and graphics",
+     "Windows with frame pacing, PNG textures, 2D lights with soft shadows, text and meshes kept on the card."],
+    ["M4 19V5M4 19h16M8 15l3-4 3 2 5-6", "Numbers and AI",
+     "Tensors, training loops and its own matrix kernels — the same code on the processor or the card."],
+    ["M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6zM9 12l2 2 4-4", "Safe by default",
+     "Programs ask before they touch the network, files or environment. Nothing runs that you did not allow."]]
+
+# measured: against NumPy (OpenBLAS), one 2-core Linux machine, separate runs
+let SPEED = [["Large, f64", 100, "1.2–1.5×"], ["1×4096², f64", 81, "6.3 GF/s"], ["1×4096², f32", 66, "13.7 GF/s"],
+             ["Small f32 cubes", 47, "0.7×"]]
+
+let STATS = [["s-req", "—", "Requests served <i class=\"live\">live</i>"], ["s-ms", "—", "Server time per request"],
+             ["", "3", "Systems from one build"], ["", "0", "Outside compilers needed"]]
+
+# ---------------------------------------------------------------- the page, built by functions
+fn esc(s) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+fn tag(name, body, attrs="") = "<" + name + (" " + attrs if attrs != "" else "") + ">" + body + "</" + name + ">"
+
+fn header() =
+    tag("header", tag("div", tag("nav",
+        "<a class=\"logo\" href=\"#\"><i></i>Apsi</a>" +
+        tag("div", "".join([f"<a href=\"{n[1]}\">{n[0]}</a>" for n in NAV]), "class=\"links\"") +
+        "<div class=\"spacer\"></div><a class=\"btn\" href=\"#start\">Docs</a>" +
+        "<a class=\"btn dark\" href=\"#start\">Get Apsi</a>"), "class=\"wrap\""), "id=\"top\"")
+
+fn stat(s) = tag("div", tag("b", s[1], f"id=\"{s[0]}\"" if s[0] != "" else "") + tag("span", s[2]), "class=\"stat\"")
+
+fn hero() =
+    tag("div",
+        tag("span", tag("b", VERSION) + " Its own compiler for Windows, Linux and macOS", "class=\"pill\"") +
+        "<h1>Write it simply.<br><em>Run it natively.</em></h1>" +
+        tag("p", "One language from the first line to the fastest machine code — numbers, AI, games, graphics and the web, with nothing else to install.", "class=\"lede\"") +
+        tag("div", "<a class=\"btn dark\" href=\"#start\">Start building</a><a class=\"btn\" href=\"#features\">See what it does</a>", "class=\"cta\"") +
+        tag("div", "<div class=\"bar\"><span></span><span></span><span></span><em>site.apsi — this page, built and served by Apsi</em></div>" +
+            tag("pre", CODE), "class=\"code reveal\"") +
+        tag("div", "".join([stat(s) for s in STATS]), "class=\"stats reveal\""), "class=\"hero\"")
+
+fn card(f) =
+    tag("div", tag("div", f"<svg viewBox=\"0 0 24 24\"><path d=\"{f[0]}\"/></svg>", "class=\"ic\"") +
+        tag("h3", esc(f[1])) + tag("p", f[2]), "class=\"card reveal\"")
+
+fn features() =
+    tag("section",
+        "<div class=\"eyebrow\">Everything in one place</div><h2>The parts you would glue together, already together.</h2>" +
+        tag("p", "Apsi brings its own compiler, linker, GPU path and server, so a program goes from an idea to an executable without leaving the language.", "class=\"sub\"") +
+        tag("div", "".join([card(f) for f in FEATURES]), "class=\"grid\""), "id=\"features\"")
+
+fn bar(r) = tag("div", esc(r[0]) + f"<span class=\"track\"><i data-w=\"{r[1]}\"></i></span><b>{r[2]}</b>", "class=\"row\"")
+
+fn speed() =
+    tag("section", tag("div",
+        tag("div", "<div class=\"eyebrow\">Speed</div><h2>Its own matrix kernels, its own machine code.</h2>" +
+            tag("p", "The product of two matrices runs on register-blocked micro-kernels ANX writes itself — across every size, odd shapes included.", "class=\"sub\"") +
+            "<ul class=\"list\"><li>Packing sized to the product: small matrices map no memory</li><li>Rows streamed with vector sums kept in registers</li><li>Every core used, every result checked</li></ul>") +
+        tag("div", tag("div", "".join([bar(r) for r in SPEED]), "class=\"bars\"") +
+            tag("div", "Against NumPy (OpenBLAS) on one 2-core Linux machine, separate runs. NumPy on the same 1×4096² products: 5.17 GF/s (f64), 13.8 GF/s (f32). Small cubes (32–128) are still behind.", "class=\"note\""),
+            "class=\"panel reveal\""), "class=\"split\""), "id=\"speed\"")
+
+fn web_part() =
+    tag("section", "<div class=\"eyebrow\">The web</div><h2>From a page to an API in a dozen lines.</h2>" +
+        tag("p", "This whole page is a handful of Apsi functions over Apsi lists. Routes, JSON, static files, compression, rate limits and security headers come with the server; the numbers at the top are read from it as you watch.", "class=\"sub\""), "id=\"web\"")
+
+fn final() = (
+    tag("div", f"<h2>Build the next thing in Apsi.</h2><p>One install. One language. Executables for Windows, Linux and macOS from the same source.</p><a class=\"btn light\" href=\"#top\">Get Apsi {VERSION}</a>",
+        "class=\"final reveal\" id=\"start\"") +
+    "<footer><span>© 2026 Apsi</span><span class=\"spacer\"></span>" + "".join([f"<a href=\"{n[1]}\">{n[0]}</a>" for n in NAV[0:3]]) + "</footer>")
+
+fn page(inline=false) = (
+    "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" +
+    "<title>Apsi — one language, from the first line to the fastest machine code</title>\n" +
+    "<meta name=\"description\" content=\"Apsi: write it simply, run it natively.\">\n" +
+    (tag("style", CSS) if inline else "<link rel=\"stylesheet\" href=\"/site.css\">") + "\n</head>\n<body>\n" + header() + tag("main", hero() + features() + speed() + web_part() + final(), "class=\"wrap\"") +
+    (tag("script", SCRIPT) if inline else "<script src=\"/site.js\"></script>") + "\n</body>\n</html>\n")
+
+# ---------------------------------------------------------------- the server
+fn serve():
+    let html = page()                                   # built once: every request gets the same bytes
+    let app = server(name="apsi-site")
+    app.rate_limit(200, per=1[s], burst=400)            # per visitor
+
+    # styles and script as files of their own: the page runs under a strict content policy (nothing inline)
+    let policy = {"Content-Security-Policy": "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'"}
+
+    @app.get("/")
+    fn home(req) = response(html, headers=policy, type="text/html; charset=utf-8")
+
+    @app.get("/site.css")
+    fn css(req) = response(CSS, headers=policy, type="text/css; charset=utf-8")
+
+    @app.get("/site.js")
+    fn js(req) = response(SCRIPT, headers=policy, type="text/javascript; charset=utf-8")
+
+    @app.get("/api/stats")
+    fn stats(req) = app.stats()
+
+    app.run(port=8080)
+
+let CSS = """
+  :root {
+    --ink: #0b0d12; --ink-2: #3a3f4b; --ink-3: #6b7280; --line: #e8e9ee; --paper: #ffffff; --soft: #f6f7f9;
+    --accent: #3b5bfd; --accent-2: #7a5cff; --ok: #16a34a;
+    --r: 18px; --shadow: 0 1px 2px rgba(16,24,40,.04), 0 8px 24px rgba(16,24,40,.06);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--paper); color: var(--ink); -webkit-font-smoothing: antialiased;
+         font: 16px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif; }
+  a { color: inherit; text-decoration: none; }
+  .wrap { max-width: 1160px; margin: 0 auto; padding: 0 28px; }
+
+  /* navigation */
+  header { position: sticky; top: 0; z-index: 10; background: rgba(255,255,255,.82); backdrop-filter: saturate(1.6) blur(14px);
+           border-bottom: 1px solid transparent; transition: border-color .2s; }
+  header.scrolled { border-bottom-color: var(--line); }
+  nav { display: flex; align-items: center; gap: 32px; height: 68px; }
+  .logo { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -.02em; font-size: 19px; }
+  .logo i { width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(135deg, var(--accent), var(--accent-2));
+            box-shadow: inset 0 0 0 1px rgba(255,255,255,.25); }
+  .links { display: flex; gap: 26px; color: var(--ink-2); font-size: 15px; }
+  .links a:hover { color: var(--ink); }
+  .spacer { flex: 1; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; height: 42px; padding: 0 18px; border-radius: 12px;
+         font-weight: 600; font-size: 15px; border: 1px solid var(--line); background: var(--paper); transition: all .15s; }
+  .btn:hover { border-color: #d5d7de; transform: translateY(-1px); }
+  .btn.dark { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .btn.dark:hover { background: #1c2030; }
+
+  /* hero */
+  .hero { padding: 96px 0 72px; text-align: center; position: relative; overflow: hidden; }
+  .hero::before { content: ""; position: absolute; inset: -40% -10% auto; height: 560px; z-index: -1;
+                  background: radial-gradient(closest-side, rgba(59,91,253,.10), transparent 70%),
+                              radial-gradient(closest-side at 70% 40%, rgba(122,92,255,.08), transparent 70%); }
+  .pill { display: inline-flex; gap: 10px; align-items: center; padding: 6px 14px 6px 6px; border: 1px solid var(--line);
+          border-radius: 999px; font-size: 14px; color: var(--ink-2); background: #fff; box-shadow: var(--shadow); }
+  .pill b { background: var(--soft); color: var(--ink); border-radius: 999px; padding: 2px 10px; font-weight: 600; }
+  h1 { font-size: clamp(42px, 6.2vw, 78px); line-height: 1.02; letter-spacing: -.045em; margin: 26px auto 18px; max-width: 900px; font-weight: 750; }
+  h1 em { font-style: normal; background: linear-gradient(90deg, var(--accent), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .lede { font-size: 20px; color: var(--ink-3); max-width: 640px; margin: 0 auto 36px; }
+  .cta { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+  .cta .btn { height: 50px; padding: 0 24px; font-size: 16px; border-radius: 14px; }
+
+  /* code window */
+  .code { margin: 64px auto 0; max-width: 860px; text-align: left; border-radius: var(--r); background: #0d1017; color: #e6e8ef;
+          box-shadow: 0 30px 80px rgba(13,16,23,.18), 0 0 0 1px rgba(13,16,23,.06); overflow: hidden; }
+  .code .bar { display: flex; gap: 8px; padding: 14px 18px; border-bottom: 1px solid rgba(255,255,255,.06); }
+  .code .bar span { width: 11px; height: 11px; border-radius: 50%; background: #2a2f3a; }
+  .code .bar em { margin-left: 10px; font-style: normal; font-size: 13px; color: #8a90a0; }
+  pre { margin: 0; padding: 22px 26px 26px; font: 14.5px/1.7 ui-monospace, "SF Mono", "JetBrains Mono", Consolas, monospace; overflow-x: auto; }
+  .k { color: #9b8cff; } .s { color: #7dd3a8; } .c { color: #6b7385; } .f { color: #7cb7ff; } .n { color: #f5b46b; }
+
+  /* numbers */
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: var(--line); border: 1px solid var(--line);
+           border-radius: var(--r); overflow: hidden; margin: 88px 0 0; }
+  .stat { background: #fff; padding: 28px 26px; }
+  .stat b { display: block; font-size: 34px; letter-spacing: -.03em; font-weight: 700; }
+  .stat span { color: var(--ink-3); font-size: 14px; }
+  .live { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ok); font-weight: 600; margin-left: 6px; }
+  .live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 4px rgba(22,163,74,.15); }
+
+  /* features */
+  section { padding: 110px 0 0; }
+  .eyebrow { color: var(--accent); font-weight: 600; font-size: 14px; letter-spacing: .02em; }
+  h2 { font-size: clamp(30px, 3.6vw, 46px); letter-spacing: -.035em; line-height: 1.1; margin: 10px 0 14px; max-width: 720px; }
+  .sub { color: var(--ink-3); font-size: 18px; max-width: 620px; margin: 0 0 48px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
+  .card { border: 1px solid var(--line); border-radius: var(--r); padding: 28px; background: #fff; transition: transform .2s, box-shadow .2s; }
+  .card:hover { transform: translateY(-3px); box-shadow: var(--shadow); }
+  .card .ic { width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center; background: var(--soft); margin-bottom: 18px; }
+  .card .ic svg { width: 22px; height: 22px; stroke: var(--ink); fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .card h3 { margin: 0 0 6px; font-size: 18px; letter-spacing: -.01em; }
+  .card p { margin: 0; color: var(--ink-3); font-size: 15px; }
+
+  /* split */
+  .split { display: grid; grid-template-columns: 1.05fr 1fr; gap: 56px; align-items: center; }
+  .list { list-style: none; padding: 0; margin: 0; display: grid; gap: 14px; }
+  .list li { display: flex; gap: 12px; color: var(--ink-2); }
+  .list li::before { content: ""; flex: none; width: 20px; height: 20px; margin-top: 3px; border-radius: 6px;
+                     background: var(--soft) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M5 10.5l3 3 7-7' fill='none' stroke='%233b5bfd' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/16px no-repeat; }
+  .panel { border: 1px solid var(--line); border-radius: var(--r); padding: 26px; background: linear-gradient(180deg, #fff, var(--soft)); }
+  .bars { display: grid; gap: 14px; }
+  .row { display: grid; grid-template-columns: 120px 1fr 64px; gap: 14px; align-items: center; font-size: 14px; color: var(--ink-2); }
+  .track { height: 10px; border-radius: 99px; background: #eceef3; overflow: hidden; }
+  .track i { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--accent), var(--accent-2));
+             width: 0; transition: width 1.2s cubic-bezier(.2,.8,.2,1); }
+  .row b { text-align: right; color: var(--ink); }
+  .note { margin-top: 16px; font-size: 12.5px; color: var(--ink-3); }
+
+  /* call to action, footer */
+  .final { margin: 120px 0 0; border-radius: 28px; padding: 72px 40px; text-align: center; background: var(--ink); color: #fff; position: relative; overflow: hidden; }
+  .final::after { content: ""; position: absolute; inset: auto -20% -60% -20%; height: 420px;
+                  background: radial-gradient(closest-side, rgba(122,92,255,.35), transparent 70%); }
+  .final h2 { margin: 0 auto 14px; color: #fff; }
+  .final p { color: #a8afc0; margin: 0 auto 30px; max-width: 520px; position: relative; z-index: 1; }
+  .final .btn { position: relative; z-index: 1; }
+  .final .btn.light { background: #fff; color: var(--ink); border-color: #fff; }
+  footer { padding: 56px 0 64px; color: var(--ink-3); font-size: 14px; display: flex; gap: 24px; flex-wrap: wrap; }
+  footer .spacer { flex: 1; }
+
+  .reveal { opacity: 0; transform: translateY(14px); transition: opacity .7s ease, transform .7s ease; }
+  .reveal.in { opacity: 1; transform: none; }
+  @media (max-width: 900px) {
+    .links { display: none; } .grid { grid-template-columns: 1fr; } .split { grid-template-columns: 1fr; }
+    .stats { grid-template-columns: repeat(2, 1fr); } .row { grid-template-columns: 90px 1fr 54px; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } .reveal { opacity: 1; transform: none; } }
+"""
+
+let SCRIPT = """
+  // the header's line once the page scrolls; cards that rise into view; bars that fill; live numbers from the server
+  const header = document.querySelector("header");
+  addEventListener("scroll", () => header.classList.toggle("scrolled", scrollY > 8), {passive: true});
+  const io = new IntersectionObserver(es => es.forEach(e => {
+    if (!e.isIntersecting) return;
+    e.target.classList.add("in");
+    e.target.querySelectorAll("[data-w]").forEach(b => b.style.width = b.dataset.w + "%");
+    io.unobserve(e.target);
+  }), {threshold: .15});
+  document.querySelectorAll(".reveal").forEach(el => io.observe(el));
+  async function live() {
+    try {
+      const t0 = performance.now();
+      const r = await fetch("/api/stats", {cache: "no-store"});
+      const s = await r.json();
+      document.getElementById("s-req").textContent = Number(s.requests).toLocaleString();
+      document.getElementById("s-ms").textContent = (s.mean_ms ?? (performance.now() - t0)).toFixed(2) + " ms";
+    } catch (e) { /* opened as a file: the numbers stay as dashes */ }
+  }
+  live(); setInterval(live, 2000);
+"""
+
+let CODE = """<span class="k">use</span> web
+
+<span class="k">let</span> app = <span class="f">server</span>(name=<span class="s">"apsi-site"</span>)
+app.<span class="f">rate_limit</span>(<span class="n">200</span>, per=<span class="n">1</span>[s])           <span class="c"># per visitor</span>
+
+<span class="k">@app.get</span>(<span class="s">"/api/stats"</span>)
+<span class="k">fn</span> <span class="f">stats</span>(req) = app.<span class="f">stats</span>()      <span class="c"># live numbers</span>
+
+<span class="k">@app.get</span>(<span class="s">"/"</span>)
+<span class="k">fn</span> <span class="f">home</span>(req) = <span class="f">response</span>(<span class="f">page</span>(), type=<span class="s">"text/html"</span>)   <span class="c"># built by Apsi functions</span>
+app.<span class="f">run</span>(port=<span class="n">8080</span>)"""
+
+var mode = ""
+try:
+    mode = getenv("APSI_SITE") or ""
+except PermissionError:
+    mode = ""
+if mode == "export":
+    write_text("index.html", page(inline=true))
+    print("index.html written")
+else:
+    serve()
