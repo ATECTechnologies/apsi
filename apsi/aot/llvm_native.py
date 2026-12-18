@@ -569,10 +569,8 @@ def target_arch():
         import platform
         import sys
         a = platform.machine().lower()
-        if sys.platform == "darwin" and a == "arm64" and (os.environ.get("APSI_BACKEND") or "anx").lower() == "anx":
-            from .anx_build import rosetta
-            if rosetta():
-                a = "x86_64"                     # (ANX's x86-64 Mach-O programs run under Rosetta 2)
+        if sys.platform == "darwin" and a == "arm64" and os.environ.get("APSI_ANX_ARCH") == "x86_64":
+            a = "x86_64"                         # (ANX's x86-64 Mach-O programs, run by Rosetta 2)
     return {"amd64": "x86_64", "x64": "x86_64", "arm64": "aarch64", "armv8": "aarch64"}.get(a, a)
 
 
@@ -627,7 +625,9 @@ def emit_object(text, cache_dir, prefix, module=None, rename=None):
         obj = os.path.join(cache_dir, f"{prefix}-{key}.o")
         if not os.path.exists(obj):
             try:
-                data = a64.compile_module(module, rename or {})
+                import sys as _s
+                data = a64.compile_module(module, rename or {}, apple=_s.platform == "darwin" or
+                                          os.environ.get("APSI_ANX_TARGET") == "macos")
             except Exception as e:               # noqa: BLE001 - reported for tests, then the function's C body
                 if os.environ.get("APSI_ANX_TRACE"):
                     import sys

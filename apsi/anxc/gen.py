@@ -1301,7 +1301,20 @@ class Gen:
     def va_arg(self, apn, ty):
         """the next variadic argument: its address, read as ty (an aggregate's value is its address)"""
         agg = ty.kind in ("struct", "union", "array")
-        if self.tgt.win:
+        if self.tgt.os == "macos" and self.tgt.arch == "aarch64":   # Apple arm64: 8-byte slots on the stack
+            slot = self.b.bitcast(self.lval(apn), P8.as_pointer())
+            cur = self.b.load(slot)
+            if not agg and ty.align == 16:
+                cur = self.b.inttoptr(self.b.and_(self.b.add(self.b.ptrtoint(cur, I64), ir.Constant(I64, 15)),
+                                                  ir.Constant(I64, -16)), P8)
+            n = 8 if agg and ty.size > 16 else max(8, (ty.size + 7) // 8 * 8)
+            self.b.store(self.b.gep(cur, [ir.Constant(I64, n)]), slot)
+            addr = cur
+            if agg and ty.size > 16:
+                addr = self.load_raw(cur, P8)                    # (passed by reference)
+            elif not agg and ty.kind == "float":
+                return self.b.fptrunc(self.load_raw(addr, F64), F32)   # (a float travels as a double)
+        elif self.tgt.win:
             slot = self.b.bitcast(self.lval(apn), P8.as_pointer())
             cur = self.b.load(slot)
             self.b.store(self.b.gep(cur, [ir.Constant(I64, 8)]), slot)
@@ -1343,6 +1356,10 @@ class Gen:
         if agg:
             return addr
         return self.load_raw(addr, ity(ty))
+
+    def va_ptr(self):
+        """va_list is a plain pointer (Windows; Apple arm64)"""
+        return self.tgt.win or (self.tgt.os == "macos" and self.tgt.arch == "aarch64")
 
     def va_arg_aapcs(self, ap, ty):
         """AArch64 (Linux): va_list {stack, gr_top, vr_top, gr_offs, vr_offs}; the argument's address"""
@@ -1519,13 +1536,13 @@ class Gen:
         if name == "__builtin_va_start":
             # the backend fills the va_list (System V: gp/fp offsets, overflow and register save areas; Windows:
             # the address past the last named argument in the caller's home area)
-            ap = self.lval(a[0]) if self.tgt.win else self.expr(a[0])
+            ap = self.lval(a[0]) if self.va_ptr() else self.expr(a[0])
             self.b.call(intr("llvm.va_start", VOID, [P8]), [ap])
             return ir.Constant(I32, 0)
         if name == "__builtin_va_end":
             return ir.Constant(I32, 0)
         if name == "__builtin_va_copy":
-            if self.tgt.win:
+            if self.va_ptr():
                 self.b.store(self.load_raw(self.lval(a[1]), P8), self.b.bitcast(self.lval(a[0]), P8.as_pointer()))
             else:
                 self.copy(self.expr(a[0]), self.expr(a[1]), 32 if self.tgt.arch == "aarch64" else 24)

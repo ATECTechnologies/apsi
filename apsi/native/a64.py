@@ -442,25 +442,39 @@ def _calls_helper(i):
     return op in ("fptosi", "fptoui") and _is_i128(i.type)
 
 
-def _aapcs(types):
-    """where each argument goes (AAPCS64, Linux): [("x", n) | ("d", n) | ("x2", n) | ("s", stack offset, size)],
-    the stack bytes, the x and d registers taken"""
+APPLE = [False]                                             # (compile_module(apple=True): Apple's arm64 ABI)
+
+
+def _aapcs(types, nfixed=None):
+    """where each argument goes (AAPCS64): [("x", n) | ("d", n) | ("x2", n) | ("s", stack offset, size)], the
+    stack bytes, the x and d registers taken. Apple (APPLE[0]): the variadic ones (from nfixed on) all on the
+    stack in 8-byte slots, the named ones on the stack at their own size"""
+    apple = APPLE[0]
     ngr = nfr = 0
     st = 0
     out = []
-    for t in types:
+    for i, t in enumerate(types):
+        if apple and nfixed is not None and i >= nfixed:     # Apple: variadic arguments on the stack
+            if _is_i128(t):
+                st = (st + 15) // 16 * 16
+                out.append(("s", st, 16))
+                st += 16
+            else:
+                out.append(("s", st, 8))
+                st += 8
+            continue
         if _is_fp(t):
             if nfr < 8:
                 out.append(("d", nfr))
                 nfr += 1
                 continue
-            sz = 8
+            sz = size_align(t)[0] if apple else 8
         elif _scalar_int(t):
             if ngr < 8:
                 out.append(("x", ngr))
                 ngr += 1
                 continue
-            sz = 8
+            sz = size_align(t)[0] if apple else 8
         elif _is_i128(t):
             ngr += ngr & 1
             if ngr < 7:
@@ -474,9 +488,22 @@ def _aapcs(types):
             continue
         else:
             raise Unsupported(f"an argument of type {t} in the C convention")
+        st = (st + sz - 1) // sz * sz
         out.append(("s", st, sz))
-        st += 8
+        st += 8 if not apple else sz
     return out, (st + 15) // 16 * 16, ngr, nfr
+
+
+def _nfixed(ins):
+    """the named parameters of the called function when it is variadic, else None"""
+    f = getattr(ins, "callee", None)
+    ft = getattr(f, "function_type", None)
+    if ft is None:
+        t = getattr(f, "type", None)
+        ft = getattr(t, "pointee", None)
+    if ft is not None and getattr(ft, "var_arg", False):
+        return len(ft.args)
+    return None
 
 
 class FnGen:
@@ -980,7 +1007,7 @@ class FnGen:
                 elif ins.opname == "call" and not (_tn(ins.callee) == "Function" and
                                                    ins.callee.name.startswith("llvm.")):
                     try:
-                        nout = max(nout, _aapcs([x.type for x in ins.args])[1])   # (stack arguments)
+                        nout = max(nout, _aapcs([x.type for x in ins.args], _nfixed(ins))[1])   # (stack arguments)
                     except Unsupported:
                         pass
         self.plan()
@@ -991,7 +1018,8 @@ class FnGen:
         self.retp = self.out + self.alloc(8) if not self.c else None
         nsave = len(self.used_c) + len(self.used_fc)
         self.save_at = self.out + self.alloc(8 * nsave) if nsave else 0
-        self.va_save = self.out + self.alloc(192, 16) if getattr(self, "variadic", False) else None   # x0-x7, q0-q7
+        self.va_save = self.out + self.alloc(192, 16) if getattr(self, "variadic", False) and not APPLE[0] \
+            else None                                       # x0-x7, q0-q7 (Linux; Apple's are on the stack)
         self.rtmp = self.out + self.alloc(64, 16)           # (a constant struct returned: built here)
         # every value without a register gets its slot now (frame size known before the prologue); values whose
         # live ranges do not meet share one (smaller frames: deeper recursion, fewer cache lines)
@@ -1122,7 +1150,9 @@ class FnGen:
             else:
                 a.str_(S2, SP, self.slot(arg))
         plan, _, ngr, nfr = _aapcs([x.type for x in args])
-        self.named_gr, self.named_fr, self.named_st = ngr, nfr, _aapcs([x.type for x in args])[1]
+        st_end = max([w[1] + w[2] for w in plan if w[0] == "s"] or [0])
+        self.named_gr, self.named_fr = ngr, nfr
+        self.named_st = (st_end + 7) // 8 * 8 if APPLE[0] else _aapcs([x.type for x in args])[1]
         for arg, where in zip(args, plan):
             t = arg.type
             l = self.loc.get(id(arg))
@@ -2026,19 +2056,22 @@ class FnGen:
         a = self.a
         args = list(args)
         sret_arg = args.pop(0) if sret and args else None
-        plan, _, _, _ = _aapcs([x.type for x in args])
+        plan, _, _, _ = _aapcs([x.type for x in args], _nfixed(ins) if ins is not None else None)
         for x, where in zip(args, plan):                    # the stack's first (scratch registers only)
             if where[0] != "s":
                 continue
             off = where[1]
             if _is_fp(x.type):
                 v = self.fval(x, F0)
-                a.fstr(v, SP, off, 4 if _is_flt(x.type) else 8)
+                if where[2] == 8 and _is_flt(x.type):       # (Apple variadic: a float goes as a double)
+                    a.e(0x1E22C000 | (v << 5) | F0)
+                    v = F0
+                a.fstr(v, SP, off, 4 if (_is_flt(x.type) and where[2] == 4) else 8)
             elif _is_i128(x.type):
                 self.value_to_mem(x, SP, off)
             else:
                 v = self.signed(x, S0) if _is_int(x.type) and 1 < x.type.width < 64 else self.ival(x, S0)
-                a.str_(v, SP, off)
+                a.str_(v, SP, off, where[2] if where[2] in (1, 2, 4) else 8)
         for x, where in zip(args, plan):
             if where[0] == "d":
                 r = where[1]
@@ -2288,6 +2321,13 @@ class FnGen:
                 if w < 64:
                     a.shifti("lshr", d, d, 64 - w)
             return self.iput(ins, d)
+        if base == "va_start" and APPLE[0]:               # Apple: va_list is the address of the first one
+            p = self.ival(args[0], S1)
+            if p != S1:
+                a.mov(S1, p)
+            a.addi(S0, FP, 16 + self.named_st)
+            a.str_(S0, S1, 0)
+            return
         if base == "va_start":                            # the AAPCS64 va_list: stack, gr_top, vr_top, offsets
             if self.va_save is None:
                 raise Unsupported("va_start outside a variadic function")
@@ -2311,7 +2351,7 @@ class FnGen:
                 if d != S0:
                     a.mov(S0, d)
                 src = self.ival(args[1], S1)
-                self.copy(S0, 0, src, 0, 32)
+                self.copy(S0, 0, src, 0, 8 if APPLE[0] else 32)
             return
         if base == "stacksave":
             d = self.idst(ins)
@@ -2328,12 +2368,13 @@ class FnGen:
 
 
 # ------------------------------------------------------------------------------------------- module
-def compile_module(module, exported, optimize=True, c_code=False):
+def compile_module(module, exported, optimize=True, c_code=False, apple=False):
     """bytes of an ELF64 AArch64 object with the module's functions and data; `exported`: {function name: symbol}.
     c_code: a C program (ANX C): every function and global, data with addresses in it"""
     import os as _os
     plain = set(_os.environ.get("APSI_A64_PLAIN", "").split(","))    # (debugging: these functions not optimized)
     noregs = set(_os.environ.get("APSI_A64_NOREGS", "").split(","))  # (debugging: these with no registers)
+    APPLE[0] = apple
     data_globals = [g for g in module.global_values if _tn(g) == "GlobalVariable" and not (
         g.name == "apsi_err" and g.initializer is None and getattr(g, "_anx_data", None) is None)]
     if not c_code:

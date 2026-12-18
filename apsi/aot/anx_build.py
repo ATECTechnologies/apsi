@@ -50,9 +50,9 @@ def supported(target=None):
         return f"{sys.platform}: ANX's linkers write ELF (Linux), PE (Windows) and Mach-O (macOS)"
     mach = platform.machine().lower()
     if sys.platform == "darwin" and mach == "arm64":
-        if rosetta():
-            return None                                     # (x86-64 programs: Rosetta 2 runs them)
-        return ("arm64 Mac: ANX writes x86-64 programs, run by Rosetta 2 - install it once with "
+        if ARCH == "aarch64" or rosetta():
+            return None                                     # (arm64 programs; with APSI_ANX_ARCH=x86_64 Rosetta 2's)
+        return ("APSI_ANX_ARCH=x86_64 on an arm64 Mac needs Rosetta 2 - install it once with "
                 "`softwareupdate --install-rosetta --agree-to-license`")
     if mach in ("aarch64", "arm64") and sys.platform.startswith("linux"):
         return None                                         # (ANX for ARM64: a64.py, elf_a64.py)
@@ -83,7 +83,7 @@ WINDOWS = TARGET == "windows"
 MACOS = TARGET == "macos"
 import platform as _pf
 _HOST_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}.get(_pf.machine().lower(), _pf.machine().lower())
-ARCH = os.environ.get("APSI_ANX_ARCH") or ("x86_64" if (MACOS and _HOST_ARCH == "aarch64") else _HOST_ARCH)
+ARCH = os.environ.get("APSI_ANX_ARCH") or _HOST_ARCH   # (Apple silicon: arm64 itself; APSI_ANX_ARCH=x86_64: Rosetta 2)
 
 
 def target_os(target):
@@ -92,7 +92,7 @@ def target_os(target):
     if not t:
         return HOST
     if t.startswith(("aarch64", "arm64")):
-        return "linux" if "linux" in t else None
+        return "linux" if "linux" in t else "macos" if any(w in t for w in ("darwin", "macos", "apple")) else None
     if any(w in t for w in ("darwin", "macos", "apple")):
         return "macos"
     if any(w in t for w in ("windows", "mingw", "win64")):
@@ -144,7 +144,7 @@ def compile_c_file(path, out, defines=None, quick=False):
         m = compile_file(path, target=Target(TARGET, "aarch64"),
                          include_dirs=[RT, os.path.dirname(os.path.abspath(path))], defines=dict(defines or {}))
         exported = {f.name: f.name for f in m.functions if f.blocks and f.linkage not in ("internal", "private")}
-        obj = a64.compile_module(m, exported, c_code=True)
+        obj = a64.compile_module(m, exported, c_code=True, apple=MACOS)
         tmp = out + f".{os.getpid()}.tmp"
         with open(tmp, "wb") as fh:
             fh.write(obj)

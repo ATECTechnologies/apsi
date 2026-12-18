@@ -41,6 +41,71 @@ VARIANTS = {n: n + "$INODE64" for n in ("stat", "fstat", "lstat", "fstatat", "st
                                          "fts_read", "fts_children", "fts_close", "fts_set")}
 
 
+A_ABS64, A_PREL32, A_ADR_PAGE, A_ADD_LO12 = 257, 261, 275, 277
+A_LDST = {278: 0, 284: 1, 285: 2, 286: 3, 299: 4}
+A_JUMP26, A_CALL26, A_GOT_PAGE, A_GOT_LO12 = 282, 283, 311, 312
+
+
+def _arm_relocate(img, rels, got, got_at, stubs, stub_at, addr, rebases, binds):
+    """AArch64: GOT slots (own symbols rebased, the system's bound), stubs, and the code's relocations"""
+    def put(p, w):
+        struct.pack_into("<I", img, p, w)
+
+    def get(p):
+        return struct.unpack_from("<I", img, p)[0]
+
+    def adrp(p, t):
+        d = ((t & ~0xFFF) - (p & ~0xFFF)) >> 12
+        if not -(1 << 20) <= d < (1 << 20):
+            raise LinkError("ADRP out of range")
+        put(p, (get(p) & 0x9F00001F) | ((d & 3) << 29) | (((d >> 2) & 0x7FFFF) << 5))
+
+    def lo12(p, v, sh):
+        put(p, (get(p) & ~(0xFFF << 10)) | (((v & 0xFFF) >> sh) << 10))
+    for k in got:
+        t = k if isinstance(k, tuple) else ("g", k)
+        v = addr(t)
+        if v is not None:
+            struct.pack_into("<Q", img, got_at[k], BASE + v)
+            rebases.append(got_at[k])
+        else:
+            binds.append((got_at[k], k, 0))
+    for n in stubs:                                            # adrp x16, slot; ldr x16, [x16]; br x16; nop
+        p = stub_at[n]
+        put(p, 0x90000010)
+        adrp(p, got_at[n])
+        put(p + 4, 0xF9400210 | (((got_at[n] & 0xFFF) >> 3) << 10))
+        put(p + 8, 0xD61F0200)
+        put(p + 12, 0xD503201F)
+    for kind, off, typ, target, add in rels:
+        P = addr(("l", kind, off))
+        S = addr(target)
+        if typ == A_ABS64:
+            if S is not None:
+                struct.pack_into("<Q", img, P, (BASE + S + add) & 0xFFFFFFFFFFFFFFFF)
+                rebases.append(P)
+            else:
+                binds.append((P, target[1], add))
+        elif typ in (A_CALL26, A_JUMP26):
+            if S is None:
+                S = stub_at[target[1]]
+            d = (S + add - P) >> 2
+            if not -(1 << 25) <= d < (1 << 25):
+                raise LinkError(f"a call out of range ({target})")
+            put(P, (get(P) & 0xFC000000) | (d & 0x3FFFFFF))
+        elif typ in (A_GOT_PAGE, A_GOT_LO12):
+            key = target if target[0] == "l" else target[1]
+            (adrp(P, got_at[key]) if typ == A_GOT_PAGE else lo12(P, got_at[key], 3))
+        elif typ == A_ADR_PAGE:
+            adrp(P, S + add)
+        elif typ == A_ADD_LO12 or typ in A_LDST:
+            lo12(P, S + add, A_LDST.get(typ, 0))
+        elif typ == A_PREL32:
+            struct.pack_into("<i", img, P, S + add - P)
+        else:
+            raise LinkError(f"AArch64 relocation type {typ} is not supported (against {target})")
+
+
 def _al(x, a):
     return (x + a - 1) // a * a
 
@@ -82,13 +147,17 @@ def _ver(major, minor, patch=0):
 def link(objects, out=None, entry="main", stack=256 << 20, ident=None, min_macos=MIN_MACOS):
     """objects: paths or (name, bytes) of ELF x86-64 relocatable objects; out: the executable's path (written,
     made executable). Returns the executable's bytes."""
-    objs = []
+    raw = []
     for o in objects:
         if isinstance(o, tuple):
-            objs.append(Obj(o[1], o[0]))
+            raw.append((o[0], o[1]))
         else:
             with open(o, "rb") as fh:
-                objs.append(Obj(fh.read(), o))
+                raw.append((o, fh.read()))
+    arm = bool(raw) and struct.unpack_from("<H", raw[0][1], 18)[0] == 183   # (AArch64 objects: an arm64 program)
+    objs = [Obj(d, n, machine=183 if arm else 62) for n, d in raw]
+    if arm and min_macos == MIN_MACOS:
+        min_macos = (11, 0)
 
     # ---- sections placed by kind, in object order
     parts = {"text": [], "rodata": [], "data": [], "bss": []}
@@ -101,7 +170,7 @@ def link(objects, out=None, entry="main", stack=256 << 20, ident=None, min_macos
                     raise LinkError(f"{o.name}: thread-local sections (compile for macOS: ANX C lowers __thread)")
                 continue
             kind = "bss" if body is None else _kind(name, flags)
-            if kind == "rodata" and k in o.relocs and any(t == R_64 for _, t, _, _ in o.relocs[k]):
+            if kind == "rodata" and k in o.relocs and any(t == (257 if arm else R_64) for _, t, _, _ in o.relocs[k]):
                 kind = "data"                                  # (addresses inside: rebased when loading)
             off = _al(sizes[kind], align)
             sizes[kind] = off + size
@@ -165,6 +234,16 @@ def link(objects, out=None, entry="main", stack=256 << 20, ident=None, min_macos
         if n not in lst:
             lst.append(n)
     for kind, off, typ, target, add in rels:
+        if arm:                                                # (every GOT reference has a slot, own symbols too)
+            key = target if target[0] == "l" else target[1] if target[0] == "g" else None
+            if typ in (A_GOT_PAGE, A_GOT_LO12) and key is not None:
+                need(got, key)
+            if target[0] == "g" and target[1] not in defined:
+                need(imports, target[1])
+                if typ in (A_CALL26, A_JUMP26):
+                    need(stubs, target[1])
+                    need(got, target[1])
+            continue
         if target[0] != "g" or target[1] in defined:
             continue
         n = target[1]
@@ -192,7 +271,7 @@ def link(objects, out=None, entry="main", stack=256 << 20, ident=None, min_macos
     a += sizes["text"]
     a = _al(a, 16)
     o_stubs = a
-    a += 8 * len(stubs)
+    a += (16 if arm else 8) * len(stubs)
     text_end = a
     a = _al(a, 16)
     o_rodata = a
@@ -233,17 +312,19 @@ def link(objects, out=None, entry="main", stack=256 << 20, ident=None, min_macos
         return None
 
     got_at = {n: o_got + 8 * k for k, n in enumerate(got)}
-    stub_at = {n: o_stubs + 8 * k for k, n in enumerate(stubs)}
+    stub_at = {n: o_stubs + (16 if arm else 8) * k for k, n in enumerate(stubs)}
     rebases = []                                               # file offsets in __DATA holding an own address
     binds = []                                                 # (file offset, name, addend)
-    for n in got:
+    if arm:
+        _arm_relocate(img, rels, got, got_at, stubs, stub_at, addr, rebases, binds)
+    for n in (got if not arm else []):
         binds.append((got_at[n], n, 0))
-    for k, n in enumerate(stubs):                              # jmp [rip + GOT slot]; 2 bytes of padding
+    for k, n in enumerate(stubs if not arm else []):           # jmp [rip + GOT slot]; 2 bytes of padding
         p = stub_at[n]
         img[p:p + 2] = b"\xFF\x25"
         struct.pack_into("<i", img, p + 2, got_at[n] - (p + 6))
         img[p + 6:p + 8] = b"\x66\x90"
-    for kind, off, typ, target, add in rels:
+    for kind, off, typ, target, add in (rels if not arm else []):
         P = base[kind] + off
         S = addr(target)
         if typ == R_64:
@@ -293,7 +374,7 @@ def link(objects, out=None, entry="main", stack=256 << 20, ident=None, min_macos
     bd = bytearray()
     for p, n, add in sorted(binds, key=lambda b: (b[1], b[0])):
         bd += bytes([0x10 | 1])                                # BIND_OPCODE_SET_DYLIB_ORDINAL_IMM: libSystem
-        bd += bytes([0x40]) + ("_" + VARIANTS.get(n, n)).encode() + b"\0"   # SET_SYMBOL_TRAILING_FLAGS_IMM
+        bd += bytes([0x40]) + ("_" + (n if arm else VARIANTS.get(n, n))).encode() + b"\0"   # SET_SYMBOL_TRAILING_FLAGS_IMM
         bd += bytes([0x50 | 1])                                # SET_TYPE_IMM: pointer
         bd += bytes([0x70 | seg_data_index]) + _uleb(p - seg_text_end)   # SET_SEGMENT_AND_OFFSET_ULEB
         if add:
@@ -365,7 +446,7 @@ def link(objects, out=None, entry="main", stack=256 << 20, ident=None, min_macos
              bytes(lc_dylib - 24 - len(libsys)))
     c.extend(struct.pack("<IIII", LC_CODE_SIGNATURE, 16, o_sig, sig_size))
     assert len(c) == cmds_size, (len(c), cmds_size)
-    hdr = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x01000007, 3, 2, ncmds, cmds_size,
+    hdr = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C if arm else 0x01000007, 0 if arm else 3, 2, ncmds, cmds_size,
                       MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE, 0)
     img[0:32] = hdr
     img[32:32 + len(c)] = c

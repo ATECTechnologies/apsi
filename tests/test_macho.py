@@ -68,7 +68,7 @@ def test_headers_and_signature(tmp_path):
     exe = _build_c(tmp_path)
     data = open(exe, "rb").read()
     magic, cpu, _, ftype, ncmds, size, flags, _ = struct.unpack_from("<IiiIIIII", data, 0)
-    assert (magic, cpu, ftype) == (0xFEEDFACF, 0x01000007, 2) and flags & 0x200000      # x86-64, executable, PIE
+    assert magic == 0xFEEDFACF and cpu in (0x01000007, 0x0100000C) and ftype == 2 and flags & 0x200000   # PIE
     o, cmds = 32, {}
     for _ in range(ncmds):
         cmd, cs = struct.unpack_from("<II", data, o)

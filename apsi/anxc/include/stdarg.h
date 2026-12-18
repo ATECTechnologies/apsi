@@ -1,5 +1,5 @@
 #pragma once
-#ifdef _WIN32
+#if defined(_WIN32) || (defined(__APPLE__) && defined(__aarch64__))
 typedef char *va_list;
 #elif defined(__aarch64__) && !defined(__APPLE__)
 typedef struct { void *__stack, *__gr_top, *__vr_top; int __gr_offs, __vr_offs; } va_list;   /* AAPCS64 */
