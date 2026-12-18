@@ -368,9 +368,46 @@ static void gfx_layout(VkImage img, VkFlags aspect, int32_t from, int32_t to, Vk
     vkCmdPipelineBarrier(gfx_cbuf, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
+/* APSI_GFX_PROFILE=1: where a frame's time goes, averaged each second, to stderr and apsi_gfx_profile.txt:
+   the program between presents, the drawing calls (packing, recording, submitting), waiting for the card,
+   acquiring the window's image, presenting, and how often the swap chain was rebuilt */
+static int64_t gfx_ns(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER f; LARGE_INTEGER c; if (!f.QuadPart) QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return (int64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#endif
+}
+static int gfx_prof_on = -1;
+static int64_t gfx_prof_wait, gfx_prof_acq, gfx_prof_pres, gfx_prof_draw, gfx_prof_prog, gfx_prof_t0, gfx_prof_last;
+static int gfx_prof_frames, gfx_prof_rebuilds, gfx_prof_draws;
+static int gfx_prof(void) {
+    if (gfx_prof_on < 0) { const char *e = getenv("APSI_GFX_PROFILE"); gfx_prof_on = e && e[0] && e[0] != '0'; }
+    return gfx_prof_on;
+}
+static void gfx_prof_frame(void) {                    /* (after each present) */
+    int64_t now = gfx_ns();
+    gfx_prof_frames++;
+    if (!gfx_prof_t0) gfx_prof_t0 = now;
+    if (now - gfx_prof_t0 < 1000000000LL) return;
+    double n = gfx_prof_frames, ms = 1e-6;
+    char line[400];
+    snprintf(line, sizeof line, "gfx: %d frames/s  frame %.2f ms = program %.2f + draw calls %.2f (%d a frame) + wait for card %.2f + acquire %.2f + present %.2f ms;  swap chain rebuilt %d\n",
+             gfx_prof_frames, (double)(now - gfx_prof_t0) * ms / n, (double)gfx_prof_prog * ms / n, (double)gfx_prof_draw * ms / n,
+             (int)(gfx_prof_draws / n + 0.5), (double)gfx_prof_wait * ms / n, (double)gfx_prof_acq * ms / n, (double)gfx_prof_pres * ms / n, gfx_prof_rebuilds);
+    fputs(line, stderr);
+    FILE *f = fopen("apsi_gfx_profile.txt", "a");
+    if (f) { fputs(line, f); fclose(f); }
+    gfx_prof_t0 = now; gfx_prof_frames = 0; gfx_prof_wait = gfx_prof_acq = gfx_prof_pres = gfx_prof_draw = gfx_prof_prog = 0;
+    gfx_prof_rebuilds = gfx_prof_draws = 0;
+}
+
 static void gfx_frame_retire(GFrame *f) {
     if (!f->pending) return;
+    int64_t t = gfx_prof() ? gfx_ns() : 0;
     vkWaitForFences(vk_dev, 1, &f->fence, 1, ~0ULL);
+    if (t) gfx_prof_wait += gfx_ns() - t;
     for (int i = 0; i < f->nbufs; i++) ((VBuf *)f->bufs[i])->busy = 0;
     if (f->set) vkFreeDescriptorSets(vk_dev, f->pool, 1, &f->set);
     GImg *t = (GImg *)f->tex;
@@ -545,8 +582,9 @@ int apsi_vk_texture(const float *texels, uint32_t w, uint32_t h, int channels) {
 /* ---- meshes kept on the card: uploaded once (to the card's own memory), drawn every frame without being sent again.
    A draw takes its uploaded vertices (if any) and then every mesh named by apsi_vk_meshes, with the same stages and
    resources: the world that does not move costs nothing to send. */
-typedef struct { VkBuffer buf; VkDeviceMemory mem; uint32_t nverts, vfloats; int used; } GMesh;
+typedef struct { VkBuffer buf; VkDeviceMemory mem; uint32_t nverts, vfloats; int used, dead; uint64_t dead_at; } GMesh;
 static GMesh gfx_mesh[1024];
+static uint64_t gfx_serial;                           /* frames presented */
 static int gfx_draw_mesh_ids[256], gfx_draw_nmesh;
 
 int apsi_vk_mesh(const float *v, uint32_t nverts, uint32_t vfloats) {
@@ -584,12 +622,22 @@ int apsi_vk_mesh(const float *v, uint32_t nverts, uint32_t vfloats) {
     return k;
 }
 
+static void gfx_mesh_destroy(int k) {
+    vkDestroyBuffer(vk_dev, gfx_mesh[k].buf, NULL); vkFreeMemory(vk_dev, gfx_mesh[k].mem, NULL);
+    memset(&gfx_mesh[k], 0, sizeof gfx_mesh[k]);
+}
+/* freed while a window is presenting: kept until every frame that may still draw it has come round (no wait for
+   the card, so a display rebuilt each time its text changes costs nothing); otherwise freed at once */
 void apsi_vk_mesh_free(int k) {
-    if (k > 0 && k < 1024 && gfx_mesh[k].used) {
+    if (k > 0 && k < 1024 && gfx_mesh[k].used && !gfx_mesh[k].dead) {
+        if (gfx_serial) { gfx_mesh[k].dead = 1; gfx_mesh[k].dead_at = gfx_serial; return; }
         gfx_drain();
-        vkDestroyBuffer(vk_dev, gfx_mesh[k].buf, NULL); vkFreeMemory(vk_dev, gfx_mesh[k].mem, NULL);
-        memset(&gfx_mesh[k], 0, sizeof gfx_mesh[k]);
+        gfx_mesh_destroy(k);
     }
+}
+static void gfx_mesh_sweep(void) {
+    for (int k = 1; k < 1024; k++)
+        if (gfx_mesh[k].dead && gfx_serial >= gfx_mesh[k].dead_at + GFX_FRAMES + 1) gfx_mesh_destroy(k);
 }
 
 /* the meshes the next draw takes after its own vertices (cleared by the draw) */
@@ -620,7 +668,31 @@ int apsi_vk_texture_size(int k, uint32_t *w, uint32_t *h) {
    verts: vfloats floats per vertex. Resources in binding order: kind 0 a uniform block (res_data, res_size bytes,
    std140), kind 1 a texture (res_data float RGBA, tex_w x tex_h). Results: color_out w*h*4 floats (may be NULL),
    depth_out w*h floats 0..1 (may be NULL); row 0 is the top. 0 on success, else -1 (apsi_vk_error says why). */
+static int apsi_vk_draw_(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn, const float *verts, uint32_t nverts,
+                 uint32_t vfloats, int nres, const int *kinds, const void *const *res_data, const size_t *res_size,
+                 const uint32_t *tex_w, const uint32_t *tex_h, uint32_t w, uint32_t h, const float *clear, int cull,
+                 float *color_out, float *depth_out, int *color_keep, int *depth_keep);
+static int gfx_draw_depth;
 int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn, const float *verts, uint32_t nverts,
+                 uint32_t vfloats, int nres, const int *kinds, const void *const *res_data, const size_t *res_size,
+                 const uint32_t *tex_w, const uint32_t *tex_h, uint32_t w, uint32_t h, const float *clear, int cull,
+                 float *color_out, float *depth_out, int *color_keep, int *depth_keep) {
+    if (!gfx_prof() || gfx_draw_depth)
+        return apsi_vk_draw_(vs, vsn, fs, fsn, verts, nverts, vfloats, nres, kinds, res_data, res_size, tex_w, tex_h, w, h,
+                             clear, cull, color_out, depth_out, color_keep, depth_keep);
+    int64_t t = gfx_ns(), w0 = gfx_prof_wait + gfx_prof_pres + gfx_prof_acq;
+    if (gfx_prof_last) gfx_prof_prog += t - gfx_prof_last;
+    gfx_draw_depth = 1;
+    int rc = apsi_vk_draw_(vs, vsn, fs, fsn, verts, nverts, vfloats, nres, kinds, res_data, res_size, tex_w, tex_h, w, h,
+                           clear, cull, color_out, depth_out, color_keep, depth_keep);
+    gfx_draw_depth = 0;
+    int64_t e = gfx_ns();
+    gfx_prof_draw += (e - t) - (gfx_prof_wait + gfx_prof_pres + gfx_prof_acq - w0);
+    gfx_prof_draws++;
+    gfx_prof_last = e;
+    return rc;
+}
+static int apsi_vk_draw_(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn, const float *verts, uint32_t nverts,
                  uint32_t vfloats, int nres, const int *kinds, const void *const *res_data, const size_t *res_size,
                  const uint32_t *tex_w, const uint32_t *tex_h, uint32_t w, uint32_t h, const float *clear, int cull,
                  float *color_out, float *depth_out, int *color_keep, int *depth_keep) {
@@ -886,8 +958,16 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
         vb = NULL; set = 0;
         for (int i = 0; i < nres; i++) ub[i] = tb[i] = NULL;
         gfx_fr_next = (gfx_fr_next + 1) % GFX_FRAMES;
-    } else if (vkWaitForFences(vk_dev, 1, &fence, 1, ~0ULL) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: the device was lost while drawing"); goto done; }
-    if (gfx_present_to && !gwin_present(gfx_present_to, slot)) goto done;
+    } else {
+        int64_t tw = gfx_prof() ? gfx_ns() : 0;
+        if (vkWaitForFences(vk_dev, 1, &fence, 1, ~0ULL) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: the device was lost while drawing"); goto done; }
+        if (tw) gfx_prof_wait += gfx_ns() - tw;
+    }
+    if (gfx_present_to) {
+        int64_t tp = gfx_prof() ? gfx_ns() : 0;
+        if (!gwin_present(gfx_present_to, slot)) goto done;
+        if (tp) gfx_prof_pres += gfx_ns() - tp;
+    }
     if (cb) memcpy(color_out, cb->map, (size_t)w * h * 16);
     if (db) {
         if (gfx_depth_fmt == VK_FORMAT_D16_UNORM) {
@@ -996,5 +1076,8 @@ int apsi_win_present(int id, const uint32_t *vs, size_t vsn, const uint32_t *fs,
     int rc = apsi_vk_draw(vs, vsn, fs, fsn, verts, nverts, vfloats, nres, kinds, res_data, res_size, tex_w, tex_h,
                           rw, rh, clear, (flags & ~(31 << 13)) | GFX_HALF, NULL, NULL, NULL, NULL);
     gfx_present_to = NULL;
+    gfx_serial++;
+    gfx_mesh_sweep();
+    if (gfx_prof()) gfx_prof_frame();
     return rc;
 }

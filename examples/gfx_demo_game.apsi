@@ -169,6 +169,17 @@ fn label(text, x, y, h, r, g, b, aspect):
 
 fn centered(text, y, h, r, g, b, aspect) = label(text, -gfx.text_width(text, h, aspect) / 2.0, y, h, r, g, b, aspect)
 
+fn cached(slots, name, key, make):
+    # a mesh kept for this slot while its key (its words, the screen's shape) stays the same
+    let old = slots.get(name)
+    if old != none and old[0] == key:
+        return old[1]
+    if old != none:
+        old[1].free()                                  # (kept until the frames that draw it are done)
+    let m = gfx.mesh(make())
+    slots[name] = [key, m]
+    return m
+
 fn bar(x0, y0, w, h, frac, r, g, b, aspect):
     let px = 0.003
     let py = px * aspect
@@ -335,6 +346,8 @@ fn visible(planes, x, y, z, r):
             return false
     return true
 var frames = 0
+var hud_slots = {}
+var fps_shown = [0.0, ""]
 while win.open():
     if win.pressed("escape") or (max_frames > 0 and frames >= max_frames):
         break
@@ -662,31 +675,36 @@ while win.open():
         hud.extend(rect(-1.0, 1.0 - e * aspect, 1.0, 1.0, 0.9, 0.02, 0.0))
         hud.extend(rect(-1.0, -1.0, -1.0 + e, 1.0, 0.9, 0.02, 0.0))
         hud.extend(rect(1.0 - e, -1.0, 1.0, 1.0, 0.9, 0.02, 0.0))
-    # words: what each bar is, the gems, the frame's cost, the state and the keys
-    hud.extend(label("HEALTH", -0.96, 0.955, 0.035, 0.9, 0.9, 0.9, aspect))
-    hud.extend(label("DASH", -0.96, 0.81, 0.025, 0.6, 0.75, 1.0, aspect))
-    hud.extend(label(f"LEVEL {g['level']}/3  GEMS {g['score']}/7  TOTAL {g['total'] + g['score']}", 0.40, 0.975, 0.035, 0.7, 1.0, 0.8, aspect))
+    # words: what each bar is, the gems, the frame's cost, the state and the keys; each piece kept on the card as a
+    # mesh and made again only when its words change (sent every frame, the letters cost more than the world)
+    if t - fps_shown[0] >= 0.25 or fps_shown[1] == "":
+        fps_shown[0] = t
+        fps_shown[1] = f"{round(win.fps())} FPS  {round(win.frame_ms(), 2)} MS"
+    var words = []
+    words.append(cached(hud_slots, "w1", "HEALTH" + f"|{aspect}", fn() => label("HEALTH", -0.96, 0.955, 0.035, 0.9, 0.9, 0.9, aspect)))
+    words.append(cached(hud_slots, "w2", "DASH" + f"|{aspect}", fn() => label("DASH", -0.96, 0.81, 0.025, 0.6, 0.75, 1.0, aspect)))
+    words.append(cached(hud_slots, "w3", f"LEVEL {g['level']}/3  GEMS {g['score']}/7  TOTAL {g['total'] + g['score']}" + f"|{aspect}", fn() => label(f"LEVEL {g['level']}/3  GEMS {g['score']}/7  TOTAL {g['total'] + g['score']}", 0.40, 0.975, 0.035, 0.7, 1.0, 0.8, aspect)))
     if g["shield"] > 0.0:
-        hud.extend(label(f"SHIELD {round(g['shield'], 1)}", -0.96, 0.76, 0.03, 0.4, 0.7, 1.0, aspect))
-    hud.extend(label(f"{round(win.fps())} FPS  {round(win.frame_ms(), 2)} MS", 0.62, 0.84, 0.025, 0.85, 0.85, 0.85, aspect))
+        words.append(cached(hud_slots, "w4", f"SHIELD {round(g['shield'], 1)}" + f"|{aspect}", fn() => label(f"SHIELD {round(g['shield'], 1)}", -0.96, 0.76, 0.03, 0.4, 0.7, 1.0, aspect)))
+    words.append(cached(hud_slots, "fps", fps_shown[1] + f"|{aspect}", fn() => label(fps_shown[1], 0.62, 0.84, 0.025, 0.85, 0.85, 0.85, aspect)))
     if health <= 0.0:
         hud.extend(rect(-0.42, -0.09, 0.42, 0.12, 0.25, 0.01, 0.01))
-        hud.extend(centered("CAUGHT", 0.09, 0.09, 1.0, 0.35, 0.3, aspect))
-        hud.extend(centered("PRESS R TO PLAY AGAIN", -0.03, 0.04, 0.9, 0.9, 0.9, aspect))
+        words.append(cached(hud_slots, "w5", "CAUGHT" + f"|{aspect}", fn() => centered("CAUGHT", 0.09, 0.09, 1.0, 0.35, 0.3, aspect)))
+        words.append(cached(hud_slots, "w6", "PRESS R TO PLAY AGAIN" + f"|{aspect}", fn() => centered("PRESS R TO PLAY AGAIN", -0.03, 0.04, 0.9, 0.9, 0.9, aspect)))
     if g["won"] >= 0.0:
         let k = min((t - g["won"]) * 2.0, 1.0)
         hud.extend(rect(-0.42 * k, -0.09, 0.42 * k, 0.12, 0.35, 0.22, 0.01))
         if k >= 1.0:
             if g["level"] < 3:
-                hud.extend(centered(f"LEVEL {g['level']} DONE", 0.09, 0.09, 1.0, 0.85, 0.2, aspect))
-                hud.extend(centered(f"TIME {round(g['won'], 1)} S  -  LEVEL {g['level'] + 1} NEXT", -0.03, 0.04, 0.95, 0.95, 0.95, aspect))
+                words.append(cached(hud_slots, "w7", f"LEVEL {g['level']} DONE" + f"|{aspect}", fn() => centered(f"LEVEL {g['level']} DONE", 0.09, 0.09, 1.0, 0.85, 0.2, aspect)))
+                words.append(cached(hud_slots, "w8", f"TIME {round(g['won'], 1)} S  -  LEVEL {g['level'] + 1} NEXT" + f"|{aspect}", fn() => centered(f"TIME {round(g['won'], 1)} S  -  LEVEL {g['level'] + 1} NEXT", -0.03, 0.04, 0.95, 0.95, 0.95, aspect)))
             else:
-                hud.extend(centered("YOU WIN!", 0.09, 0.09, 1.0, 0.85, 0.2, aspect))
-                hud.extend(centered(f"ALL 21 GEMS  -  PRESS R", -0.03, 0.04, 0.95, 0.95, 0.95, aspect))
+                words.append(cached(hud_slots, "w9", "YOU WIN!" + f"|{aspect}", fn() => centered("YOU WIN!", 0.09, 0.09, 1.0, 0.85, 0.2, aspect)))
+                words.append(cached(hud_slots, "w10", f"ALL 21 GEMS  -  PRESS R" + f"|{aspect}", fn() => centered(f"ALL 21 GEMS  -  PRESS R", -0.03, 0.04, 0.95, 0.95, 0.95, aspect)))
     if paused:
-        hud.extend(centered("PAUSED", 0.05, 0.08, 0.95, 0.95, 0.95, aspect))
-    hud.extend(label("WASD MOVE  SPACE JUMP  SHIFT DASH  RIGHT MOUSE / Q E CAMERA  WHEEL ZOOM  P PAUSE  F11 SCREEN",
-                     -0.96, -0.935, 0.022, 0.8, 0.8, 0.8, aspect))
+        words.append(cached(hud_slots, "w11", "PAUSED" + f"|{aspect}", fn() => centered("PAUSED", 0.05, 0.08, 0.95, 0.95, 0.95, aspect)))
+    words.append(cached(hud_slots, "w12", "WASD MOVE  SPACE JUMP  SHIFT DASH  RIGHT MOUSE / Q E CAMERA  WHEEL ZOOM  P PAUSE  F11 SCREEN" + f"|{aspect}", fn() => label("WASD MOVE  SPACE JUMP  SHIFT DASH  RIGHT MOUSE / Q E CAMERA  WHEEL ZOOM  P PAUSE  F11 SCREEN",
+                     -0.96, -0.935, 0.022, 0.8, 0.8, 0.8, aspect)))
     parts.append(tensor(hud))
     centers.append([0.0, 0.0, 0.0, -1.0])                # (the display: always drawn)
     let verts = [still, concat(parts[1:], 0)]            # (the world kept on the card + what moves this frame)
@@ -717,7 +735,8 @@ while win.open():
             seen.append(parts[k])
         else:
             culled += 1
-    let shown = [still, concat(seen[1:], 0)]
+    var shown = [still, concat(seen[1:], 0)]
+    shown.extend(words)
     win.present(vs, fs, shown, {"scene": scene, "shadow_map": shadow, "shadow_far": shadow_far},
                 clear=[0.55, 0.66, 0.80, 1.0], cull=true, aa=aa, scale=scale)
     if frames % 20 == 0:

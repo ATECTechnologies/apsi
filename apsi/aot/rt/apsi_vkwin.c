@@ -356,6 +356,7 @@ static int wsi_load(void) {
 /* the swap chain at the window's size: vsync (FIFO) or the lowest latency the driver has (MAILBOX, else IMMEDIATE) */
 static int gwin_swapchain(GWin *g) {
     if (g->swap && !g->stale) return 1;
+    if (g->swap) gfx_prof_rebuilds++;
     vkDeviceWaitIdle(vk_dev);
     gfx_drain();
     VkSurfaceCapabilitiesKHR cap;
@@ -413,7 +414,9 @@ static uint32_t gfx_present_idx;
 static int gwin_acquire(GWin *g) {
     for (int attempt = 0; attempt < 3; attempt++) {
         if (!gwin_swapchain(g)) return 0;
+        int64_t t = gfx_prof() ? gfx_ns() : 0;
         VkResult r = vkAcquireNextImageKHR(vk_dev, g->swap, ~0ULL, g->acquired[gfx_fr_next], 0, &gfx_present_idx);
+        if (t) gfx_prof_acq += gfx_ns() - t;
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) return 1;
         if (r == VK_ERROR_OUT_OF_DATE_KHR) { g->stale = 1; continue; }
         snprintf(vk_err, sizeof vk_err, "window: acquiring an image failed (%d)", (int)r);
@@ -445,7 +448,15 @@ static int gwin_present(GWin *g, int slot) {
     (void)slot;
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &g->done[gfx_present_idx], 1, &g->swap, &gfx_present_idx, NULL};
     VkResult r = vkQueuePresentKHR(vk_gqueue, &pi);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) { g->stale = 1; return 1; }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) { g->stale = 1; return 1; }
+    if (r == VK_SUBOPTIMAL_KHR) {
+        /* suboptimal: rebuilt only if the surface's size really changed (some drivers say suboptimal on every frame
+           of a window, which rebuilt the swap chain, waiting for the card, every frame) */
+        VkSurfaceCapabilitiesKHR cap;
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk_phys, g->surface, &cap) == VK_SUCCESS && cap.currentExtent.width != 0xFFFFFFFFu &&
+            (cap.currentExtent.width != g->sw || cap.currentExtent.height != g->sh)) g->stale = 1;
+        return 1;
+    }
     if (r != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "window: present failed (%d)", (int)r); return 0; }
     return 1;
 }
