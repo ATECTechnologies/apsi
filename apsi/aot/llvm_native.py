@@ -567,7 +567,12 @@ def target_arch():
         a = t.split("-")[0]
     else:
         import platform
+        import sys
         a = platform.machine().lower()
+        if sys.platform == "darwin" and a == "arm64" and (os.environ.get("APSI_BACKEND") or "anx").lower() == "anx":
+            from .anx_build import rosetta
+            if rosetta():
+                a = "x86_64"                     # (ANX's x86-64 Mach-O programs run under Rosetta 2)
     return {"amd64": "x86_64", "x64": "x86_64", "arm64": "aarch64", "armv8": "aarch64"}.get(a, a)
 
 
@@ -640,8 +645,11 @@ def emit_object(text, cache_dir, prefix, module=None, rename=None):
         if module is None:
             raise RuntimeError("Apsi's x86-64 back end needs the IR module")
         from ..native import x64
-        fmt = os.environ.get("APSI_X64_FORMAT") or ("coff" if os.name == "nt" else "elf")   # (tests: coff)
-        avx = fmt == ("coff" if os.name == "nt" else "elf") and x64.has_avx()   # (made for this machine)
+        anx_t = os.environ.get("APSI_ANX_TARGET")                  # (a cross build's system)
+        fmt = os.environ.get("APSI_X64_FORMAT") or ("coff" if (anx_t == "windows" if anx_t else os.name == "nt")
+                                                    else "elf")   # (tests: coff)
+        from .anx_build import _avx
+        avx = fmt == ("coff" if os.name == "nt" else "elf") and _avx()   # (made for this machine; not cross)
         knobs = "".join(f"{k}={v};" for k, v in sorted(os.environ.items()) if k.startswith("APSI_X64_"))
         key = hashlib.sha256((text + _x64_version() + os.name + fmt + ("avx" if avx else "") + knobs).encode()
                              ).hexdigest()[:24]
