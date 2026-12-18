@@ -37,6 +37,14 @@ jobs:
         run: |
           python -m pytest -q tests/test_x64.py
           apsi run examples/01_hello.apsi
+      - name: ANX on ARM64 Linux (a64 code generator, own AArch64 linker)
+        if: runner.arch == 'ARM64' && runner.os == 'Linux'
+        run: |
+          apsi build examples/01_hello.apsi --native -o anx-out && ./anx-out/01_hello
+          for p in core closures builtins_more complex_numbers destructuring; do
+            apsi build tests/native_aot/$p.apsi --native -o anx-out -q && (cd anx-out && ./$p > $p.out) && \
+              python -m apsi run --python tests/native_aot/$p.apsi > anx-out/$p.want && diff anx-out/$p.out anx-out/$p.want && echo "$p same"
+          done
       - name: ANX on macOS (Mach-O; Rosetta 2 on Apple silicon)
         if: runner.os == 'macOS'
         run: |
