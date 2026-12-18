@@ -267,3 +267,24 @@ fn noise2(p: Vec2) -> Float:
 fn fbm2(p: Vec2) -> Float:
     # three octaves of noise: blotches with grain in them
     return noise2(p) * 0.55 + noise2(p * 2.03) * 0.3 + noise2(p * 4.01) * 0.15
+
+# ---- edges as sharp as one pixel at any distance (no shimmer, no blur): fwidth is how much x changes per pixel
+fn aa_step(edge: Float, x: Float) -> Float:
+    let w = max(fwidth(x) * 0.5, 0.00001)
+    return smoothstep(edge - w, edge + w, x)
+
+fn grid_lines(p: Vec2, cell: Float, width: Float) -> Float:
+    # 1 on the lines of a grid of cell-sized squares (width: the line's share of a cell), anti-aliased per pixel and
+    # fading to the lines' average where they get thinner than a pixel
+    let q = p / cell
+    let w = fwidth(q)
+    let g = abs(fract(q - vec2(0.5)) - vec2(0.5))
+    let lx = 1.0 - smoothstep(width * 0.5 - w.x, width * 0.5 + w.x, g.x)
+    let ly = 1.0 - smoothstep(width * 0.5 - w.y, width * 0.5 + w.y, g.y)
+    let fade = clamp(1.0 - max(w.x, w.y) * 2.0, 0.0, 1.0)
+    return mix(width, max(lx, ly), fade)
+
+fn detail_fade(p: Vec2) -> Float:
+    # 1 where p's detail is several pixels wide, 0 where finer than a pixel: multiply fine noise by it (no sparkle)
+    let w = fwidth(p)
+    return clamp(1.5 - max(w.x, w.y) * 3.0, 0.0, 1.0)

@@ -2,7 +2,7 @@
 #   W A S D / arrows  move (relative to the camera)        Space  jump (hold: higher; land on a hunter: stomp)
 #   Shift             dash (stuns a hunter it hits)        Q / E  turn the camera
 #   P  pause    R  start again    1 2 4 8  anti-aliasing (samples a pixel)    T  render scale 1 / 1.5 / 2
-#   (supersampling: finer detail)    Escape  quit
+#   (supersampling: finer detail)    F  frames unpaced (the title shows what a frame costs)    Escape  quit
 # Collect the seven gems: on the ground, on platforms, on the moving platform and on top of the pillars (climb the
 # steps). Hunters chase you on the ground and cannot climb. Crates are pushed and can be stood on.
 # Drawing: 1920 x 1080 (sharp on high-DPI screens), physically based sun with soft shadows that follow the player in
@@ -17,6 +17,7 @@ use gfx
 struct Scene:
     view_proj: Mat4
     light_view_proj: Mat4
+    light_far_view_proj: Mat4
     sun_dir: Vec3
     camera: Vec3
     lantern: Vec3
@@ -28,15 +29,22 @@ fn shadow_vs(pos: Vec3, normal: Vec3, color: Vec4, scene: Uniform[Scene]):
     let away = step(3.5, color.w) * (1.0 - step(4.5, color.w)) + step(6.5, color.w)   # (the display, the sky)
     return mix(scene.light_view_proj * vec4(pos, 1.0), vec4(3.0, 3.0, 3.0, 1.0), away)
 
+# the far cascade: the whole map at once (coarser texels), for shadows beyond the near one
+@vertex
+fn shadow_far_vs(pos: Vec3, normal: Vec3, color: Vec4, scene: Uniform[Scene]):
+    let away = step(3.5, color.w) * (1.0 - step(4.5, color.w)) + step(6.5, color.w)
+    return mix(scene.light_far_view_proj * vec4(pos, 1.0), vec4(3.0, 3.0, 3.0, 1.0), away)
+
 @vertex
 fn vs(pos: Vec3, normal: Vec3, color: Vec4, scene: Uniform[Scene]):
     let world = vec4(pos, 1.0)
     let hud = step(3.5, color.w) * (1.0 - step(4.5, color.w))
     let clip = mix(scene.view_proj * world, vec4(pos.x, pos.y, 0.0, 1.0), hud)
-    return (clip, normal, pos, scene.light_view_proj * world, color)
+    return (clip, normal, pos, scene.light_view_proj * world, scene.light_far_view_proj * world, color)
 
 @fragment
-fn fs(normal: Vec3, world: Vec3, light_clip: Vec4, color: Vec4, scene: Uniform[Scene], shadow_map: Texture) -> Vec4:
+fn fs(normal: Vec3, world: Vec3, light_clip: Vec4, far_clip: Vec4, color: Vec4, scene: Uniform[Scene], shadow_map: Texture,
+      shadow_far: Texture) -> Vec4:
     if color.w > 3.5 and color.w < 4.5:
         return vec4(color.xyz, 1.0)
     let sun = -normalize(scene.sun_dir)
@@ -57,11 +65,10 @@ fn fs(normal: Vec3, world: Vec3, light_clip: Vec4, color: Vec4, scene: Uniform[S
         # grass-and-stone tiles: two shades, worn edges, noise
         let cell = floor(world.x * 0.5) + floor(world.z * 0.5)
         let check = fract(cell * 0.5) * 2.0
-        let nz = noise2(world.xz * 1.7) * 0.6 + noise2(world.xz * 7.0) * 0.4
+        let fine = detail_fade(world.xz * 7.0)                 # (fine grain only where it is bigger than a pixel)
+        let nz = noise2(world.xz * 1.7) * 0.6 + (noise2(world.xz * 7.0) * fine + 0.5 * (1.0 - fine)) * 0.4
         albedo = mix(vec3(0.16, 0.24, 0.10), vec3(0.12, 0.19, 0.08), check) * (0.75 + 0.5 * nz)
-        let gx = abs(fract(world.x * 0.5) - 0.5)
-        let gz = abs(fract(world.z * 0.5) - 0.5)
-        albedo = mix(albedo, vec3(0.10, 0.10, 0.09), smoothstep(0.465, 0.495, max(gx, gz)))
+        albedo = mix(albedo, vec3(0.09, 0.09, 0.08), grid_lines(world.xz, 2.0, 0.035))   # grout, one pixel sharp
         rough = 0.9
     elif color.w < 1.5:
         rough = 0.35
@@ -70,7 +77,8 @@ fn fs(normal: Vec3, world: Vec3, light_clip: Vec4, color: Vec4, scene: Uniform[S
         rough = 0.08
     elif color.w < 3.5:
         # stone: blotches and fine grain
-        let nz = noise2(vec2(world.x + world.z, world.y) * 3.0) * 0.7 + noise2(vec2(world.z - world.x, world.y) * 13.0) * 0.3
+        let sp = vec2(world.z - world.x, world.y) * 13.0
+        let nz = noise2(vec2(world.x + world.z, world.y) * 3.0) * 0.7 + (noise2(sp) * detail_fade(sp) + 0.5 * (1.0 - detail_fade(sp))) * 0.3
         albedo = albedo * (0.7 + 0.45 * nz)
         rough = 0.92
     elif color.w < 5.5:
@@ -83,11 +91,17 @@ fn fs(normal: Vec3, world: Vec3, light_clip: Vec4, color: Vec4, scene: Uniform[S
     # contact darkening: surfaces near the ground and the ground near walls get less sky (cheap ambient occlusion)
     let ao = mix(0.45, 1.0, smoothstep(0.0, 0.9, world.y + 0.15 * step(0.5, color.w)))
     # the sun, with soft shadows (outside the shadow map: in the sun; a face turned away is in its own shadow)
+    # cascades: the near map (sharp, round the player) where it reaches, blending into the far one (the whole map)
+    # over its last tenth; every shadow on the map is there, near ones in fine detail
     let sc = shadow_coord(light_clip)
-    let bias = shadow_bias(n, sun, 0.0002, 0.001)
-    var lit = shadow_pcss(shadow_map, sc, bias, 1.0 / 2048.0, 1.2)
-    let inside = step(0.0, sc.x) * step(sc.x, 1.0) * step(0.0, sc.y) * step(sc.y, 1.0)
-    lit = mix(1.0, lit, inside) * smoothstep(-0.02, 0.12, dot(n, sun))
+    let near_lit = shadow_pcss(shadow_map, sc, shadow_bias(n, sun, 0.0002, 0.001), 1.0 / 2048.0, 1.2)
+    let fc = shadow_coord(far_clip)
+    let far_lit = shadow_pcf(shadow_far, fc, shadow_bias(n, sun, 0.0006, 0.003), 1.0 / 2048.0)
+    let edge = min(min(sc.x, 1.0 - sc.x), min(sc.y, 1.0 - sc.y))
+    let near_w = smoothstep(0.0, 0.1, edge)
+    let far_in = step(0.0, fc.x) * step(fc.x, 1.0) * step(0.0, fc.y) * step(fc.y, 1.0)
+    var lit = mix(mix(1.0, far_lit, far_in), near_lit, near_w)
+    lit = lit * smoothstep(-0.02, 0.12, dot(n, sun))
     var c = pbr(n, v, sun, vec3(3.6, 3.2, 2.6), albedo, metal, rough) * lit
     # the lantern over the player: warm, gone by 7 units
     let to_lamp = scene.lantern - world
@@ -168,19 +182,21 @@ let sky = moved(box(1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 7.0), gfx.scale(-80.0, 80.0, 8
 var static_parts = [ground, sky]
 for b in solids:
     static_parts.append(moved(box(b[3], b[4], b[5], 0.30, 0.29, 0.27, 3.0), gfx.translate(b[0], b[1], b[2])))
-let still = concat(static_parts, 0)
+let still = gfx.mesh(concat(static_parts, 0))          # (kept on the card: never sent again)
 let player_mesh = box(0.4, 0.4, 0.4, 0.95, 0.38, 0.06, 1.0)
 let gem_mesh = box(0.2, 0.2, 0.2, 0.10, 1.0, 0.40, 2.0)
 let hunter_mesh = box(0.35, 0.35, 0.35, 0.35, 0.03, 0.02, 5.0)
 let crate_mesh = box(0.5, 0.5, 0.5, 0.45, 0.28, 0.13, 6.0)
 let mover_mesh = box(1.0, 0.15, 1.0, 0.32, 0.22, 0.12, 6.0)
 
-let win = gfx.window("Gem Run - Apsi", 1920, 1080, vsync=false, aa=8, max_fps="screen")
 var max_frames = 0                                    # (a test: stop after this many frames, --allow-env)
 try:
     max_frames = int(getenv("APSI_DEMO_FRAMES") or "0")
 except PermissionError:
     max_frames = 0
+# frames paced to the screen; F toggles "as fast as it goes" (the title then shows what a frame really costs)
+let win = gfx.window("Gem Run - Apsi", 1920, 1080, vsync=false, aa=8, max_fps=0 if max_frames > 0 else "screen")
+var unpaced = false
 
 fn new_game():
     return {"p": [0.0, 0.0, 6.0], "v": [0.0, 0.0, 0.0], "ground": false, "coyote": 0.0, "buffer": 0.0,
@@ -221,7 +237,31 @@ fn light_view_at(cx, cz):
     let wz = m[0, 2] * sx + m[1, 2] * sy + m[2, 2] * c[2]
     return gfx.look_at([wx - sun_dir[0] * 45.0, wy - sun_dir[1] * 45.0, wz - sun_dir[2] * 45.0], [wx, wy, wz],
                        [0.0, 1.0, 0.0])
+# the far cascade covers the whole map (30 x 30 units round its middle), drawn every frame like the near one
+let light_far = gfx.ortho(-22.0, 22.0, -22.0, 22.0, 0.1, 120.0) @ gfx.look_at([-sun_dir[0] * 60.0, -sun_dir[1] * 60.0, -sun_dir[2] * 60.0],
+                                                                              [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
 var shadow = none
+var shadow_far = none
+
+# ---- what the camera cannot see is not drawn: a sphere round each thing against the six planes of the view
+fn frustum_planes(m):
+    let t = tensor(m)
+    var out = []
+    for k in [[0, 1.0], [0, -1.0], [1, 1.0], [1, -1.0], [2, 1.0], [2, -1.0]]:
+        let r = k[0]
+        let a = t[3, 0] + k[1] * t[r, 0]
+        let b = t[3, 1] + k[1] * t[r, 1]
+        let c = t[3, 2] + k[1] * t[r, 2]
+        let d = t[3, 3] + k[1] * t[r, 3]
+        let l = sqrt(a * a + b * b + c * c)
+        out.append([a / l, b / l, c / l, d / l])
+    return out
+
+fn visible(planes, x, y, z, r):
+    for p in planes:
+        if p[0] * x + p[1] * y + p[2] * z + p[3] < -r:
+            return false
+    return true
 var frames = 0
 while win.open():
     if win.pressed("escape") or (max_frames > 0 and frames >= max_frames):
@@ -232,6 +272,9 @@ while win.open():
             aa = int(k)
     if win.pressed("p"):
         paused = not paused
+    if win.pressed("f"):
+        unpaced = not unpaced
+        win.max_fps = 0.0 if unpaced else float(win.refresh_rate())
     if win.pressed("t"):
         scale = 1.5 if scale == 1.0 else (2.0 if scale == 1.5 else 1.0)
     if win.pressed("r"):
@@ -417,17 +460,21 @@ while win.open():
     # ---- the frame
     var parts = [still, moved(mover_mesh, gfx.translate(mover[0], mover[1], mover[2])),
                  moved(player_mesh, gfx.translate(p[0], p[1], p[2]) @ gfx.rotate([0.0, 1.0, 0.0], t * 40.0))]
+    var centers = [[0.0, 0.0, 0.0, -1.0], [mover[0], mover[1], mover[2], 1.5], [p[0], p[1], p[2], 0.7]]   # (x, y, z, radius)
     for gm in g["gems"]:
         let gx = mover[0] if gm[0] == 8.0 and gm[1] == 2.8 else gm[0]
+        centers.append([gx, gm[1], gm[2], 0.4])
         parts.append(moved(gem_mesh, gfx.translate(gx, gm[1] + 0.15 * sin(t * 3.0 + gm[0]), gm[2]) @
                                      gfx.rotate([0.3, 1.0, 0.2], t * 120.0)))
     for hn in g["hunters"]:
         let wob = 0.0 if hn["stun"] > 0.0 else 0.12 * abs(sin(t * 10.0 + hn["x"]))
         let squash = 0.5 if hn["stun"] > 0.0 else 1.0
+        centers.append([hn["x"], 0.4, hn["z"], 0.7])
         parts.append(moved(hunter_mesh, gfx.translate(hn["x"], 0.35 * squash + wob, hn["z"]) @
                                         gfx.scale(1.0, squash, 1.0) @
                                         gfx.rotate([0.0, 1.0, 0.0], t * (20.0 if hn["stun"] > 0.0 else 300.0))))
     for c in g["crates"]:
+        centers.append([c["x"], 0.5, c["z"], 0.9])
         parts.append(moved(crate_mesh, gfx.translate(c["x"], 0.5, c["z"])))
     let (w, hh) = win.size()
     let aspect = float(w) / float(max(hh, 1))
@@ -453,21 +500,38 @@ while win.open():
     if paused:
         hud = hud + rect(-0.03, -0.08, -0.01, 0.08, 0.9, 0.9, 0.9) + rect(0.01, -0.08, 0.03, 0.08, 0.9, 0.9, 0.9)
     parts.append(tensor(hud))
-    let verts = concat(parts, 0)
+    centers.append([0.0, 0.0, 0.0, -1.0])                # (the display: always drawn)
+    let verts = [still, concat(parts[1:], 0)]            # (the world kept on the card + what moves this frame)
     # the camera: behind the player at the chosen angle, following smoothly
     let goal = [p[0] + sin(cam_yaw) * 10.0, p[1] + 6.5, p[2] + cos(cam_yaw) * 10.0]
     let follow = min(dt * 6.0, 1.0) if frames > 1 else 1.0
     for i in range(3):
         cam[i] = cam[i] + (goal[i] - cam[i]) * follow
     let view_proj = gfx.perspective(50.0, aspect, 0.1, 250.0) @ gfx.look_at(cam, [p[0], p[1] + 0.3, p[2]], [0.0, 1.0, 0.0])
-    let scene = {"view_proj": view_proj, "light_view_proj": light_proj @ light_view_at(p[0], p[2]), "sun_dir": sun_dir,
+    let scene = {"view_proj": view_proj, "light_view_proj": light_proj @ light_view_at(p[0], p[2]),
+                 "light_far_view_proj": light_far, "sun_dir": sun_dir,
                  "camera": cam, "lantern": [p[0], p[1] + 1.2, p[2] + 0.5], "time": t}
     # the shadow map: drawn into the same texture every frame (nothing made, freed or waited for)
     shadow = gfx.draw_depth(shadow_vs, verts, {"scene": scene}, shadow_res, shadow_res,
                             keep=shadow if shadow != none else true)
-    win.present(vs, fs, verts, {"scene": scene, "shadow_map": shadow}, clear=[0.55, 0.66, 0.80, 1.0], cull=true, aa=aa, scale=scale)
+    shadow_far = gfx.draw_depth(shadow_far_vs, verts, {"scene": scene}, 2048, 2048,
+                                keep=shadow_far if shadow_far != none else true)
+    # the picture: only what the camera can see (the shadow maps above take everything: a thing out of sight still
+    # casts its shadow into view)
+    let planes = frustum_planes(view_proj)
+    var seen = [still, moved(mover_mesh, gfx.translate(mover[0], mover[1], mover[2]))]
+    var culled = 0
+    for k in range(2, len(parts)):
+        let c = centers[k]
+        if c[3] < 0.0 or visible(planes, c[0], c[1], c[2], c[3]):
+            seen.append(parts[k])
+        else:
+            culled += 1
+    let shown = [still, concat(seen[1:], 0)]
+    win.present(vs, fs, shown, {"scene": scene, "shadow_map": shadow, "shadow_far": shadow_far},
+                clear=[0.55, 0.66, 0.80, 1.0], cull=true, aa=aa, scale=scale)
     if frames % 20 == 0:
         let state = "YOU WIN - R plays again" if g["won"] >= 0.0 else ("CAUGHT - R plays again" if health <= 0.0 else ("PAUSED" if paused else f"health {round(health * 100)} %"))
-        win.title(f"Gem Run - gems {g['score']} / 7 - {state} - {round(win.fps())} fps ({win.refresh_rate()} Hz screen) {round(win.frame_ms(), 2)} ms - aa {aa}, scale {scale} - {w}x{hh}")
+        win.title(f"Gem Run - gems {g['score']} / 7 - {state} - {round(win.fps())} fps ({win.refresh_rate()} Hz screen) {round(win.frame_ms(), 2)} ms - aa {aa}, scale {scale} - {w}x{hh} - {culled} out of view not drawn")
 win.close()
 print("gems", g["score"], "of 7, health", round(g["health"], 2), ",", frames, "frames,", round(win.fps()), "fps")

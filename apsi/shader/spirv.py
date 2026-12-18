@@ -21,7 +21,7 @@ OP = {"SourceExtension": 4, "Name": 5, "MemberName": 6, "ExtInstImport": 11, "Ex
       "FConvert": 115, "Bitcast": 124, "SNegate": 126, "FNegate": 127, "IAdd": 128, "FAdd": 129, "ISub": 130,
       "FSub": 131, "IMul": 132, "FMul": 133, "UDiv": 134, "SDiv": 135, "FDiv": 136, "UMod": 137, "SRem": 138,
       "SMod": 139, "FRem": 140, "FMod": 141, "VectorTimesScalar": 142, "MatrixTimesScalar": 143,
-      "VectorTimesMatrix": 144, "MatrixTimesVector": 145, "MatrixTimesMatrix": 146, "Dot": 148, "Any": 154,
+      "VectorTimesMatrix": 144, "MatrixTimesVector": 145, "MatrixTimesMatrix": 146, "Dot": 148, "Any": 154, "DPdx": 207, "DPdy": 208, "Fwidth": 209,
       "All": 155, "LogicalEqual": 164, "LogicalNotEqual": 165, "LogicalOr": 166, "LogicalAnd": 167,
       "LogicalNot": 168, "Select": 169, "IEqual": 170, "INotEqual": 171, "UGreaterThan": 172,
       "SGreaterThan": 173, "UGreaterThanEqual": 174, "SGreaterThanEqual": 175, "ULessThan": 176,
@@ -661,6 +661,8 @@ class Gen:
             return self.val("MatrixTimesScalar", t, self.expr(e.args[0]), self.expr(e.args[1]))
         if op == "transpose":
             return self.val("Transpose", t, self.expr(e.args[0]))
+        if op == "deriv":                                       # screen-space rates of change (fragment stage)
+            return self.val({"dfdx": "DPdx", "dfdy": "DPdy", "fwidth": "Fwidth"}[e.x], t, self.expr(e.args[0]))
         if op in ("all", "any"):
             return self.val("All" if op == "all" else "Any", BOOL, self.expr(e.args[0]))
         if op == "sample":

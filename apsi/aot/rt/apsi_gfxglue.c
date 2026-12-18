@@ -196,7 +196,13 @@ BI(lb_gfx_draw) {
     float clear[4] = {0, 0, 0, 1};
     if (a[6].t != T_NONE && gfx_floats(a[6], clear, 4) != 4) a_error("ValueError", "gfx.draw: clear is 4 numbers (red, green, blue, alpha)");
     int cull = a[7].t == T_INT ? (int)a[7].i : a_truthy(a[7]) ? 1 : 0, keep = a_truthy(a[8]);   /* draw flags */
+    int mids[256], nm = 0;                            /* meshes kept on the card (gfx.mesh): a list of handles */
+    if (n > 10 && (a_is(a[10], O_LIST) || a_is(a[10], O_TUPLE))) {
+        AList *l = (AList *)a[10].o;
+        for (int64_t i = 0; i < l->len && nm < 256; i++) if (l->v[i].t == T_INT) mids[nm++] = (int)l->v[i].i;
+    }
     if (win) {
+        apsi_vk_meshes(mids, nm);
         int rc = apsi_win_present(win, (const uint32_t *)vs->s, (size_t)vs->len, fs ? (const uint32_t *)fs->s : NULL,
                                   fs ? (size_t)fs->len : 0, verts, (uint32_t)nverts, vfloats, nres, kinds, datas, sizes,
                                   tw, th, clear, cull);
@@ -211,6 +217,7 @@ BI(lb_gfx_draw) {
         else color = (float *)malloc((size_t)(w * h * 16));
     }
     int kept = a[8].t == T_INT && a[8].i > 0 ? (int)a[8].i : 0;    /* (a texture handle: drawn into again) */
+    apsi_vk_meshes(mids, nm);
     int rc = apsi_vk_draw((const uint32_t *)vs->s, (size_t)vs->len, fs ? (const uint32_t *)fs->s : NULL,
                           fs ? (size_t)fs->len : 0, verts, (uint32_t)nverts, vfloats, nres, kinds, datas, sizes,
                           tw, th, (uint32_t)w, (uint32_t)h, clear, cull, color, depth,
@@ -253,6 +260,20 @@ BI(lb_gfx_texture) {
     return a_int(k);
 }
 
+/* __gfx_mesh(vertices, floats a vertex): the handle of the vertices kept on the card */
+BI(lb_gfx_mesh) {
+    (void)self; (void)kw; (void)n;
+    int64_t nv = gfx_floats(a[0], NULL, 0), per = a[1].t == T_INT ? a[1].i : 0;
+    if (per < 1 || nv % per || (nv / per) % 3 || nv == 0)
+        a_error("ValueError", "gfx.mesh: rows of floats, whole triangles (a multiple of 3 rows)");
+    float *v = (float *)malloc((size_t)nv * 4);
+    gfx_floats(a[0], v, nv);
+    int h = apsi_vk_mesh(v, (uint32_t)(nv / per), (uint32_t)per);
+    free(v);
+    if (h <= 0) a_error("RuntimeError", "gfx.mesh: %s", apsi_vk_error());
+    return a_int(h);
+}
+BI(lb_gfx_mesh_free) { (void)self; (void)kw; (void)n; if (a[0].t == T_INT) apsi_vk_mesh_free((int)a[0].i); return A_NONE; }
 BI(lb_gfx_texture_free) { (void)self; (void)kw; (void)n; if (a[0].t == T_INT) apsi_vk_texture_free((int)a[0].i); return A_NONE; }
 
 /* __gfx_sdf(mask) -> the signed distance field (pixels), a tensor (height, width) */
@@ -310,6 +331,7 @@ BI(lb_gfx_device) { (void)self; (void)kw; (void)n; (void)a; return a_str(apsi_vk
 
 static const TEnt gfx_builtins[] = {
     {"__gfx_draw", lb_gfx_draw}, {"__gfx_texture", lb_gfx_texture}, {"__gfx_texture_free", lb_gfx_texture_free},
+    {"__gfx_mesh", lb_gfx_mesh}, {"__gfx_mesh_free", lb_gfx_mesh_free},
     {"__gfx_device", lb_gfx_device}, {"__gfx_sdf", lb_gfx_sdf}, {"__gfx_win_open", lb_gfx_win_open},
     {"__gfx_win_poll", lb_gfx_win_poll}, {"__gfx_win_key", lb_gfx_win_key}, {"__gfx_win_mouse", lb_gfx_win_mouse},
     {"__gfx_win_size", lb_gfx_win_size}, {"__gfx_win_title", lb_gfx_win_title}, {"__gfx_win_close", lb_gfx_win_close},

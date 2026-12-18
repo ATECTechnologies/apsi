@@ -525,6 +525,62 @@ int apsi_vk_texture(const float *texels, uint32_t w, uint32_t h, int channels) {
     return k;
 }
 
+/* ---- meshes kept on the card: uploaded once (to the card's own memory), drawn every frame without being sent again.
+   A draw takes its uploaded vertices (if any) and then every mesh named by apsi_vk_meshes, with the same stages and
+   resources: the world that does not move costs nothing to send. */
+typedef struct { VkBuffer buf; VkDeviceMemory mem; uint32_t nverts, vfloats; int used; } GMesh;
+static GMesh gfx_mesh[1024];
+static int gfx_draw_mesh_ids[256], gfx_draw_nmesh;
+
+int apsi_vk_mesh(const float *v, uint32_t nverts, uint32_t vfloats) {
+    if (!gfx_init()) return -1;
+    if (!nverts || !vfloats || nverts % 3) { snprintf(vk_err, sizeof vk_err, "mesh: %u vertices are not whole triangles", nverts); return -1; }
+    int k = 0;
+    for (int i = 1; i < 1024; i++) if (!gfx_mesh[i].used) { k = i; break; }
+    if (!k) { snprintf(vk_err, sizeof vk_err, "mesh: more than 1023 meshes on the card (free some)"); return -1; }
+    GMesh *m = &gfx_mesh[k];
+    VkDeviceSize bytes = (VkDeviceSize)nverts * vfloats * 4;
+    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, bytes,
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL};
+    if (vkCreateBuffer(vk_dev, &bci, NULL, &m->buf) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "mesh: buffer"); return -1; }
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(vk_dev, m->buf, &mr);
+    int t = vk_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    if (t < 0) t = vk_find_mem(mr.memoryTypeBits, 0, 0);
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, (uint32_t)t};
+    if (t < 0 || vkAllocateMemory(vk_dev, &mai, NULL, &m->mem) != VK_SUCCESS) {
+        vkDestroyBuffer(vk_dev, m->buf, NULL); snprintf(vk_err, sizeof vk_err, "mesh: out of GPU memory"); return -1;
+    }
+    vkBindBufferMemory(vk_dev, m->buf, m->mem, 0);
+    VBuf *sb;
+    if (!vbuf_get(bytes, 2, &sb)) { vkDestroyBuffer(vk_dev, m->buf, NULL); vkFreeMemory(vk_dev, m->mem, NULL); return -1; }
+    memcpy(sb->map, v, (size_t)bytes);
+    gfx_drain();
+    gfx_cbuf = gfx_cbuf_main;
+    gfx_begin();
+    VkBufferCopy c = {0, 0, bytes};
+    vkCmdCopyBuffer(gfx_cbuf, sb->buf, m->buf, 1, &c);
+    int ok = gfx_submit_wait("mesh");
+    sb->busy = 0;
+    if (!ok) { vkDestroyBuffer(vk_dev, m->buf, NULL); vkFreeMemory(vk_dev, m->mem, NULL); return -1; }
+    m->nverts = nverts; m->vfloats = vfloats; m->used = 1;
+    return k;
+}
+
+void apsi_vk_mesh_free(int k) {
+    if (k > 0 && k < 1024 && gfx_mesh[k].used) {
+        gfx_drain();
+        vkDestroyBuffer(vk_dev, gfx_mesh[k].buf, NULL); vkFreeMemory(vk_dev, gfx_mesh[k].mem, NULL);
+        memset(&gfx_mesh[k], 0, sizeof gfx_mesh[k]);
+    }
+}
+
+/* the meshes the next draw takes after its own vertices (cleared by the draw) */
+void apsi_vk_meshes(const int *ids, int n) {
+    gfx_draw_nmesh = n < 0 ? 0 : n > 256 ? 256 : n;
+    for (int i = 0; i < gfx_draw_nmesh; i++) gfx_draw_mesh_ids[i] = ids[i];
+}
+
 void apsi_vk_texture_free(int k) {
     if (k > 0 && k < 256 && gfx_tex[k].used) {
         if (vk_gqueue) { vkWaitForFences(vk_dev, 1, &gfx_fence, 1, ~0ULL); gfx_drain(); }   /* (frames in flight may
@@ -551,15 +607,28 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
                  const uint32_t *tex_w, const uint32_t *tex_h, uint32_t w, uint32_t h, const float *clear, int cull,
                  float *color_out, float *depth_out, int *color_keep, int *depth_keep) {
     if (!gfx_init()) return -1;
+    int mesh_ids[256], nmesh = gfx_draw_nmesh;
+    for (int i = 0; i < nmesh; i++) mesh_ids[i] = gfx_draw_mesh_ids[i];
+    gfx_draw_nmesh = 0;                               /* (a mesh list is for one draw) */
+    for (int i = 0; i < nmesh; i++) {
+        int k = mesh_ids[i];
+        if (k <= 0 || k >= 1024 || !gfx_mesh[k].used) { snprintf(vk_err, sizeof vk_err, "draw: mesh %d was freed", k); return -1; }
+        if (gfx_mesh[k].vfloats != vfloats) {
+            snprintf(vk_err, sizeof vk_err, "draw: a mesh has %u floats a vertex, the vertex stage takes %u", gfx_mesh[k].vfloats, vfloats);
+            return -1;
+        }
+    }
     if ((cull & GFX_MSAA) && (!fs || (!color_out && !color_keep && !gfx_present_to)))
         cull &= ~GFX_MSAA;                             /* nothing anti-aliased to see: one sample is the same depth */
     if ((cull & GFX_MSAA) && (depth_out || depth_keep)) {
         /* the picture anti-aliased, then the depth of the same triangles at one sample a pixel (sample 0 of each
            pixel, as a resolve with SAMPLE_ZERO gives): no limit on what aa=4 hands back */
+        apsi_vk_meshes(mesh_ids, nmesh);
         if (apsi_vk_draw(vs, vsn, fs, fsn, verts, nverts, vfloats, nres, kinds, res_data, res_size, tex_w, tex_h, w, h,
                          clear, cull, color_out, NULL, color_keep, NULL) != 0) return -1;
         void *present = gfx_present_to;
         gfx_present_to = 0;
+        apsi_vk_meshes(mesh_ids, nmesh);              /* (the first draw used the list up) */
         int rc = apsi_vk_draw(vs, vsn, fs, fsn, verts, nverts, vfloats, nres, kinds, res_data, res_size, tex_w, tex_h,
                               w, h, clear, cull & ~GFX_MSAA, NULL, depth_out, NULL, depth_keep);
         gfx_present_to = present;
@@ -719,6 +788,12 @@ int apsi_vk_draw(const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn,
     if (nres) vkCmdBindDescriptorSets(gfx_cbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pl, 0, 1, &set, 0, NULL);
     if (vb) { VkDeviceSize zero = 0; vkCmdBindVertexBuffers(gfx_cbuf, 0, 1, &vb->buf, &zero); }
     if (nverts) vkCmdDraw(gfx_cbuf, nverts, 1, 0, 0);
+    for (int i = 0; i < nmesh; i++) {                 /* the meshes kept on the card: bound and drawn, nothing sent */
+        GMesh *m = &gfx_mesh[mesh_ids[i]];
+        VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(gfx_cbuf, 0, 1, &m->buf, &zero);
+        vkCmdDraw(gfx_cbuf, m->nverts, 1, 0, 0);
+    }
     vkCmdEndRenderPass(gfx_cbuf);
     if (gfx_present_to) gwin_record_blit(gfx_present_to, color.img, w, h);
     VkBufferImageCopy c;
@@ -857,9 +932,9 @@ int apsi_win_present(int id, const uint32_t *vs, size_t vsn, const uint32_t *fs,
                      uint32_t nverts, uint32_t vfloats, int nres, const int *kinds, const void *const *res_data,
                      const size_t *res_size, const uint32_t *tex_w, const uint32_t *tex_h, const float *clear, int flags) {
     GWin *g = gwin_get(id);
-    if (!g) { snprintf(vk_err, sizeof vk_err, "window: closed"); return -1; }
-    if (!fs) { snprintf(vk_err, sizeof vk_err, "window: present needs a @fragment stage"); return -1; }
-    if (!gwin_swapchain(g)) return g->w && g->h ? -1 : 0;   /* (minimised: skip the frame) */
+    if (!g) { gfx_draw_nmesh = 0; snprintf(vk_err, sizeof vk_err, "window: closed"); return -1; }
+    if (!fs) { gfx_draw_nmesh = 0; snprintf(vk_err, sizeof vk_err, "window: present needs a @fragment stage"); return -1; }
+    if (!gwin_swapchain(g)) { gfx_draw_nmesh = 0; return g->w && g->h ? -1 : 0; }   /* (minimised: skip the frame) */
     gfx_present_to = g;
     /* supersampling: bits 13..17 hold the render scale in quarters (6 = 1.5x, 8 = 2x): the picture is drawn with
        that many more pixels each way and filtered down to the window (finer detail, edges inside textures and

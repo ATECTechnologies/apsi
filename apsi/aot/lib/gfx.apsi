@@ -16,6 +16,50 @@ class Texture:
         return f"<texture {self.width}x{self.height} on the card>"
 
 
+class Mesh:
+    fn __init__(self, handle, nverts, floats):
+        self.handle = handle
+        self.nverts = nverts
+        self.floats = floats
+
+    fn free(self):
+        if self.handle > 0:
+            __gfx_mesh_free(self.handle)
+        self.handle = 0
+
+    fn __repr__(self):
+        return f"<mesh of {self.nverts} vertices on the card>"
+
+
+fn mesh(vertices):
+    let t = tensor(vertices)
+    let s = shape(t)
+    if len(s) != 2:
+        raise ValueError("gfx.mesh: vertices are rows of floats")
+    return Mesh(__gfx_mesh(t, s[1]), s[0], s[1])
+
+
+fn _split(vertices):
+    # (vertex arrays joined, [mesh handles]) of a draw's vertices: a Mesh, an array, or a list of both
+    if isinstance(vertices, Mesh):
+        return [[], [vertices.handle]]
+    if isinstance(vertices, list):
+        var has = false
+        for x in vertices:
+            if isinstance(x, Mesh):
+                has = true
+        if has:
+            var arrs = []
+            var ids = []
+            for x in vertices:
+                if isinstance(x, Mesh):
+                    ids.append(x.handle)
+                else:
+                    arrs.append(tensor(x))
+            return [concat(arrs, 0) if len(arrs) > 0 else [], ids]
+    return [vertices, []]
+
+
 fn _shape_hw(image):
     let t = tensor(image)
     return (shape(t)[0], shape(t)[1])
@@ -50,8 +94,9 @@ fn _flags(cull, reverse_z, blend, depth, aa=1):
 fn draw(vs, fs, vertices, resources=none, width=256, height=256, clear=none, cull=false, keep=false,
         reverse_z=false, blend=none, depth=true, aa=1):
     let again = isinstance(keep, Texture)
-    let r = __gfx_draw(vs, fs, vertices, resources if resources != none else {}, width, height, clear,
-                       _flags(cull, reverse_z, blend, depth, aa), keep.handle if again else keep)
+    let sp = _split(vertices)
+    let r = __gfx_draw(vs, fs, sp[0], resources if resources != none else {}, width, height, clear,
+                       _flags(cull, reverse_z, blend, depth, aa), keep.handle if again else keep, 0, sp[1])
     if again:
         keep.handle = r
         return keep
@@ -64,8 +109,9 @@ fn draw_depth(vs, vertices, resources=none, width=1024, height=1024, cull=false,
     # keep=true: a new texture on the card; keep=a texture of the same size: drawn into again (a shadow map each
     # frame without making or freeing anything, and without waiting for the card)
     let again = isinstance(keep, Texture)
-    let r = __gfx_draw(vs, none, vertices, resources if resources != none else {}, width, height, none,
-                       _flags(cull, reverse_z, none, true), keep.handle if again else keep)
+    let sp = _split(vertices)
+    let r = __gfx_draw(vs, none, sp[0], resources if resources != none else {}, width, height, none,
+                       _flags(cull, reverse_z, none, true), keep.handle if again else keep, 0, sp[1])
     if again:
         keep.handle = r
         return keep
@@ -310,9 +356,10 @@ class Window:
 
     fn present(self, vs, fs, vertices, resources=none, clear=none, cull=false, reverse_z=false, blend=none,
                depth=true, aa=none, scale=none):
-        __gfx_draw(vs, fs, vertices, resources if resources != none else {}, 0, 0, clear,
+        let sp = _split(vertices)
+        __gfx_draw(vs, fs, sp[0], resources if resources != none else {}, 0, 0, clear,
                    _flags(cull, reverse_z, blend, depth, self.aa if aa == none else aa) +
-                   (self.scale if scale == none else _scale_bits(scale)), false, self.id)
+                   (self.scale if scale == none else _scale_bits(scale)), false, self.id, sp[1])
         self._pace()
 
     fn _pace(self):

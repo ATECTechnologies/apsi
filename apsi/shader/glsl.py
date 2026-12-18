@@ -273,6 +273,8 @@ class GL:
             return f"({self.expr(e.args[0])} * {self.expr(e.args[1])})"
         if op == "transpose":
             return f"transpose({self.expr(e.args[0])})"
+        if op == "deriv":
+            return f"{ {'dfdx': 'dFdx', 'dfdy': 'dFdy', 'fwidth': 'fwidth'}[e.x]}({self.expr(e.args[0])})"
         if op in ("all", "any"):
             return f"{op}({self.expr(e.args[0])})"
         if op == "sample":

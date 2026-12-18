@@ -857,6 +857,14 @@ class Front:
             if f == "normalize" and t.kind != "vec":
                 raise ShaderError("normalize takes a vector", n)
             return E("ext", t, [self.convert(args[0], t, n)], "fsign" if f == "sign" else f)
+        if f in ("dfdx", "dfdy", "fwidth"):
+            # how fast a value changes from one pixel to the next (fragment stage): fwidth(x) = |dfdx| + |dfdy|,
+            # for edges as sharp as a pixel at any distance (anti-aliased lines, grids, procedural detail)
+            need(1)
+            t = args[0].t
+            if t.base != "f32":
+                raise ShaderError(f"{f} takes Float or a float vector, not {t!r}", n)
+            return E("deriv", t, [args[0]], f)
         if f in ("rsqrt",):
             need(1)
             return E("ext", F32 if args[0].t.scalar else args[0].t, [self.convert(args[0], F32, n)

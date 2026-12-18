@@ -88,6 +88,10 @@ def _setup(L):
     L.apsi_win_key.restype = i32
     L.apsi_win_mouse.argtypes = [i32, P, P, P, P, P]
     L.apsi_win_size.argtypes = [i32, P, P]
+    L.apsi_vk_mesh.argtypes = [P, ctypes.c_uint32, ctypes.c_uint32]
+    L.apsi_vk_mesh.restype = i32
+    L.apsi_vk_mesh_free.argtypes = [i32]
+    L.apsi_vk_meshes.argtypes = [P, i32]
     L.apsi_win_refresh.argtypes = [i32]
     L.apsi_win_refresh.restype = i32
     L.apsi_win_title.argtypes = [i32, ctypes.c_char_p]
@@ -257,10 +261,57 @@ def _flags(cull, reverse_z, blend, depth, aa=1):
     raise RuntimeErr(f'gfx: blend is "alpha", "add" or none, not {blend!r}')
 
 
+class Mesh:
+    """triangles kept on the card (gfx.mesh(vertices)): drawn every frame without being sent again. Give it to draw /
+    present / draw_depth as the vertices, or in a list with other meshes and vertex arrays"""
+
+    def __init__(self, handle, nverts, floats):
+        self.handle, self.nverts, self.floats = handle, nverts, floats
+
+    def free(self):
+        if self.handle > 0 and _lib is not None:
+            _lib.apsi_vk_mesh_free(self.handle)
+        self.handle = 0
+
+    def __repr__(self):
+        return f"<mesh of {self.nverts} vertices on the card>"
+
+
+def mesh(vertices):
+    """the vertices (n x floats a vertex, whole triangles) uploaded once to the card's own memory: a Mesh"""
+    v = np.ascontiguousarray(_arr(vertices, "the mesh's vertices"), dtype=np.float32)
+    if v.ndim != 2 or v.shape[0] == 0 or v.shape[0] % 3:
+        raise RuntimeErr(f"gfx.mesh: vertices are rows of floats, whole triangles (a multiple of 3), not shape {v.shape}")
+    L = _load()
+    h = L.apsi_vk_mesh(v.ctypes.data_as(ctypes.c_void_p), v.shape[0], v.shape[1])
+    if h <= 0:
+        raise RuntimeErr("gfx.mesh: " + (L.apsi_vk_error() or b"").decode(errors="replace"))
+    return Mesh(h, v.shape[0], v.shape[1])
+
+
+def _split_meshes(vertices, floats):
+    """(the vertex arrays joined, [mesh handles]) of a draw's vertices: a Mesh, an array, or a list of both"""
+    if isinstance(vertices, Mesh):
+        return np.zeros((0, floats), np.float32), [vertices]
+    if isinstance(vertices, (list, tuple)) and any(isinstance(x, Mesh) for x in vertices):
+        ms = [x for x in vertices if isinstance(x, Mesh)]
+        arrs = [np.asarray(_arr(x, "the vertices"), dtype=np.float32).reshape(-1, floats) for x in vertices
+                if not isinstance(x, Mesh)]
+        return (np.concatenate(arrs, 0) if arrs else np.zeros((0, floats), np.float32)), ms
+    return vertices, []
+
+
 def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color, keep=False, window=0):
     v_spv, f_spv, vst, fst, order = pipeline(vs, fs)
-    verts = _arr(vertices, "the vertices")
     floats = sum(t.n if t.kind == "vec" else 1 for _, t in vst.inputs)
+    vertices, meshes = _split_meshes(vertices, floats)
+    for m_ in meshes:
+        if m_.handle <= 0:
+            raise RuntimeErr("gfx: a mesh in the draw was freed")
+        if m_.floats != floats:
+            raise RuntimeErr(f"gfx: a mesh has {m_.floats} floats a vertex, {vst.name} takes {floats}")
+    mids = (ctypes.c_int * max(len(meshes), 1))(*[m_.handle for m_ in meshes])
+    verts = _arr(vertices, "the vertices")
     if verts.ndim == 1:
         if floats == 0 or verts.size % floats:
             raise RuntimeErr(f"gfx: {len(verts)} numbers do not make whole vertices of {floats} floats")
@@ -299,6 +350,7 @@ def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color, k
     if window:
         cl = np.asarray(list(clear) if clear is not None else [0.0, 0.0, 0.0, 1.0], dtype=np.float32)
         vsb, fsb = ctypes.create_string_buffer(v_spv, len(v_spv)), ctypes.create_string_buffer(f_spv, len(f_spv))
+        L.apsi_vk_meshes(mids, len(meshes))
         rc = L.apsi_win_present(
             window, vsb, len(v_spv), fsb, len(f_spv), verts.ctypes.data_as(ctypes.c_void_p), verts.shape[0], floats, n,
             (ctypes.c_int * max(n, 1))(*kinds), (ctypes.c_void_p * max(n, 1))(*datas),
@@ -319,6 +371,7 @@ def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color, k
         raise RuntimeErr("gfx: clear is 4 numbers (red, green, blue, alpha)")
     vsb, fsb = ctypes.create_string_buffer(v_spv, len(v_spv)), \
         (ctypes.create_string_buffer(f_spv, len(f_spv)) if f_spv is not None else None)
+    L.apsi_vk_meshes(mids, len(meshes))
     rc = L.apsi_vk_draw(
         vsb, len(v_spv), fsb, len(f_spv) if f_spv is not None else 0, verts.ctypes.data_as(ctypes.c_void_p),
         verts.shape[0], floats, n, (ctypes.c_int * max(n, 1))(*kinds), (ctypes.c_void_p * max(n, 1))(*datas),
@@ -691,4 +744,4 @@ def module():
             "translate": translate, "scale": scale, "normal_matrix": normal_matrix, "rotate": rotate, "quat": quat, "quat_mul": quat_mul,
             "quat_normalize": quat_normalize, "quat_rotate": quat_rotate, "quat_matrix": quat_matrix,
             "slerp": slerp, "relative": relative, "look_at_relative": look_at_relative, "ortho2d": ortho2d,
-            "sprite": sprite, "sdf": sdf, "window": window}
+            "sprite": sprite, "sdf": sdf, "window": window, "mesh": mesh}
