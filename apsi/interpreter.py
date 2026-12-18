@@ -472,6 +472,7 @@ class Interpreter:
         self.modules["crypto"] = crypto.module()
         self.modules.lazy("pqc", lambda: __import__("apsi.pqc", fromlist=["module"]).module())
         self.modules.lazy("gfx", lambda: __import__("apsi.gfx", fromlist=["module"]).module())
+        self.modules.lazy("assets", lambda: __import__("apsi.assets", fromlist=["module"]).module())
         self.modules.lazy("netgame", lambda: __import__("apsi.netgame", fromlist=["module"]).module(self))
         from . import hp as _hp
         self.modules["hp"] = _hp.module()
