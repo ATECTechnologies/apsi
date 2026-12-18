@@ -215,7 +215,9 @@ static void gwin_poll(GWin *g) {
     RECT cr;
     if (client_rect && client_rect((HWND)g->hwnd, &cr)) {
         int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
-        if (cw > 0 && ch > 0 && (cw != g->w || ch != g->h || (g->swap && ((uint32_t)cw != g->sw || (uint32_t)ch != g->sh)))) {
+        /* only a change of the client size rebuilds: the surface's own extent may differ from it for good (a scaled
+           screen), and comparing against that rebuilt the swap chain, waiting for the card, every frame */
+        if (cw > 0 && ch > 0 && (cw != g->w || ch != g->h)) {
             g->w = cw; g->h = ch; g->stale = 1;
         }
     }
