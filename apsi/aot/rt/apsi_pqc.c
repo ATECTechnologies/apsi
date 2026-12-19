@@ -46,10 +46,26 @@ static void pq_keccak(uint64_t *A) {            /* Keccak-f[1600], rounds unroll
 }
 typedef struct { uint64_t s[25]; int rate, pos; } PqSponge;   /* absorb, then squeeze (pos: bytes used of the block) */
 static void sp_init(PqSponge *k, int rate) { memset(k, 0, sizeof *k); k->rate = rate; }
+/* (the state's bytes are its lanes little-endian: on little-endian machines, x86-64 and ARM64, they are its memory,
+   so whole runs of bytes go in and out with one xor or copy; elsewhere byte by byte) */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define PQ_LE 0
+#else
+#define PQ_LE 1
+#endif
 static void sp_absorb(PqSponge *k, const uint8_t *p, size_t n) {
-    while (n--) {
-        k->s[k->pos / 8] ^= (uint64_t)*p++ << (8 * (k->pos % 8));
-        if (++k->pos == k->rate) { pq_keccak(k->s); k->pos = 0; }
+    while (n) {
+        size_t room = (size_t)(k->rate - k->pos), m = n < room ? n : room;
+        if (PQ_LE) {
+            uint8_t *st = (uint8_t *)k->s + k->pos;
+            size_t i = 0;
+            for (; i + 8 <= m; i += 8) { uint64_t a, b; memcpy(&a, st + i, 8); memcpy(&b, p + i, 8); a ^= b; memcpy(st + i, &a, 8); }
+            for (; i < m; i++) st[i] ^= p[i];
+        } else {
+            for (size_t i = 0; i < m; i++) k->s[(k->pos + i) / 8] ^= (uint64_t)p[i] << (8 * ((k->pos + i) % 8));
+        }
+        k->pos += (int)m; p += m; n -= m;
+        if (k->pos == k->rate) { pq_keccak(k->s); k->pos = 0; }
     }
 }
 static void sp_finish(PqSponge *k, uint8_t pad) {
@@ -59,10 +75,12 @@ static void sp_finish(PqSponge *k, uint8_t pad) {
     k->pos = 0;
 }
 static void sp_squeeze(PqSponge *k, uint8_t *out, size_t n) {
-    while (n--) {
+    while (n) {
         if (k->pos == k->rate) { pq_keccak(k->s); k->pos = 0; }
-        *out++ = (uint8_t)(k->s[k->pos / 8] >> (8 * (k->pos % 8)));
-        k->pos++;
+        size_t room = (size_t)(k->rate - k->pos), m = n < room ? n : room;
+        if (PQ_LE) memcpy(out, (const uint8_t *)k->s + k->pos, m);
+        else for (size_t i = 0; i < m; i++) out[i] = (uint8_t)(k->s[(k->pos + i) / 8] >> (8 * ((k->pos + i) % 8)));
+        k->pos += (int)m; out += m; n -= m;
     }
 }
 /* SHA3-256 / SHA3-512 / SHAKE-128 / SHAKE-256 of up to three pieces */
@@ -94,8 +112,11 @@ static void k_init(void) {
     for (int i = 0; i < 128; i++) { kzeta[i] = kpow(17, brv7(i)); kgamma[i] = kpow(17, 2 * brv7(i) + 1); }
     kready = 1;
 }
-static int16_t kmodq(int32_t x) {                      /* constant time: x in [-2^24, 2^24] */
-    int32_t r = x % KQ;
+static int16_t kmodq(int32_t x) {                      /* constant time: x in [-2^24, 2^24] -> [0, q) */
+    /* Barrett: t = round(x / q) from one multiply by 2^26 / q (20159); x - t q is then within q/2 + 23 of 0, and
+       one masked add of q puts it in [0, q) (checked for every x in the range: tests/test_pqc.py) */
+    int32_t t = (int32_t)(((int64_t)x * 20159 + (1 << 25)) >> 26);
+    int32_t r = x - t * KQ;
     r += (r >> 31) & KQ;
     return (int16_t)r;
 }
@@ -134,31 +155,50 @@ static void k_mul_acc(KPoly *r, const KPoly *a, const KPoly *b) {      /* r += a
     }
 }
 static void k_sample_ntt(KPoly *a, const uint8_t rho[32], uint8_t j, uint8_t i) {
+    /* SampleNTT: 12-bit candidates from SHAKE-128 three bytes at a time, read a whole block (168 bytes: 56 triples)
+       at once; below q kept (the matrix is public: rejection on it leaks nothing) */
     PqSponge k;
-    uint8_t ij[2] = {j, i}, b[3];
+    uint8_t ij[2] = {j, i}, b[168];
     sp_init(&k, 168);
     sp_absorb(&k, rho, 32);
     sp_absorb(&k, ij, 2);
     sp_finish(&k, 0x1F);
     int n = 0;
     while (n < 256) {
-        sp_squeeze(&k, b, 3);
-        int d1 = b[0] + 256 * (b[1] & 15), d2 = (b[1] >> 4) + 16 * b[2];
-        if (d1 < KQ) a->c[n++] = (int16_t)d1;
-        if (d2 < KQ && n < 256) a->c[n++] = (int16_t)d2;
+        sp_squeeze(&k, b, 168);
+        for (int p = 0; p < 168 && n < 256; p += 3) {
+            int d1 = b[p] | ((b[p + 1] & 15) << 8), d2 = (b[p + 1] >> 4) | (b[p + 2] << 4);
+            if (d1 < KQ) a->c[n++] = (int16_t)d1;
+            if (d2 < KQ && n < 256) a->c[n++] = (int16_t)d2;
+        }
     }
 }
 static void k_cbd(KPoly *f, int eta, const uint8_t s[32], uint8_t nonce) {
-    uint8_t buf[192];
+    /* CBD_eta: each coefficient is (eta bits summed) - (the next eta bits summed), worked on whole words: the
+       bits of 2 eta-bit pairs counted with masks and shifts (no branch, no index on the secret bits) */
+    uint8_t buf[192 + 8];
     SHAKE256(buf, 64 * (size_t)eta, s, 32, &nonce, 1);
-    for (int i = 0; i < 256; i++) {
-        int x = 0, y = 0;
-        for (int j = 0; j < eta; j++) {
-            int bx = 2 * i * eta + j, by = 2 * i * eta + eta + j;
-            x += (buf[bx / 8] >> (bx % 8)) & 1;
-            y += (buf[by / 8] >> (by % 8)) & 1;
+    if (eta == 2) {
+        for (int w = 0; w < 32; w++) {                     /* 4 bytes: 8 coefficients */
+            uint32_t t = (uint32_t)buf[4 * w] | (uint32_t)buf[4 * w + 1] << 8 | (uint32_t)buf[4 * w + 2] << 16 |
+                         (uint32_t)buf[4 * w + 3] << 24;
+            uint32_t d = (t & 0x55555555u) + ((t >> 1) & 0x55555555u);
+            for (int j = 0; j < 8; j++) {
+                int x = (int)((d >> (4 * j)) & 3), y = (int)((d >> (4 * j + 2)) & 3);
+                int v = x - y;
+                f->c[8 * w + j] = (int16_t)(v + ((v >> 31) & KQ));
+            }
         }
-        f->c[i] = kmodq(x - y);
+    } else {                                              /* eta 3: 3 bytes, 4 coefficients */
+        for (int w = 0; w < 64; w++) {
+            uint32_t t = (uint32_t)buf[3 * w] | (uint32_t)buf[3 * w + 1] << 8 | (uint32_t)buf[3 * w + 2] << 16;
+            uint32_t d = (t & 0x00249249u) + ((t >> 1) & 0x00249249u) + ((t >> 2) & 0x00249249u);
+            for (int j = 0; j < 4; j++) {
+                int x = (int)((d >> (6 * j)) & 7), y = (int)((d >> (6 * j + 3)) & 7);
+                int v = x - y;
+                f->c[4 * w + j] = (int16_t)(v + ((v >> 31) & KQ));
+            }
+        }
     }
 }
 static void k_encode(uint8_t *out, const KPoly *f, int d) {           /* ByteEncode_d */
@@ -327,23 +367,33 @@ static int d_params(int set, DParams *p) {
 }
 static int32_t dmod(int64_t x) { int32_t r = (int32_t)(x % DQ); r += (r >> 31) & DQ; return r; }   /* [0, q) */
 static int brv8(int i) { int r = 0; for (int k = 0; k < 8; k++) r |= ((i >> k) & 1) << (7 - k); return r; }
+static int32_t dzm[256], dzm_inv[256];          /* the zetas times 2^32 mod q (Montgomery form), and of q - zeta */
 static void d_init(void) {
     if (dready) return;
     for (int i = 0; i < 256; i++) {
         int64_t r = 1; for (int e = brv8(i); e > 0; e--) r = r * 1753 % DQ;
         dzeta[i] = (int32_t)r;
+        dzm[i] = (int32_t)((r << 32) % DQ);
+        dzm_inv[i] = (int32_t)((((int64_t)DQ - r) << 32) % DQ);
     }
     dready = 1;
 }
+/* Montgomery reduction: a * 2^-32 mod q in (-q, q), for |a| < q 2^31 (q^-1 mod 2^32 = 58728449); no division */
+static int32_t d_mont(int64_t a) {
+    int32_t t = (int32_t)((uint32_t)(int32_t)a * 58728449u);
+    return (int32_t)((a - (int64_t)t * DQ) >> 32);
+}
+static int32_t d_norm(int32_t r) { r += (r >> 31) & DQ; return r; }                 /* (-q, q) -> [0, q) */
 static void d_ntt(DPoly *w) {
     int m = 0;
     for (int len = 128; len >= 1; len >>= 1)
         for (int st = 0; st < 256; st += 2 * len) {
-            int64_t z = dzeta[++m];
+            int64_t z = dzm[++m];
             for (int j = st; j < st + len; j++) {
-                int32_t t = dmod(z * w->c[j + len]);
-                w->c[j + len] = dmod((int64_t)w->c[j] - t);
-                w->c[j] = dmod((int64_t)w->c[j] + t);
+                int32_t t = d_norm(d_mont(z * w->c[j + len]));
+                int32_t lo = w->c[j] - t, hi = w->c[j] + t - DQ;
+                w->c[j + len] = d_norm(lo);
+                w->c[j] = d_norm(hi);
             }
         }
 }
@@ -351,11 +401,11 @@ static void d_intt(DPoly *w) {
     int m = 256;
     for (int len = 1; len < 256; len <<= 1)
         for (int st = 0; st < 256; st += 2 * len) {
-            int64_t z = DQ - dzeta[--m];
+            int64_t z = dzm_inv[--m];
             for (int j = st; j < st + len; j++) {
                 int32_t t = w->c[j];
-                w->c[j] = dmod((int64_t)t + w->c[j + len]);
-                w->c[j + len] = dmod(z * ((int64_t)t - w->c[j + len] + DQ));
+                w->c[j] = d_norm(t + w->c[j + len] - DQ);
+                w->c[j + len] = d_norm(d_mont(z * ((int64_t)t - w->c[j + len] + DQ)));
             }
         }
     for (int j = 0; j < 256; j++) w->c[j] = dmod((int64_t)w->c[j] * 8347681);

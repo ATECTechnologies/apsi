@@ -6,7 +6,8 @@
 # give them to gfx.mesh() once and draw the mesh every frame.
 #
 #   geometry.plane(width, depth, tile=1.0)          a floor (y up), uv repeated `tile` times
-#   geometry.cube(size=1.0, tile=1.0)               a box (size: a number or [x, y, z])
+#   geometry.cube(size=1.0, tile=1.0, per_unit=false)  a box (size: a number or [x, y, z]; per_unit: the same
+#                                                   texture scale on every face)
 #   geometry.sphere(radius=1.0, segments=48, rings=24)
 #   geometry.cylinder(radius=1.0, height=2.0, segments=48)
 #   geometry.torus(radius=1.0, tube=0.3, segments=64, sides=24)
@@ -42,7 +43,9 @@ fn plane(width=10.0, depth=10.0, tile=1.0, y=0.0):
     let e = _row([-w, float(y), -d], n, [0.0, k], t)
     return tensor([a, b, c, a, c, e])
 
-fn cube(size=1.0, tile=1.0):
+fn cube(size=1.0, tile=1.0, per_unit=false):
+    # per_unit=true: tile repeats per unit of length on every face (a long thin wall keeps square bricks on its
+    # ends and top); false: tile times across each face
     let s = _v3(size)
     let k = float(tile)
     # each face: its normal, the direction u runs (the tangent) and the direction v runs
@@ -60,7 +63,9 @@ fn cube(size=1.0, tile=1.0):
             let b = c[1] * 2.0 - 1.0
             let p = [(n[0] + u[0] * a + v[0] * b) * s[0] * 0.5, (n[1] + u[1] * a + v[1] * b) * s[1] * 0.5,
                      (n[2] + u[2] * a + v[2] * b) * s[2] * 0.5]
-            q.append(_row(p, n, [c[0] * k, c[1] * k], [u[0], u[1], u[2], 1.0]))
+            let ku = k * (abs(u[0]) * s[0] + abs(u[1]) * s[1] + abs(u[2]) * s[2]) if per_unit else k
+            let kv = k * (abs(v[0]) * s[0] + abs(v[1]) * s[1] + abs(v[2]) * s[2]) if per_unit else k
+            q.append(_row(p, n, [c[0] * ku, c[1] * kv], [u[0], u[1], u[2], 1.0]))
         rows = rows + [q[0], q[1], q[2], q[0], q[2], q[3]]
     return tensor(rows)
 

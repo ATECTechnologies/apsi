@@ -232,6 +232,8 @@ int apsi_vk_init(void) {
         memcpy(&mx, (const char *)&vk_props.limits + 272, 4);     /* limits.maxSamplerAnisotropy */
         if (mx >= 1.0f && mx <= 64.0f) { want[19] = 1; vk_aniso = mx > 16.0f ? 16.0f : mx; }
     }
+    if (getenv("APSI_VK_INFO")) fprintf(stderr, "apsi vulkan: %s, anisotropy %s (%.0fx)\n", vk_props.deviceName,
+                                        want[19] ? "on" : "off", (double)vk_aniso);
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, nqci, qci, 0, NULL, ndext, dext,
                               want[19] ? (const void *)want : NULL};
     if (vkCreateDevice(vk_phys, &dci, NULL, &vk_dev) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: no device"); return 0; }

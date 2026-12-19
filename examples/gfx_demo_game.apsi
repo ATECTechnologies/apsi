@@ -14,6 +14,7 @@
 # a wall however fast), landing and head bumps, coyote time and a jump buffer, platforms that carry you.
 #   apsi run examples/gfx_demo_game.apsi            (or: apsi build --native examples/gfx_demo_game.apsi)
 use gfx
+use geometry
 
 struct Scene:
     view_proj: Mat4
@@ -44,7 +45,8 @@ fn vs(pos: Vec3, normal: Vec3, color: Vec4, scene: Uniform[Scene]):
     return (clip, normal, pos, color)
 
 @fragment
-fn fs(normal: Vec3, world: Vec3, color: Vec4, scene: Uniform[Scene], shadow_map: Texture, shadow_far: Texture) -> Vec4:
+fn fs(normal: Vec3, world: Vec3, color: Vec4, scene: Uniform[Scene], shadow_map: Texture, shadow_far: Texture,
+      detail: Texture) -> Vec4:
     if color.w > 3.5 and color.w < 4.5:
         return vec4(color.xyz, 1.0)
     let sun = -normalize(scene.sun_dir)
@@ -65,8 +67,9 @@ fn fs(normal: Vec3, world: Vec3, color: Vec4, scene: Uniform[Scene], shadow_map:
         # grass-and-stone tiles: two shades, worn edges, noise
         let cell = floor(world.x * 0.5) + floor(world.z * 0.5)
         let check = fract(cell * 0.5) * 2.0
-        let fine = detail_fade(world.xz * 7.0)                 # (fine grain only where it is bigger than a pixel)
-        let nz = noise2(world.xz * 1.7) * 0.6 + (noise2(world.xz * 7.0) * fine + 0.5 * (1.0 - fine)) * 0.4
+        # (grain from a tiled noise texture: its mipmaps and anisotropic filtering keep it sharp near and far, with
+        # no shimmer, where noise worked out per pixel had to be faded out and looked smeared)
+        let nz = sample(detail, world.xz * 0.2125).x * 0.6 + sample(detail, world.xz * 0.875 + vec2(0.37, 0.61)).x * 0.4
         albedo = mix(vec3(0.16, 0.24, 0.10), vec3(0.12, 0.19, 0.08), check) * (0.75 + 0.5 * nz)
         albedo = mix(albedo, vec3(0.09, 0.09, 0.08), grid_lines(world.xz, 2.0, 0.035))   # grout, one pixel sharp
         rough = 0.9
@@ -80,8 +83,7 @@ fn fs(normal: Vec3, world: Vec3, color: Vec4, scene: Uniform[Scene], shadow_map:
         # the noise laid on the face it is on (side faces by their own axes, tops by x and z): no stretched streaks
         let an = abs(n)
         let fp = world.zy if an.x > 0.5 else (world.xy if an.z > 0.5 else world.xz)
-        let sp = fp * 9.0
-        let nz = fbm2(fp * 2.2) * 0.7 + (noise2(sp) * detail_fade(sp) + 0.5 * (1.0 - detail_fade(sp))) * 0.3
+        let nz = sample(detail, fp * 0.275 + vec2(0.5, 0.2)).x * 0.7 + sample(detail, fp * 1.125).x * 0.3
         albedo = albedo * (0.7 + 0.45 * nz)
         rough = 0.92
     elif color.w < 5.5:
@@ -120,7 +122,7 @@ fn fs(normal: Vec3, world: Vec3, color: Vec4, scene: Uniform[Scene], shadow_map:
         c += albedo * (1.6 + 0.8 * sin(scene.time * 4.0))
     if color.w > 4.5 and color.w < 5.5:
         c += vec3(1.0, 0.06, 0.02) * (0.5 + 0.5 * sin(scene.time * 9.0))
-    c = fog(c, vec3(0.55, 0.66, 0.80), length(scene.camera - world), 0.006)
+    c = fog(c, vec3(0.55, 0.66, 0.80), length(scene.camera - world), 0.0035)
     return vec4(aces(c * 1.05), 1.0)                     # (the window stores sRGB itself)
 
 # ---- meshes: [x, y, z, nx, ny, nz, r, g, b, kind] per vertex
@@ -259,10 +261,12 @@ fn level_data(n):
             "crates": [[3.0, 0.0], [-3.0, 0.0], [0.0, -8.0], [0.0, 8.0]], "shield": [0.0, 0.6, -0.1]}
 
 let ground = moved(box(15.0, 0.1, 15.0, 1.0, 1.0, 1.0, 0.0), gfx.translate(0.0, -0.1, 0.0))
+# the land round the play area, out to the fog (the view never ends at the map's edge in an empty void)
+let meadow = moved(box(160.0, 0.05, 160.0, 0.85, 0.95, 0.8, 0.0), gfx.translate(0.0, -0.3, 0.0))
 let sky = moved(box(1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 7.0), gfx.scale(-80.0, 80.0, 80.0))
 fn level_mesh(solids, turrets):
     # what never moves in a level, as one mesh kept on the card
-    var static_parts = [ground, sky]
+    var static_parts = [ground, meadow, sky]
     for b in solids:
         static_parts.append(moved(box(b[3], b[4], b[5], 0.30, 0.29, 0.27, 3.0), gfx.translate(b[0], b[1], b[2])))
     for tr in turrets:
@@ -293,6 +297,7 @@ except PermissionError:
 # the whole screen at its own pixels (1920 x 1080 on a 1080p screen), 4 samples a pixel
 let win = gfx.window("Gem Run - Apsi", 1920, 1080, vsync=false, aa=4, max_fps=0 if max_frames > 0 else "screen",
                      fullscreen=max_frames == 0)
+let detail_tex = gfx.surface(geometry.noise(512, 8.0, 5))   # (tiles: 8 noise cells across, 4 octaves)
 var unpaced = false
 
 fn new_game(level, keep_score):
@@ -792,7 +797,7 @@ while true:
     var shown = [still, concat(seen[1:], 0)]
     shown.extend(words)
     tmark("present")
-    win.present(vs, fs, shown, {"scene": scene, "shadow_map": shadow, "shadow_far": shadow_far},
+    win.present(vs, fs, shown, {"scene": scene, "shadow_map": shadow, "shadow_far": shadow_far, "detail": detail_tex},
                 clear=[0.55, 0.66, 0.80, 1.0], cull=true, aa=aa, scale=scale)
     tmark("after")
     if tm_on:

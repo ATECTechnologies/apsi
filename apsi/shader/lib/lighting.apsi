@@ -401,6 +401,16 @@ fn surface_normal(normal_map: Texture, uv: Vec2, n: Vec3, t: Vec4) -> Vec3:
     let m = sample(normal_map, uv).xyz * 2.0 - vec3(1.0)
     return normalize(tt * m.x + b * m.y + nn * m.z)
 
+fn aa_roughness(n: Vec3, roughness: Float) -> Float:
+    # specular anti-aliasing (Kaplanyan and Hoffman): where the normal turns a lot within one pixel (normal maps
+    # seen from afar, curved edges), the roughness is raised to match, so highlights do not sparkle and crawl
+    # as the camera moves
+    let dx = dfdx(n)
+    let dy = dfdy(n)
+    let variance = 0.25 * (dot(dx, dx) + dot(dy, dy))
+    let a2 = roughness * roughness * roughness * roughness
+    return sqrt(sqrt(clamp(a2 + min(2.0 * variance, 0.18), 0.0, 1.0)))
+
 fn to_tangent(v: Vec3, n: Vec3, t: Vec4) -> Vec3:
     # a world-space direction in the surface's tangent space (x along the tangent, z along the normal)
     let nn = normalize(n)
