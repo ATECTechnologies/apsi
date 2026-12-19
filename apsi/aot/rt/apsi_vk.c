@@ -88,6 +88,7 @@ const char *apsi_vk_error(void) { return vk_err; }
 
 static void *vk_lib;
 static PFN_vkGetInstanceProcAddr vk_gipa;
+static float vk_aniso;                               /* the sampler's anisotropy (0: none) */
 static int vk_wsi;                                    /* the instance and device can present to windows */
 #if defined(_WIN32)
 #define VK_PLATFORM_SURFACE "VK_KHR_win32_surface"
@@ -219,7 +220,20 @@ int apsi_vk_init(void) {
         free(ep);
         if (!ndext) vk_wsi = 0;
     }
-    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, nqci, qci, 0, NULL, ndext, dext, NULL};
+    /* anisotropic filtering when the card has it (textures on the ground stay sharp at a slant): the features
+       struct is 55 VkBool32 in the specification's order, samplerAnisotropy the 20th */
+    VkBool32 feats[55], want[55];
+    memset(feats, 0, sizeof feats); memset(want, 0, sizeof want);
+    typedef void (VKAPI_PTR *PFN_feats)(VkPhysicalDevice, VkBool32 *);
+    PFN_feats get_feats = (PFN_feats)vk_gipa(vk_inst, "vkGetPhysicalDeviceFeatures");
+    if (get_feats) get_feats(vk_phys, feats);
+    if (feats[19]) {
+        float mx;
+        memcpy(&mx, (const char *)&vk_props.limits + 272, 4);     /* limits.maxSamplerAnisotropy */
+        if (mx >= 1.0f && mx <= 64.0f) { want[19] = 1; vk_aniso = mx > 16.0f ? 16.0f : mx; }
+    }
+    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, nqci, qci, 0, NULL, ndext, dext,
+                              want[19] ? (const void *)want : NULL};
     if (vkCreateDevice(vk_phys, &dci, NULL, &vk_dev) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: no device"); return 0; }
     vkGetDeviceQueue(vk_dev, vk_qfam, 0, &vk_queue);
     if (gfam >= 0) vkGetDeviceQueue(vk_dev, (uint32_t)gfam, 0, &vk_gqueue);

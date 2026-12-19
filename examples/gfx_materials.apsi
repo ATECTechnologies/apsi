@@ -1,0 +1,155 @@
+# Materials: textures with mipmaps, normal maps, parallax bricks, light from a sky panorama, sun shadows and a
+# post pass (tone mapping, FXAA, vignette, lens fringes).
+#   apsi run examples/gfx_materials.apsi            a window (Escape quits)
+#   apsi run examples/gfx_materials.apsi shot.png   one frame drawn off screen, saved as a PNG
+# Shapes from `use geometry` carry position, normal, uv and tangent; geometry.tag adds a material to each vertex
+# (kind, roughness, metalness, tiling). Textures: gfx.surface (tiled, mipmapped, 8 bits) for color and normal maps,
+# gfx.texture(mipmaps=true) for the HDR sky. Shader library: surface_normal, parallax, to_tangent, environment,
+# pbr, shadow_smooth, aces, fxaa, vignette, chromatic (apsi/shader/lib/lighting.apsi).
+use gfx
+use geometry
+
+struct Scene:
+    view_proj: Mat4
+    light_view_proj: Mat4
+    sun_dir: Vec3
+    camera: Vec3
+    sky_levels: Float
+
+struct Post:
+    texel: Vec2
+    time: Float
+
+@vertex
+fn shadow_vs(pos: Vec3, normal: Vec3, uv: Vec2, tangent: Vec4, mat: Vec4, scene: Uniform[Scene]):
+    # (the sky casts no shadow: put outside the light's view)
+    return mix(scene.light_view_proj * vec4(pos, 1.0), vec4(3.0, 3.0, 3.0, 1.0), step(3.5, mat.x))
+
+@vertex
+fn vs(pos: Vec3, normal: Vec3, uv: Vec2, tangent: Vec4, mat: Vec4, scene: Uniform[Scene]):
+    # the sky (kind 4) is a big box round the camera
+    let p = mix(pos, scene.camera + pos * 400.0, step(3.5, mat.x))
+    return (scene.view_proj * vec4(p, 1.0), p, normal, uv, tangent, mat)
+
+@fragment
+fn fs(world: Vec3, normal: Vec3, uv: Vec2, tangent: Vec4, mat: Vec4, scene: Uniform[Scene], shadow_map: Texture,
+      sky: Texture, brick_color: Texture, brick_normal: Texture, brick_height: Texture, tiles: Texture,
+      tiles_normal: Texture) -> Vec4:
+    if mat.x > 3.5:
+        return vec4(sample_lod(sky, equirect_uv(world - scene.camera), 0.0).xyz, 1.0)
+    let v = normalize(scene.camera - world)
+    var n = normalize(normal)
+    var albedo = vec3(0.8)
+    let rough = mat.y
+    let metal = mat.z
+    var ao = 1.0
+    if mat.x < 0.5:
+        # the floor: tiles, tiled mat.w times, with their normal map
+        let t = uv * mat.w
+        albedo = sample(tiles, t).xyz
+        n = surface_normal(tiles_normal, t, n, tangent)
+    elif mat.x < 1.5:
+        # bricks with parallax: the uv moved to where the eye ray meets the height map
+        let t0 = uv * mat.w
+        let t = parallax(brick_height, t0, to_tangent(v, n, tangent), 0.04)
+        albedo = sample(brick_color, t).xyz
+        n = surface_normal(brick_normal, t, n, tangent)
+        ao = 0.6 + 0.4 * sample(brick_height, t).x
+    elif mat.x < 2.5:
+        albedo = vec3(1.0, 0.78, 0.34)                   # gold
+    else:
+        albedo = mix(vec3(0.9, 0.1, 0.08), vec3(0.95), mat.w)   # spheres: red paint to chrome
+    let sun = -normalize(scene.sun_dir)
+    let sc = shadow_coord(scene.light_view_proj * vec4(world + normalize(normal) * 0.03, 1.0))
+    var lit = shadow_smooth(shadow_map, sc, 0.0002, 2048.0)
+    lit = lit * smoothstep(-0.02, 0.1, dot(normalize(normal), sun))
+    var c = pbr(n, v, sun, vec3(4.0, 3.7, 3.2), albedo, metal, rough) * lit
+    c += environment(sky, scene.sky_levels, n, v, albedo, metal, rough, ao)
+    c = fog(c, vec3(0.42, 0.52, 0.66), length(scene.camera - world), 0.004)
+    return vec4(c, 1.0)
+
+@vertex
+fn post_vs(pos: Vec2, uv: Vec2):
+    return (vec4(pos, 0.0, 1.0), uv)
+
+@fragment
+fn post_fs(uv: Vec2, picture: Texture, post: Uniform[Post]) -> Vec4:
+    var c = chromatic(picture, uv, 0.004)
+    let a = fxaa(picture, uv, post.texel)
+    c = mix(a, c, 0.5)
+    c = aces(c * 1.1) * vignette(uv, 0.35)
+    return vec4(c, 1.0)
+
+# ---- the scene (built once; only the gold ring turns)
+let (brick_c, brick_h) = geometry.bricks(512, 8, 4)
+let tiles_h = geometry.noise(512, 8.0, 3)
+let tiles_c = geometry.checker(512, 8, [0.62, 0.60, 0.56], [0.30, 0.29, 0.28])
+let panorama = geometry.sky(1024, 512, [0.5, 0.62, 0.6])
+let sky_levels = 11.0                                  # (log2(1024) + 1 mip levels)
+let textures = {
+    "sky": gfx.texture(panorama, repeat=true, mipmaps=true),
+    "brick_color": gfx.surface(brick_c),
+    "brick_normal": gfx.surface(geometry.normal_map(brick_h, 6.0)),
+    "brick_height": gfx.surface(reshape(brick_h, shape(brick_h)[0], shape(brick_h)[1], 1)),
+    "tiles": gfx.surface(tiles_c),
+    "tiles_normal": gfx.surface(geometry.normal_map(tiles_h, 3.0)),
+}
+
+fn at(v, x, y, z, deg=0.0) = gfx.place(v, [x, y, z], [0.0, 1.0, 0.0], deg)
+
+let static_parts = [
+    geometry.tag(geometry.plane(40.0, 40.0), [0.0, 0.8, 0.0, 20.0]),
+    geometry.tag(at(geometry.cube([6.0, 3.0, 0.6]), -1.0, 1.5, -4.0), [1.0, 0.9, 0.0, 2.0]),
+]
+var spheres = []
+for i in range(5):
+    let r = 0.1 + 0.2 * i
+    spheres.append(geometry.tag(at(geometry.sphere(0.7), -4.0 + 2.0 * i, 0.7, 0.0), [3.0, r, 1.0 if i >= 3 else 0.0, float(i) / 4.0]))
+let sky_box = geometry.tag(geometry.cube(2.0), [4.0, 0.0, 0.0, 0.0])
+let world = gfx.mesh(concat(static_parts + spheres + [sky_box], axis=0))
+let ring = geometry.tag(geometry.torus(1.0, 0.28, 96, 32), [2.0, 0.25, 1.0, 0.0])
+let quad = tensor([[-1.0, -1.0, 0.0, 0.0], [1.0, -1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0],
+                   [-1.0, -1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], [-1.0, 1.0, 0.0, 1.0]])
+
+fn scene_for(t, w, h):
+    let eye = [sin(t * 0.15) * 9.0, 3.2, cos(t * 0.15) * 9.0 + 2.0]
+    let view_proj = gfx.perspective(55.0, float(w) / float(h), 0.1, 500.0) @ gfx.look_at(eye, [0.0, 1.0, -1.0], [0.0, 1.0, 0.0])
+    let sun = [-0.5, -0.62, -0.6]
+    let light = gfx.ortho(-22.0, 22.0, -22.0, 22.0, 0.1, 70.0) @ gfx.look_at([15.0, 18.6, 18.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    return {"view_proj": view_proj, "light_view_proj": light, "sun_dir": sun, "camera": eye, "sky_levels": sky_levels}
+
+fn frame(t, w, h, shadow, picture):
+    let scene = scene_for(t, w, h)
+    let parts = [world, gfx.place(ring, [3.0, 1.7, -1.5], [1.0, 0.5, 0.2], t * 40.0 + 60.0)]
+    let sm = gfx.draw_depth(shadow_vs, parts, {"scene": scene}, 2048, 2048, keep=shadow if shadow != none else true)
+    var res = dict(textures)
+    res["scene"] = scene
+    res["shadow_map"] = sm
+    let pic = gfx.draw(vs, fs, parts, res, w, h, keep=picture if picture != none else true, aa=4)
+    return (sm, pic)
+
+let cli = args()
+if len(cli) > 0:
+    let w = 1280
+    let h = 720
+    let t0 = clock()
+    let (sm, pic) = frame(2.0, w, h, none, none)
+    let img = gfx.draw(post_vs, post_fs, quad, {"picture": pic, "post": {"texel": [1.0 / w, 1.0 / h], "time": 2.0}}, w, h)
+    gfx.save(img, cli[0])
+    print(f"saved {cli[0]} ({w} x {h}) in {float((clock() - t0) / 1[s]):.2f} s")
+else:
+    let win = gfx.window("Apsi materials", 1280, 720)
+    var shadow = none
+    var picture = none
+    var t = 0.0
+    while win.open() and not win.key("escape"):
+        let (w, h) = win.size()
+        if picture != none and (picture.width != w or picture.height != h):
+            picture.free()
+            picture = none
+        let (sm, pic) = frame(t, w, h, shadow, picture)
+        shadow = sm
+        picture = pic
+        win.present(post_vs, post_fs, quad, {"picture": pic, "post": {"texel": [1.0 / w, 1.0 / h], "time": t}})
+        t = t + win.dt()
+        win.title(f"Apsi materials  {win.fps():.0f} fps")

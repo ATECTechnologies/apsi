@@ -161,3 +161,48 @@ def test_anti_aliasing_smooths_edges(tmp_path):
     off, on = r.stdout.splitlines()
     assert off == "1 false []"                                     # every pixel in or out
     assert on.startswith("4 true") and set(eval(on.split(" ", 2)[2])) <= {1, 2, 3}   # 1/4, 2/4, 3/4 covered
+
+
+def test_repeating_mipmapped_texture_and_png_save(tmp_path):
+    # a 2 x 2 texture tiled 4 times across a full-screen quad: wraps round (repeat), its mip chain averages to grey;
+    # gfx.save writes a PNG that gfx.image reads back the same
+    png = str(tmp_path / "out.png")
+    src = f'''use gfx
+@vertex
+fn vs(pos: Vec2, uv: Vec2):
+    return (vec4(pos, 0.0, 1.0), uv)
+@fragment
+fn fs(uv: Vec2, tex: Texture) -> Vec4:
+    return vec4(sample_lod(tex, uv * 4.0, 0.0).xyz, 1.0)
+@fragment
+fn fs_far(uv: Vec2, tex: Texture) -> Vec4:
+    return vec4(sample_lod(tex, uv, 5.0).xyz, 1.0)
+let img = tensor([[[1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0]], [[0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]]])
+let t = gfx.surface(img)
+let quad = tensor([[-1.0, -1.0, 0.0, 0.0], [1.0, -1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0],
+                   [-1.0, -1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], [-1.0, 1.0, 0.0, 1.0]])
+let a = gfx.draw(vs, fs, quad, {{"tex": t}}, 64, 64)
+var flips = 0
+for x in range(63):
+    if (float(a[32, x, 0]) - 0.5) * (float(a[32, x + 1, 0]) - 0.5) < 0.0:
+        flips = flips + 1
+print("flips", flips)
+let b = gfx.draw(vs, fs_far, quad, {{"tex": t}}, 16, 16)
+print("grey", abs(float(b[8, 8, 0]) - 0.5) < 0.02)
+gfx.save(a, "{png}")
+let back = gfx.image("{png}")
+print("same", float(max(abs(back - a))) < 0.003)
+'''
+    r = run(src, tmp_path)
+    assert r.returncode == 0, r.stderr
+    flips = int(r.stdout.split("flips")[1].split()[0])
+    assert flips >= 7, r.stdout                     # (4 repeats of 2 texels: the value crosses 0.5 at least 7 times)
+    assert "grey true" in r.stdout and "same true" in r.stdout, r.stdout
+
+
+def test_geometry_shapes_and_materials_example(tmp_path):
+    png = str(tmp_path / "shot.png")
+    r = subprocess.run([sys.executable, "-m", "apsi", "run", os.path.join(ROOT, "examples", "gfx_materials.apsi"), png],
+                       cwd=ROOT, capture_output=True, text=True, timeout=900)
+    assert r.returncode == 0, r.stderr
+    assert "saved" in r.stdout and os.path.getsize(png) > 100000

@@ -1,4 +1,5 @@
 #include <math.h>
+#include <time.h>
 /* Drawing with Vulkan: @vertex / @fragment stages written in Apsi (compiled by Apsi to SPIR-V) rendered offscreen
    into a float RGBA image (HDR: values above 1 are kept) and a depth image, on any vendor's card or on the processor
    with lavapipe. Included after apsi_vk.c (one context per process).
@@ -45,7 +46,8 @@ typedef struct { VkCommandBuffer cb; VkFence fence; int pending; void *bufs[72];
 static GFrame gfx_fr[GFX_FRAMES];
 static int gfx_fr_next;
 static VkFence gfx_fence;
-static VkSampler gfx_sampler, gfx_sampler_near;   /* (near: depth textures, whose formats need not filter) */
+static VkSampler gfx_sampler, gfx_sampler_near;
+static VkSampler gfx_sampler_mip[2];   /* textures with mipmaps: [0] clamped, [1] repeating; trilinear, anisotropic */   /* (near: depth textures, whose formats need not filter) */
 static int32_t gfx_depth_fmt = VK_FORMAT_D32_SFLOAT;
 
 static int gfx_init(void) {
@@ -82,6 +84,13 @@ static int gfx_init(void) {
     sci.maxAnisotropy = 1.0f;
     sci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
     if (vkCreateSampler(vk_dev, &sci, NULL, &gfx_sampler) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: sampler"); return 0; }
+    for (int rep = 0; rep < 2; rep++) {
+        VkSamplerCreateInfo m = sci;
+        m.mipmapMode = 1 /* LINEAR */; m.maxLod = 1000.0f;
+        m.addressModeU = m.addressModeV = m.addressModeW = rep ? 0 /* REPEAT */ : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (vk_aniso >= 1.0f) { m.anisotropyEnable = 1; m.maxAnisotropy = vk_aniso; }
+        if (vkCreateSampler(vk_dev, &m, NULL, &gfx_sampler_mip[rep]) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: sampler"); return 0; }
+    }
     sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
     if (vkCreateSampler(vk_dev, &sci, NULL, &gfx_sampler_near) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: sampler"); return 0; }
     VkFormatProperties fp;
@@ -323,12 +332,14 @@ static int gimg_new_ms(uint32_t w, uint32_t h, int32_t fmt, VkFlags usage, VkFla
 static int gimg_new(uint32_t w, uint32_t h, int32_t fmt, VkFlags usage, VkFlags aspect, GImg *o) {
     return gimg_new_ms(w, h, fmt, usage, aspect, VK_SAMPLE_COUNT_1_BIT, o);
 }
+static uint32_t gimg_levels = 1;                    /* mip levels of the next image made (then back to 1) */
 static int gimg_new_ms(uint32_t w, uint32_t h, int32_t fmt, VkFlags usage, VkFlags aspect, uint32_t samples, GImg *o) {
+    uint32_t levels = gimg_levels; gimg_levels = 1;
     memset(o, 0, sizeof *o);
     VkImageCreateInfo ici;
     memset(&ici, 0, sizeof ici);
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO; ici.imageType = VK_IMAGE_TYPE_2D; ici.format = fmt;
-    ici.extent.width = w; ici.extent.height = h; ici.extent.depth = 1; ici.mipLevels = 1; ici.arrayLayers = 1;
+    ici.extent.width = w; ici.extent.height = h; ici.extent.depth = 1; ici.mipLevels = levels; ici.arrayLayers = 1;
     ici.samples = samples; ici.tiling = VK_IMAGE_TILING_OPTIMAL; ici.usage = usage;
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(vk_dev, &ici, NULL, &o->img) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: a %ux%u image", w, h); return 0; }
@@ -345,7 +356,7 @@ static int gimg_new_ms(uint32_t w, uint32_t h, int32_t fmt, VkFlags usage, VkFla
     VkImageViewCreateInfo vci;
     memset(&vci, 0, sizeof vci);
     vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO; vci.image = o->img; vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vci.format = fmt; vci.subresourceRange.aspectMask = aspect; vci.subresourceRange.levelCount = 1;
+    vci.format = fmt; vci.subresourceRange.aspectMask = aspect; vci.subresourceRange.levelCount = levels;
     vci.subresourceRange.layerCount = 1;
     if (vkCreateImageView(vk_dev, &vci, NULL, &o->view) != VK_SUCCESS) { snprintf(vk_err, sizeof vk_err, "Vulkan: image view"); return 0; }
     return 1;
@@ -507,7 +518,7 @@ static int gfx_targets(uint32_t w, uint32_t h, int32_t fmt) {
 
 /* ---- textures kept on the card (handles): uploaded once, or a draw's color / depth kept without a trip to the
    processor. Rows are stored bottom-up so that v points up (v = 0 is the bottom row), as clip-space y does. */
-typedef struct { GImg im; uint32_t w, h; int fmt; int used; VkFramebuffer fb; VkRenderPass fb_rp; } GTex;
+typedef struct { GImg im; uint32_t w, h; int fmt; int used; VkFramebuffer fb; VkRenderPass fb_rp; int levels, repeat; } GTex;
 /* (fb: a depth texture drawn into directly, its framebuffer for the render pass fb_rp) */
 static GTex gfx_tex[256];
 
@@ -576,6 +587,81 @@ int apsi_vk_texture(const float *texels, uint32_t w, uint32_t h, int channels) {
     sb->busy = 0;
     if (!ok) { gimg_free(&t->im); return -1; }
     t->w = w; t->h = h; t->fmt = fmt; t->used = 1;
+    return k;
+}
+
+/* a texture with its whole mipmap chain (made here: each level the 2 x 2 average of the one above), stored as 8 bits a channel (fmt8, values 0..1) or 32-bit floats; repeat: u and v wrap round. Sampled
+   trilinearly, and anisotropically when the card can. Its handle (> 0), or -1 */
+int apsi_vk_texture_mips(const float *rgba, uint32_t w, uint32_t h, int fmt8, int repeat) {
+    if (!gfx_init()) return -1;
+    if (!w || !h || w > 16384 || h > 16384) { snprintf(vk_err, sizeof vk_err, "texture: %ux%u (1..16384 a side)", w, h); return -1; }
+    uint32_t levels = 1;
+    for (uint32_t m = w > h ? w : h; m > 1; m >>= 1) levels++;
+    int k = gtex_slot();
+    if (k < 0) return -1;
+    GTex *t = &gfx_tex[k];
+    int32_t fmt = fmt8 ? 37 /* VK_FORMAT_R8G8B8A8_UNORM */ : VK_FORMAT_R32G32B32A32_SFLOAT;
+    uint32_t bpp = fmt8 ? 4 : 16;
+    gimg_levels = levels;
+    if (!gimg_new(w, h, fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &t->im)) { gimg_free(&t->im); return -1; }
+    size_t total = 0;
+    { uint32_t lw = w, lh = h; for (uint32_t l = 0; l < levels; l++) { total += (size_t)lw * lh * bpp; lw = lw > 1 ? lw / 2 : 1; lh = lh > 1 ? lh / 2 : 1; } }
+    VBuf *sb;
+    if (!vbuf_get(total, 2, &sb)) { gimg_free(&t->im); return -1; }
+    float *cur = (float *)malloc((size_t)w * h * 16), *nxt = (float *)malloc((size_t)(w / 2 + 1) * (h / 2 + 1) * 16);
+    VkBufferImageCopy *rg = (VkBufferImageCopy *)calloc((size_t)h * 2 + 8, sizeof *rg);
+    if (!cur || !nxt || !rg) { free(cur); free(nxt); free(rg); sb->busy = 0; gimg_free(&t->im); snprintf(vk_err, sizeof vk_err, "out of memory"); return -1; }
+    memcpy(cur, rgba, (size_t)w * h * 16);
+    gfx_begin();
+    VkImageMemoryBarrier b;
+    memset(&b, 0, sizeof b);
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = t->im.img;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; b.subresourceRange.levelCount = levels; b.subresourceRange.layerCount = 1;
+    vkCmdPipelineBarrier(gfx_cbuf, 0x00010000, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    size_t off = 0;
+    uint32_t lw = w, lh = h;
+    for (uint32_t l = 0; l < levels; l++) {
+        uint8_t *dst = (uint8_t *)sb->map + off;
+        if (fmt8) {
+            for (size_t i = 0; i < (size_t)lw * lh * 4; i++) {
+                float v = cur[i] < 0.0f ? 0.0f : cur[i] > 1.0f ? 1.0f : cur[i];
+                dst[i] = (uint8_t)(v * 255.0f + 0.5f);
+            }
+        } else memcpy(dst, cur, (size_t)lw * lh * 16);
+        for (uint32_t r = 0; r < lh; r++) {               /* rows bottom-up, as every texture here */
+            VkBufferImageCopy *c = &rg[r];
+            memset(c, 0, sizeof *c);
+            c->bufferOffset = off + (VkDeviceSize)r * lw * bpp;
+            c->imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; c->imageSubresource.mipLevel = l;
+            c->imageSubresource.layerCount = 1;
+            c->imageOffset.y = (int32_t)(lh - 1 - r);
+            c->imageExtent.width = lw; c->imageExtent.height = 1; c->imageExtent.depth = 1;
+        }
+        vkCmdCopyBufferToImage(gfx_cbuf, sb->buf, t->im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, lh, rg);
+        off += (size_t)lw * lh * bpp;
+        if (l + 1 == levels) break;
+        uint32_t nw = lw > 1 ? lw / 2 : 1, nh = lh > 1 ? lh / 2 : 1;
+        for (uint32_t y = 0; y < nh; y++)
+            for (uint32_t x = 0; x < nw; x++)
+                for (int c = 0; c < 4; c++) {
+                    uint32_t x0 = x * 2 < lw ? x * 2 : lw - 1, x1 = x * 2 + 1 < lw ? x * 2 + 1 : lw - 1;
+                    uint32_t y0 = y * 2 < lh ? y * 2 : lh - 1, y1 = y * 2 + 1 < lh ? y * 2 + 1 : lh - 1;
+                    nxt[((size_t)y * nw + x) * 4 + c] = 0.25f * (cur[((size_t)y0 * lw + x0) * 4 + c] + cur[((size_t)y0 * lw + x1) * 4 + c] +
+                                                                 cur[((size_t)y1 * lw + x0) * 4 + c] + cur[((size_t)y1 * lw + x1) * 4 + c]);
+                }
+        float *sw = cur; cur = nxt; nxt = sw;
+        lw = nw; lh = nh;
+    }
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(gfx_cbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    int ok = gfx_submit_wait("texture upload");
+    sb->busy = 0;
+    free(cur); free(nxt); free(rg);
+    if (!ok) { gimg_free(&t->im); return -1; }
+    t->w = w; t->h = h; t->fmt = fmt; t->used = 1; t->levels = (int)levels; t->repeat = repeat != 0;
     return k;
 }
 
@@ -878,6 +964,7 @@ static int apsi_vk_draw_(const uint32_t *vs, size_t vsn, const uint32_t *fs, siz
                 int depth_tex = kinds[i] == 2 && (gfx_tex[res_size[i]].fmt == VK_FORMAT_D32_SFLOAT ||
                                                    gfx_tex[res_size[i]].fmt == VK_FORMAT_D16_UNORM);
                 ii[i].sampler = depth_tex ? gfx_sampler_near : gfx_sampler;
+                if (kinds[i] == 2 && gfx_tex[res_size[i]].levels > 1) ii[i].sampler = gfx_sampler_mip[gfx_tex[res_size[i]].repeat];
                 ii[i].imageView = kinds[i] == 2 ? gfx_tex[res_size[i]].im.view : tex[i].view;
                 ii[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 x->descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; x->pImageInfo = &ii[i];

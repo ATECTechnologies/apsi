@@ -83,7 +83,9 @@ In a compiled program a `@vertex` / `@fragment` function's value is its SPIR-V (
 | PBR (Cook-Torrance) | `pbr`, `distribution_ggx`, `geometry_smith`, `fresnel_schlick`, `fresnel_schlick_roughness`, `ambient_ibl` |
 | Shadows | `shadow_hard`, `shadow_pcf` (5 x 5 filtered, soft edges), `shadow_pcss` (penumbra by blocker distance) |
 | HDR and color | `exposure`, `reinhard`, `aces`, `linear_to_srgb`, `srgb_to_linear`, `luminance` |
-| Surfaces | `normal_from_map` |
+| Surfaces | `normal_from_map`, `surface_normal` (normal map + tangent), `to_tangent`, `parallax` (occlusion mapping), `triplanar` |
+| Environment | `equirect_uv`, `environment` (image-based light from a panorama: blurry reflections by roughness) |
+| Post passes | `fxaa`, `bright_pass`, `blur9` (separable Gaussian), `vignette`, `chromatic` |
 
 A function of the same name in your program replaces the library's.
 
@@ -118,7 +120,15 @@ let lit = gfx.draw(vs, fs, verts, {"scene": scene, "shadow_map": shadow}, 1280, 
   texture v points up (v = 0 is an image's bottom row), so a shadow map from `draw_depth` is read with
   `light_pos.xy * 0.5 + 0.5`. `gfx.perspective(fov_y, aspect, near, far)`, `gfx.ortho(l, r, b, t, near, far)` and
   `gfx.look_at(eye, target, up)` make matrices for these conventions.
-- `gfx.texture(image)` keeps an image on the card; `draw(..., keep=true)` / `draw_depth(..., keep=true)` keep the
+- `gfx.texture(image, repeat=false, mipmaps=false, bits=32)` keeps an image on the card: `repeat` wraps uv round
+  (tiled floors), `mipmaps` makes the chain of smaller copies (sampled trilinearly, and anisotropically up to 16x when
+  the card can: no shimmer far away), `bits=8` stores 8 bits a channel (a quarter of the memory). `gfx.surface(image)`
+  is all three. `gfx.save(image, path)` writes a PNG.
+- `use geometry`: `plane`, `cube`, `sphere`, `cylinder`, `torus`, `obj(path)` (Wavefront models) give vertices of
+  position, normal, uv and tangent (12 floats); `tag(vertices, [values])` adds a material to every vertex;
+  `tangents`, `normal_map(height)`, `bricks`, `noise`, `checker`, `sky` (a panorama) make what textured lighting
+  needs. `examples/gfx_materials.apsi` uses all of it.
+- `gfx.texture(image)` (no options) keeps an image on the card as it was; `draw(..., keep=true)` / `draw_depth(..., keep=true)` keep the
   result there as a texture for the next pass (a shadow map never comes back to the processor).
 - Through Vulkan on any vendor's card, or Mesa's lavapipe on the processor; `gfx.device()` names the device.
   The same in `apsi run`, `apsi build` and `apsi build --native` (the C runtime reads what each binding is from a

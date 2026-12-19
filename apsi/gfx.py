@@ -75,6 +75,8 @@ def _setup(L):
                                P, P, P, P]
     L.apsi_vk_texture.argtypes = [P, u32, u32, ctypes.c_int]
     L.apsi_vk_texture.restype = ctypes.c_int
+    L.apsi_vk_texture_mips.argtypes = [P, u32, u32, ctypes.c_int, ctypes.c_int]
+    L.apsi_vk_texture_mips.restype = ctypes.c_int
     L.apsi_vk_texture_free.argtypes = [ctypes.c_int]
     L.apsi_vk_texture_free.restype = None
     L.apsi_vk_draw.restype = ctypes.c_int
@@ -335,14 +337,50 @@ def place(vertices, at=(0.0, 0.0, 0.0), axis=(0.0, 1.0, 0.0), degrees=0.0, scale
     return transform(vertices, m)
 
 
-def texture(image):
-    """the image (height, width, 1..4 channels) as a texture on the card, uploaded once"""
+def texture(image, repeat=False, mipmaps=False, bits=32):
+    """the image (height, width, 1..4 channels) as a texture on the card, uploaded once. repeat: uv wraps round;
+    mipmaps: the chain of smaller copies, sampled trilinearly (and anisotropically when the card can); bits=8:
+    8 bits a channel (values 0..1)"""
+    if bits not in (8, 32):
+        raise ValueError(f"gfx.texture: bits is 8 or 32, not {bits}")
     t, w, h = _texture(image, "image")
     L = _load()
-    k = L.apsi_vk_texture(t.ctypes.data_as(ctypes.c_void_p), w, h, 4)
+    if repeat or mipmaps or bits == 8:
+        k = L.apsi_vk_texture_mips(t.ctypes.data_as(ctypes.c_void_p), w, h, 1 if bits == 8 else 0, 1 if repeat else 0)
+    else:
+        k = L.apsi_vk_texture(t.ctypes.data_as(ctypes.c_void_p), w, h, 4)
     if k <= 0:
         raise RuntimeErr("gfx: " + (L.apsi_vk_error() or b"").decode(errors="replace"))
     return Texture(k, w, h)
+
+
+def save(image, path):
+    """an image (height, width, 1..4 channels, values 0..1, rows top first) as a PNG file (RGBA, 8 bits)"""
+    import struct
+    import zlib
+    a = _arr(image, "gfx.save image")
+    if a.ndim == 2:
+        a = a[:, :, None]
+    h, w, c = a.shape
+    rgba = np.ones((h, w, 4))
+    rgba[:, :, :c] = a
+    if c < 3:
+        rgba[:, :, 1] = rgba[:, :, 2] = a[:, :, 0]
+    if c == 2:
+        rgba[:, :, 3] = a[:, :, 1]
+    px = (np.clip(rgba, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    raw = b"".join(b"\x00" + px[y].tobytes() for y in range(h))
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    with open(str(path), "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) +
+                chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def surface(image):
+    """a texture for a surface in a 3D scene: tiled, mipmapped, 8 bits a channel"""
+    return texture(image, repeat=True, mipmaps=True, bits=8)
 
 
 GFX_CULL, GFX_REVERSE_Z, GFX_BLEND, GFX_ADD, GFX_NO_DEPTH, GFX_MSAA = 1, 2, 4, 8, 16, 32
@@ -879,7 +917,7 @@ def sdf(mask):
 
 
 def module():
-    return {"draw": draw, "draw_depth": draw_depth, "texture": texture, "image": image, "transform": transform, "place": place, "device": device, "perspective": perspective,
+    return {"draw": draw, "draw_depth": draw_depth, "texture": texture, "surface": surface, "save": save, "image": image, "transform": transform, "place": place, "device": device, "perspective": perspective,
             "ortho": ortho, "look_at": look_at, "perspective_reverse_z": perspective_reverse_z,
             "translate": translate, "scale": scale, "normal_matrix": normal_matrix, "rotate": rotate, "quat": quat, "quat_mul": quat_mul,
             "quat_normalize": quat_normalize, "quat_rotate": quat_rotate, "quat_matrix": quat_matrix,

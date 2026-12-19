@@ -244,7 +244,7 @@ BI(lb_gfx_draw) {
     return out;
 }
 
-/* __gfx_texture(image) -> handle */
+/* __gfx_texture(image[, flags]) -> handle */
 BI(lb_gfx_texture) {
     (void)self; (void)kw; (void)n;
     int sp = a_ntmp;
@@ -261,7 +261,10 @@ BI(lb_gfx_texture) {
         memcpy(rgba + 4 * p, px, 16);
     }
     a_ntmp = sp;
-    int k = apsi_vk_texture(rgba, (uint32_t)iw, (uint32_t)ih, 4);
+    /* flags (gfx.texture's options): 1 repeat, 2 a mipmap chain, 4 eight bits a channel */
+    int64_t fl = n >= 2 && a[1].t == T_INT ? a[1].i : 0;
+    int k = fl & 6 ? apsi_vk_texture_mips(rgba, (uint32_t)iw, (uint32_t)ih, (int)(fl & 4), (int)(fl & 1))
+                   : apsi_vk_texture(rgba, (uint32_t)iw, (uint32_t)ih, 4);
     free(rgba);
     if (k <= 0) a_error("RuntimeError", "gfx: %s", apsi_vk_error());
     return a_int(k);
@@ -281,6 +284,70 @@ BI(lb_gfx_mesh) {
     return a_int(h);
 }
 BI(lb_gfx_mesh_free) { (void)self; (void)kw; (void)n; if (a[0].t == T_INT) apsi_vk_mesh_free((int)a[0].i); return A_NONE; }
+/* __gfx_save(image, path): an image (height, width, 1..4 channels, values 0..1, rows top first) as a PNG file
+   (RGBA, 8 bits; the data in stored deflate blocks: no compression, written at once) */
+static uint32_t png_crc_tab[256];
+static uint32_t png_crc(uint32_t c, const uint8_t *p, size_t n) {
+    if (!png_crc_tab[1]) for (uint32_t i = 0; i < 256; i++) { uint32_t x = i; for (int k = 0; k < 8; k++) x = x & 1 ? 0xedb88320u ^ (x >> 1) : x >> 1; png_crc_tab[i] = x; }
+    c = ~c;
+    for (size_t i = 0; i < n; i++) c = png_crc_tab[(c ^ p[i]) & 255] ^ (c >> 8);
+    return ~c;
+}
+static void png_put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+static void png_chunk(FILE *f, const char *type, const uint8_t *d, size_t n) {
+    uint8_t h[8]; png_put32(h, (uint32_t)n); memcpy(h + 4, type, 4);
+    fwrite(h, 1, 8, f); if (n) fwrite(d, 1, n, f);
+    uint32_t c = png_crc(png_crc(0, (const uint8_t *)type, 4), d, n);
+    uint8_t t[4]; png_put32(t, c); fwrite(t, 1, 4, f);
+}
+BI(lb_gfx_save) {
+    (void)self; (void)kw; (void)n;
+    int sp = a_ntmp;
+    AV t = is_t(a[0]) ? to_host(a[0]) : t_from(a[0], DT_F64); A_PUSH(t);
+    ATensor *tt = TT(t);
+    if (!(tt->nd == 2 || (tt->nd == 3 && tt->sh[2] >= 1 && tt->sh[2] <= 4)))
+        a_error("ValueError", "gfx.save: an image (height, width, 1..4 channels)");
+    int64_t h = tt->sh[0], w = tt->sh[1], c = tt->nd == 3 ? tt->sh[2] : 1;
+    size_t row = (size_t)w * 4 + 1, raw_n = row * (size_t)h;
+    uint8_t *raw = (uint8_t *)malloc(raw_n);
+    for (int64_t y = 0; y < h; y++) {
+        uint8_t *r = raw + (size_t)y * row; r[0] = 0;
+        for (int64_t x = 0; x < w; x++) {
+            double px[4] = {0, 0, 0, 1};
+            for (int64_t k = 0; k < c; k++) px[k] = t_get(tt, (y * w + x) * c + k);
+            if (c < 3) px[1] = px[2] = px[0];
+            if (c == 2) px[3] = t_get(tt, (y * w + x) * c + 1);
+            for (int k = 0; k < 4; k++) { double v = px[k] < 0 ? 0 : px[k] > 1 ? 1 : px[k]; r[1 + x * 4 + k] = (uint8_t)(v * 255.0 + 0.5); }
+        }
+    }
+    size_t nblk = raw_n / 65535 + 1, zn = 2 + raw_n + nblk * 5 + 4;
+    uint8_t *z = (uint8_t *)malloc(zn), *q = z;
+    *q++ = 0x78; *q++ = 0x01;
+    uint32_t s1 = 1, s2 = 0;
+    for (size_t off = 0; off < raw_n || off == 0; ) {
+        size_t k = raw_n - off > 65535 ? 65535 : raw_n - off;
+        *q++ = off + k >= raw_n ? 1 : 0; *q++ = (uint8_t)k; *q++ = (uint8_t)(k >> 8); *q++ = (uint8_t)~k; *q++ = (uint8_t)(~k >> 8);
+        memcpy(q, raw + off, k); q += k;
+        for (size_t i = 0; i < k; i++) { s1 = (s1 + raw[off + i]) % 65521; s2 = (s2 + s1) % 65521; }
+        off += k;
+        if (!k) break;
+    }
+    png_put32(q, s2 << 16 | s1); q += 4;
+    const char *path = STR(a_to_str(a[1]))->s;
+    FILE *f = fopen(a_fs_path(path, 2, "writing an image"), "wb");
+    if (!f) { free(raw); free(z); a_error("OSError", "gfx.save: cannot write '%s'", path); }
+    static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    fwrite(sig, 1, 8, f);
+    uint8_t ih[13]; png_put32(ih, (uint32_t)w); png_put32(ih + 4, (uint32_t)h); ih[8] = 8; ih[9] = 6; ih[10] = ih[11] = ih[12] = 0;
+    png_chunk(f, "IHDR", ih, 13);
+    png_chunk(f, "IDAT", z, (size_t)(q - z));
+    png_chunk(f, "IEND", NULL, 0);
+    fclose(f);
+    free(raw); free(z);
+    a_ntmp = sp;
+    return A_NONE;
+}
+
 /* __gfx_image(path): a PNG file as an image (height, width, 4), values 0..1, rows top first */
 BI(lb_gfx_image) {
     (void)self; (void)kw; (void)n;
@@ -425,7 +492,7 @@ BI(lb_gfx_win_close) { (void)self; (void)kw; (void)n; apsi_win_close((int)a[0].i
 BI(lb_gfx_device) { (void)self; (void)kw; (void)n; (void)a; return a_str(apsi_vk_draw_device()); }
 
 static const TEnt gfx_builtins[] = {
-    {"__gfx_draw", lb_gfx_draw}, {"__gfx_texture", lb_gfx_texture}, {"__gfx_texture_free", lb_gfx_texture_free}, {"__gfx_image", lb_gfx_image}, {"__gfx_transform", lb_gfx_transform}, {"__gfx_place", lb_gfx_place},
+    {"__gfx_draw", lb_gfx_draw}, {"__gfx_texture", lb_gfx_texture}, {"__gfx_texture_free", lb_gfx_texture_free}, {"__gfx_image", lb_gfx_image}, {"__gfx_save", lb_gfx_save}, {"__gfx_transform", lb_gfx_transform}, {"__gfx_place", lb_gfx_place},
     {"__gfx_mesh", lb_gfx_mesh}, {"__gfx_mesh_free", lb_gfx_mesh_free},
     {"__gfx_device", lb_gfx_device}, {"__gfx_sdf", lb_gfx_sdf}, {"__gfx_win_open", lb_gfx_win_open},
     {"__gfx_win_poll", lb_gfx_win_poll}, {"__gfx_win_key", lb_gfx_win_key}, {"__gfx_win_mouse", lb_gfx_win_mouse},

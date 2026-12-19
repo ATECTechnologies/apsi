@@ -140,9 +140,27 @@ fn image(path):
     return __gfx_image(path)
 
 
-fn texture(image):
+fn save(image, path):
+    # an image (height, width, 1..4 channels, values 0..1, rows top first; what gfx.draw gives) as a PNG file
+    __gfx_save(image, str(path))
+
+
+fn texture(image, repeat=false, mipmaps=false, bits=32):
+    # an image kept on the card. repeat=true: uv outside 0..1 wraps round (tiled floors, walls); mipmaps=true: the
+    # whole chain of smaller copies, sampled trilinearly and anisotropically (no shimmer far away or at a slant);
+    # bits=8: 8 bits a channel (values 0..1; a quarter of the memory, faster to sample), 32: floats (HDR values)
+    if bits != 8 and bits != 32:
+        raise ValueError(f"gfx.texture: bits is 8 or 32, not {bits}")
+    if repeat and not mipmaps and bits == 32:
+        mipmaps = true                                 # (wrapping comes with the mipmapped samplers)
     let (h, w) = _shape_hw(image)
-    return Texture(__gfx_texture(image), w, h)
+    let fl = (1 if repeat else 0) + (2 if mipmaps else 0) + (4 if bits == 8 else 0)
+    return Texture(__gfx_texture(image, fl), w, h)
+
+
+fn surface(image):
+    # a texture for a surface in a 3D scene (color, normal, roughness maps...): tiled, mipmapped, 8 bits a channel
+    return texture(image, repeat=true, mipmaps=true, bits=8)
 
 
 fn device() = __gfx_device()
