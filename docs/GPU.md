@@ -173,16 +173,9 @@ kernels (no cuBLAS), and the card never reaches 80 °C (the first rows: 20 and 1
 Against PyTorch's fp32 and tf32 (last row) Apsi is 2.6× and 1.8× as fast.
 Without administrator rights (cooling by pauses) the same model ran at 10,332 tokens/s: see the box at the top.
 
-**Apsi 2.6.6 on the same RTX 3060** (`apsi gpu bench`, 2 December 2026: the median of 3 whole runs, in turns with
-2.6.2 on the same Python, the card held at 79 °C or below by its fans and power limit, no pauses):
-
-| Model | Apsi 2.6.6 | Apsi 2.6.2 (mean of 2 runs) |
-|---|---:|---:|
-| GPT 10.9 M (160 steps a run) | **145,315 tokens/s**, 28.19 ms a step (runs 145,196–145,917) | 140,420 tokens/s |
-| GPT 127 M (40 steps a run) | **18,645 tokens/s**, 219.7 ms a step (runs 18,209–19,388) | 18,604 tokens/s |
-
-These runs are shorter than the 2-epoch runs in the tables above, so they are not compared with them. PyTorch was not
-run again for 2.6.6.
+**Apsi 3.09.5** is measured with `python benchmarks/bench_all.py` (section `gpu`: `apsi gpu bench` and `apsi gpu bench 11m`,
+3 whole runs each, the temperature control checked); the results are on the [benchmarks page](/benchmarks#gpu). The
+numbers above were measured with the earlier versions named in them.
 
 Why the numbers differ: Apsi's bf16 kernels (tiled tensor-core products with the bias, activation and residual
 fused in, fused attention, a warp per row for the norms, one AdamW kernel over all parameters, the data resident on

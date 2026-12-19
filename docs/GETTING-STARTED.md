@@ -227,7 +227,7 @@ See [Libraries](LIBRARIES.md).
 
 ## 6. Where to go next
 
-- [What's new in 3.09.5](WHATS-NEW.md) — destructuring everywhere, Apsi's own asyncio, the python module, exact errors ([2.6.6](WHATS-NEW-2.6.6.md), [2.6.2](WHATS-NEW-2.6.2.md), [2.4.4](WHATS-NEW-2.4.4.md)).
+- [What's new in 3.09.5](WHATS-NEW.md) — machine code by default, games, physics, libraries, and how to upgrade
 - [Every documentation page](README.md), grouped by task.
 - [From Python](PYTHON.md) — `apsi convert` an existing program and run it unchanged.
 - [Language reference](LANGUAGE.md) — syntax, types, units, modules.

@@ -69,7 +69,7 @@ apsi                    # interactive REPL
 
 | Area | What Apsi gives you |
 |---|---|
-| **Native programs (2.6.6)** | `apsi build --native app.apsi` → one executable with Apsi's own runtime and standard library, **no Python inside**; the same output and error reports as `apsi run`, several times faster, millisecond start; C and C++ files with `cload`; the C toolchain comes with Apsi on Windows — [`NATIVE.md`](NATIVE.md) |
+| **Native programs** | `apsi build --native app.apsi` → one executable with Apsi's own runtime and standard library, **no Python inside**; the same output and error reports as `apsi run`, several times faster, millisecond start; C and C++ files with `cload`; the C toolchain comes with Apsi on Windows — [`NATIVE.md`](NATIVE.md) |
 | **Physical units** | `9.81[m/s^2]`, `2kg`, `5[km]` are checked before the program runs; convert with `as [km]`; every SI unit and prefix plus CODATA constants |
 | **Tensor shapes** | `fn f[B, T, D](x: Tensor[B, T, D])` — a mismatch names the exact dimension that is wrong |
 | **Autodiff** | `grad(f)`, `value_and_grad(f)` on tensors, structs and records, unit-aware (`grad(energy)` has the unit of a force); any order: `hessian`, `jacobian`, `laplace`, `grad(grad(f))` — enough for physics-informed neural networks |
@@ -205,7 +205,7 @@ Apsi is designed and developed by ATEC, with the assistance of Claude, the AI mo
 
 ## Documentation
 
-- [`WHATS-NEW.md`](WHATS-NEW.md) — **what is new in 3.09.5** ([2.6.6](WHATS-NEW-2.6.6.md): native programs, C and C++; [2.6.2](WHATS-NEW-2.6.2.md), [2.4.4](WHATS-NEW-2.4.4.md))
+- [`WHATS-NEW.md`](WHATS-NEW.md) — **what is new in 3.09.5**, and how to move to it from an earlier version
 - [`GETTING-STARTED.md`](GETTING-STARTED.md) — install, first program, units checked before running, tests, first model, first library
 - [Worked examples](COOKBOOK.md#worked-examples) — 28 complete, real tasks (a revenue report, a notes API, a support bot, a 500 Hz controller, a library, …), each run as shown and explained line by line
 - [`NATIVE.md`](NATIVE.md) — **native code**: native programs (`apsi build --native`), `@native`, `parallel for`, `@gpu`, benchmarks against C, C++, Rust, Go, Java, JavaScript, C#, Julia and Mojo

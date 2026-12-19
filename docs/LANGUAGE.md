@@ -1767,7 +1767,7 @@ arg         = expr | NAME "=" expr ;
 
 ## 28. Python habits that work in Apsi
 
-Since 2.6.6 most things a Python programmer types by habit simply work, in `apsi run` and in native programs.
+Most things a Python programmer types by habit simply work, in `apsi run` and in native programs.
 Programs written the Apsi way are not affected.
 
 | You write | It means |

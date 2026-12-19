@@ -2,7 +2,7 @@
 
 Apsi has two ways to turn a program into machine code:
 
-- **Native programs** (`apsi build --native`, new in 2.6.6): the whole program is compiled into an executable with
+- **Native programs** (`apsi build --native`): the whole program is compiled into an executable with
   Apsi's own runtime. It contains no Python.
 - **`@native` functions** inside `apsi run`: single numeric functions compiled with LLVM while the rest of the
   program runs on the Python host.
