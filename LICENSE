@@ -10,6 +10,26 @@ A plain-language guide with examples is in `docs/LICENSING.md`. It explains this
 if the two ever differ, this License applies. The security policy (how to report a vulnerability, and what ATEC does
 with a report) is in `docs/SECURITY.md`.
 
+## At a glance
+
+This summary is part of the License and is meant to be read first; sections 1 to 16 give the exact terms.
+
+| You may, without asking and without paying | You need a separate licence from ATEC to |
+|---|---|
+| use Apsi for anything, at home, at school, at work and in products you sell | sell Apsi itself, or a changed version of Apsi |
+| write programs and libraries in Apsi and sell them, under any licence you choose | charge for downloading, installing or using Apsi itself |
+| review Apsi, write about it, teach it, make tutorials, courses and websites about it, and charge for your own teaching or work | run a paid service whose main value is Apsi itself (a paid online compiler, playground or registry) |
+| change Apsi and share the changed version free of charge, with its source and the credit | sell a product whose main value is Apsi or a changed Apsi |
+
+- **"Changing Apsi"** means changing Apsi itself: its compiler, runtime, standard library and tools. Writing programs
+  or libraries *with* Apsi is not changing Apsi, and what you write is yours (section 6).
+- **Libraries you write in Apsi are your own work.** You may publish, license or sell them as you wish.
+- **A free online playground or tutorial site** is allowed. It becomes "Selling the Software" only when access to Apsi
+  itself is paid for, including through revenue that depends on that access (for example advertising shown as the
+  price of using the compiler).
+- **Selling Apsi:** ATEC grants commercial licences case by case, in writing; the terms are agreed directly with
+  ATEC (contact through https://apsi.dev).
+
 ## 1. Purpose
 
 Apsi is free to use, and its source code is published so that anyone can learn from it, build with it and improve
@@ -32,10 +52,11 @@ form.
 
 **"Modified Version"** means a work that contains the Software or a substantial part of it, changed or not,
 including forks, ports, translations into another programming or human language, and works that are based on the
-Software's source code. A Modified Version does not include Your Programs.
+Software's source code: in other words, a changed Apsi itself (its compiler, runtime, standard library or tools). A
+Modified Version does not include Your Programs.
 
 **"Your Programs"** means anything You create *with* the Software rather than *from* it: programs and libraries
-written in the Apsi language, programs converted to Apsi with `apsi convert`, models You train, data, files and
+written in the Apsi language (including libraries You publish, license or sell), programs converted to Apsi with `apsi convert`, models You train, data, files and
 other results Your programs produce, and executables made from Your programs with `apsi build`.
 
 **"Runtime Copy"** means an unmodified copy of the Software's runtime and standard library that is included in, or
