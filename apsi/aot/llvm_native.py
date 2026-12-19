@@ -351,6 +351,25 @@ def _constants(prog_body, table):
 
 
 def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
+    """(see _compile_function_any) A function whose jammed loops became vectors that the back end has no
+    instructions for (ANX's x86-64 and ARM64 code takes scalars) is made again with the lanes kept scalar: still
+    machine code, where it used to fall back to the C body (nbody-dense 2000x10: 20 s against C's 51 ms)."""
+    r = _compile_function_any(fd, cache_dir, auto, table, guess)
+    why = WHY.get(fd.name, "")
+    if r is None and "<" in why and " x " in why and os.environ.get("APSI_JAM_VEC") != "0":
+        old = os.environ.get("APSI_JAM_VEC")
+        os.environ["APSI_JAM_VEC"] = "0"
+        try:
+            r = _compile_function_any(fd, cache_dir, auto, table, guess)
+        finally:
+            if old is None:
+                os.environ.pop("APSI_JAM_VEC", None)
+            else:
+                os.environ["APSI_JAM_VEC"] = old
+    return r
+
+
+def _compile_function_any(fd, cache_dir, auto=False, table=None, guess=None):
     """(see _compile_function) with loops made parallel where that changes no result (auto_parallel); when that
     version cannot be made, the sequential one"""
     if auto and os.environ.get("APSI_AUTO_PARALLEL", "1") != "0":
