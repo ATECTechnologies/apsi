@@ -435,8 +435,19 @@ BI(lb_re) {
         for (int i = 0; i < p->nnames; i++) a_dict_set((ADict *)d.o, a_str(p->names[i]), a_int(p->nameidx[i]));
         AV pr[2] = {a_int(p->ngroups), d}; AV r = a_list(2, pr); a_ntmp = sp; return r;
     }
-    AStr *text = lib_str(a[3], "__re"); int tn; uint32_t *s = rx_decode(text->s, text->len, &tn);
-    if (!strcmp(op, "len")) { free(s); return a_int(tn); }
+    /* the text decoded to code points once, not once a call: finditer / findall / sub call this for every match,
+       and decoding the whole text each time made them quadratic (100,000 matches in a 6 MB text: 17 minutes).
+       The last text is kept alive by a root, so the same object is the same text */
+    static AV rx_text = {0}; static int rx_rooted = 0; static uint32_t *rx_cs = NULL; static int rx_cn = 0;
+    if (!rx_rooted) { a_root(&rx_text, 1); rx_rooted = 1; }
+    AStr *text = lib_str(a[3], "__re"); int tn; uint32_t *s;
+    int cached = !a_in_task();                       /* (tasks on other threads decode their own copy) */
+    if (cached && rx_cs && rx_text.o == (AObj *)text) { s = rx_cs; tn = rx_cn; }
+    else {
+        s = rx_decode(text->s, text->len, &tn);
+        if (cached) { free(rx_cs); rx_cs = s; rx_cn = tn; rx_text = a[3]; }
+    }
+    if (!strcmp(op, "len")) { if (!cached) free(s); return a_int(tn); }
     int pos = n > 4 && a[4].t == T_INT ? (int)a[4].i : 0, endp = n > 5 && a[5].t == T_INT ? (int)a[5].i : tn;
     if (endp > tn) endp = tn; if (endp < 0) endp = 0; if (pos < 0) pos = 0;
     int nslots = 2 * (p->ngroups + 1);
@@ -457,6 +468,7 @@ BI(lb_re) {
         for (int i = 0; i < nslots; i++) a_list_append((AList *)l.o, a_int(cx.slots[i]));
         a_ntmp = sp; r = l;
     }
-    free(cx.slots); free(cx.regs); free(s);
+    free(cx.slots); free(cx.regs);
+    if (!cached) free(s);
     return r;
 }

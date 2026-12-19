@@ -342,6 +342,7 @@ def s_python(r):
     d = os.path.join(HERE, "python")
     for f in ("nbody", "objs", "strs"):
         cp, ap = [], []
+        r.apsi("python", "run", f + ".apsi", cwd=d, timeout=1800)       # (first run: the build, not measured)
         for _ in range(r.rounds):
             _, _, s1 = r.sh("python", [PY, f + ".py"], cwd=d, timeout=1800)
             c2, o2, s2 = r.apsi("python", "run", f + ".apsi", cwd=d, timeout=1800)
@@ -351,7 +352,7 @@ def s_python(r):
         if ap:
             rows.append({"program": f, "cpython_s": min(cp), "apsi_s": min(ap), "speedup": min(cp) / min(ap)})
     r.put("python", {"title": "Python", "rows": rows,
-                     "how": f"benchmarks/python: the same program in CPython and in Apsi (apsi run, whole process time), best of {r.rounds}"})
+                     "how": f"benchmarks/python: the same program in CPython and converted to Apsi (apsi run, whole process time after one run that builds it), best of {r.rounds}"})
 
 
 def s_ai(r):
