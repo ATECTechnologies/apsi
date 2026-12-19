@@ -1,6 +1,29 @@
 # Changelog
 
-## 3.09.5 — (in development)
+## 3.09.5 — machine code by default, games with real materials, physics to 1e-10, trusted libraries (19 December 2026)
+
+### Added (December 2026)
+- Plain code as machine code: top-level loops become compiled functions; recursive functions without type hints
+  (a stack check hands deep recursion to the ordinary body: RecursionError, not a crash); functions with no
+  parameters; signed division and remainder by a constant through a multiply.
+- gfx: `texture(repeat=, mipmaps=, bits=)`, `surface()`, anisotropic filtering, `save()` (PNG); `use geometry` (shapes,
+  .obj models, tangents, materials per vertex, procedural textures); shader library `surface_normal(_grad)`,
+  `parallax`, `triplanar`, `environment`, `aa_roughness`, post passes; `sample_grad` in the shader language;
+  `gfx.place` / `gfx.transform`; a frame profiler (`APSI_GFX_PROFILE=1`); files a program loads are built into the
+  executable.
+- pinn: `fit(precision=)`, `refine()` (float64 BFGS), `stages()`; sci: `minimize(method="bfgs")`, strong-Wolfe line
+  search.
+- `use space` (orbits, Lambert, J2, frames, rocket equation); `use plot` (SVG charts).
+- precision: TF32, MXFP8/6/4, MXINT8, NVFP4.
+- Libraries: signatures, pinned publisher keys, typosquat check, release cool-off, security levels, `.venv`.
+- rt: absolute-deadline waits and real-time priority.
+- SHA-256 on SHA instructions; faster ML-KEM and ML-DSA arithmetic.
+- `apsi convert` writes a new folder; `apsi build` writes to `build/`.
+
+### Fixed (December 2026)
+- gfx: the sky could show a black wedge where the far plane cut a sky box; post passes no longer soften the
+  picture; parallax edges no longer step or crawl at a distance; `apsi run --python` could not build gfx with ANX.
+- The announcement of a library lock was ignored when it did not satisfy the requested version.
 
 ### Changed
 - ANX is the default tool chain end to end: `apsi run` and `apsi build --native` compile the program and the runtime

@@ -1,9 +1,17 @@
 # What's new in Apsi 3.09.5
 
-3.09.5 starts from 2.6.6. Programs written for 2.6.6 run unchanged. This page lists what is in the
-`dev/3.09.5` branch now; it grows with the version. The changes of 2.6.6 are in
-[What's new in 2.6.6](WHATS-NEW-2.6.6.md).
+3.09.5 starts from 2.6.6. Programs written for 2.6.6 run unchanged (see [Upgrading](#upgrading)). From
+3.09.5 on, the website offers only this version: the work that went into several versions goes into one.
 
+- [Upgrading](#upgrading)
+- [Plain code runs as machine code](#plain-code-runs-as-machine-code)
+- [Games and graphics](#games-and-graphics)
+- [Physics and scientific computing](#physics-and-scientific-computing)
+- [Number formats](#number-formats)
+- [Libraries you can trust](#libraries-you-can-trust)
+- [Real time at 1000 Hz and more](#real-time-at-1000-hz-and-more)
+- [Faster cryptography and checkpoints](#faster-cryptography-and-checkpoints)
+- [Building and converting](#building-and-converting)
 - [ANX: Apsi's own compiler and linker](#anx-apsis-own-compiler-and-linker)
 - [`apsi run` without Python](#apsi-run-without-python)
 - [A front-end written in Apsi](#a-front-end-written-in-apsi)
@@ -15,6 +23,86 @@
 - [Python from Apsi](#python-from-apsi)
 - [Files, models and data](#files-models-and-data)
 - [Tools](#tools)
+
+## Upgrading
+
+- Programs written for 2.6.6 (and earlier versions) run unchanged. Install 3.09.5 over the old version; the
+  installer removes the earlier one's files.
+- The tool chain is ANX: no C compiler is needed. `APSI_BACKEND=c` still uses one if you want it.
+- Windows, Linux (x86-64 and ARM64) and macOS (Apple silicon and Intel), 64-bit only.
+
+## Plain code runs as machine code
+
+Ordinary Apsi, without `@native` or type annotations, becomes machine code wherever its types can be told:
+
+- **Top-level loops** of a script are moved into functions and compiled. An integer loop: 2.92 s to 0.19 s; a
+  float loop 2.63 s to 0.043 s (gcc -O2 on the same loops: 0.053 / 0.044 s).
+- **Recursive functions without type hints** run as machine code: `fib(32)` 0.55 s to 0.02 s. Recursion deeper than
+  the stack allows hands over to the ordinary body, which raises the usual `RecursionError` (no crash).
+- **Functions with no parameters** (`fn total() -> Float`) are compiled too: a 3-million-step loop 65.6 ms to 5.8 ms.
+- **Division and remainder by a constant** use a multiply instead of a divide instruction (a loop 1.11 s to 0.51 s).
+- If anything in machine code would behave differently from `apsi run` (an Int past 64 bits, an error), the call
+  runs the ordinary body instead: the result is always the same.
+
+## Games and graphics
+
+- **Textures:** `gfx.texture(image, repeat=true, mipmaps=true, bits=8)` and `gfx.surface(image)`: tiled textures
+  with a full mipmap chain, trilinear and anisotropic filtering (16x where the card allows), 8-bit storage. Distant
+  floors stay sharp and do not shimmer.
+- **Shapes and models:** `use geometry` gives planes, boxes, spheres, cylinders, tori and Wavefront `.obj` models
+  with normals, uv and tangents; `tag()` puts a material on every vertex; `bricks`, `noise`, `checker`,
+  `normal_map` and `sky` make textures in code. `use assets` reads glTF/GLB, FBX, OBJ, STL, PLY, VRM and PMX.
+- **Shader library:** `surface_normal` / `surface_normal_grad` (normal maps), `parallax` (occlusion mapping with an
+  exact refinement step, fading out with distance), `triplanar`, `environment` (image-based light from a
+  panorama), `aa_roughness` (no sparkling highlights), PBR, soft shadows, ACES, FXAA, bloom passes, vignette.
+  `sample_grad(tex, uv, dx, dy)` is new in the shader language.
+- **Assets inside the program:** files a program loads by name (`gfx.image("hero.png")`, `read_text(...)`) are built
+  into the executable by `apsi build`; nothing has to be shipped next to it. `gfx.save(image, "shot.png")` writes PNG.
+- **Smooth frames:** frames paced to the screen (60 to 240 Hz and more), the refresh rate followed when it changes,
+  4x anti-aliasing, the CPU cost of a frame cut (`gfx.place`, `gfx.transform` in the runtime, meshes kept on the
+  card). A frame profiler: `APSI_GFX_PROFILE=1`.
+- Two complete games come with Apsi: Gem Run (3D) and Ember Caves (2D), and `examples/gfx_materials.apsi`.
+
+## Physics and scientific computing
+
+- **Accuracy from low precision:** `pinn` trains with BF16 weights (`fit(precision="bf16")`) and then refines in
+  float64 with full BFGS and a strong-Wolfe line search (`net.refine()`); `pinn.stages()` adds networks that each
+  learn what the previous ones left. A 1-D Poisson problem trained from BF16 reaches a largest error of 8.4e-11
+  against the exact solution (`examples/pinn_precision.apsi`, 31 s on a 2-core machine).
+- **`sci.minimize(method="bfgs")`**, and a strong-Wolfe line search for L-BFGS too.
+- **`use space`:** orbit propagation with J2, atmospheric drag and the Sun and Moon; Lambert transfers; J2 node and
+  perigee rates, sun-synchronous orbits; Earth-fixed frames and ground tracks; the rocket equation. Checked against
+  Curtis' worked examples.
+- **`use plot`:** charts as SVG (lines, points, bars, histograms, log axes, legends) and `plot.training(history)`.
+
+## Number formats
+
+`use precision` covers TF32 and the block formats MXFP8 (E4M3, E5M2), MXFP6, MXFP4, MXINT8 and NVFP4, beside FP64,
+FP32, FP16, BF16, FP8 and INT8/INT4: quantize, dequantize, round, multiply and measure the error of any of them.
+
+## Libraries you can trust
+
+- `.apsil` files are signed (ML-DSA-65) and the publisher's key is pinned on first install; a library whose name is
+  one letter away from a known one is refused (`--exact` to insist); new releases can be held back for a few days
+  (`min_age`); `[security] level = "off" | "standard" | "strict"` in `apsi.toml`.
+- Libraries install into the active `.venv`; the lock file pins versions and content hashes.
+
+## Real time at 1000 Hz and more
+
+Loops wake at absolute deadlines (no drift), spin the last microseconds, and raise their priority while they run
+(Windows: multimedia class and 1 ms timers; Linux: real-time scheduling and locked memory when allowed).
+
+## Faster cryptography and checkpoints
+
+- SHA-256 runs on the processor's SHA instructions where present: 65 to 1375 MB/s. A 201 MB `.apsim` checkpoint
+  saves in 0.25 s (was 2.95 s) and loads with its check in 0.32 s (was 3.10 s).
+- ML-KEM (post-quantum key exchange) is about 30 % faster.
+
+## Building and converting
+
+- `apsi build` writes to a `build` folder beside the program.
+- `apsi convert FOLDER` converts a whole project into a new folder `FOLDER-apsi` and copies its other files; the
+  original is left as it was (`--in-place` to convert where it is).
 
 ## ANX: Apsi's own compiler and linker
 
