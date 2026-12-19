@@ -22,8 +22,15 @@
 #                 again during training (points=fn(step) => ...)
 #   inverse       unknowns={"nu": 0.05}: physical constants learned together with the network (the loss gets k)
 #   sampling      box (inside a box), faces (on its boundary), grid
+#   accuracy      fit(precision="bf16") trains with the weights in BF16 (float64 master copy); net.refine() then
+#                 runs float64 BFGS (L-BFGS above 4000 weights) with a strong-Wolfe line search; pinn.stages()
+#                 adds networks that each learn what the ones before left, scaled to size 1 (multi-stage
+#                 training). 1-D Poisson, 20x20 tanh network, BF16 first stage: max error 8.4e-11 against the
+#                 exact solution (examples/pinn_precision.apsi)
 
 use nn
+use sci
+use precision as _prec
 
 let _set_seed = seed
 
@@ -274,10 +281,13 @@ class Net:
         return [out]
 
     fn fit(self, points, loss, epochs=2000, lr=1e-3, warmup=none, every=0, clip=none, adapt=false, adapt_every=50,
-           resample_every=100, hessian=false, min_lr=none, verbose=true, seed=0, k_lr=10.0):
+           resample_every=100, hessian=false, min_lr=none, verbose=true, seed=0, k_lr=10.0, precision=none):
         # train the network (and the unknowns) to make loss small. loss(x, u, du, d2u[, hess][, k]) returns a
         # number or a list of terms; points is a tensor [N, d] or fn(step) => a new one (drawn every resample_every).
         # The unknowns learn k_lr times faster than the network's weights.
+        # precision="bf16" (or "fp16", "fp8_e4m3", "tf32", ...): the forward and backward passes see the weights
+        # rounded to that format (straight-through: the gradient reaches a float64 master copy, which keeps every
+        # small update). net.refine() afterwards takes the result to float64 accuracy.
         _set_seed(int(seed))
         self.k_scale = float(k_lr)
         let pts_fn = points if callable(points) else none
@@ -305,7 +315,7 @@ class Net:
             if adapt and len(ws) > 1 and st % int(adapt_every) == 0:
                 w = self._balance(q, xs, loss, hessian, ws)
             let wv = w
-            let vg = value_and_grad(fn(p) => _weighted(self._terms(p, xs, loss, hessian), wv))(q)
+            let vg = value_and_grad(fn(p) => _weighted(self._terms(_low(p, precision), xs, loss, hessian), wv))(q)
             var g = vg[1]
             if clip is not none:
                 var tot = 0.0
@@ -330,6 +340,35 @@ class Net:
         self.steps_done = self.steps_done + int(epochs)
         return record(loss=last, epochs=self.steps_done, seconds=_now() - t0, weights=w, k=self.k())
 
+    fn refine(self, points, loss, steps=1000, tol=1e-15, hessian=false, history=50, verbose=false, method="auto"):
+        # L-BFGS in float64 from where fit() left the network: the step that takes a PINN from 1e-3 to 1e-7 and
+        # below (Adam alone stalls, and in float32 L-BFGS stops early because the loss can no longer tell steps
+        # apart). The weights become float64 if they were not. points: a tensor [N, d] (kept fixed).
+        # method "auto": full BFGS (the whole inverse Hessian) up to 4000 parameters, L-BFGS above.
+        let x = tensor(_pts(self, points), "float64")
+        self.params = tree_map(fn(t) => tensor(t, "float64"), self.params)
+        self.dtype = "float64"
+        if self.fourier is not none:
+            self.fourier = tensor(self.fourier, "float64")
+        let w = self.weights if self.weights is not none else [1.0] * len(self._terms(record(net=self.params, k={}), x, loss, hessian))
+        var kq = {}
+        if self.unknowns is not none:
+            for name in keys(self.unknowns):
+                kq[name] = tensor(float(self.unknowns[name]) / self.k_scale, "float64")
+        let t0 = _now()
+        let how = ("bfgs" if self.count() <= 4000 else "lbfgs") if method == "auto" else method
+        let r = sci.minimize(fn(q) => _weighted(self._terms(q, x, loss, hessian), w), record(net=self.params, k=kq),
+                             method=how, steps=int(steps), tol=float(tol), history=int(history), verbose=verbose)
+        self.params = r.x.net
+        if self.unknowns is not none:
+            var kk = {}
+            for name in keys(r.x.k):
+                kk[name] = float(r.x.k[name]) * self.k_scale
+            self.unknowns = kk
+        self.weights = w
+        self.history.append(float(r.value))
+        return record(loss=float(r.value), steps=r.steps, converged=r.converged, seconds=_now() - t0, k=self.k(), method=how)
+
     fn _balance(self, q, x, loss, hessian, w):
         # gradient-norm balancing (Wang, Wang and Perdikaris 2023): every term's weight is the total size of the
         # terms' gradients over the size of its own, so each one pulls the network equally hard; a moving average
@@ -348,6 +387,12 @@ class Net:
             let lam = min(max(total / max(norms[i], 1e-12), 1e-2), 1e3)
             out.append(0.9 * w[i] + 0.1 * lam if self.steps_done > 0 or len(self.history) > 0 else lam)
         return out
+
+fn _low(q, fmt):
+    # the weights as the format stores them, with the gradient passed straight through to the float64 masters
+    if fmt is none:
+        return q
+    return tree_map(fn(t) => _prec.round_to(t, fmt), q)
 
 fn _weighted(terms, w):
     var tot = terms[0] * w[0]
@@ -414,3 +459,64 @@ fn mlp(sizes, act="tanh", seed=0, fourier=0, sigma=1.0, unknowns=none, dtype="fl
 fn laplacian(d2u, out=0) = sum(d2u[:, :, out], axis=1)
 fn divergence(du, outs) = sum(stack([du[:, i, outs[i]] for i in range(len(outs))], axis=1), axis=1)
 fn mse(r) = mean(r * r)
+
+# =============================================================================== stages: accuracy past one network
+fn _scaled(terms, f):
+    if isinstance(terms, list) or isinstance(terms, tuple):
+        return [t * f for t in terms]
+    return terms * f
+
+class Staged:
+    var nets = []
+    var scales = []
+    fn u(self, x):
+        var out = self.nets[0].u(x)
+        for i in range(1, len(self.nets)):
+            out = out + self.scales[i] * self.nets[i].u(x)
+        return out
+    fn derivatives(self, x):
+        let r0 = self.nets[0].derivatives(x)
+        var u = r0.u
+        var du = r0.du
+        var d2u = r0.d2u
+        for i in range(1, len(self.nets)):
+            let r = self.nets[i].derivatives(x)
+            let e = self.scales[i]
+            u = u + e * r.u
+            du = du + e * r.du
+            d2u = d2u + e * r.d2u
+        return record(u=u, du=du, d2u=d2u)
+    fn __str__(self) = f"pinn.Staged({len(self.nets)} networks, scales {[f'{s:.1e}' for s in self.scales]})"
+
+fn stages(sizes, points, loss, n=3, epochs=2000, lr=3e-3, refine_steps=2000, act="tanh", seed=0, precision=none,
+          fourier=0, sigma=1.0, verbose=false):
+    # multi-stage training (Wang and Lai 2024): each new network learns what the ones before left, scaled up to
+    # size 1 first, so the error falls by orders of magnitude per stage instead of stalling where one network
+    # does. loss(x, u, du, d2u) is the same function fit() takes. Stage 1 may train in a low precision
+    # (precision="bf16"); every stage ends with float64 L-BFGS. Returns a Staged: .u(x), .derivatives(x).
+    let x = tensor(points, "float64")
+    var st = Staged()
+    st.nets = []
+    st.scales = []
+    var base = none
+    for k in range(int(n)):
+        var net = mlp(sizes, act=act, seed=int(seed) + 101 * k, fourier=fourier if k > 0 else 0, sigma=float(sigma) * (1 + k))
+        var eps = 1.0
+        var fl = loss
+        if base is not none:
+            # the size of what is left: the loss of the stages so far is the mean square of the equation's residual
+            let left = loss(x, base.u, base.du, base.d2u)
+            let tot = sum([float(t) for t in left]) if isinstance(left, list) else float(left)
+            eps = sqrt(max(tot, 1e-300))
+            let b = base
+            let e = eps
+            # (and the loss divided by its size, so every stage trains on a problem of size 1)
+            fl = fn(xx, u, du, d2u) => _scaled(loss(xx, b.u + e * u, b.du + e * du, b.d2u + e * d2u), 1.0 / (e * e))
+        net.fit(x, fl, epochs=epochs, lr=lr, verbose=false, seed=int(seed) + k, precision=precision if k == 0 else none)
+        let rr = net.refine(x, fl, steps=refine_steps)
+        if verbose:
+            print(f"stage {k + 1}: scale {eps:.2e}  loss {rr.loss * eps * eps:.3e}  ({rr.steps} {rr.method} steps, {rr.seconds:.1f} s)")
+        st.nets.append(net)
+        st.scales.append(eps)
+        base = st.derivatives(x)
+    return st

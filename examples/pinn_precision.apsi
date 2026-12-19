@@ -1,0 +1,22 @@
+# A physics-informed network trained in BF16 that ends up accurate to about 1e-10.
+#
+# The equation: u'' = -pi^2 sin(pi x) on [-1, 1], u(-1) = u(1) = 0; the exact answer is sin(pi x).
+#   stage 1   Adam with the weights rounded to BF16 (a float64 master copy keeps the small updates), then float64
+#             BFGS with a strong-Wolfe line search (low precision alone stalls; L-BFGS in float32 stops early)
+#   stage 2+  a new network learns what is left, scaled up to size 1 first, and is refined the same way
+use pinn
+
+let inside = pinn.grid([-1.0], [1.0], 128)
+let pts = concat([tensor([[-1.0], [1.0]]), inside], axis=0)     # the two boundary points first
+
+fn loss(x, u, du, d2u):
+    let r = d2u[:, 0, 0] + pi * pi * sin(pi * x[:, 0])
+    return [mean(r[2:] * r[2:]), mean(u[0:2, 0] * u[0:2, 0])]
+
+let test = pinn.grid([-1.0], [1.0], 1000)
+fn max_error(m) = float(max(abs(m.u(test)[:, 0] - sin(pi * test[:, 0]))))
+
+let t0 = clock()
+let model = pinn.stages([1, 20, 20, 1], pts, loss, n=3, epochs=1500, refine_steps=4000, precision="bf16", seed=1,
+                        verbose=true)
+print(f"largest error against sin(pi x): {max_error(model):.2e}   ({float((clock() - t0) / 1[s]):.1f} s)")

@@ -204,6 +204,145 @@ fn _unflat(tree, vec, plain=false):
 
 fn _dot(a, b) = float(sum(a * b))
 
+var _SELF_SCALE = false
+
+fn _wolfe(vg, x, f0, g0, d, step1=1.0, c1=1e-4, c2=0.9):
+    # a step along d meeting the strong Wolfe conditions (Nocedal and Wright, algorithms 3.5 and 3.6): enough
+    # decrease, and the slope flattened to c2 of what it was. Returns (ok, step, value, gradient)
+    let s0 = _dot(g0, d)
+    var a_prev = 0.0
+    var f_prev = f0
+    var s_prev = s0
+    var a = step1
+    var lo = 0.0
+    var hi = 0.0
+    var flo = f0
+    var slo = s0
+    var zoom = false
+    for i in range(30):
+        let r = vg(x + a * d)
+        let fa = float(r[0])
+        let ga = r[1]
+        if not isfinite(fa) or fa > f0 + c1 * a * s0 or (i > 0 and fa >= f_prev):
+            lo = a_prev
+            hi = a
+            flo = f_prev
+            slo = s_prev
+            zoom = true
+            break
+        let sa = _dot(ga, d)
+        if abs(sa) <= -c2 * s0:
+            return (true, a, fa, ga)
+        if sa >= 0:
+            lo = a
+            hi = a_prev
+            flo = fa
+            slo = sa
+            zoom = true
+            break
+        a_prev = a
+        f_prev = fa
+        s_prev = sa
+        a = a * 2.0
+    if not zoom:
+        return (false, 0.0, f0, g0)
+    var best = (false, 0.0, f0, g0)
+    for j in range(40):
+        # the minimum of the quadratic through (lo, flo, slo) and hi's value, kept inside the bracket
+        var t = (lo + hi) * 0.5
+        let rh = vg(x + hi * d)
+        let fh = float(rh[0])
+        let den = 2.0 * (fh - flo - slo * (hi - lo))
+        if isfinite(fh) and den != 0:
+            let tq = lo - slo * (hi - lo) * (hi - lo) / den
+            let lo_b = min(lo, hi)
+            let hi_b = max(lo, hi)
+            if tq > lo_b + 0.1 * (hi_b - lo_b) and tq < hi_b - 0.1 * (hi_b - lo_b):
+                t = tq
+        let r = vg(x + t * d)
+        let ft = float(r[0])
+        let gt = r[1]
+        if not isfinite(ft) or ft > f0 + c1 * t * s0 or ft >= flo:
+            hi = t
+        else:
+            best = (true, t, ft, gt)
+            let st = _dot(gt, d)
+            if abs(st) <= -c2 * s0:
+                return best
+            if st * (hi - lo) >= 0:
+                hi = lo
+            lo = t
+            flo = ft
+            slo = st
+        if abs(hi - lo) <= 1e-16 * max(1.0, abs(lo)):
+            break
+    return best
+
+fn _bfgs(vg, x0, vec0, steps, tol, verbose):
+    # BFGS with the whole inverse Hessian kept (n x n): for up to a few thousand parameters it reaches far smaller
+    # losses than L-BFGS (the curvature of every past step stays in it), which is what physics-informed networks
+    # need to get past 1e-7
+    var vec = vec0
+    let n = shape(vec)[0]
+    var r = vg(vec)
+    var val = float(r[0])
+    var g = r[1]
+    var H = none
+    var step0 = 1.0
+    var stalls = 0
+    for it in range(steps):
+        let gnorm = float(norm(g))
+        if gnorm < tol or not isfinite(val):
+            return record(x=_unflat(x0, vec, true), value=val, steps=it, converged=gnorm < tol)
+        var d = -g / max(gnorm, 1e-300) if H is none else -(H @ g)
+        if _dot(d, g) >= 0:
+            H = none
+            d = -g / max(gnorm, 1e-300)
+        let ok, step, nv, ng = _wolfe(vg, vec, val, g, d, step0 if H is none else 1.0)
+        if not ok:
+            if verbose:
+                print(f"[minimize bfgs] no step at {it}: H {'reset' if H is none else 'kept'}")
+            if H is none:
+                return record(x=_unflat(x0, vec, true), value=val, steps=it, converged=false)
+            H = none
+            continue
+        let s_ = step * d
+        let y_ = ng - g
+        vec = vec + s_
+        let dv = val - nv
+        val = nv
+        g = ng
+        let sy = _dot(s_, y_)
+        if sy > 1e-14 * float(norm(s_)) * float(norm(y_)) and sy > 0:
+            if H is none:
+                H = eye(n) * (sy / _dot(y_, y_))
+            let rho = 1.0 / sy
+            var Hy = H @ y_
+            let yHy = _dot(y_, Hy)
+            if yHy > sy and _SELF_SCALE:
+                # self-scaling (Oren-Luenberger): the old curvature shrunk to match this step's, which keeps BFGS
+                # moving on the badly scaled losses of physics-informed networks (Kiyani et al. 2025)
+                let tau = sy / yHy
+                H = H * tau
+                Hy = Hy * tau
+            let sc = reshape(s_, n, 1)
+            let hc = reshape(Hy, n, 1)
+            H = H + (rho * (1.0 + rho * _dot(y_, Hy))) * (sc @ transpose(sc)) - rho * (hc @ transpose(sc) + sc @ transpose(hc))
+        else:
+            step0 = step
+        if verbose and it % 100 == 0:
+            print(f"[minimize bfgs] step {it}  value {val:.6g}  |grad| {gnorm:.3g}")
+        if dv <= 0:
+            # no progress: start again from the gradient (the inverse Hessian may have gone stale); three times in
+            # a row and the loss is as small as float64 can tell
+            stalls = stalls + 1
+            H = none
+            if stalls >= 3:
+                return record(x=_unflat(x0, vec, true), value=val, steps=it + 1, converged=true)
+        else:
+            stalls = 0
+    return record(x=_unflat(x0, vec, true), value=val, steps=steps, converged=false)
+
 fn minimize(f, x0, method="lbfgs", steps=500, tol=1e-10, lr=0.01, history=10, verbose=false):
     fn fv(v) = f(_unflat(x0, v))
     let vg = value_and_grad(fv)
@@ -222,8 +361,10 @@ fn minimize(f, x0, method="lbfgs", steps=500, tol=1e-10, lr=0.01, history=10, ve
             if norm(g) < tol:
                 return record(x=_unflat(x0, vec, true), value=val, steps=t, converged=true)
         return record(x=_unflat(x0, vec, true), value=float(fv(vec)), steps=steps, converged=false)
+    if method == "bfgs":
+        return _bfgs(vg, x0, vec, steps, tol, verbose)
     if method != "lbfgs":
-        raise ValueError("minimize: method must be \"lbfgs\" or \"adam\"")
+        raise ValueError("minimize: method must be \"lbfgs\", \"bfgs\" or \"adam\"")
     var r = vg(vec)
     var val = float(r[0])
     var g = r[1]
@@ -253,18 +394,7 @@ fn minimize(f, x0, method="lbfgs", steps=500, tol=1e-10, lr=0.01, history=10, ve
             d = -g
             S = []
             Y = []
-        var step = 1.0
-        var ok = false
-        var nv = 0.0
-        var ng = g
-        for ls in range(40):
-            let rr = vg(vec + step * d)
-            nv = float(rr[0])
-            ng = rr[1]
-            if isfinite(nv) and nv <= val + 1e-4 * step * _dot(g, d):
-                ok = true
-                break
-            step = step * 0.5
+        let ok, step, nv, ng = _wolfe(vg, vec, val, g, d, 1.0)
         if not ok:
             return record(x=_unflat(x0, vec, true), value=val, steps=it, converged=false)
         let s_ = step * d
@@ -273,7 +403,10 @@ fn minimize(f, x0, method="lbfgs", steps=500, tol=1e-10, lr=0.01, history=10, ve
         vec = vec + s_
         val = nv
         g = ng
-        if _dot(s_, y_) > 1e-12:
+        # (curvature kept when s.y is positive relative to the sizes of s and y: an absolute floor would drop
+        # every pair once the steps are small, as near a minimum found to 1e-9, and L-BFGS would stop learning)
+        let sy = _dot(s_, y_)
+        if sy > 1e-14 * float(norm(s_)) * float(norm(y_)) and sy > 0:
             S.append(s_)
             Y.append(y_)
             if len(S) > history:
