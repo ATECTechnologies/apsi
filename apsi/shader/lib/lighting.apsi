@@ -411,6 +411,14 @@ fn aa_roughness(n: Vec3, roughness: Float) -> Float:
     let a2 = roughness * roughness * roughness * roughness
     return sqrt(sqrt(clamp(a2 + min(2.0 * variance, 0.18), 0.0, 1.0)))
 
+fn surface_normal_grad(normal_map: Texture, uv: Vec2, dx: Vec2, dy: Vec2, n: Vec3, t: Vec4) -> Vec3:
+    # surface_normal with the uv's rates of change given (after parallax: those of the uv before it)
+    let nn = normalize(n)
+    let tt = normalize(t.xyz - nn * dot(nn, t.xyz))
+    let b = cross(nn, tt) * t.w
+    let m = sample_grad(normal_map, uv, dx, dy).xyz * 2.0 - vec3(1.0)
+    return normalize(tt * m.x + b * m.y + nn * m.z)
+
 fn to_tangent(v: Vec3, n: Vec3, t: Vec4) -> Vec3:
     # a world-space direction in the surface's tangent space (x along the tangent, z along the normal)
     let nn = normalize(n)
@@ -427,9 +435,14 @@ fn parallax(height_map: Texture, uv: Vec2, view_ts: Vec3, depth: Float, size: Fl
     let v = normalize(view_ts)
     let fw = fwidth(uv * size)
     let lod = max(log2(max(max(fw.x, fw.y), 0.000001)), 0.0)
+    # far away the relief is smaller than a pixel: the offset fades out between mip levels 1.5 and 3.5 (where it
+    # would only break the outlines of distant bricks into crawling pixels), and is gone beyond
+    let fade = 1.0 - smoothstep(1.5, 3.5, lod)
+    if fade <= 0.0:
+        return uv
     let steps = mix(48.0, 12.0, clamp(v.z, 0.0, 1.0))
     let dl = 1.0 / steps
-    let duv = v.xy / max(v.z, 0.1) * depth * dl
+    let duv = v.xy / max(v.z, 0.1) * depth * fade * dl
     var cur = uv
     var layer = 0.0
     var h = 1.0 - sample_lod(height_map, cur, lod).x

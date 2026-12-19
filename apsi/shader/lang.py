@@ -906,6 +906,13 @@ class Front:
             need(3)
             return E("sample", vec(F32, 4), [args[0], self.convert(args[1], vec(F32, 2), n),
                                              self.convert(args[2], F32, n)])
+        if f in ("sample_grad",):
+            # sample(tex, uv) with the uv's rates of change given (dx, dy: what dfdx / dfdy of a smooth uv would
+            # be): the mip level and the anisotropic footprint come from them, also where the uv itself jumps
+            # (parallax mapping, wrapped atlases), so edges there do not alias
+            need(4)
+            return E("sample", vec(F32, 4), [args[0], self.convert(args[1], vec(F32, 2), n),
+                                             self.convert(args[2], vec(F32, 2), n), self.convert(args[3], vec(F32, 2), n)])
         if f in ("all", "any"):
             need(1)
             return E(f, BOOL, args)

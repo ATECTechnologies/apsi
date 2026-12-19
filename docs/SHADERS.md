@@ -70,7 +70,7 @@ In a compiled program a `@vertex` / `@fragment` function's value is its SPIR-V (
 - Functions: `vec2`-`vec4`, `ivec2`-`ivec4`, `mat2`-`mat4`, `Float()`, `Int()`, `abs`, `min`, `max`, `clamp`,
   `mix`, `step`, `smoothstep`, `floor`, `ceil`, `fract`, `round`, `trunc`, `sqrt`, `rsqrt`, `pow`, `exp`, `log`,
   `exp2`, `log2`, trigonometry, `atan2`, `dot`, `cross`, `length`, `distance`, `normalize`, `reflect`,
-  `refract`, `fma`, `transpose`, `all`, `any`, `radians`, `degrees`, `sample(tex, uv)`, `sample_lod`, `barrier()`,
+  `refract`, `fma`, `transpose`, `all`, `any`, `radians`, `degrees`, `sample(tex, uv)`, `sample_lod`, `sample_grad(tex, uv, dx, dy)`, `barrier()`,
   `len(buffer)`.
 - Your own helper functions (no decorator) are inlined where they are called.
 - Errors say what and where (`line 3: unknown GPU function frobnicate`) when the program is built.

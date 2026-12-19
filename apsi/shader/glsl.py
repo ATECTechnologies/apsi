@@ -278,6 +278,8 @@ class GL:
         if op in ("all", "any"):
             return f"{op}({self.expr(e.args[0])})"
         if op == "sample":
+            if len(e.args) == 4:
+                return f"textureGrad(t_{e.args[0].x}, {self.expr(e.args[1])}, {self.expr(e.args[2])}, {self.expr(e.args[3])})"
             if len(e.args) == 3 or self.st.kind != "fragment":
                 lod = self.expr(e.args[2]) if len(e.args) == 3 else "0.0"
                 return f"textureLod(t_{e.args[0].x}, {self.expr(e.args[1])}, {lod})"

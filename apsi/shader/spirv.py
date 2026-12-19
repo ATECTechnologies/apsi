@@ -670,6 +670,8 @@ class Gen:
             v = self.texvars[tex.x]
             img = self.load(v, TEXTURE, "UniformConstant")
             uv = self.expr(e.args[1])
+            if len(e.args) == 4:
+                return self.val("ImageSampleExplicitLod", t, img, uv, 4, self.expr(e.args[2]), self.expr(e.args[3]))   # Grad
             if len(e.args) == 3 or self.st.kind != "fragment":
                 lod = self.expr(e.args[2]) if len(e.args) == 3 else m.const(F32, 0.0)
                 return self.val("ImageSampleExplicitLod", t, img, uv, 2, lod)      # Lod

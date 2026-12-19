@@ -55,9 +55,13 @@ fn fs(world: Vec3, normal: Vec3, uv: Vec2, tangent: Vec4, mat: Vec4, scene: Unif
         # bricks with parallax: the uv moved to where the eye ray meets the height map
         let t0 = uv * mat.w
         let t = parallax(brick_height, t0, to_tangent(v, n, tangent), 0.04, 512.0)
-        albedo = sample(brick_color, t).xyz
-        n = surface_normal(brick_normal, t, n, tangent)
-        ao = 0.6 + 0.4 * sample(brick_height, t).x
+        # (the mip level and the anisotropic footprint from the uv before parallax: the moved uv jumps at every
+        # brick edge, and its own rates of change there would pick a far too blurry or noisy level)
+        let gx = dfdx(t0)
+        let gy = dfdy(t0)
+        albedo = sample_grad(brick_color, t, gx, gy).xyz
+        n = surface_normal_grad(brick_normal, t, gx, gy, n, tangent)
+        ao = 0.6 + 0.4 * sample_grad(brick_height, t, gx, gy).x
     elif mat.x < 2.5:
         albedo = vec3(1.0, 0.78, 0.34)                   # gold
     else:
