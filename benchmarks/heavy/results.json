@@ -1,14 +1,13 @@
 {
  "machine": {
-  "cpu": "AMD EPYC 7763 64-Core Processor (GitHub Actions runner)",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
   "cores_used": 1,
-  "os": "Linux-7.0.0-1017-azure-x86_64-with-glibc2.39",
-  "python": "3.13.18",
-  "method": "best of 5 rounds; Apsi 2.4.4 and 2.0.0 measured in turn on the same runner"
+  "os": "Linux-6.18.44-fc-v3140-x86_64-with-glibc2.39",
+  "python": "3.13.18"
  },
  "languages": {
   "Apsi": {
-   "version": "Apsi 2.4.4",
+   "version": "Apsi 3.09.5",
    "flags": "apsi run (@native, strict IEEE)"
   },
   "C": {
@@ -20,192 +19,264 @@
    "flags": "g++ -O3 -march=native"
   },
   "Rust": {
-   "version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+   "version": "rustc 1.97.0 (2d8144b78 2026-07-07)",
    "flags": "rustc -C opt-level=3 -C target-cpu=native"
   },
   "Go": {
-   "version": "go version go1.24.13 linux/amd64",
+   "version": "go version go1.24.7 linux/amd64",
    "flags": "go build"
+  },
+  "Java": {
+   "version": "Picked up _JAVA_OPTIONS: -XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_base64_encodeBlock,_base64_decodeBlock",
+   "flags": "javac + java (HotSpot JIT)"
+  },
+  "JavaScript": {
+   "version": "Node.js v22.23.5",
+   "flags": "node (V8 JIT)"
   }
  },
  "benchmarks": {
   "nbody-dense 2000x10": {
    "Apsi": {
-    "ms": 46.5,
+    "ms": 20214.4,
     "check": "0.00019243652686339998"
    },
    "C": {
-    "ms": 44.1,
+    "ms": 52.6,
     "check": "0.000192436526863"
    },
    "C++": {
-    "ms": 44.1,
+    "ms": 52.4,
     "check": "0.000192436526863"
    },
    "Rust": {
-    "ms": 181.9,
+    "ms": 112.1,
     "check": "0.000192436526863"
    },
    "Go": {
-    "ms": 317.4,
+    "ms": 262.5,
+    "check": "0.000192436526863"
+   },
+   "Java": {
+    "ms": 75.3,
+    "check": "0.000192436526863"
+   },
+   "JavaScript": {
+    "ms": 113.9,
     "check": "0.000192436526863"
    }
   },
   "jacobi-2d 1024x200": {
    "Apsi": {
-    "ms": 151.4,
+    "ms": 730.5,
     "check": "1193940.358819044"
    },
    "C": {
-    "ms": 167.1,
+    "ms": 288.9,
     "check": "1193940.35882"
    },
    "C++": {
-    "ms": 157.3,
+    "ms": 240.2,
     "check": "1193940.35882"
    },
    "Rust": {
-    "ms": 166.6,
+    "ms": 289.7,
     "check": "1193940.35882"
    },
    "Go": {
-    "ms": 700.7,
+    "ms": 616.4,
+    "check": "1193940.35882"
+   },
+   "Java": {
+    "ms": 332.1,
+    "check": "1193940.35882"
+   },
+   "JavaScript": {
+    "ms": 912.8,
     "check": "1193940.35882"
    }
   },
   "matmul 1024": {
    "Apsi": {
-    "ms": 177.6,
+    "ms": 1218.5,
     "check": "-12.235079604589831"
    },
    "C": {
-    "ms": 199.6,
+    "ms": 380.6,
     "check": "-12.2350796046"
    },
    "C++": {
-    "ms": 164.8,
+    "ms": 316.1,
     "check": "-12.2350796046"
    },
    "Rust": {
-    "ms": 182.0,
+    "ms": 372.4,
     "check": "-12.2350796046"
    },
    "Go": {
-    "ms": 479.4,
+    "ms": 483.5,
+    "check": "-12.2350796046"
+   },
+   "Java": {
+    "ms": 487.2,
+    "check": "-12.2350796046"
+   },
+   "JavaScript": {
+    "ms": 1317.7,
     "check": "-12.2350796046"
    }
   },
   "lu-pivot 800": {
    "Apsi": {
-    "ms": 40.0,
+    "ms": 105.7,
     "check": "1278.5938216006928"
    },
    "C": {
-    "ms": 40.3,
+    "ms": 57.7,
     "check": "1278.5938216"
    },
    "C++": {
-    "ms": 40.1,
+    "ms": 47.7,
     "check": "1278.5938216"
    },
    "Rust": {
-    "ms": 41.2,
+    "ms": 57.3,
     "check": "1278.5938216"
    },
    "Go": {
-    "ms": 116.5,
+    "ms": 113.5,
+    "check": "1278.5938216"
+   },
+   "Java": {
+    "ms": 81.1,
+    "check": "1278.5938216"
+   },
+   "JavaScript": {
+    "ms": 207.1,
     "check": "1278.5938216"
    }
   },
   "ising 512x50": {
    "Apsi": {
-    "ms": 81.5,
+    "ms": 287.2,
     "check": "26386"
    },
    "C": {
-    "ms": 90.6,
+    "ms": 89.9,
     "check": "26386"
    },
    "C++": {
-    "ms": 90.4,
+    "ms": 90.7,
     "check": "26386"
    },
    "Rust": {
-    "ms": 83.6,
+    "ms": 70.9,
     "check": "26386"
    },
    "Go": {
-    "ms": 145.9,
+    "ms": 163.8,
+    "check": "26386"
+   },
+   "Java": {
+    "ms": 105.8,
+    "check": "26386"
+   },
+   "JavaScript": {
+    "ms": 180.1,
     "check": "26386"
    }
   },
   "levenshtein 10k": {
    "Apsi": {
-    "ms": 195.1,
+    "ms": 721.2,
     "check": "5202"
    },
    "C": {
-    "ms": 809.3,
+    "ms": 560.1,
     "check": "5202"
    },
    "C++": {
-    "ms": 305.6,
+    "ms": 328.4,
     "check": "5202"
    },
    "Rust": {
-    "ms": 268.7,
+    "ms": 720.0,
     "check": "5202"
    },
    "Go": {
-    "ms": 1736.5,
+    "ms": 1080.0,
+    "check": "5202"
+   },
+   "Java": {
+    "ms": 869.3,
+    "check": "5202"
+   },
+   "JavaScript": {
+    "ms": 794.7,
     "check": "5202"
    }
   },
   "ode-rk4 20M": {
    "Apsi": {
-    "ms": 354.9,
+    "ms": 282.8,
     "check": "1.3041989311869047"
    },
    "C": {
-    "ms": 288.7,
+    "ms": 270.7,
     "check": "1.30419893119"
    },
    "C++": {
-    "ms": 288.8,
+    "ms": 271.6,
     "check": "1.30419893119"
    },
    "Rust": {
-    "ms": 354.9,
+    "ms": 381.4,
     "check": "1.30419893119"
    },
    "Go": {
-    "ms": 355.2,
+    "ms": 278.6,
+    "check": "1.30419893119"
+   },
+   "Java": {
+    "ms": 284.7,
+    "check": "1.30419893119"
+   },
+   "JavaScript": {
+    "ms": 306.3,
     "check": "1.30419893119"
    }
   },
   "kmeans 200k k16 x20": {
    "Apsi": {
-    "ms": 51.3,
+    "ms": 188.2,
     "check": "201640.55756428553"
    },
    "C": {
-    "ms": 60.5,
+    "ms": 48.6,
     "check": "201640.557564"
    },
    "C++": {
-    "ms": 59.0,
+    "ms": 50.2,
     "check": "201640.557564"
    },
    "Rust": {
-    "ms": 64.2,
+    "ms": 55.2,
     "check": "201640.557564"
    },
    "Go": {
-    "ms": 213.3,
+    "ms": 134.3,
+    "check": "201640.557564"
+   },
+   "Java": {
+    "ms": 128.4,
+    "check": "201640.557564"
+   },
+   "JavaScript": {
+    "ms": 195.4,
     "check": "201640.557564"
    }
   }
  },
- "measured_at": "2026-11-10T11:22:59Z",
+ "measured_at": "2026-12-19T07:51:58Z",
  "all_checks_agree": true
 }

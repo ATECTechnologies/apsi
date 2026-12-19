@@ -311,7 +311,7 @@ def s_webreal(r):
     out_dir = os.path.join(r.out, "webreal")
     code, out, _ = r.sh("webreal", [PY, os.path.join(HERE, "web", "realistic", "run.py"), "--rounds", str(r.rounds),
                                     "--pause", "10", "--out", out_dir], timeout=7200)
-    res = os.path.join(out_dir, "results.json")
+    res = os.path.join(out_dir, "web_realistic.json")
     if code != 0 or not os.path.isfile(res):
         return r.skip("webreal", "benchmarks/web/realistic/run.py failed: " + _last(out))
     r.put("webreal", {"title": "Web, real load", "results": json.load(open(res, encoding="utf-8")),
@@ -319,7 +319,8 @@ def s_webreal(r):
 
 
 def s_tables(r):
-    code, out, _ = r.sh("tables", [PY, os.path.join(HERE, "dataframe", "run.py")], timeout=3600)
+    # (-P: the script's folder holds a csv.py of its own, which must not hide the standard csv module from pandas)
+    code, out, _ = r.sh("tables", [PY, "-P", os.path.join(HERE, "dataframe", "run.py")], timeout=3600)
     if code != 0:
         return r.skip("tables", "benchmarks/dataframe/run.py failed (needs pandas and NumPy): " + _last(out))
     rows = []
