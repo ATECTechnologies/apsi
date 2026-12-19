@@ -83,7 +83,7 @@ if ($Installer) {
   if ($LASTEXITCODE) { Pop-Location; exit 1 }
   Pop-Location
   # npm writes 3.09.5 as 3.7.2 (semver drops the leading zero): the file keeps Apsi's version
-  $short = "installer\release\ApsiSetup-3.7.2-x64.exe"
+  $short = "installer\release\ApsiSetup-3.9.5-x64.exe"   # (electron-builder writes 3.09.5 as 3.9.5)
   if (Test-Path $short) { Move-Item -Force $short "installer\release\ApsiSetup-3.09.5-x64.exe" }
   New-Item -ItemType Directory -Force dist | Out-Null
   Copy-Item -Force "installer\release\ApsiSetup-3.09.5-x64.exe" dist\ -ErrorAction SilentlyContinue
