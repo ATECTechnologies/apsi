@@ -2974,7 +2974,7 @@ def compile_c(src, filename="<program>", sources_out=None):
             if not isinstance(st, A.FnDef):
                 continue
             explicit = len(st.decorators or []) == 1 and native_options(st) is not None
-            auto = not st.decorators and st.params and all(getattr(p, "type", None) is not None for p in st.params)
+            auto = not st.decorators and all(getattr(p, "type", None) is not None for p in st.params)   # (no parameters: too)
             guess = None
             if not explicit and not auto and os.environ.get("APSI_NATIVE_GUESS", "1") != "0":
                 guess = guess_kinds(st, prog.body, speculate=True)   # parameters without types: their likely
