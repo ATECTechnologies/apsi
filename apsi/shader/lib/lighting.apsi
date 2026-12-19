@@ -418,27 +418,42 @@ fn to_tangent(v: Vec3, n: Vec3, t: Vec4) -> Vec3:
     let b = cross(nn, tt) * t.w
     return vec3(dot(v, tt), dot(v, b), dot(v, nn))
 
-fn parallax(height_map: Texture, uv: Vec2, view_ts: Vec3, depth: Float) -> Vec2:
+fn parallax(height_map: Texture, uv: Vec2, view_ts: Vec3, depth: Float, size: Float) -> Vec2:
     # parallax occlusion mapping: where the eye ray (view_ts: towards the eye, tangent space) meets a height map
-    # (1 the top) `depth` uv units deep; bricks and stones then hide each other. 8 to 32 steps by the angle
+    # (1 the top, size texels a side) `depth` uv units deep; bricks and stones then hide each other.
+    # A march of 12 to 48 layers by the angle, then 6 halvings between the last two layers: the found point is
+    # exact, not on a layer (no stair steps along edges). Every read uses the mip level the pixel's footprint
+    # needs, so fine relief does not alias or crawl when the camera moves.
     let v = normalize(view_ts)
-    let steps = mix(32.0, 8.0, clamp(v.z, 0.0, 1.0))
+    let fw = fwidth(uv * size)
+    let lod = max(log2(max(max(fw.x, fw.y), 0.000001)), 0.0)
+    let steps = mix(48.0, 12.0, clamp(v.z, 0.0, 1.0))
     let dl = 1.0 / steps
-    let duv = v.xy / max(v.z, 0.05) * depth * dl
+    let duv = v.xy / max(v.z, 0.1) * depth * dl
     var cur = uv
     var layer = 0.0
-    var h = 1.0 - sample_lod(height_map, cur, 0.0).x
-    var prev_h = h
-    for i in 0..32:
+    var h = 1.0 - sample_lod(height_map, cur, lod).x
+    for i in 0..48:
         if layer < h and Float(i) < steps:
-            prev_h = h
             cur = cur - duv
             layer += dl
-            h = 1.0 - sample_lod(height_map, cur, 0.0).x
-    let after = h - layer
-    let before = prev_h - (layer - dl)
-    let w = after / min(after - before, -0.00001)
-    return mix(cur, cur + duv, clamp(w, 0.0, 1.0))
+            h = 1.0 - sample_lod(height_map, cur, lod).x
+    # the ray crossed the surface between (cur + duv, layer - dl) and (cur, layer): halve that interval
+    var a_uv = cur + duv
+    var a_l = layer - dl
+    var b_uv = cur
+    var b_l = layer
+    for k in 0..6:
+        let m_uv = (a_uv + b_uv) * 0.5
+        let m_l = (a_l + b_l) * 0.5
+        let mh = 1.0 - sample_lod(height_map, m_uv, lod).x
+        if m_l < mh:
+            a_uv = m_uv
+            a_l = m_l
+        else:
+            b_uv = m_uv
+            b_l = m_l
+    return (a_uv + b_uv) * 0.5
 
 fn triplanar(tex: Texture, p: Vec3, n: Vec3, scale: Float) -> Vec3:
     # a texture laid on any shape without uv: projected along x, y and z and blended by the normal
