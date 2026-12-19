@@ -182,6 +182,17 @@ def s_native(r):
                      "how": "tests/run_all.py --only speed: each program of tests/speed built with ANX and run against apsi run --python"})
 
 
+RT_LINE = re.compile(r"(\d+) ticks at ([0-9.]+) Hz \(target (\d+) Hz\), lateness p50 ([0-9.]+) µs / p99 ([0-9.]+) µs / max ([0-9.]+) µs, missed (\d+)")
+
+
+def parse_rt(text):
+    m = RT_LINE.search(text)
+    if not m:
+        return None
+    return {"ticks": int(m.group(1)), "hz": float(m.group(2)), "p50_us": float(m.group(4)), "p99_us": float(m.group(5)),
+            "max_us": float(m.group(6)), "missed": int(m.group(7))}
+
+
 def s_realtime(r):
     rows = []
     for hz in (1000, 2000, 4000):
@@ -191,7 +202,7 @@ def s_realtime(r):
         best = None
         for _ in range(r.rounds):
             code, out, _ = r.apsi("realtime", "run", prog, timeout=600)
-            m = {k: float(v) for k, v in re.findall(r"(\w+)[=:]\s*([0-9.]+)", out)}
+            m = parse_rt(out)
             if code == 0 and m:
                 if best is None or m.get("missed", 0) < best.get("missed", 1e9):
                     best = m
