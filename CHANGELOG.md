@@ -23,7 +23,7 @@
 ### Fixed (December 2026)
 - gfx: the sky could show a black wedge where the far plane cut a sky box; post passes no longer soften the
   picture; parallax edges no longer step or crawl at a distance; `apsi run --python` could not build gfx with ANX.
-- The announcement of a library lock was ignored when it did not satisfy the requested version.
+- `apsi install`: a version in the lock file is used only when it satisfies the requested version.
 
 ### Changed
 - ANX is the default tool chain end to end: `apsi run` and `apsi build --native` compile the program and the runtime
