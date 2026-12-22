@@ -131,42 +131,64 @@ def split_c(c, parts):
     glob = [ln for ln in head if re.match(r"static (AV|char) [GKM]\[\d+\];$", ln)]
     if len(glob) != 3:
         return None
-    funcs, cur = [], []
-    for ln in body:
-        if re.match(r"static A_CC AV \w+\(AFunc \*self, int n, AV \*args, ADict \*kw\) \{$", ln):
-            if cur:
-                funcs.append(cur)
-            cur = [ln]
-        elif cur:
-            cur.append(ln)
-        elif ln.strip():
-            return None                          # something else at the top level: keep one unit
-        if cur and ln and not ln[0].isspace() and ln != "}" and not ln.startswith("static A_CC AV "):
-            return None
-    if cur:
-        funcs.append(cur)
     hid = "__attribute__((visibility(\"hidden\"))) " if os.name != "nt" else ""
+    # the top level between the declarations and main: functions (the compiled ones, machine-code glue, helpers)
+    # and one-line declarations. Each function becomes external (hidden) with a prototype; each declaration is a
+    # prototype too, so a unit carries only the ones it uses
+    protos = {re.match(r"static A_CC AV (\w+)\(", ln).group(1): hid + ln[len("static "):]
+              for ln in head if ln.startswith("static A_CC AV ")}
+    funcs, cur, depth = [], None, 0
+    sig = re.compile(r"static ((?:A_CC |_Noreturn |inline )*[\w\* ]*?\b(\w+)\([^)]*\))\s*\{")
+    for ln in body:
+        if cur is not None:
+            cur.append(ln)
+            depth += ln.count("{") - ln.count("}")
+            if depth <= 0:
+                funcs.append(cur)
+                cur = None
+            continue
+        if not ln.strip():
+            continue
+        if ln[0].isspace():
+            return None
+        m = sig.match(ln)
+        if m:
+            name = m.group(2)
+            if name not in protos:
+                protos[name] = hid + m.group(1) + ";"
+            cur, depth = [ln], ln.count("{") - ln.count("}")
+            if depth <= 0:
+                funcs.append(cur)
+                cur = None
+            continue
+        if ln.endswith(";") and "{" not in ln:
+            names = re.findall(r"\b(\w+)\s*(?:\(|\[)", ln)
+            key = names[0] if len(names) == 1 else ln
+            protos[key] = ln
+            continue
+        return None                              # something else at the top level: keep one unit
+    if cur is not None:
+        return None
     # the arrays without their sizes, and in each unit only the prototypes it uses: a change elsewhere in the
     # program leaves a unit's text, and so its cached object, as it was
     base = [("extern " + re.sub(r"\[\d+\]", "[]", ln[len("static "):])) if ln in glob else ln
             for ln in head if not ln.startswith("static A_CC AV ")]
-    protos = {re.match(r"static A_CC AV (\w+)\(", ln).group(1): hid + ln[len("static "):]
-              for ln in head if ln.startswith("static A_CC AV ")}
 
     def with_protos(code_lines):
         text = "\n".join(code_lines)
-        used = [p for name, p in protos.items() if re.search(r"\b" + name + r"\b", text)]
-        at = base.index("#include <stdint.h>")
-        return base[:at] + used + base[at:] + code_lines
+        used = [p for name, p in protos.items() if (name == p or re.search(r"\b" + name + r"\b", text))]
+        return base + used + code_lines
 
     common = base
     defs = [ln[len("static "):] for ln in glob]
     unit0 = with_protos(defs + main)
     size = sum(len(f) for f in funcs)
+    # at least one part per core, and parts of about 1500 lines: an edit rebuilds only the part it is in
+    parts = max(parts, min(64, size // 1500))
     per = max(1, size // max(1, parts) + 1)
     units, chunk, n = [], [], 0
     for f in funcs:
-        f = [hid + f[0][len("static "):]] + f[1:]
+        f = [hid + f[0][len("static "):]] + f[1:]       # (hidden: seen by the other units, not outside)
         chunk += f
         n += len(f)
         if n >= per:
@@ -263,6 +285,8 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
         else None                       # apsi run gives such a program to the Python host
     if LAST_REPORT[-1][0] == "check":
         LAST_REPORT.append(("C code", "rebuilt", _t.perf_counter() - t0))
+    from .csource import with_symbol_table
+    c = with_symbol_table(c, extra)                 # cload(): the built-in C functions by name
     if perms is not None:                       # the permissions the program starts with
         c = c.replace("    a_init(argc, argv);", f"    a_perm = {int(perms)};\n    a_init(argc, argv);", 1)
     emb = embed_files(src, path)                # the files it names, built in: one file to hand over
@@ -312,7 +336,8 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
                     shutil.copy2(cached, out)
                     LAST_REPORT.append(("program and link (ANX)", "from the cache", _t.perf_counter() - t0))
                 else:
-                    units = None if extra or c.count("\n") < 2500 else split_c(c, max(2, min(16, os.cpu_count() or 2)))
+                    plain = all(x.lower().endswith((".o", ".obj")) for x in extra)   # (machine-code objects only)
+                    units = None if not plain or c.count("\n") < 2500 else split_c(c, max(2, min(16, os.cpu_count() or 2)))
                     AB.build_exe(cfile, out, extra, _cache_root(), LAST_REPORT, units, quick=opt != "-O3")
                     LAST_REPORT.append(("program and link (ANX)", "rebuilt", _t.perf_counter() - t0))
                     _keep(out, cached)

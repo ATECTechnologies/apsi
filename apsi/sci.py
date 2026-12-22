@@ -261,43 +261,42 @@ def minimize(f, x0, method="lbfgs", steps=500, tol=1e-10, lr=0.01, history=10, v
                 return Record(x=unflat(vec), value=val, steps=t, converged=True)
         return Record(x=unflat(vec), value=fg(vec)[0], steps=int(steps), converged=False)
 
+    if method == "bfgs":
+        return _bfgs(fg, unflat, vec, int(steps), tol, verbose)
     if method != "lbfgs":
-        raise RuntimeErr("minimize: method must be \"lbfgs\" or \"adam\"")
+        raise RuntimeErr("minimize: method must be \"lbfgs\", \"bfgs\" or \"adam\"")
     val, g = fg(vec)
     S, Y = [], []
     for it in range(int(steps)):
-        gnorm = np.linalg.norm(g)
+        gnorm = float(np.linalg.norm(g))
         if gnorm < tol:
             return Record(x=unflat(vec), value=val, steps=it, converged=True)
         q = g.copy()
         alphas = []
-        for s_, y_ in reversed(list(zip(S, Y))):
-            rho = 1.0 / np.dot(y_, s_)
-            a = rho * np.dot(s_, q)
-            alphas.append((rho, a, s_, y_))
-            q -= a * y_
+        for k in range(len(S) - 1, -1, -1):
+            rho = 1.0 / np.dot(Y[k], S[k])
+            al = rho * np.dot(S[k], q)
+            alphas.append((rho, al, k))
+            q = q - al * Y[k]
         if Y:
-            q *= np.dot(S[-1], Y[-1]) / np.dot(Y[-1], Y[-1])
+            q = q * (np.dot(S[-1], Y[-1]) / np.dot(Y[-1], Y[-1]))
         else:
-            q *= min(1.0, 1.0 / max(gnorm, 1e-300))
-        for rho, a, s_, y_ in reversed(alphas):
-            b = rho * np.dot(y_, q)
-            q += s_ * (a - b)
+            q = q * min(1.0, 1.0 / max(gnorm, 1e-300))
+        for rho, al, k in reversed(alphas):
+            be = rho * np.dot(Y[k], q)
+            q = q + S[k] * (al - be)
         d = -q
         if np.dot(d, g) >= 0:
             d = -g
             S, Y = [], []
-        step = 1.0
-        for _ in range(40):                        # Armijo backtracking
-            nv, ng = fg(vec + step * d)
-            if np.isfinite(nv) and nv <= val + 1e-4 * step * np.dot(g, d):
-                break
-            step *= 0.5
-        else:
+        ok, step, nv, ng = _wolfe(fg, vec, val, g, d, 1.0)
+        if not ok:
             return Record(x=unflat(vec), value=val, steps=it, converged=False)
         s_, y_ = step * d, ng - g
+        gold = g
         vec, val, g = vec + s_, nv, ng
-        if np.dot(s_, y_) > 1e-12:
+        sy = float(np.dot(s_, y_))
+        if sy > 1e-14 * np.linalg.norm(s_) * np.linalg.norm(y_) and sy > 0:
             S.append(s_)
             Y.append(y_)
             if len(S) > history:
@@ -305,9 +304,104 @@ def minimize(f, x0, method="lbfgs", steps=500, tol=1e-10, lr=0.01, history=10, v
                 Y.pop(0)
         if verbose and it % 50 == 0:
             print(f"[minimize] step {it}  value {val:.6g}  |grad| {gnorm:.3g}")
-        if abs(np.dot(s_, g)) < tol * tol and np.linalg.norm(s_) < tol * (1 + np.linalg.norm(vec)):
+        if abs(np.dot(s_, gold)) < tol * tol and np.linalg.norm(s_) < tol * (1 + np.linalg.norm(vec)):
             return Record(x=unflat(vec), value=val, steps=it + 1, converged=True)
     return Record(x=unflat(vec), value=val, steps=int(steps), converged=False)
+
+
+def _wolfe(fg, x, f0, g0, d, step1=1.0, c1=1e-4, c2=0.9):
+    """A step along d meeting the strong Wolfe conditions (Nocedal and Wright, algorithms 3.5 and 3.6); the same
+    steps as sci.apsi's. Returns (ok, step, value, gradient)."""
+    s0 = float(np.dot(g0, d))
+    a_prev, f_prev, s_prev, a = 0.0, f0, s0, step1
+    lo = hi = 0.0
+    flo, slo, zoom = f0, s0, False
+    for i in range(30):
+        fa, ga = fg(x + a * d)
+        if not np.isfinite(fa) or fa > f0 + c1 * a * s0 or (i > 0 and fa >= f_prev):
+            lo, hi, flo, slo, zoom = a_prev, a, f_prev, s_prev, True
+            break
+        sa = float(np.dot(ga, d))
+        if abs(sa) <= -c2 * s0:
+            return True, a, fa, ga
+        if sa >= 0:
+            lo, hi, flo, slo, zoom = a, a_prev, fa, sa, True
+            break
+        a_prev, f_prev, s_prev, a = a, fa, sa, a * 2.0
+    if not zoom:
+        return False, 0.0, f0, g0
+    best = (False, 0.0, f0, g0)
+    for _ in range(40):
+        t = (lo + hi) * 0.5
+        fh, _gh = fg(x + hi * d)
+        den = 2.0 * (fh - flo - slo * (hi - lo))
+        if np.isfinite(fh) and den != 0:
+            tq = lo - slo * (hi - lo) * (hi - lo) / den
+            lo_b, hi_b = min(lo, hi), max(lo, hi)
+            if lo_b + 0.1 * (hi_b - lo_b) < tq < hi_b - 0.1 * (hi_b - lo_b):
+                t = tq
+        ft, gt = fg(x + t * d)
+        if not np.isfinite(ft) or ft > f0 + c1 * t * s0 or ft >= flo:
+            hi = t
+        else:
+            best = (True, t, ft, gt)
+            st = float(np.dot(gt, d))
+            if abs(st) <= -c2 * s0:
+                return best
+            if st * (hi - lo) >= 0:
+                hi = lo
+            lo, flo, slo = t, ft, st
+        if abs(hi - lo) <= 1e-16 * max(1.0, abs(lo)):
+            break
+    return best
+
+
+def _bfgs(fg, unflat, vec, steps, tol, verbose):
+    """BFGS with the whole inverse Hessian (as sci.apsi's): what physics-informed networks need to pass 1e-7."""
+    from .values import Record
+    n = vec.shape[0]
+    val, g = fg(vec)
+    H = None
+    step0, stalls = 1.0, 0
+    for it in range(steps):
+        gnorm = float(np.linalg.norm(g))
+        if gnorm < tol or not np.isfinite(val):
+            return Record(x=unflat(vec), value=val, steps=it, converged=gnorm < tol)
+        d = -g / max(gnorm, 1e-300) if H is None else -(H @ g)
+        if np.dot(d, g) >= 0:
+            H = None
+            d = -g / max(gnorm, 1e-300)
+        ok, step, nv, ng = _wolfe(fg, vec, val, g, d, step0 if H is None else 1.0)
+        if not ok:
+            if verbose:
+                print(f"[minimize bfgs] no step at {it}: H {'reset' if H is None else 'kept'}")
+            if H is None:
+                return Record(x=unflat(vec), value=val, steps=it, converged=False)
+            H = None
+            continue
+        s_, y_ = step * d, ng - g
+        vec = vec + s_
+        dv = val - nv
+        val, g = nv, ng
+        sy = float(np.dot(s_, y_))
+        if sy > 1e-14 * np.linalg.norm(s_) * np.linalg.norm(y_) and sy > 0:
+            if H is None:
+                H = np.eye(n) * (sy / float(np.dot(y_, y_)))
+            rho = 1.0 / sy
+            Hy = H @ y_
+            H = H + (rho * (1.0 + rho * float(np.dot(y_, Hy)))) * np.outer(s_, s_) - rho * (np.outer(Hy, s_) + np.outer(s_, Hy))
+        else:
+            step0 = step
+        if verbose and it % 100 == 0:
+            print(f"[minimize bfgs] step {it}  value {val:.6g}  |grad| {gnorm:.3g}")
+        if dv <= 0:
+            stalls += 1
+            H = None
+            if stalls >= 3:
+                return Record(x=unflat(vec), value=val, steps=it + 1, converged=True)
+        else:
+            stalls = 0
+    return Record(x=unflat(vec), value=val, steps=steps, converged=False)
 
 
 # ------------------------------------------------------------------ curve fitting

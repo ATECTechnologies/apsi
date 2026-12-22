@@ -426,11 +426,78 @@ def _blocks(stmts, body):
     return out
 
 
+# ------------------------------------------------------------------------------------- loops with an `else`
+def _mark_breaks(stmts, flag, kw):
+    """this loop's own `break`s (not those of loops or functions inside it) also set flag"""
+    out = []
+    for st in stmts:
+        if isinstance(st, A.Break):
+            out.append(A.Assign(A.Name(flag, **kw), A.Bool(True, **kw), None, **kw))
+            out.append(st)
+            continue
+        if isinstance(st, A.If):
+            st.branches = [(c, _mark_breaks(b, flag, kw)) for c, b in st.branches]
+            if st.else_body:
+                st.else_body = _mark_breaks(st.else_body, flag, kw)
+        elif isinstance(st, A.Try):
+            st.body = _mark_breaks(st.body, flag, kw)
+            st.handlers = [(k, n, _mark_breaks(b, flag, kw)) for k, n, b in st.handlers]
+            if st.else_body:
+                st.else_body = _mark_breaks(st.else_body, flag, kw)
+            if st.final_body:
+                st.final_body = _mark_breaks(st.final_body, flag, kw)
+        elif isinstance(st, A.With):
+            st.body = _mark_breaks(st.body, flag, kw)
+        elif isinstance(st, A.Match):
+            st.cases = [(p, g, _mark_breaks(b, flag, kw)) for p, g, b in st.cases]
+        out.append(st)
+    return out
+
+
+def _loop_else(stmts, counter):
+    """`for` / `while` ... `else`: the else part runs when the loop ends without `break`. The machine-code
+    compiler has no such loop, so it gets `var no_break = true`, the loop (each `break` clears the flag first)
+    and `if no_break: <else part>`: the same steps in the same order."""
+    out = []
+    for st in stmts:
+        if isinstance(st, A.If):
+            st.branches = [(c, _loop_else(b, counter)) for c, b in st.branches]
+            if st.else_body:
+                st.else_body = _loop_else(st.else_body, counter)
+        elif isinstance(st, A.Try):
+            st.body = _loop_else(st.body, counter)
+            st.handlers = [(k, n, _loop_else(b, counter)) for k, n, b in st.handlers]
+            if st.else_body:
+                st.else_body = _loop_else(st.else_body, counter)
+            if st.final_body:
+                st.final_body = _loop_else(st.final_body, counter)
+        elif isinstance(st, A.With):
+            st.body = _loop_else(st.body, counter)
+        elif isinstance(st, A.Match):
+            st.cases = [(p, g, _loop_else(b, counter)) for p, g, b in st.cases]
+        elif isinstance(st, (A.For, A.While)):
+            st.body = _loop_else(st.body, counter)
+            if st.else_body:
+                counter[0] += 1
+                kw = {"line": st.line, "col": st.col}
+                flag = f"__broke_{counter[0]}"
+                els = _loop_else(st.else_body, counter)
+                st.else_body = None
+                st.body = _mark_breaks(st.body, flag, kw)
+                out.append(A.Let([flag], None, A.Bool(False, **kw), True, **kw))
+                out.append(st)
+                out.append(A.If([(A.Unary("not", A.Name(flag, **kw), **kw), els)], None, **kw))
+                continue
+        out.append(st)
+    return out
+
+
 def lower(fndef):
     """A rewritten copy of a function definition for the native compiler (the original is left untouched)."""
     try:
         fd = copy.deepcopy(fndef)
         if isinstance(fd.body, list):
+            fd.body = _loop_else(fd.body, [0])
             fd.body = _blocks(fd.body, fd.body)
         return _rewrite(fd)
     except Exception:                                   # noqa: BLE001 - never block a call because of this

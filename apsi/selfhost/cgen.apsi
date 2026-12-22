@@ -3097,6 +3097,116 @@ fn typed_wrapper(tc):
     return f"tcw_{k}"
 
 # typed: typed C for the functions the Python build gives to LLVM (typedc.apsi); off, the C is the reference's
+# ---------------------------------------------------------------- top-level loops as functions (apsi/aot/hoist.py)
+let HZ_NO = {"Return", "Yield", "YieldExpr", "Await", "Global", "FnDef", "Lambda", "ClassDef", "StructDef", "NamedExpr",
+             "Del", "Use", "Import", "Evolve", "Deriv", "Declare", "Test"}
+
+fn hz_walk(x, out):
+    if is_node(x):
+        out.append(x)
+        for i in range(1, len(x) - 2):
+            hz_walk(x[i], out)
+    elif is_list(x):
+        for y in x:
+            hz_walk(y, out)
+    return out
+
+fn hz_names(x):
+    var s = set()
+    for n in hz_walk(x, []):
+        if K(n, "Name"):
+            s.add(F(n, 0))
+    return s
+
+fn hz_targets(t, out):
+    if type(t) == type(""):
+        out.add(t)
+    elif K(t, "Name"):
+        out.add(F(t, 0))
+    elif KS(t, {"TupleLit", "ListLit"}):
+        for x in F(t, 0):
+            hz_targets(x, out)
+
+fn hz_list(t) = t if is_list(t) and not is_node(t) else [t]
+
+fn hz_written(st):
+    var w = set()
+    var local = set()
+    for n in hz_walk(st, []):
+        if K(n, "Assign"):
+            hz_targets(F(n, 0), w)
+            for m in F(n, 2) ?? []:
+                hz_targets(m, w)
+        elif K(n, "AugAssign"):
+            hz_targets(F(n, 0), w)
+        elif K(n, "Let"):
+            for t in hz_list(F(n, 0)):
+                hz_targets(t, local)
+        elif K(n, "For"):
+            for t in hz_list(F(n, 0)):
+                hz_targets(t, local)
+    return [w, local]
+
+fn hoist_loops(prog):
+    var in_fns = set()
+    for st in F(prog, 0):
+        for n in hz_walk(st, []):
+            if KS(n, {"FnDef", "Lambda", "ClassDef"}):
+                in_fns = in_fns | hz_names(F(n, 1) if K(n, "Lambda") else (F(n, 3) if K(n, "ClassDef") else F(n, 4)))
+            elif K(n, "StructDef"):
+                in_fns = in_fns | hz_names(F(n, 2))
+    var declared = set()
+    var out = []
+    var k = 0
+    for st in F(prog, 0):
+        if K(st, "Let"):
+            for t in hz_list(F(st, 0)):
+                hz_targets(t, declared)
+        var ok = K(st, "While") or (K(st, "For") and not F(st, 5) and not F(st, 3))
+        var used = set()
+        var written = set()
+        if ok:
+            for n in hz_walk(st, []):
+                if n[0] in HZ_NO:
+                    ok = false
+        if ok:
+            let wl = hz_written(st)
+            written = wl[0] - wl[1]
+            used = (hz_names(st) & declared) - wl[1]
+            if len(written - declared) > 0 or len(written & in_fns) > 0 or len(used) == 0:
+                ok = false
+        if not ok:
+            out.append(st)
+            continue
+        k += 1
+        let params = sorted(used | written)
+        let name = f"__toplevel_loop_{k}"
+        let line = LN(st)
+        let col = CL(st)
+        let back = sorted(written)
+        var body = [st]
+        if len(back) == 1:
+            body.append(mk("Return", [mk("Name", [back[0]], line, col)], line, col))
+        elif len(back) > 1:
+            body.append(mk("Return", [mk("ListLit", [[mk("Name", [w], line, col) for w in back]], line, col)], line, col))
+        let fn_ = mk("FnDef", [name, none, [mk("Param", [p, none, none, none], line, col) for p in params], none, body,
+                               false, [], false], line, col)
+        let call = mk("Call", [mk("Name", [name], line, col), [mk("Name", [p], line, col) for p in params], []], line, col)
+        out.append(fn_)
+        if len(back) == 1:
+            out.append(mk("Assign", [mk("Name", [back[0]], line, col), call, none], line, col))
+        elif len(back) > 1:
+            let tmp_ = f"__toplevel_back_{k}"
+            out.append(mk("Let", [[tmp_], none, call, false], line, col))
+            for j in range(len(back)):
+                out.append(mk("Assign", [mk("Name", [back[j]], line, col),
+                                         mk("Index", [mk("Name", [tmp_], line, col), mk("Num", [j, str(j), none], line, col)],
+                                            line, col), none], line, col))
+        else:
+            out.append(mk("ExprStmt", [call], line, col))
+    setF(prog, 0, out)
+    return prog
+
 fn compile_c(src, filename, aot, typed=false):
     G_typed_on = typed
     G_typed = {}
@@ -3124,7 +3234,7 @@ fn compile_c(src, filename, aot, typed=false):
     G_for_tpos = none
     G_n_with = 0
     G_py_needed = []
-    var c = program(parse(src))
+    var c = program(hoist_loops(parse(src)))
     if len(G_py_needed) > 0:
         c = f"/* apsi: needs-python {G_py_needed[0]} */\n" + c
     return c

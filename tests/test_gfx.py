@@ -166,7 +166,7 @@ def test_anti_aliasing_smooths_edges(tmp_path):
 def test_repeating_mipmapped_texture_and_png_save(tmp_path):
     # a 2 x 2 texture tiled 4 times across a full-screen quad: wraps round (repeat), its mip chain averages to grey;
     # gfx.save writes a PNG that gfx.image reads back the same
-    png = str(tmp_path / "out.png")
+    png = str(tmp_path / "out.png").replace("\\", "/")     # (inside an Apsi string: no backslashes)
     src = f'''use gfx
 @vertex
 fn vs(pos: Vec2, uv: Vec2):

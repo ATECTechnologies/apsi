@@ -28,6 +28,8 @@ def export_c(path, out_dir):
             os.environ.pop("APSI_NATIVE_LLVM", None)
         else:
             os.environ["APSI_NATIVE_LLVM"] = old
+    from .aot.csource import with_symbol_table
+    c = with_symbol_table(c, extra)
     if c.startswith("/* apsi: needs-python "):
         what = c[len("/* apsi: needs-python "):c.index(" */")]
         raise SystemExit(f"apsi export: this program needs the Python host ({what}); it cannot be exported to C")

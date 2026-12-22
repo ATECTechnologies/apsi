@@ -1233,14 +1233,24 @@ class FnGen:
         for k, ps in use_at.items():
             for q in ps:
                 uses_in.setdefault((id(blk_of[q]), k), []).append(q)
+        # (only values live into the call's block or made in it can be: one that is neither is not live out of
+        # it nor used in it, as the liveness above has every such value in live_in)
+        last_use = {key: max(ps) for key, ps in uses_in.items()}
+        made_in = {}
+        for k in cand:
+            p_ = pos[k]
+            if p_ in blk_of:
+                made_in.setdefault(id(blk_of[p_]), []).append(k)
         for c in calls:
             bb = blk_of[c]
             b = id(bb)
-            for k in cand:
+            for k in list(live_in[b]) + made_in.get(b, []):
+                if k not in cand:
+                    continue
                 alive_before = k in live_in[b] or (lo[k] < c and pos[k] >= start[b])
                 if not alive_before:
                     continue
-                if k in live_out[b] or any(q > c for q in uses_in.get((b, k), [])):
+                if k in live_out[b] or last_use.get((b, k), -1) > c:
                     across.add(k)
         # spill weight: uses, 8 times more for each loop around them, per unit of range length
         depth = {id(bb): 0 for bb in blocks}

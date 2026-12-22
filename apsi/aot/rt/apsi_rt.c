@@ -1851,6 +1851,7 @@ AV a_cmp_slow(int op, AV a, AV b) {
     if (tensor_cmp_applies(op, a, b)) return a_tensor_cmp(op, a, b);
     return a_bool(a_compare(op, a, b));
 }
+static int a_dict_has(ADict *d, AV k);
 int a_compare(int op, AV a, AV b) {
     if ((op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE) && (a_is(a, O_DEC) || a_is(b, O_DEC))) return a_truthy(a_dec_binop(op, a, b));
     if ((op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE) && (a_is(a, O_BIG) || a_is(b, O_BIG))) return a_truthy(a_big_binop(op, a, b));
@@ -1867,6 +1868,14 @@ int a_compare(int op, AV a, AV b) {
     default: break;
     }
     if ((a.t == T_FLOAT && isnan(a.f)) || (b.t == T_FLOAT && isnan(b.f))) return 0;
+    if (a_is(a, O_SET) && a_is(b, O_SET)) {     /* sets: subset order (partial, as in Python) */
+        AV x = a, y = b;
+        if (op == OP_GT || op == OP_GE) { x = b; y = a; }
+        ADict *X = DICT(x), *Y = DICT(y);
+        if (X->len > Y->len || ((op == OP_LT || op == OP_GT) && X->len == Y->len)) return 0;
+        for (int64_t i = 0; i < X->nent; i++) if (X->e[i].used && !a_dict_has(Y, X->e[i].k)) return 0;
+        return 1;
+    }
     int c = cmp_order(a, b);
     switch (op) {
     case OP_LT: return c < 0; case OP_LE: return c <= 0; case OP_GT: return c > 0; case OP_GE: return c >= 0;
@@ -4718,7 +4727,14 @@ AV a_cload(const char *path) {          /* NULL: the C sources built into this p
     a_dict_set(((AInst *)lib.o)->attrs, a_str("path"), a_str(path ? path : "(this program)"));
     a_ntmp = sp; return lib;
 }
+AV a_cload_table(const ACSym *table) {
+    AV lib = a_cload(NULL);
+    a_dict_set(((AInst *)lib.o)->attrs, a_str("table"), a_int((int64_t)(intptr_t)table));
+    return lib;
+}
 void *a_csym(AV lib, const char *name) {
+    AV tb = a_getattr(lib, "table");
+    if (tb.t == T_INT) for (const ACSym *s = (const ACSym *)(intptr_t)tb.i; s->name; s++) if (!strcmp(s->name, name)) return s->fn;
     AV h = a_attr(lib, "handle");
     void *f;
 #ifdef _WIN32

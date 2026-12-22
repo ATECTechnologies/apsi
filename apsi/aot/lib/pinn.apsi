@@ -500,7 +500,6 @@ fn stages(sizes, points, loss, n=3, epochs=2000, lr=3e-3, refine_steps=2000, act
     st.scales = []
     var base = none
     for k in range(int(n)):
-        var net = mlp(sizes, act=act, seed=int(seed) + 101 * k, fourier=fourier if k > 0 else 0, sigma=float(sigma) * (1 + k))
         var eps = 1.0
         var fl = loss
         if base is not none:
@@ -512,8 +511,20 @@ fn stages(sizes, points, loss, n=3, epochs=2000, lr=3e-3, refine_steps=2000, act
             let e = eps
             # (and the loss divided by its size, so every stage trains on a problem of size 1)
             fl = fn(xx, u, du, d2u) => _scaled(loss(xx, b.u + e * u, b.du + e * du, b.d2u + e * d2u), 1.0 / (e * e))
-        net.fit(x, fl, epochs=epochs, lr=lr, verbose=false, seed=int(seed) + k, precision=precision if k == 0 else none)
-        let rr = net.refine(x, fl, steps=refine_steps)
+        # a stage that learns nothing (its loss, of size 1 at the start, stays near 1: a poor start, or a line
+        # search that stalls on this machine's rounding) is tried again from other weights, then with L-BFGS
+        var net = none
+        var rr = none
+        for attempt in range(3):
+            net = mlp(sizes, act=act, seed=int(seed) + 101 * k + 7919 * attempt, fourier=fourier if k > 0 else 0,
+                      sigma=float(sigma) * (1 + k))
+            net.fit(x, fl, epochs=epochs, lr=lr, verbose=false, seed=int(seed) + k + 31 * attempt,
+                    precision=precision if k == 0 else none)
+            rr = net.refine(x, fl, steps=refine_steps, method="lbfgs" if attempt == 1 else "auto")
+            if k == 0 or rr.loss < 0.25 or attempt == 2 or eps < 1e-6:     # (below 1e-6: near float64 rounding, not a poor start)
+                break
+            if verbose:
+                print(f"stage {k + 1}: no progress (loss {rr.loss:.2e} of 1), starting again from other weights")
         if verbose:
             print(f"stage {k + 1}: scale {eps:.2e}  loss {rr.loss * eps * eps:.3e}  ({rr.steps} {rr.method} steps, {rr.seconds:.1f} s)")
         st.nets.append(net)

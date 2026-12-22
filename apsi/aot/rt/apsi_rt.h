@@ -261,6 +261,8 @@ A_CC int a_match_type(AV v, const char *t);
 A_CC AV a_match_field(AV v, int i);
 A_CC AV a_list_of(AV v);
 A_CC AV a_cload(const char *path);
+typedef struct ACSym { const char *name; void *fn; } ACSym;
+A_CC AV a_cload_table(const ACSym *table);   /* the C sources built into this program, by name */
 A_CC void *a_csym(AV lib, const char *name);
 A_CC double a_c_f64(AV v); A_CC int64_t a_c_i64(AV v); A_CC const char *a_c_str(AV v);
 A_CC void *a_tensor_ptr(AV v, int kind, const char *what);

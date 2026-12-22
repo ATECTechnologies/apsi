@@ -192,6 +192,8 @@ def _runtime_plan(cache_root):
 def runtime_objects(cache_root, report=None):
     """the runtime compiled by ANX once (side by side, one process per file) and kept by its sources and ANX's"""
     outs, todo = _runtime_plan(cache_root)
+    if not todo and report is not None:
+        report.append((f"runtime ({len(outs)} objects, ANX)", "from the cache", 0.0))
     if todo:
         if report is not None:
             report.append(("runtime (ANX, once)", "building", 0.0))
@@ -297,6 +299,9 @@ def build_exe(cfile, out, extra, cache_root, report=None, units=None, quick=Fals
         objs.append(o)
         if not os.path.isfile(o):
             jobs.append((s_, o))
+    if report is not None and len(srcs) > 1:
+        report.append((f"program: {len(srcs)} parts in parallel", f"{len([j for j in jobs if j[0] in srcs])} rebuilt, "
+                       f"{len(srcs) - len([j for j in jobs if j[0] in srcs])} cached", 0.0))
     _compile_many(jobs, quick=quick)
     try:
         if ARCH == "aarch64" and not MACOS and not WINDOWS:

@@ -1114,17 +1114,20 @@ def gvn(f):
                 table.pop(k, None)
             continue
         added = []
-        for i in list(b.instructions):
+        gone = set()
+        for i in b.instructions:
             k = _key(i)
             if k is None:
                 continue
             if k in table:
                 replace_all(f, i, table[k], users)
-                b.instructions.remove(i)
+                gone.add(id(i))
                 changed = True
             else:
                 table[k] = i
                 added.append(k)
+        if gone:                                          # (removed at once: list.remove per value is quadratic)
+            b.instructions[:] = [i for i in b.instructions if id(i) not in gone]
         stack.append((b, added))
         for c in children[id(b)]:
             stack.append((c, None))
