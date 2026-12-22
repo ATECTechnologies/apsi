@@ -731,17 +731,30 @@ AV a_big_binop(int op, AV a, AV b) {
     }
     case OP_SHL: case OP_SHR: {
         if (y.sign) a_error("ValueError", "negative shift count");
-        if (y.c.n > 1 || y.c.d[0] > 100000000) a_error("OverflowError", "shift count too large");
+        if (y.c.n > 1 || (y.c.n == 1 && y.c.d[0] > 100000000)) a_error("OverflowError", "shift count too large");  /* (zero has no digits) */
         DV p; dv_init(&p); DV two; dv_init(&two); dv_set_int(&two, 2); dv_powi(&p, &two, y.c.n ? y.c.d[0] : 0, 0); p.exp = 0;
         if (op == OP_SHL) dv_mul(&r, &x, &p, 0); else big_divmod(&x, &p, &r, NULL);
         dv_free(&p); dv_free(&two); out = big_make(&r); break;
     }
     case OP_AND: case OP_OR: case OP_XOR: {
-        if (x.sign || y.sign) a_error("ValueError", "& | ^ of negative integers beyond 64 bits are not supported natively");
+        /* as Python: two's complement with the sign repeated without end (a negative number has 1-bits above its
+           highest digit); the words of a negative operand are its magnitude inverted plus one */
         uint32_t *wa, *wb; int64_t na, nb; big_bits(&x, &wa, &na); big_bits(&y, &wb, &nb);
-        int64_t n = na > nb ? na : nb; uint32_t *wr = (uint32_t *)calloc((size_t)n + 1, 4);
-        for (int64_t i = 0; i < n; i++) { uint32_t p = i < na ? wa[i] : 0, q = i < nb ? wb[i] : 0; wr[i] = op == OP_AND ? (p & q) : op == OP_OR ? (p | q) : (p ^ q); }
-        big_from_bits(&r, wr, n); r.sign = 0; free(wa); free(wb); free(wr); out = big_make(&r); break;
+        int64_t n = (na > nb ? na : nb) + 1; uint32_t *wr = (uint32_t *)calloc((size_t)n + 1, 4);
+        uint64_t ca = 1, cb = 1;
+        int sa = x.sign && !dv_zero(&x), sb = y.sign && !dv_zero(&y);
+        for (int64_t i = 0; i < n; i++) {
+            uint32_t p = i < na ? wa[i] : 0, q = i < nb ? wb[i] : 0;
+            if (sa) { uint64_t t = (uint64_t)(uint32_t)~p + ca; p = (uint32_t)t; ca = t >> 32; }
+            if (sb) { uint64_t t = (uint64_t)(uint32_t)~q + cb; q = (uint32_t)t; cb = t >> 32; }
+            wr[i] = op == OP_AND ? (p & q) : op == OP_OR ? (p | q) : (p ^ q);
+        }
+        int sr = op == OP_AND ? (sa & sb) : op == OP_OR ? (sa | sb) : (sa ^ sb);
+        if (sr) {                                           /* back to a magnitude: invert, add one */
+            uint64_t c = 1;
+            for (int64_t i = 0; i < n; i++) { uint64_t t = (uint64_t)(uint32_t)~wr[i] + c; wr[i] = (uint32_t)t; c = t >> 32; }
+        }
+        big_from_bits(&r, wr, n); r.sign = sr; free(wa); free(wb); free(wr); out = big_make(&r); break;
     }
     case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: {
         int c = dv_cmp(&x, &y);

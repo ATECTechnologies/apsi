@@ -105,6 +105,12 @@ void a_root(AV *slots, int n) {
 /* the class objects of the built-in exceptions (kept alive as roots) */
 #define A_NEXC 47
 static AV a_exc_classes[A_NEXC];
+static AV a_object_cls;                       /* `object`: object() a bare value, object.__new__(C) an empty C */
+static A_CC AV b_object_new(int n, AV *a, ADict *kw, AV self);
+static AV builtin_dunder(AV o, const char *name);
+static A_CC AV b_int_from_bytes(int n, AV *a, ADict *kw, AV self);
+static AV a_intern(const char *name);
+static A_CC AV m_dict_update(int n, AV *a, ADict *kw, AV s);
 static const char *a_exc_names[A_NEXC] = {
     "BaseException", "Exception", "ArithmeticError", "ZeroDivisionError", "OverflowError", "ValueError", "TypeError",
     "LookupError", "IndexError", "KeyError", "AttributeError", "NameError", "RuntimeError", "NotImplementedError",
@@ -145,6 +151,7 @@ static void mark_obj(AObj *o) {
             mark_obj((AObj *)c->name);
             for (int i = 0; i < c->nfields; i++) mark_obj((AObj *)c->fields[i]);
             mark_obj((AObj *)c->attrs);
+            for (int i = 1; i < c->nbases; i++) mark_obj((AObj *)c->bases[i]);
             o = (AObj *)c->base;
             continue;
         }
@@ -171,7 +178,7 @@ static void free_obj(AObj *o) {
     case O_LIST: case O_TUPLE: free(((AList *)o)->v); break;
     case O_DICT: case O_SET: { ADict *d = (ADict *)o; if (d->e != d->ie) free(d->e); if (d->idx != d->iidx) free(d->idx); break; }
     case O_FUNC: free(((AFunc *)o)->cells); free(((AFunc *)o)->defaults); break;
-    case O_CLASS: free(((AClass *)o)->fields); break;
+    case O_CLASS: free(((AClass *)o)->fields); free(((AClass *)o)->mro); free(((AClass *)o)->bases); break;
     case O_GEN: gen_free((struct AGen *)o); break;
     case O_TENSOR: a_tensor_free(o); break;
     default: break;
@@ -194,6 +201,7 @@ static void a_collect(void) {
     for (AFrame *f = a_frame; f; f = f->prev) for (int i = 0; i < f->n; i++) mark(f->slots[i]);
     for (ARoots *r = a_roots; r; r = r->next) for (int i = 0; i < r->n; i++) mark(r->slots[i]);
     for (int i = 0; i < A_NEXC; i++) mark(a_exc_classes[i]);
+    mark(a_object_cls);
     mark(a_exc);
     for (int i = 0; i < a_ntmp; i++) mark(a_tmp[i]);
     gen_mark_callers();
@@ -505,9 +513,61 @@ AV a_builtin(const char *name, ABuiltinFn fn, AV self) {
     b->name = name; b->fn = fn; b->self = self;
     return a_obj(b);
 }
+static AClass **c3_mro(AClass *c) {          /* Python's C3 linearisation of c's bases; NULL when there is none */
+    int nl = c->nbases + 1, total = 1;
+    AClass ***seq = (AClass ***)xmalloc(sizeof(AClass **) * (size_t)nl); int *at = (int *)xmalloc(sizeof(int) * (size_t)nl);
+    for (int i = 0; i < c->nbases; i++) { seq[i] = c->bases[i]->mro; at[i] = 0; for (AClass **q = seq[i]; *q; q++) total++; }
+    seq[nl - 1] = c->bases; at[nl - 1] = 0;          /* the bases themselves, in order (c->bases is NULL-ended too) */
+    AClass **out = (AClass **)xmalloc(sizeof(AClass *) * (size_t)(total + 1)); int n = 0; out[n++] = c;
+    for (;;) {
+        int left = 0; AClass *pick = NULL;
+        for (int i = 0; i < nl && !pick; i++) {
+            AClass *h = seq[i][at[i]]; if (!h) continue; left = 1;
+            int in_tail = 0;                          /* a good head is in no other list's tail */
+            for (int j = 0; j < nl && !in_tail; j++) for (int k = at[j] + 1; seq[j][at[j]] && seq[j][k]; k++) if (seq[j][k] == h) { in_tail = 1; break; }
+            if (!in_tail) pick = h;
+        }
+        if (!left) break;
+        if (!pick) { free(seq); free(at); free(out); return NULL; }
+        out[n++] = pick;
+        for (int i = 0; i < nl; i++) if (seq[i][at[i]] == pick) at[i]++;
+    }
+    out[n] = NULL; free(seq); free(at); return out;
+}
 AV a_class(const char *name, AV base, int is_struct, int nfields, const char **fields) {
     AClass *c = (AClass *)a_alloc(sizeof(AClass), O_CLASS);
-    c->name = STR(a_str(name)); c->base = a_is(base, O_CLASS) ? (AClass *)base.o : NULL;
+    /* base: a class, none, or a tuple of classes (class C(A, B)) */
+    int nb = 0; AV *bv = &base;
+    if (a_is(base, O_TUPLE) || a_is(base, O_LIST)) { nb = (int)LIST(base)->len; bv = LIST(base)->v; } else if (a_is(base, O_CLASS) || a_is(base, O_BUILTIN)) nb = 1;
+    c->bases = (AClass **)xmalloc(sizeof(AClass *) * (size_t)(nb + 1)); c->nbases = 0; c->bkind = 0;
+    for (int i = 0; i < nb; i++) {
+        if (a_is(bv[i], O_BUILTIN)) {                 /* class C(dict) / (list) / (set): its objects hold one */
+            const char *bn = ((ABuiltin *)bv[i].o)->name;
+            int k = !strcmp(bn, "dict") ? O_DICT : !strcmp(bn, "list") ? O_LIST : !strcmp(bn, "set") ? O_SET : 0;
+            if (k && c->bkind && c->bkind != k) a_error("TypeError", "multiple bases have instance lay-out conflict");
+            if (k) c->bkind = k;
+            continue;                                 /* (other built-in types as bases: plain classes, as before) */
+        }
+        if (!a_is(bv[i], O_CLASS)) { if (bv[i].t == T_NONE) continue; a_error("TypeError", "a class's bases must be classes, not '%s'", tname(bv[i])); }
+        if (((AClass *)bv[i].o)->bkind) {
+            if (c->bkind && c->bkind != ((AClass *)bv[i].o)->bkind) a_error("TypeError", "multiple bases have instance lay-out conflict");
+            c->bkind = ((AClass *)bv[i].o)->bkind;
+        }
+        for (int j = 0; j < c->nbases; j++) if ((AObj *)c->bases[j] == bv[i].o) a_error("TypeError", "duplicate base class %s", ((AClass *)bv[i].o)->name->s);
+        c->bases[c->nbases++] = (AClass *)bv[i].o;
+    }
+    c->bases[c->nbases] = NULL;
+    c->name = STR(a_str(name)); c->base = c->nbases ? c->bases[0] : NULL;
+    if (c->nbases <= 1) {                             /* the common case: this class, then its base's order */
+        int k = 0; if (c->base) for (AClass **q = c->base->mro; *q; q++) k++;
+        c->mro = (AClass **)xmalloc(sizeof(AClass *) * (size_t)(k + 2)); c->mro[0] = c;
+        for (int i = 0; i < k; i++) c->mro[i + 1] = c->base->mro[i];
+        c->mro[k + 1] = NULL;
+    } else if (!(c->mro = c3_mro(c))) {
+        char b[512]; int k = 0; b[0] = 0;
+        for (int i = 0; i < c->nbases && k < 400; i++) k += snprintf(b + k, sizeof b - (size_t)k, "%s%s", i ? ", " : "", c->bases[i]->name->s);
+        a_error("TypeError", "Cannot create a consistent method resolution order (MRO) for bases %s", b);
+    }
     c->attrs = new_dict(O_DICT); c->is_struct = is_struct; c->nfields = nfields;
     c->fields = nfields ? (AStr **)xmalloc(sizeof(AStr *) * (size_t)nfields) : NULL;
     for (int i = 0; i < nfields; i++) c->fields[i] = STR(a_str(fields[i]));
@@ -516,7 +576,17 @@ AV a_class(const char *name, AV base, int is_struct, int nfields, const char **f
 static AV new_inst(AClass *c) {
     AInst *s = (AInst *)a_alloc(sizeof(AInst), O_INST);
     s->cls = c; s->attrs = new_dict(O_DICT);
+    if (c->bkind) {                                    /* the dict / list / set inside an object of class C(dict) */
+        int sp = a_ntmp; AV o = a_obj(s); A_PUSH(o);
+        AV v = c->bkind == O_LIST ? a_list(0, NULL) : a_obj(new_dict(c->bkind));
+        a_dict_set(s->attrs, a_intern("\001base"), v); a_ntmp = sp;
+    }
     return a_obj(s);
+}
+AV a_inst_base(AV o) {                                 /* that value, or tw 255 when o has none */
+    AV v; v.tw = 255; v.i = 0;
+    if (a_is(o, O_INST) && ((AInst *)o.o)->cls->bkind) a_dict_get(((AInst *)o.o)->attrs, a_intern("\001base"), &v);
+    return v;
 }
 static AV a_bound(AV self, AV fn) {
     ABound *b = (ABound *)a_alloc(sizeof(ABound), O_BOUND);
@@ -530,8 +600,8 @@ static int exc_index(const char *type) {
     return 12;   /* RuntimeError */
 }
 static AStr *exc_kind(AClass *c) {            /* the nearest built-in kind; Exception, Error and a raised text: RuntimeError */
-    for (; c; c = c->base)
-        for (int i = 0; i < A_NEXC; i++) if ((AObj *)c == a_exc_classes[i].o) {
+    A_EACH_CLASS(x, c)
+        for (int i = 0; i < A_NEXC; i++) if ((AObj *)x == a_exc_classes[i].o) {
             if (i == 0 || i == 1 || i == 31) return ((AClass *)a_exc_classes[12].o)->name;
             return c->name;
         }
@@ -771,6 +841,7 @@ _Noreturn void a_error(const char *type, const char *fmt, ...) {
     a_raise(e);
 }
 int a_isinstance(AV v, AV cls) {
+    if (cls.t == T_OBJ && cls.o == a_object_cls.o) return 1;   /* everything is an object */
     if (a_is(cls, O_TUPLE)) {
         for (int64_t i = 0; i < LIST(cls)->len; i++) if (a_isinstance(v, LIST(cls)->v[i])) return 1;
         return 0;
@@ -784,6 +855,7 @@ int a_isinstance(AV v, AV cls) {
         if (!strcmp(n, "bytes")) return a_is(v, O_BYTES);
         if (!strcmp(n, "bytearray")) return a_is(v, O_BYTEARRAY);
         if (!strcmp(n, "complex")) return a_is(v, O_COMPLEX);
+        AV bv = a_inst_base(v); if (bv.t != 255) v = bv;     /* an object of class C(dict) is a dict */
         if (!strcmp(n, "list")) return a_is(v, O_LIST);
         if (!strcmp(n, "tuple")) return a_is(v, O_TUPLE);
         if (!strcmp(n, "dict")) return a_is(v, O_DICT);
@@ -791,7 +863,7 @@ int a_isinstance(AV v, AV cls) {
         return 0;
     }
     if (!a_is(cls, O_CLASS) || !a_is(v, O_INST)) return 0;
-    for (AClass *c = ((AInst *)v.o)->cls; c; c = c->base) if ((AObj *)c == cls.o) return 1;
+    A_EACH_CLASS(c, ((AInst *)v.o)->cls) if ((AObj *)c == cls.o) return 1;
     return 0;
 }
 int a_exc_matches(AV exc, AV cls) { return a_isinstance(exc, cls); }
@@ -842,6 +914,13 @@ uint64_t a_hash(AV v) {
 static int num(AV v) { return v.t == T_INT || v.t == T_BOOL || v.t == T_FLOAT; }
 static double fval(AV v) { return v.t == T_FLOAT ? v.f : (double)v.i; }
 int a_eq(AV a, AV b) {
+    if (a.t == T_INT && b.t == T_INT) return a.i == b.i;                                  /* the common cases first */
+    if (a.t == T_OBJ && b.t == T_OBJ && a.o->kind == O_STR && b.o->kind == O_STR) {
+        AStr *x = STR(a), *y = STR(b);
+        if (x == y) return 1;
+        if (x->len != y->len || (x->hash && y->hash && x->hash != y->hash)) return 0;
+        return !memcmp(x->s, y->s, (size_t)x->len);
+    }
     if (a_is(a, O_DEC) || a_is(b, O_DEC)) { int ok; int c = a_dec_cmp(a, b, &ok); return ok && c == 0; }
     if (a_is(a, O_BIG) || a_is(b, O_BIG)) { AV o = a_is(a, O_BIG) ? b : a; if (o.t == T_INT || o.t == T_BOOL || o.t == T_FLOAT || a_is(o, O_BIG)) return a_truthy(a_big_binop(OP_EQ, a, b)); return 0; }
     if ((a.t == T_OBJ && (a.o->kind == O_COMPLEX || a.o->kind == O_CTENSOR)) || (b.t == T_OBJ && (b.o->kind == O_COMPLEX || b.o->kind == O_CTENSOR))) return a_cplx_eq(a, b);
@@ -1134,7 +1213,7 @@ static void repr_into(SB *b, AV v, int repr) {
         if (f.t != 255) { AV r = a_call(f, 0, NULL, NULL); if (a_is(r, O_STR)) { sb_put(b, STR(r)->s, STR(r)->len); return; } }
         AClass *ec = s->cls;
         int is_exc = 0;
-        for (AClass *c = ec; c; c = c->base) if ((AObj *)c == a_exc_classes[0].o) is_exc = 1;
+        A_EACH_CLASS(c, ec) if ((AObj *)c == a_exc_classes[0].o) is_exc = 1;
         if (is_exc) {
             AV m = dict_get_str(s->attrs, "message");
             AV ar = dict_get_str(s->attrs, "args");
@@ -1905,7 +1984,9 @@ int a_contains(AV c, AV x) {
         for (int64_t i = 0; i + STR(x)->len <= STR(c)->len; i++) if (!memcmp(STR(c)->s + i, STR(x)->s, (size_t)STR(x)->len)) return 1;
         return 0;
     }
-    case O_LIST: case O_TUPLE: for (int64_t i = 0; i < LIST(c)->len; i++) if (a_eq(LIST(c)->v[i], x)) return 1; return 0;
+    case O_LIST: case O_TUPLE:                       /* as Python: the same object is in, then == */
+        for (int64_t i = 0; i < LIST(c)->len; i++) { AV v = LIST(c)->v[i]; if ((v.t == T_OBJ && x.t == T_OBJ && v.o == x.o) || a_eq(v, x)) return 1; }
+        return 0;
     case O_DICT: case O_SET: return a_dict_get(DICT(c), x, NULL);
     case O_RANGE: {
         ARange *r = (ARange *)c.o;
@@ -1985,6 +2066,10 @@ AV a_getitem(AV o, AV i) {
     if (qt(o)) return a_qty_make(a_tensor_getitem(QTY(o)->tv, i), QTY(o)->dim);
     if (o.t != T_OBJ) a_error("TypeError", "'%s' object is not subscriptable", tname(o));
     if (o.o->kind == O_BYTEARRAY) { AV r = a_getitem(BA(o)->data, i); if (a_is(r, O_BYTES)) { int sp = a_ntmp; A_PUSH(r); r = ba_from(r); a_ntmp = sp; } return r; }
+    if (o.o->kind == O_CLASS) {                       /* C[x]: C.__class_getitem__(x) (a class method, as Python) */
+        AV f = class_lookup((AClass *)o.o, "__class_getitem__");
+        if (f.t != 255) { AV args[2] = {o, i}; return a_call(f, 2, args, NULL); }
+    }
     switch (o.o->kind) {
     case O_LIST: case O_TUPLE: {
         AList *l = LIST(o);
@@ -2052,10 +2137,14 @@ void a_setitem(AV o, AV i, AV v) {
             if (st != 1) a_error("ValueError", "extended slice assignment is not supported");
             if (hi < lo) hi = lo;
             int sp = a_ntmp; AV src = a_is(v, O_BYTES) || a_is(v, O_BYTEARRAY) ? ba_bytes(v) : b_bytes_of(v); A_PUSH(src);
-            int64_t m = STR(src)->len, n = t->len - (hi - lo) + m;
-            char *tmp = (char *)malloc((size_t)n + 1);
-            memcpy(tmp, t->s, (size_t)lo); memcpy(tmp + lo, STR(src)->s, (size_t)m); memcpy(tmp + lo + m, t->s + hi, (size_t)(t->len - hi));
-            ba_reserve(o, n); t = STR(BA(o)->data); memcpy(t->s, tmp, (size_t)n); t->len = t->nchars = n; t->s[n] = 0; free(tmp);
+            int64_t m = STR(src)->len, n = t->len - (hi - lo) + m, tail = t->len - hi;
+            /* in place: only the tail moves (b[i:j] = same length moves nothing); the source is copied first
+               when it is this buffer */
+            char *from = STR(src)->s, *own = NULL;
+            if (STR(src) == t) { own = (char *)malloc((size_t)m + 1); memcpy(own, from, (size_t)m); from = own; }
+            ba_reserve(o, n); t = STR(BA(o)->data);
+            if (m != hi - lo) memmove(t->s + lo + m, t->s + hi, (size_t)tail);
+            memcpy(t->s + lo, from, (size_t)m); t->len = t->nchars = n; t->s[n] = 0; free(own);
             a_ntmp = sp; return;
         }
         if (v.t != T_INT && v.t != T_BOOL) a_error("TypeError", "'%s' object cannot be interpreted as an integer", tname(v));
@@ -2082,6 +2171,16 @@ void a_setitem(AV o, AV i, AV v) {
     a_error("TypeError", "'%s' object does not support item assignment", tname(o));
 }
 void a_delitem(AV o, AV i) {
+    if (a_is(o, O_LIST) && a_is(i, O_SLICE)) {          /* del xs[a:b:c] */
+        AList *l = LIST(o); int64_t lo, hi, st; slice_bounds((ASlice *)i.o, l->len, &lo, &hi, &st);
+        if (st == 1) { if (hi < lo) hi = lo; memmove(l->v + lo, l->v + hi, sizeof(AV) * (size_t)(l->len - hi)); l->len -= hi - lo; return; }
+        int64_t cnt = 0;                                /* a step: mark the indices, then close up */
+        char *gone = (char *)calloc((size_t)l->len + 1, 1);
+        if (st > 0) for (int64_t k = lo; k < hi; k += st) gone[k] = 1;
+        else for (int64_t k = lo; k > hi; k += st) gone[k] = 1;
+        for (int64_t k = 0; k < l->len; k++) if (!gone[k]) l->v[cnt++] = l->v[k];
+        l->len = cnt; free(gone); return;
+    }
     if (a_is(o, O_LIST)) {
         AList *l = LIST(o); int64_t k = norm_index(i, l->len);
         memmove(l->v + k, l->v + k + 1, sizeof(AV) * (size_t)(l->len - k - 1)); l->len--; return;
@@ -2239,6 +2338,12 @@ static int gen_resume(AGen *g, AV send, AV *out) {
     }
     *out = g->value;
     return 1;
+}
+AV a_yield_from(AV src) {                       /* r = yield from g: g's values out, then its return value */
+    int sp = a_ntmp; AV it = a_iter(src); A_PUSH(it); AV cur;
+    while (a_next(it, &cur)) a_yield(cur);
+    AV r = a_is(it, O_GEN) ? ((AGen *)it.o)->ret : A_NONE;
+    a_ntmp = sp; return r;
 }
 AV a_yield(AV v) {
     AGen *g = a_cur_gen;
@@ -2449,7 +2554,7 @@ static AV a_intern_slow(const char *name) {
 }
 static AV class_lookup(AClass *c, const char *name) {
     AV k = a_intern(name), v;
-    for (; c; c = c->base) if (a_dict_get(c->attrs, k, &v)) return v;
+    A_EACH_CLASS(x, c) if (a_dict_get(x->attrs, k, &v)) return v;
     v.tw = 255; v.i = 0; return v;
 }
 static AV method_of(AV self, const char *name);
@@ -2457,7 +2562,8 @@ static A_CC AV b_bytes_fromhex(int n, AV *a, ADict *kw, AV self);
 /* property / classmethod / staticmethod objects (made by pycompat): instances of classes with these names */
 static A_CC AV b_unbound(int n, AV *a, ADict *kw, AV self) {       /* str.lower, list.append …: the method of the first argument */
     if (n < 1) a_error("TypeError", "unbound method %s needs an argument", STR(self)->s);
-    AV m = a_attr(a[0], STR(self)->s); return a_call(m, n - 1, a + 1, kw);
+    AV bv = a_inst_base(a[0]);                  /* dict.get(self, k) with self of class C(dict): the dict's own */
+    AV m = bv.t != 255 ? a_attr(bv, STR(self)->s) : a_attr(a[0], STR(self)->s); return a_call(m, n - 1, a + 1, kw);
 }
 static int descr_kind(AV v) {
     if (!a_is(v, O_INST)) return 0;
@@ -2468,15 +2574,19 @@ static AV descr_field(AV d, const char *f) { AV v; if (a_dict_get(((AInst *)d.o)
 static int class_has_descr(AClass *c) {                        /* any property / classmethod / staticmethod (cached) */
     if (c->has_descr) return c->has_descr > 0;
     int any = 0;
-    for (AClass *x = c; x && !any; x = x->base) for (int64_t i = 0; i < x->attrs->nent; i++) if (x->attrs->e[i].used && descr_kind(x->attrs->e[i].v)) { any = 1; break; }
+    A_EACH_CLASS(x, c) if (!any) for (int64_t i = 0; i < x->attrs->nent; i++) if (x->attrs->e[i].used && descr_kind(x->attrs->e[i].v)) { any = 1; break; }
     c->has_descr = any ? 1 : -1; return any;
 }
 AV a_getattr(AV o, const char *name) {
     if (a_is(o, O_INST) && !strcmp(name, "__class__")) return a_obj(((AInst *)o.o)->cls);
+    if (a_is(o, O_INST) && !strcmp(name, "__dict__") && class_lookup(((AInst *)o.o)->cls, "__dict__").t == 255)
+        return a_obj(((AInst *)o.o)->attrs);          /* the object's own attributes, live (as Python's) */
+    if (a_is(o, O_CLASS) && !strcmp(name, "__dict__")) return a_obj(((AClass *)o.o)->attrs);
     if (a_is(o, O_BUILTIN) && !strcmp(((ABuiltin *)o.o)->name, "bytes") && !strcmp(name, "fromhex")) return a_builtin("fromhex", b_bytes_fromhex, A_NONE);
     if (a_is(o, O_STR) && !strcmp(name, "__name__")) return o;          /* type(x).__name__: type() gives the name */
     if (a_is(o, O_BUILTIN) && strcmp(name, "__name__")) {
         const char *bn = ((ABuiltin *)o.o)->name;
+        if (!strcmp(bn, "int") && !strcmp(name, "from_bytes")) return a_builtin("from_bytes", b_int_from_bytes, A_NONE);
         if (!strcmp(bn, "str") || !strcmp(bn, "list") || !strcmp(bn, "dict") || !strcmp(bn, "set") || !strcmp(bn, "bytes") || !strcmp(bn, "tuple") || !strcmp(bn, "int") || !strcmp(bn, "float"))
             return a_builtin(name, b_unbound, a_str(name));
     }
@@ -2505,12 +2615,25 @@ AV a_getattr(AV o, const char *name) {
             }
             return v;
         }
+        if (s->cls->bkind && name[0] != '\001') {       /* class C(dict): the dict's own methods, d.get, d[k] ... */
+            AV bv = a_inst_base(o);
+            if (bv.t != 255) { v = builtin_dunder(bv, name); if (v.t != 255) return v; v = a_getattr(bv, name); if (v.t != 255) return v; }
+        }
         v.tw = 255; return v;
     }
     if (a_is(o, O_CLASS)) {
         AV v = class_lookup((AClass *)o.o, name);
         if (v.t != 255) { int k = descr_kind(v); if (k == 2) return a_bound(o, descr_field(v, "f")); if (k == 3) return descr_field(v, "f"); return v; }
         if (!strcmp(name, "__name__")) return a_obj(((AClass *)o.o)->name);
+        if (!strcmp(name, "__new__")) return a_builtin("__new__", b_object_new, A_NONE);   /* object.__new__ */
+        if (!strcmp(name, "__mro__") || !strcmp(name, "__bases__")) {
+            AClass *c = (AClass *)o.o; int m = !strcmp(name, "__mro__"); AClass **q = m ? c->mro : c->bases;
+            int k = 0; while (q[k]) k++;
+            AV tmp[k + 1]; for (int i = 0; i < k; i++) tmp[i] = a_obj(q[i]);
+            if (m && (AObj *)c != a_object_cls.o) tmp[k++] = a_object_cls;          /* object last, as Python */
+            else if (!m && k == 0 && (AObj *)c != a_object_cls.o) tmp[k++] = a_object_cls;
+            return a_tuple(k, tmp);
+        }
         return v;
     }
     if (a_is_tn(o)) return a_tensor_attr(o, name);
@@ -2567,12 +2690,12 @@ static const char *attr_hint(AV o, const char *name) {
     case O_INST: {
         ADict *d = ((AInst *)o.o)->attrs;
         for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used && a_is(d->e[i].k, O_STR)) consider(name, STR(d->e[i].k)->s, &best, &bd);
-        for (AClass *c = ((AInst *)o.o)->cls; c; c = c->base)
+        A_EACH_CLASS(c, ((AInst *)o.o)->cls)
             for (int64_t i = 0; i < c->attrs->nent; i++) if (c->attrs->e[i].used && a_is(c->attrs->e[i].k, O_STR)) consider(name, STR(c->attrs->e[i].k)->s, &best, &bd);
         break;
     }
     case O_CLASS:
-        for (AClass *c = (AClass *)o.o; c; c = c->base)
+        A_EACH_CLASS(c, (AClass *)o.o)
             for (int64_t i = 0; i < c->attrs->nent; i++) if (c->attrs->e[i].used && a_is(c->attrs->e[i].k, O_STR)) consider(name, STR(c->attrs->e[i].k)->s, &best, &bd);
         break;
     default: break;
@@ -2634,6 +2757,8 @@ static A_CC AV dm_hash(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)
 static A_CC AV dm_contains(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_bool(a_contains(s, a[0])); }
 static A_CC AV dm_getitem(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_getitem(s, a[0]); }
 static A_CC AV dm_iter(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return a_iter(s); }
+static A_CC AV dm_setitem(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; a_setitem(s, a[0], a[1]); return A_NONE; }
+static A_CC AV dm_delitem(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; a_delitem(s, a[0]); return A_NONE; }
 static A_CC AV dm_eq(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_cmpv(OP_EQ, s, a[0]); }
 static A_CC AV dm_ne(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_cmpv(OP_NE, s, a[0]); }
 static A_CC AV dm_lt(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; return a_cmpv(OP_LT, s, a[0]); }
@@ -2652,14 +2777,78 @@ static A_CC AV fm_hex(int n, AV *a, ADict *kw, AV s) {
     return a_str(buf);
 }
 static A_CC AV fm_is_integer(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; return a_bool(isfinite(s.f) && s.f == floor(s.f)); }
+/* Int methods: x.to_bytes(n, "little" | "big", signed=False), x.bit_length(), x.bit_count(), int.from_bytes(b, ...) */
+static int int_is_neg(AV x) { return x.t == T_INT ? x.i < 0 : a_truthy(a_binop(OP_LT, x, a_int(0))); }
+static AV int_abs(AV x) { return int_is_neg(x) ? a_binop(OP_SUB, a_int(0), x) : x; }
+static int kw_little(int n, AV *a, ADict *kw, int at) {
+    AV bo = n > at ? a[at] : A_NONE; if (kw) { AV v; if (a_dict_get(kw, a_str("byteorder"), &v)) bo = v; }
+    if (bo.t == T_NONE) return 0;                                     /* Python 3.11+: "big" by default */
+    if (!a_is(bo, O_STR) || (strcmp(STR(bo)->s, "little") && strcmp(STR(bo)->s, "big"))) a_error("ValueError", "byteorder must be either 'little' or 'big'");
+    return !strcmp(STR(bo)->s, "little");
+}
+static int kw_signed(ADict *kw) { AV v; return kw && a_dict_get(kw, a_str("signed"), &v) && a_truthy(v); }
+static A_CC AV im_to_bytes(int n, AV *a, ADict *kw, AV x) {
+    int64_t len = 1; if (n > 0) len = a[0].i; if (kw) { AV v; if (a_dict_get(kw, a_str("length"), &v)) len = v.i; }
+    int little = kw_little(n, a, kw, 1), sg = kw_signed(kw);
+    if (len < 0) a_error("ValueError", "length argument must be non-negative");
+    int sp = a_ntmp; AV v = x; A_PUSH(v);
+    if (int_is_neg(v)) {
+        if (!sg) a_error("OverflowError", "can't convert negative int to unsigned");
+        v = a_binop(OP_ADD, v, a_binop(OP_SHL, a_int(1), a_int(8 * len))); A_PUSH(v);   /* two's complement */
+        if (int_is_neg(v)) a_error("OverflowError", "int too big to convert");
+    } else if (sg && len > 0 && !a_truthy(a_binop(OP_LT, v, a_binop(OP_SHL, a_int(1), a_int(8 * len - 1)))))
+        a_error("OverflowError", "int too big to convert");
+    char *buf = (char *)malloc((size_t)len + 1);
+    for (int64_t k = 0; k < len; k++) {
+        AV byte = a_binop(OP_AND, v, a_int(255)); buf[little ? k : len - 1 - k] = (char)byte.i;
+        v = a_binop(OP_SHR, v, a_int(8)); a_ntmp = sp; A_PUSH(v);
+    }
+    if (a_truthy(v)) { free(buf); a_error("OverflowError", "int too big to convert"); }
+    AV r = a_bytes(buf, len); free(buf); a_ntmp = sp; return r;
+}
+static A_CC AV im_bit_length(int n, AV *a, ADict *kw, AV x) {
+    (void)n; (void)a; (void)kw;
+    if (x.t == T_INT || x.t == T_BOOL) { uint64_t u = x.i < 0 ? (uint64_t)(-(x.i + 1)) + 1 : (uint64_t)x.i; return a_int(u ? 64 - __builtin_clzll(u) : 0); }
+    int sp = a_ntmp; AV v = int_abs(x); A_PUSH(v); int64_t bits = 0;
+    while (a_truthy(v)) { v = a_binop(OP_SHR, v, a_int(1)); a_ntmp = sp; A_PUSH(v); bits++; }
+    a_ntmp = sp; return a_int(bits);
+}
+static A_CC AV im_bit_count(int n, AV *a, ADict *kw, AV x) {
+    (void)n; (void)a; (void)kw;
+    if (x.t == T_INT || x.t == T_BOOL) { uint64_t u = x.i < 0 ? (uint64_t)(-(x.i + 1)) + 1 : (uint64_t)x.i; return a_int(__builtin_popcountll(u)); }
+    int sp = a_ntmp; AV v = int_abs(x); A_PUSH(v); int64_t c = 0;
+    while (a_truthy(v)) { c += a_binop(OP_AND, v, a_int(1)).i; v = a_binop(OP_SHR, v, a_int(1)); a_ntmp = sp; A_PUSH(v); }
+    a_ntmp = sp; return a_int(c);
+}
+static A_CC AV b_int_from_bytes(int n, AV *a, ADict *kw, AV self) {
+    (void)self;
+    if (n < 1) a_error("TypeError", "from_bytes() missing required argument 'bytes'");
+    AV src = a[0]; if (a_is(src, O_BYTEARRAY)) src = ((ABArr *)src.o)->data;
+    if (a_is(src, O_LIST) || a_is(src, O_TUPLE)) src = a_call(a_global_builtin("bytes"), 1, &src, NULL);
+    if (!a_is(src, O_BYTES)) a_error("TypeError", "cannot convert '%s' object to bytes", tname(a[0]));
+    int little = kw_little(n, a, kw, 1), sg = kw_signed(kw);
+    AStr *b = STR(src); int sp = a_ntmp; AV v = a_int(0); A_PUSH(src);
+    for (int64_t k = 0; k < b->len; k++) {
+        unsigned char c = (unsigned char)b->s[little ? b->len - 1 - k : k];
+        v = a_binop(OP_OR, a_binop(OP_SHL, v, a_int(8)), a_int(c)); A_PUSH(v);
+    }
+    if (sg && b->len && (unsigned char)b->s[little ? b->len - 1 : 0] & 0x80) v = a_binop(OP_SUB, v, a_binop(OP_SHL, a_int(1), a_int(8 * b->len)));
+    a_ntmp = sp; return v;
+}
 static AV builtin_dunder(AV o, const char *name) {
+    if (o.t == T_INT || o.t == T_BOOL || a_is(o, O_BIG)) {
+        if (!strcmp(name, "to_bytes")) return a_builtin("to_bytes", im_to_bytes, o);
+        if (!strcmp(name, "bit_length")) return a_builtin("bit_length", im_bit_length, o);
+        if (!strcmp(name, "bit_count")) return a_builtin("bit_count", im_bit_count, o);
+    }
     if (o.t == T_FLOAT) {
         if (!strcmp(name, "hex")) return a_builtin("hex", fm_hex, o);
         if (!strcmp(name, "is_integer")) return a_builtin("is_integer", fm_is_integer, o);
     }
     static const struct { const char *n; ABuiltinFn f; } t[] = {{"__len__", dm_len}, {"__str__", dm_str}, {"__repr__", dm_repr},
         {"__hash__", dm_hash}, {"__contains__", dm_contains}, {"__getitem__", dm_getitem}, {"__iter__", dm_iter},
-        {"__eq__", dm_eq}, {"__ne__", dm_ne}, {"__lt__", dm_lt}, {"__add__", dm_add}, {"__mul__", dm_mul}};
+        {"__eq__", dm_eq}, {"__ne__", dm_ne}, {"__lt__", dm_lt}, {"__add__", dm_add}, {"__mul__", dm_mul},
+        {"__setitem__", dm_setitem}, {"__delitem__", dm_delitem}};
     if (name[0] != '_' || name[1] != '_' || a_is(o, O_INST) || a_is(o, O_CLASS)) return (AV){.tw = 255};
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) if (!strcmp(t[i].n, name)) return a_builtin(t[i].n, t[i].f, o);
     return (AV){.tw = 255};
@@ -2705,12 +2894,52 @@ void a_setattr(AV o, const char *name, AV v) {
     if (a_is(o, O_CLASS)) { a_dict_set(((AClass *)o.o)->attrs, a_str(name), v); return; }
     a_error("AttributeError", "cannot set attribute '%s' on '%s'", name, tname(o));
 }
+void a_delattr(AV o, const char *name) {                      /* del o.name */
+    int sp = a_ntmp; AV k = a_str(name); A_PUSH(k);
+    if (a_is(o, O_INST)) {
+        AV pd = class_has_descr(((AInst *)o.o)->cls) ? class_lookup(((AInst *)o.o)->cls, name) : A_NONE;
+        if (descr_kind(pd) == 1) { AV dl = descr_field(pd, "fdel"); if (dl.t == T_NONE || dl.t == 255) a_error("AttributeError", "property '%s' has no deleter", name); a_call(dl, 1, &o, NULL); a_ntmp = sp; return; }
+        AV f = class_lookup(((AInst *)o.o)->cls, "__delattr__");
+        if (f.t != 255 && a_is(f, O_FUNC)) { AV args[2] = {o, k}; a_call(f, 2, args, NULL); a_ntmp = sp; return; }
+        if (!a_dict_del(((AInst *)o.o)->attrs, k)) a_error("AttributeError", "'%s' object has no attribute '%s'", tname(o), name);
+        a_ntmp = sp; return;
+    }
+    if (a_is(o, O_CLASS)) { if (!a_dict_del(((AClass *)o.o)->attrs, k)) a_error("AttributeError", "type object '%s' has no attribute '%s'", tname(o), name); a_ntmp = sp; return; }
+    a_error("AttributeError", "cannot delete attribute '%s' of '%s'", name, tname(o));
+}
+static A_CC AV b_object_setattr(int n, AV *a, ADict *kw, AV self) {   /* object.__setattr__: past the class's own */
+    (void)kw;
+    if (n < 2 || !a_is(a[0], O_STR)) a_error("TypeError", "__setattr__ takes a name (str) and a value");
+    if (a_is(self, O_INST)) { a_dict_set(((AInst *)self.o)->attrs, a[0], a[1]); return A_NONE; }
+    a_setattr(self, STR(a[0])->s, a[1]); return A_NONE;
+}
+static A_CC AV b_base_init(int n, AV *a, ADict *kw, AV self) {   /* dict.__init__(self, ...) of class C(dict) */
+    if (a_is(self, O_DICT)) { if (n || kw) m_dict_update(n, a, kw, self); return A_NONE; }
+    if (n) { AV m = a_attr(self, a_is(self, O_LIST) ? "extend" : "update"); a_call(m, 1, a, NULL); }
+    return A_NONE;
+}
 static A_CC AV b_noop_init(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; return A_NONE; }
 AV a_super_attr(AV self, AV cls, const char *name) {
-    AClass *c = a_is(cls, O_CLASS) ? ((AClass *)cls.o)->base : NULL;
-    AV v = c ? class_lookup(c, name) : (AV){.tw = 255};
-    if (v.t == 255 && !strcmp(name, "__init__")) return a_builtin("__init__", b_noop_init, self);   /* object.__init__ */
+    /* as Python: the classes after cls in the order of type(self) (one base: cls's base and on) */
+    AV v = (AV){.tw = 255};
+    if (a_is(cls, O_CLASS)) {
+        AClass *own = a_is(self, O_INST) ? ((AInst *)self.o)->cls : a_is(self, O_CLASS) ? (AClass *)self.o : (AClass *)cls.o;
+        AClass **q = own->mro; while (*q && (AObj *)*q != cls.o) q++;
+        if (!*q) q = ((AClass *)cls.o)->mro;          /* (self not of cls: its own order) */
+        AV k = a_intern(name);
+        for (q++; *q; q++) if (a_dict_get((*q)->attrs, k, &v)) break;
+    }
+    if (v.t == 255 && a_inst_base(self).t != 255) {     /* class C(dict): dict's methods */
+        AV bv = a_inst_base(self);
+        if (!strcmp(name, "__init__")) return a_builtin("__init__", b_base_init, bv);
+        v = builtin_dunder(bv, name); if (v.t == 255) v = a_getattr(bv, name);
+        if (v.t != 255) return v;
+    }
+    if (v.t == 255 && (!strcmp(name, "__init__") || !strcmp(name, "__init_subclass__"))) return a_builtin(name, b_noop_init, self);   /* object's */
+    if (v.t == 255 && !strcmp(name, "__new__")) return a_builtin("__new__", b_object_new, A_NONE);  /* object.__new__ */
+    if (v.t == 255 && !strcmp(name, "__setattr__")) return a_builtin("__setattr__", b_object_setattr, self);
     if (v.t == 255) a_error("AttributeError", "'super' object has no attribute '%s'", name);
+    if (!strcmp(name, "__new__")) return v;          /* a static method: the class is passed by the caller */
     return a_is(v, O_FUNC) ? a_bound(self, v) : v;
 }
 AV a_call(AV f, int n, AV *args, ADict *kw) {
@@ -2738,7 +2967,19 @@ AV a_call(AV f, int n, AV *args, ADict *kw) {
     }
     case O_CLASS: {
         AClass *c = (AClass *)f.o;
-        AV self = new_inst(c);
+        AV self;
+        AV nw = (AObj *)c == a_object_cls.o ? (AV){.tw = 255} : class_lookup(c, "__new__");
+        if (nw.t != 255 && !(a_is(nw, O_BUILTIN) && ((ABuiltin *)nw.o)->fn == b_object_new)) {
+            /* as Python: C(...) is C.__new__(C, ...), and __init__ runs only when that gives a C */
+            AV *a2 = (AV *)__builtin_alloca(sizeof(AV) * (size_t)(n + 1));
+            a2[0] = f; if (n) memcpy(a2 + 1, args, sizeof(AV) * (size_t)n);
+            self = a_call(nw, n + 1, a2, kw);
+            if (!a_isinstance(self, f)) return self;
+            AV in2 = class_lookup(a_is(self, O_INST) ? ((AInst *)self.o)->cls : c, "__init__");   /* type(obj).__init__ */
+            if (in2.t != 255) { int sp = a_ntmp; A_PUSH(self); a2[0] = self; a_call(in2, n + 1, a2, kw); a_ntmp = sp; }
+            return self;
+        }
+        self = new_inst(c);
         AV init = class_lookup(c, "__init__");
         if (init.t != 255) {
             AV *a2 = (AV *)__builtin_alloca(sizeof(AV) * (size_t)(n + 1));
@@ -2747,7 +2988,7 @@ AV a_call(AV f, int n, AV *args, ADict *kw) {
             return self;
         }
         int is_exc = 0;
-        for (AClass *x = c; x; x = x->base) if ((AObj *)x == a_exc_classes[0].o) is_exc = 1;
+        A_EACH_CLASS(x, c) if ((AObj *)x == a_exc_classes[0].o) is_exc = 1;
         if (is_exc) {
             AV m = n ? a_to_str(args[0]) : a_str("");
             AInst *s = (AInst *)self.o;
@@ -2758,7 +2999,7 @@ AV a_call(AV f, int n, AV *args, ADict *kw) {
         }
         /* a struct: its fields in order, by position or by name, defaults from the class */
         AInst *s = (AInst *)self.o;
-        int nf = 0; AClass *chain[16]; for (AClass *x = c; x && nf < 16; x = x->base) chain[nf++] = x;
+        int nf = 0; AClass *chain[16]; A_EACH_CLASS(x, c) if (nf < 16) chain[nf++] = x;
         int pos = 0;
         for (int ci = nf - 1; ci >= 0; ci--) for (int i = 0; i < chain[ci]->nfields; i++) {
             AV key = a_obj(chain[ci]->fields[i]), v;
@@ -2844,8 +3085,9 @@ static A_CC AV m_bytes_decode(int n, AV *a, ADict *kw, AV s) {
     return sb_done(&b);
 }
 static A_CC AV m_bytes_hex(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AStr *t = STR(s); SB b = {0}; char h[3]; for (int64_t i = 0; i < t->len; i++) { snprintf(h, 3, "%02x", (unsigned char)t->s[i]); sb_put(&b, h, 2); } return sb_done(&b); }
-static A_CC AV m_bytes_startswith(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *t = STR(s), *p = need_bytes(a[0], "startswith"); return a_bool(p->len <= t->len && !memcmp(t->s, p->s, (size_t)p->len)); }
-static A_CC AV m_bytes_endswith(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *t = STR(s), *p = need_bytes(a[0], "endswith"); return a_bool(p->len <= t->len && !memcmp(t->s + t->len - p->len, p->s, (size_t)p->len)); }
+static AV affix_test(int n, AV *a, AV s, int end, int bytes);
+static A_CC AV m_bytes_startswith(int n, AV *a, ADict *kw, AV s) { (void)kw; return affix_test(n, a, s, 0, 1); }
+static A_CC AV m_bytes_endswith(int n, AV *a, ADict *kw, AV s) { (void)kw; return affix_test(n, a, s, 1, 1); }
 static int64_t bytes_find(AStr *t, AStr *p, int64_t from) { for (int64_t i = from < 0 ? 0 : from; i + p->len <= t->len; i++) if (!memcmp(t->s + i, p->s, (size_t)p->len)) return i; return -1; }
 static A_CC AV m_bytes_find(int n, AV *a, ADict *kw, AV s) { (void)kw; return a_int(bytes_find(STR(s), need_bytes(a[0], "find"), n > 1 ? a[1].i : 0)); }
 static A_CC AV m_bytes_index(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t r = bytes_find(STR(s), need_bytes(a[0], "index"), n > 1 ? a[1].i : 0); if (r < 0) a_error("ValueError", "subsection not found"); return a_int(r); }
@@ -3103,8 +3345,29 @@ static A_CC AV m_str_replace(int n, AV *a, ADict *kw, AV s) {
     }
     return sb_done(&b);
 }
-static A_CC AV m_str_startswith(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *x = STR(a[0]); return a_bool(x->len <= STR(s)->len && !memcmp(STR(s)->s, x->s, (size_t)x->len)); }
-static A_CC AV m_str_endswith(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *x = STR(a[0]); return a_bool(x->len <= STR(s)->len && !memcmp(STR(s)->s + STR(s)->len - x->len, x->s, (size_t)x->len)); }
+static int64_t byte_at(AV s, int64_t ch);
+/* s.startswith(p) / endswith(p): p a text or a tuple of texts, with an optional start and end (characters, as Python) */
+static AV affix_test(int n, AV *a, AV s, int end, int bytes) {
+    if (n < 1) a_error("TypeError", "%s() takes at least 1 argument (0 given)", end ? "endswith" : "startswith");
+    int64_t L = STR(s)->len, lo = 0, hi = L;
+    if (n > 1 && a[1].t != T_NONE) { int64_t c = a[1].i; if (bytes) { if (c < 0) c += L; lo = c < 0 ? 0 : c > L ? L : c; } else lo = c >= 0 ? byte_at(s, c) : byte_at(s, c); }
+    if (n > 2 && a[2].t != T_NONE) { int64_t c = a[2].i; if (bytes) { if (c < 0) c += L; hi = c < 0 ? 0 : c > L ? L : c; } else hi = byte_at(s, c); }
+    if (!bytes && n > 1 && a[1].i > STR(s)->nchars) return a_bool(0);
+    int nk = 1; AV *ks = a;
+    if (a_is(a[0], O_TUPLE)) { nk = (int)LIST(a[0])->len; ks = LIST(a[0])->v; }
+    for (int i = 0; i < nk; i++) {
+        AV k = ks[i]; if (bytes && a_is(k, O_BYTEARRAY)) k = ((ABArr *)k.o)->data;
+        if (!(bytes ? a_is(k, O_BYTES) : a_is(k, O_STR)))
+            a_error("TypeError", "%s first arg must be %s or a tuple of %s, not %s", end ? "endswith" : "startswith",
+                    bytes ? "bytes" : "str", bytes ? "bytes" : "str", tname(k));
+        AStr *x = STR(k);
+        if (hi - lo < x->len) continue;
+        if (!memcmp(STR(s)->s + (end ? hi - x->len : lo), x->s, (size_t)x->len)) return a_bool(1);
+    }
+    return a_bool(0);
+}
+static A_CC AV m_str_startswith(int n, AV *a, ADict *kw, AV s) { (void)kw; return affix_test(n, a, s, 0, 0); }
+static A_CC AV m_str_endswith(int n, AV *a, ADict *kw, AV s) { (void)kw; return affix_test(n, a, s, 1, 0); }
 static int64_t byte_at(AV s, int64_t ch) {       /* the byte offset of character ch (negative: from the end) */
     if (ch < 0) { ch += STR(s)->nchars; if (ch < 0) ch = 0; }
     int64_t b = 0, c = 0, L = STR(s)->len;
@@ -4387,7 +4650,23 @@ static A_CC AV b_getattr(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)sel
 static A_CC AV b_hasattr(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_bool(a_getattr(a[0], STR(a_to_str(a[1]))->s).t != 255); }
 static A_CC AV b_setattr(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; a_setattr(a[0], STR(a_to_str(a[1]))->s, a[2]); return A_NONE; }
 static A_CC AV b_iter(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_iter(a[0]); }
-static A_CC AV b_next(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV v; if (a_next(a[0], &v)) return v; if (n > 1) return a[1]; a_error("StopIteration", ""); }
+static A_CC AV b_next(int n, AV *a, ADict *kw, AV self) {
+    (void)kw; (void)self; AV v;
+    if (n < 1) a_error("TypeError", "next expected at least 1 argument, got 0");
+    if (a_is(a[0], O_INST)) {                    /* an object with __next__ (StopIteration: the default, if given) */
+        AV f = a_getattr(a[0], "__next__");
+        if (f.t == 255) a_error("TypeError", "'%s' object is not an iterator", tname(a[0]));
+        if (n < 2) return a_call(f, 0, NULL, NULL);
+        AHandler h;
+        if (!A_TRY(h)) { v = a_call(f, 0, NULL, NULL); a_handler = h.prev; return v; }
+        if (a_exc_matches(a_exc, a_exc_classes[14])) return a[1];            /* StopIteration: the default */
+        a_raise(a_exc);
+    }
+    if (!(a_is(a[0], O_ITER) || a_is(a[0], O_GEN))) a_error("TypeError", "'%s' object is not an iterator", tname(a[0]));
+    if (a_next(a[0], &v)) return v;
+    if (n > 1) return a[1];
+    a_error("StopIteration", "");
+}
 static A_CC AV b_set_recursion_limit(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; return A_NONE; }
 static A_CC AV b_identity(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; if (n == 1 && !kw) return a[0]; return a_builtin("decorator", b_identity, A_NONE); }
 static A_CC AV b_cload_dyn(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_cload(STR(a_to_str(a[0]))->s); }
@@ -4441,7 +4720,22 @@ AV a_ellipsis(void) {
     if (ellipsis_obj.h.kind != O_SLICE) { ellipsis_obj.h.kind = O_SLICE; ellipsis_obj.h.mark = 1; ellipsis_obj.lo = A_NONE; ellipsis_obj.hi = A_NONE; ellipsis_obj.step = A_NONE; }
     return a_obj(&ellipsis_obj);
 }
+void a_class_ready(AV cls) {                  /* class C(Base): Base's __init_subclass__(C), if it has one */
+    if (!a_is(cls, O_CLASS)) return;
+    AClass *c = (AClass *)cls.o; AV k = a_intern("__init_subclass__"), f;
+    for (AClass **q = c->mro + 1; *q; q++) if (a_dict_get((*q)->attrs, k, &f)) {
+        if (descr_kind(f) == 2) f = descr_field(f, "f");                    /* (written as a classmethod) */
+        if (a_is(f, O_FUNC)) a_call(f, 1, &cls, NULL); else if (f.t != T_NONE) a_call(f, 1, &cls, NULL);
+        return;
+    }
+}
+static A_CC AV b_object_new(int n, AV *a, ADict *kw, AV self) {
+    (void)kw; (void)self;
+    if (n < 1 || !a_is(a[0], O_CLASS)) a_error("TypeError", "object.__new__(X): X is not a type object");
+    return new_inst((AClass *)a[0].o);
+}
 AV a_global_builtin(const char *name) {
+    if (!strcmp(name, "object")) return a_object_cls;
     for (int i = 0; i < A_NEXC; i++) if (!strcmp(a_exc_names[i], name)) return a_exc_classes[i];
     if (!strcmp(name, "Error")) return a_exc_classes[31];
     if (!strcmp(name, "IOError") || !strcmp(name, "EnvironmentError")) return a_exc_classes[17];
@@ -4591,6 +4885,8 @@ void a_init(int argc, char **argv) {
     }
     a_tensor_init();
     a_dict_set(((AClass *)a_exc_classes[0].o)->attrs, a_str("__init__"), a_func("BaseException.__init__", exc_init_code, 0, 0));
+    a_object_cls = a_class("object", A_NONE, 0, 0, NULL);
+    a_dict_set(((AClass *)a_object_cls.o)->attrs, a_str("__new__"), a_builtin("__new__", b_object_new, A_NONE));
 }
 
 /* =================================================================== helpers the compiler calls */
@@ -4598,7 +4894,7 @@ AV a_attrk(AV o, AV key) {
     if (a_is(o, O_INST)) {
         AInst *s = (AInst *)o.o; AV v;
         if (a_dict_get(s->attrs, key, &v)) { if (!a_is(v, O_INST) || !descr_kind(v)) return v; return a_attr(o, STR(key)->s); }
-        for (AClass *c = s->cls; c; c = c->base) if (a_dict_get(c->attrs, key, &v)) { if (a_is(v, O_INST) && descr_kind(v)) return a_attr(o, STR(key)->s); return a_is(v, O_FUNC) ? a_bound(o, v) : v; }
+        A_EACH_CLASS(c, s->cls) if (a_dict_get(c->attrs, key, &v)) { if (a_is(v, O_INST) && descr_kind(v)) return a_attr(o, STR(key)->s); return a_is(v, O_FUNC) ? a_bound(o, v) : v; }
     }
     return a_attr(o, STR(key)->s);
 }
@@ -4622,7 +4918,7 @@ AV a_callattr_any(AV o, AV key, int n, AV *args, ADict *kw) {
     if (a_is(o, O_INST)) {
         AInst *s = (AInst *)o.o; AV v;
         if (!a_dict_get(s->attrs, key, &v))
-            for (AClass *c = s->cls; c; c = c->base) if (a_dict_get(c->attrs, key, &v)) {
+            A_EACH_CLASS(c, s->cls) if (a_dict_get(c->attrs, key, &v)) {
                 if (a_is(v, O_FUNC)) {
                     AV buf[n + 1]; buf[0] = o;
                     for (int i = 0; i < n; i++) buf[i + 1] = args[i];
@@ -4654,6 +4950,7 @@ AV a_call_spread(AV f, AV args, AV kw) {
 AV a_inplace_any(int op, AV a, AV b) {
     if (op == OP_ADD && a_is(a, O_LIST)) { int sp = a_ntmp; AV it = a_iter(b), x; A_PUSH(it); while (a_next(it, &x)) a_list_append(LIST(a), x); a_ntmp = sp; return a; }
     if (op == OP_OR && a_is(a, O_DICT) && a_is(b, O_DICT)) { m_dict_update(1, &b, NULL, a); return a; }
+    if (op == OP_ADD && a_is(a, O_BYTEARRAY) && (a_is(b, O_BYTES) || a_is(b, O_BYTEARRAY))) { m_ba_extend(1, &b, NULL, a); return a; }  /* in place, as Python */
     if (a_is(a, O_INST)) {
         static const char *in[] = {"", "__iadd__", "__isub__", "__imul__", "__itruediv__", "__ifloordiv__", "__imod__", "__ipow__", "__imatmul__", "__iand__", "__ior__", "__ixor__", "__ilshift__", "__irshift__"};
         if (op >= OP_ADD && op <= OP_SHR) { AV f = a_getattr(a, in[op]); if (f.t != 255) return a_call(f, 1, &b, NULL); }
@@ -4688,6 +4985,11 @@ AV a_module(const char *name, int n, const char **names, AV *vals) {
     a_ntmp = sp; return m;
 }
 
+void a_module_fill(AV m, int n, const char **names, AV *vals) {   /* the names bound so far (unbound: left out) */
+    if (!a_is(m, O_INST)) return;
+    for (int i = 0; i < n; i++) if ((uint8_t)vals[i].tw != 255) a_dict_set(((AInst *)m.o)->attrs, a_intern(names[i]), vals[i]);
+}
+
 /* ---- match statements */
 int a_match_type(AV v, const char *t) {
     if (!strcmp(t, "int")) return v.t == T_INT || v.t == T_BOOL;
@@ -4705,7 +5007,7 @@ AV a_match_field(AV v, int i) {        /* the i-th positional field: a struct's 
     AClass *c = ((AInst *)v.o)->cls;
     AV ma = a_getattr(v, "__match_args__");
     if (ma.t != 255) { AV name = a_getitem(ma, a_int(i)); return a_attr(v, STR(name)->s); }
-    int nf = 0; AClass *chain[16]; for (AClass *x = c; x && nf < 16; x = x->base) chain[nf++] = x;
+    int nf = 0; AClass *chain[16]; A_EACH_CLASS(x, c) if (nf < 16) chain[nf++] = x;
     int pos = 0;
     for (int ci = nf - 1; ci >= 0; ci--) for (int k = 0; k < chain[ci]->nfields; k++) { if (pos == i) return a_attrk(v, a_obj(chain[ci]->fields[k])); pos++; }
     a_error("TypeError", "%s has no positional field %d", c->name->s, i);
@@ -4808,7 +5110,7 @@ A_CC AV a_attrk_at(AV o, AV key, int pos) {                   /* a_attrk; the pl
                 goto general;
             }
         } else if (a_dict_get(s->attrs, key, &v)) { if (!a_is(v, O_INST) || !descr_kind(v)) return v; goto general; }
-        for (AClass *c = s->cls; c; c = c->base) if (a_dict_get(c->attrs, key, &v)) { if (a_is(v, O_INST) && descr_kind(v)) goto general; return a_is(v, O_FUNC) ? a_bound(o, v) : v; }
+        A_EACH_CLASS(c, s->cls) if (a_dict_get(c->attrs, key, &v)) { if (a_is(v, O_INST) && descr_kind(v)) goto general; return a_is(v, O_FUNC) ? a_bound(o, v) : v; }
     }
 general:;
     AT_BEGIN(pos) AV r = a_attr(o, STR(key)->s); AT_END return r;

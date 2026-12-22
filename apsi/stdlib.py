@@ -428,6 +428,9 @@ def _int(x, base=None):
     return _int1(x)
 
 
+_int.from_bytes = int.from_bytes       # int.from_bytes(b, "little"), as Python (and the native runtime)
+
+
 def _int1(x):
     if isinstance(x, Quantity):
         raise UnitError(f"cannot convert {dim_name(x.dim)} to Int")

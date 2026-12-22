@@ -122,8 +122,12 @@ def link(objects, out=None, libs=None, entry="main"):
 
     imports, got, stubs = [], [], []
 
+    seen = {}                                                 # id(list) -> its items, so need() is O(1)
+
     def need(lst, n):
-        if n not in lst:
+        have = seen.setdefault(id(lst), set())
+        if n not in have:
+            have.add(n)
             lst.append(n)
     for kind, off, typ, target, add in rels:
         key = target if target[0] == "l" else target[1] if target[0] == "g" else None

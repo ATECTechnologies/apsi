@@ -830,6 +830,13 @@ fn a_stmt(s, sc):
     elif k == "Use":
         for n in use_names(s):
             bind(sc, n)
+    elif k == "Import":
+        # (the reference compiles import "file"; here only its error for a file that is not there is the same)
+        let p = F(s, 0)
+        let full = p if is_abs(p) else join_path(G_base_dir, p)
+        if not is_file(full):
+            raise NativeError(f"cannot find file '{p}'", s)
+        raise NativeError("'Import' is not supported by the self-hosted compiler yet", s)
     elif k == "Match":
         a_expr(F(s, 0), sc)
         for c in F(s, 1):
@@ -1162,7 +1169,9 @@ fn resolve_use(s):
     var lib = join_path(lib_dir(), path.replace(".", "/") + ".apsi")
     if py and path in PY_NATIVE:
         lib = join_path(lib_dir(), PY_NATIVE[path] + ".apsi")
-    if is_file(lib) and (not py or path in PY_NATIVE) and local_module_file(path, G_base_dir) == none:
+    if py and path in PY_NATIVE and is_file(lib):
+        return ["local", abspath(lib)]          # pyimport("types") is Python's, never a types.apsi nearby
+    if is_file(lib) and not py and local_module_file(path, G_base_dir) == none:
         return ["local", abspath(lib)]
     if path in NATIVE_MODULES and not py:
         return ["native", path, NATIVE_MODULES[path]]
@@ -2143,10 +2152,17 @@ fn s_struct(s):
         G_fn["t"] = t0
 
 fn s_class(s):
-    let bases = F(s, 1)
-    if len(bases) > 1:
-        raise NativeError("a class with several bases is not supported by the native backend yet", s)
-    let base = hold(expr(bases[0])) if len(bases) > 0 else "A_NONE"
+    if F(s, 2):                                 # class C(metaclass=M): Python's object model
+        raise NativeError(f"class {F(s, 0)}(... {', '.join([k[0] for k in F(s, 2)])}=...): class keywords (metaclasses) need the Python host", s)
+    var bases = F(s, 1)
+    if "object" not in G_mod_scope["bound_set"]:
+        bases = [b for b in bases if not (K(b, "Name") and F(b, 0) == "object")]   # class C(object): the root already
+    var base = "A_NONE"
+    if len(bases) > 1:                          # class C(A, B): a tuple of bases, ordered by C3 as in Python
+        let items = [hold(expr(b)) for b in bases]
+        base = hold(f"a_tuple({len(items)}, (AV[]){{{', '.join(items)}}})")
+    elif len(bases) == 1:
+        base = hold(expr(bases[0]))
     let fields = [F(x, 0) for x in F(s, 3) if K(x, "FieldDef")]
     var has_init = false
     for x in F(s, 3):
@@ -2185,6 +2201,8 @@ fn s_class(s):
             let v = expr(F(item, 1))
             emit(f"a_dict_set(((AClass *){c}.o)->attrs, {k_str(F(F(item, 0), 0))}, {v});")
         G_fn["t"] = t0
+    if len(F(s, 1)) > 0:                        # a base's __init_subclass__ (as Python, once the body is done)
+        emit(f"a_class_ready({c});")
     let decos = F(s, 4) ?? []
     var i = len(decos) - 1
     while i >= 0:
@@ -2369,6 +2387,9 @@ fn s_del(s):
             emit(f"a_delitem({o}, {i});")
         elif K(t, "Name"):
             store(F(t, 0), "a_undef()")            # read again: NameError (UnboundLocalError in a function)
+        elif K(t, "Attr"):
+            let o = hold(expr(F(t, 0)))
+            emit(f"a_delattr({o}, {cstr(F(t, 1))});")
         else:
             raise NativeError("cannot delete this", t)
 
@@ -2552,6 +2573,8 @@ fn expr(e):
         let r = tmp()
         emit(f"{r} = a_list(0, NULL);")
         comp_loops(e, fn() => emit(f"a_list_append((AList *){r}.o, {expr(F(e, 0))});"))
+        if k == "GenExp":
+            return hold(f"a_iter({r})")      # (eager, but an iterator: next() works)
         return r
     if k == "SetComp":
         let r = tmp()
@@ -2591,9 +2614,8 @@ fn expr(e):
     if k == "Await":
         return hold(f"a_await({expr(F(e, 0))})")
     if k == "YieldExpr":
-        if F(e, 1):
-            s_yield(F(e, 0), true)
-            return "A_NONE"
+        if F(e, 1):                             # r = yield from g(): g's return value
+            return hold(f"a_yield_from({expr(F(e, 0))})")
         let v = expr(F(e, 0)) if F(e, 0) != none else "A_NONE"
         return hold(f"a_yield({v})")
     if k == "Spread":
@@ -2615,6 +2637,8 @@ fn e_num(v, unit):
     if type(v) == type(true):
         return f"a_bool({1 if v else 0})"
     if type(v) == type(0):
+        if v < I64_MIN or v > 9223372036854775807:     # a big Int: made once at start-up, as any constant
+            return k_const(f"big|{v}", fn(i) => f"K[{i}] = a_big_parse(\"{v}\");")
         return f"a_int({v}LL)" if abs(v) > 2147483648 else f"a_int({v})"
     let f = float(v)
     if f != f:

@@ -241,6 +241,66 @@ def static_public(prog):
     return out
 
 
+def static_names(prog):
+    """Every name a file binds at its top level, private ones too (if / try / for / with blocks included): what
+    the module object of `import "f.apsi" as m` has, as m._name works in Python."""
+    out = []
+
+    def add(n):
+        if isinstance(n, str) and n not in out:
+            out.append(n)
+
+    def target(t):
+        if isinstance(t, str):
+            add(t)
+        elif isinstance(t, A.Name):
+            add(t.id)
+        elif isinstance(t, (list, tuple)):
+            for x in t:
+                target(x)
+        elif isinstance(t, (A.TupleLit, A.ListLit)):
+            for x in t.items:
+                target(x)
+
+    def walk(body):
+        for st in body or []:
+            if isinstance(st, A.Let):
+                for t in st.targets:
+                    target(t)
+            elif isinstance(st, A.Assign):
+                target(st.target)
+            elif isinstance(st, (A.FnDef, A.StructDef, A.ClassDef)):
+                add(st.name)
+            elif isinstance(st, A.Use):
+                if st.names is not None:
+                    for n, a in st.names:
+                        add(a or n)
+                elif st.alias:
+                    add(st.alias)
+            elif isinstance(st, A.Import):
+                if st.names is not None:
+                    for n, a in st.names:
+                        add(a or n)
+                elif st.alias:
+                    add(st.alias)
+            elif isinstance(st, A.If):
+                for _, b in st.branches:
+                    walk(b)
+                walk(st.else_body)
+            elif isinstance(st, (A.Try, A.With, A.For, A.While)):
+                for attr in ("body", "else_body", "final_body"):
+                    walk(getattr(st, attr, None))
+                for h in getattr(st, "handlers", None) or []:     # (kinds, name, body)
+                    walk(h[2])
+                if isinstance(st, A.For):
+                    target(st.targets)
+                if isinstance(st, A.With):
+                    for _, t in st.items:
+                        target(t)
+    walk(prog.body)
+    return out
+
+
 class Parser:
     def __init__(self, tokens):
         self.last = len(tokens) - 1

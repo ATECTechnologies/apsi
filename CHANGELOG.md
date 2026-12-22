@@ -8,7 +8,35 @@
 - The Windows installer no longer brings a C toolchain (llvm-mingw): ANX builds every native program. A C
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
+### Toward an Apsi without Python
+- ANX's ELF linker, converted with `apsi convert` and built as a native program, links a program byte-identical
+  to the Python linker's (hello world: 6 objects, a 5.3 MB executable, 0.33 s; the Python linker 0.08 s).
+- ANX's C compiler (the C front end, the IR builder and ANX x64: about 20,000 lines of Python) converted the same
+  way and built as a native program compiles C to the same bytes as the Python version: a test program,
+  anx_support.c (43 KB of object code) and apsi_gemm.c (428 KB). `tools/native_anx.py` builds both tools;
+  `APSI_ANX_LD=path` makes builds link with the native linker. Not yet: the runtime's largest file, Windows
+  (COFF) and ARM64 output, and speed (apsi_gemm.c: 8.5 s with the native compiler built by a C compiler, 2.8 s with the Python one;
+  one run each on the 2-core test machine).
+- What that needed, now in every native program: Python's `struct` (all formats; plain ones in C), `types`
+  (MappingProxyType, SimpleNamespace) and `contextlib` (contextmanager, suppress, nullcontext, closing); `open()`
+  in binary modes; `os.chmod`, `os.replace`, `os.environ.setdefault`; `sys.argv` with the program name first;
+  big integer literals and `& | ^` of negative big integers (two's complement); `int.to_bytes`,
+  `int.from_bytes`, `bit_length`, `bit_count`; `import "file.apsi" as m` (one module object per file, its
+  `_private` names too, import cycles inside functions allowed, a cycle at the top level reported as on the
+  Python host); classes with several bases (Python's C3 order, `super()` along it, `__mro__`, `__bases__`);
+  `__new__` and `object.__new__`; `object()`; classes that extend `dict`, `list` or `set`; `__init_subclass__`;
+  `del obj.attr`; two-argument `super(C, obj)`; `super()` in a class made inside a function; a class body using
+  its own earlier names (`name = property(_get, _set)`, `@x.setter`, `a = b = f`); private names
+  (`__x` -> `_C__x`) in definitions too; `__file__`; `obj.__dict__` and `vars(obj)` (live, as Python);
+  `del xs[i:j]`; `r = yield from g()` gives g's return value; `Cls[x]` calls `__class_getitem__`;
+  `str.startswith` / `endswith` with a tuple and start / end.
+- A program that uses something a native stand-in module does not have (`contextlib.asynccontextmanager`), or a
+  metaclass, is found when it is compiled: `apsi run` then runs it on the Python host, as before.
+
 ### Faster (measured on a 2-core Xeon at 2.3 GHz, Linux; best of several runs, the machine is noisy)
+- The ELF linker: 0.30 -> 0.08 s for hello world (the symbol table and GOT were built with list searches).
+- Own runtime: `bytearray +=` grows in place and `b[i:j] = ...` moves only the tail (both copied the whole
+  array); `==` on two strings or two ints and `x in list` take a short path.
 - ANX x64 optimises Apsi's machine-code functions whole up to 12,000 instructions (600 before: large `@native`
   functions had no inlining and no loop-invariant hoisting); tiny functions are inlined into large ones.
 - `x % n` and `x // n` are plain division when both are known non-negative (a loop counter and its limit); an index
@@ -35,6 +63,13 @@
 - Windows: with `APSI_UNBUFFERED` set, programs built by ANX ended at once (ANX's `stdio.h` had glibc's buffering
   constants); a global's address held across a call was read from an unwritten stack slot.
 - ANX: two new blocks could get the same label (a jump to the wrong block).
+- `a += b` on a list or bytearray changes it in place on the Python host too, so other names for it see the
+  change (as Python; it made a copy), and `list += tuple` works.
+- Own runtime: a big integer shifted by 0 raised "shift count too large".
+- Own runtime: `next()` on a generator expression returned garbage (the expression was a list; it is an iterator
+  now, and `next()` of something that is not an iterator raises TypeError, as Python); `"x".startswith(tuple)`
+  read a tuple as text (garbage, never true).
+- Python host: `int.from_bytes`.
 
 ### Security
 - `app.run`, `netgame.host` and `hub.serve` open a port only with `--allow-net`: the default profile reaches the

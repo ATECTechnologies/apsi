@@ -21,6 +21,7 @@ from . import __version__
 import ast
 import io
 import os
+import sys
 import re
 import tokenize
 
@@ -254,6 +255,7 @@ def analyse(body, params=()):
 class Converter:
     def __init__(self, source, filename="<python>", base_dir=None, packages=None, out_path=None, vendored=False):
         self.vendored = vendored            # a module of a converted library: absolute imports never mean a sibling
+        self.self_names = set()             # names of `from . import me` in me.py: the module itself
         self.packages = packages            # a Packages: pure-Python libraries are converted with the program
         self.out_path = out_path            # where this module's .apsi is written (paths to converted libraries)
         self.source = source
@@ -775,6 +777,9 @@ class Converter:
             return None
         if self.vendored and not level:
             return None
+        if not level and self.base_dir and os.path.exists(os.path.join(self.base_dir, "__init__.py")) and \
+                module.split(".")[0] in getattr(sys, "stdlib_module_names", ()):
+            return None                             # in a package, `import types` is Python's types, not types.py
         base = self.base_dir
         for _ in range(max(0, level - 1)):
             base = os.path.dirname(base)
@@ -885,6 +890,10 @@ class Converter:
                     self.emit(f'import "{found}" as {tmp}', ind)
                     self._bind(a.asname or a.name, f"{tmp}.{a.name}", ind)
                     continue
+                if self._is_self(path):
+                    # `from . import values` inside values.py: the module itself; values.X is then plain X
+                    self.self_names.add(a.asname or a.name)
+                    continue
                 tmp = self.fresh("mod")
                 self.emit(f'import "{path}" as {tmp}', ind)
                 self._bind(a.asname or a.name, tmp, ind)
@@ -894,8 +903,10 @@ class Converter:
             self.emit(f'import "{local}" as {tmp}', ind)
             for a in s.names:
                 if a.name == "*":
+                    me = self._self_imports(local)
                     for n in self._public_names_local(local):
-                        self._bind(n, f"{tmp}.{n}", ind)
+                        # (a name the module bound to itself, `from . import values` in values.py: that module)
+                        self._bind(n, tmp if n in me else f"{tmp}.{n}", ind)
                     continue
                 sub = (self._package(f"{s.module}.{a.name}") if pkg_mode
                        else self._local(f"{s.module}.{a.name}", s.level) if s.module else None)
@@ -997,6 +1008,17 @@ class Converter:
         if os.path.basename(py) == "__init__.py" or not os.path.exists(py):
             py = os.path.join(self.base_dir, apsi_rel[:-5], "__init__.py") if not os.path.exists(py) else py
         return _public_names_file(py) or []
+
+    def _self_imports(self, apsi_rel):
+        """names a local module binds to itself (`from . import values` inside values.py)"""
+        py = self.pkg_sources.get(apsi_rel) or os.path.join(self.base_dir, apsi_rel[:-5] + ".py")
+        try:
+            tree = ast.parse(open(py, encoding="utf-8").read())
+        except (OSError, SyntaxError):
+            return set()
+        stem = os.path.splitext(os.path.basename(py))[0]
+        return {a.asname or a.name for st in tree.body if isinstance(st, ast.ImportFrom) and st.level == 1
+                and st.module is None for a in st.names if a.name == stem}
 
     def _defines(self, apsi_rel, name):
         py = self.pkg_sources.get(apsi_rel) or os.path.join(self.base_dir, apsi_rel[:-5] + ".py")
@@ -1160,7 +1182,16 @@ class Converter:
     def e_Name(self, n):
         return self.name(n.id), P_ATOM
 
+    def _is_self(self, path):
+        """the .apsi path (from this module) is this module's own file"""
+        if not self.filename or self.filename.startswith("<"):
+            return False
+        me = os.path.splitext(os.path.abspath(self.filename))[0]
+        return os.path.splitext(os.path.normpath(os.path.join(self.base_dir or ".", path)))[0] == me
+
     def e_Attribute(self, n):
+        if isinstance(n.value, ast.Name) and n.value.id in self.self_names:
+            return self.name(n.attr), P_ATOM
         v = self.ex(n.value, P_ATOM)
         if v[:1].isdigit():
             v = f"({v})"
@@ -1226,6 +1257,10 @@ class Converter:
     e_YieldFrom = e_Yield
 
     def e_Call(self, n):
+        if isinstance(n.func, ast.Name) and n.func.id == "__import__" and len(n.args) == 1 and not n.keywords and \
+                isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str) and "__import__" not in self.scope.declared:
+            m = n.args[0].value                        # __import__("os"): the module, as pyimport (native stand-ins)
+            return f"pyimport({q(m.split('.')[0])})", P_ATOM
         args = [self.ex(a, P_LAMBDA) if not isinstance(a, ast.GeneratorExp) or len(n.args) + len(n.keywords) > 1
                 else self._comp_inner(a) for a in n.args]
         for k in n.keywords:

@@ -381,6 +381,8 @@ class CodeGen:
             self.emit(f"{self.pytarget(t, scope)} {s.op}= {val}")
             return
         op = self.binop(s.op)
+        if s.op == "+" and not (self._scalar(s.value, scope) or self._scalar(t, scope) or isinstance(s.value, (A.Str, A.Num))):
+            op = lambda a, b: f"{HELPER_PREFIX}iadd({a}, {b})"     # a list or bytearray grows in place
         if isinstance(t, A.Name):
             cur = self.load(t.id, scope)
             py = self.store_target(t.id, scope)
@@ -1005,7 +1007,8 @@ class CodeGen:
             return
         if s.alias:
             b = self.declare(scope, s.alias)
-            self.emit(f"{b.py} = {HELPER_PREFIX}Namespace({os.path.basename(path)!r}, {tmp})")
+            self.emit(f"{b.py} = {HELPER_PREFIX}Namespace({os.path.basename(path)!r}, {tmp}, "
+                      f"{HELPER_PREFIX}module_vars({path!r}))")
             return
         from .parser import static_public
         with open(path, encoding="utf-8-sig") as fh:
@@ -2262,7 +2265,7 @@ class Compiled:
             f"{HELPER_PREFIX}unpack_failed": _unpack_failed,
             f"{HELPER_PREFIX}Range": RangeVal, f"{HELPER_PREFIX}as_unit": _as_unit,
             f"{HELPER_PREFIX}fmt": fmt, f"{HELPER_PREFIX}str": str, f"{HELPER_PREFIX}range": range,
-            f"{HELPER_PREFIX}approx": ops.approx, f"{HELPER_PREFIX}pm": ops.plusminus,
+            f"{HELPER_PREFIX}approx": ops.approx, f"{HELPER_PREFIX}pm": ops.plusminus, f"{HELPER_PREFIX}iadd": ops.iadd,
             f"{HELPER_PREFIX}attr": interp.get_attr, f"{HELPER_PREFIX}setattr": interp.set_attr,
             f"{HELPER_PREFIX}setidx": _setidx(interp),
             f"{HELPER_PREFIX}AssertionFailed": AssertionFailed,
@@ -2271,6 +2274,7 @@ class Compiled:
             f"{HELPER_PREFIX}namespace": lambda p: Namespace(p, interp.modules[p]),
             f"{HELPER_PREFIX}Namespace": Namespace,
             f"{HELPER_PREFIX}import_file": lambda p: interp.import_compiled(p),
+            f"{HELPER_PREFIX}module_vars": lambda p: interp.module_vars(p),
             f"{HELPER_PREFIX}pyimp": interp.py_import, f"{HELPER_PREFIX}pymem": interp.py_member,
             f"{HELPER_PREFIX}struct": rt.struct, f"{HELPER_PREFIX}shape_bind": rt.shape_bind,
             f"{HELPER_PREFIX}evolve": rt.evolve,
@@ -2349,10 +2353,10 @@ class Compiled:
                 if name and not f.name.startswith(HELPER_PREFIX):
                     err.trace.append(f"{name}()")
 
-    def exports(self):
+    def exports(self, private=False):
         out = {}
         for name, b in self.module_scope.names.items():
-            if not name.startswith("_") and b.py in self.globals:
+            if (private or not name.startswith("_")) and b.py in self.globals:
                 out[name] = self.globals[b.py]
         return out
 

@@ -1,0 +1,271 @@
+# Python's struct module in Apsi (a native program's pyimport("struct") / import struct).
+#
+# pack / unpack / pack_into / unpack_from / iter_unpack / calcsize and Struct, for the formats Python has:
+# byte order @ (native, aligned) = < > ! and the codes x c b B ? h H i I l L q Q n N P e f d s p, with
+# Python's range checks and errors (struct.error).
+
+class error(Exception):
+    pass
+
+let _SIZES = {"x": 1, "c": 1, "b": 1, "B": 1, "?": 1, "h": 2, "H": 2, "i": 4, "I": 4, "l": 4, "L": 4,
+              "q": 8, "Q": 8, "n": 8, "N": 8, "P": 8, "e": 2, "f": 4, "d": 8, "s": 1, "p": 1}
+let _NATIVE_SIZES = {"l": 8, "L": 8}             # (native "@" on 64-bit Linux and macOS: C's long is 8 bytes)
+let _SIGNED = {"b", "h", "i", "l", "q", "n"}
+
+fn _parse(fmt):
+    # [(code, count, size, offset)], total size, little-endian?
+    var order = "@"
+    var i = 0
+    if len(fmt) > 0 and fmt[0] in "@=<>!":
+        order = fmt[0]
+        i = 1
+    let little = order in "@=<"
+    var items = []
+    var off = 0
+    while i < len(fmt):
+        let ch = fmt[i]
+        if ch == " " or ch == "\t" or ch == "\n":
+            i += 1
+            continue
+        var count = 1
+        if ch >= "0" and ch <= "9":
+            var j = i
+            while j < len(fmt) and fmt[j] >= "0" and fmt[j] <= "9":
+                j += 1
+            count = int(fmt[i:j])
+            i = j
+            if i >= len(fmt):
+                raise error("repeat count given without format specifier")
+        let code = fmt[i]
+        i += 1
+        if not (code in _SIZES):
+            raise error("bad char in struct format")
+        if order != "@" and (code == "n" or code == "N" or code == "P"):
+            raise error("bad char in struct format")
+        let size = _NATIVE_SIZES[code] if order == "@" and code in _NATIVE_SIZES else _SIZES[code]
+        if order == "@" and code != "x" and code != "c" and code != "s" and code != "p" and size > 1:
+            let pad = (size - off % size) % size        # native: each field aligned to its size
+            off += pad
+        items.append((code, count, size, off))
+        off += size * count
+    return items, off, little
+
+fn calcsize(fmt):
+    let r = __st("size", fmt, none, 0)
+    if r != none:
+        return r
+    let p = _parse(fmt)
+    return p[1]
+
+fn _int_bytes(v, size, little, signed, code):
+    if isinstance(v, bool):
+        v = 1 if v else 0
+    if not isinstance(v, int):
+        raise error("required argument is not an integer")
+    let lo = -(1 << (8 * size - 1)) if signed else 0
+    let hi = (1 << (8 * size - 1)) - 1 if signed else (1 << (8 * size)) - 1
+    if v < lo or v > hi:
+        raise error(f"'{code}' format requires {lo} <= number <= {hi}")
+    var out = []
+    for k in range(size):
+        out.append((v >> (8 * k)) & 255)
+    if not little:
+        out.reverse()
+    return out
+
+fn _from_bytes(data, at, size, little, signed):
+    var v = 0
+    for k in range(size):
+        let byte = data[at + (k if little else size - 1 - k)]
+        v = v | (byte << (8 * k))
+    if signed and v >= (1 << (8 * size - 1)):
+        v = v - (1 << (8 * size))
+    return v
+
+fn _half_bits(x):
+    # IEEE half precision from a float (round to nearest even), as Python's "e"
+    let b = __f32_bits(x)
+    let sign = (b >> 16) & 0x8000
+    let e = ((b >> 23) & 255) - 127 + 15
+    var m = b & 0x7FFFFF
+    if ((b >> 23) & 255) == 255:
+        return sign | 0x7C00 | (0x200 if m != 0 else 0)
+    if e >= 31:
+        raise error("float too large to pack with e format")
+    if e <= 0:
+        if e < -10:
+            return sign
+        m = m | 0x800000
+        let shift = 14 - e
+        var h = m >> shift
+        let rest = m & ((1 << shift) - 1)
+        let half = 1 << (shift - 1)
+        if rest > half or (rest == half and (h & 1) == 1):
+            h += 1
+        return sign | h
+    var h = (e << 10) | (m >> 13)
+    let rest = m & 0x1FFF
+    if rest > 0x1000 or (rest == 0x1000 and (h & 1) == 1):
+        h += 1
+    return sign | h
+
+fn _half_value(h):
+    let sign = -1.0 if (h & 0x8000) != 0 else 1.0
+    let e = (h >> 10) & 31
+    let m = h & 1023
+    if e == 0:
+        return sign * float(m) * 2.0 ** -24
+    if e == 31:
+        return sign * (float("inf") if m == 0 else float("nan"))
+    return sign * (1.0 + float(m) / 1024.0) * 2.0 ** (e - 15)
+
+fn _pack_list(fmt, vals, name="pack"):
+    let p = _parse(fmt)
+    let items = p[0]
+    let little = p[2]
+    var need = 0
+    for it in items:
+        if it[0] != "x":
+            need += 1 if it[0] == "s" or it[0] == "p" else it[1]
+    if need != len(vals):
+        raise error(f"{name} expected {need} items for packing (got {len(vals)})")
+    var out = []
+    var k = 0
+    for it in items:
+        let code = it[0]
+        let count = it[1]
+        let size = it[2]
+        while len(out) < it[3]:
+            out.append(0)                               # (native alignment)
+        if code == "x":
+            for _ in range(count):
+                out.append(0)
+            continue
+        if code == "s" or code == "p":
+            if k >= len(vals):
+                raise error("pack expected more items for packing")
+            var b = list(bytes(vals[k]))
+            k += 1
+            if code == "p":
+                let n = min(len(b), count - 1, 255)
+                b = [n] + b[0:n]
+            b = b[0:count]
+            while len(b) < count:
+                b.append(0)
+            out = out + b
+            continue
+        for _ in range(count):
+            if k >= len(vals):
+                raise error("pack expected more items for packing")
+            let v = vals[k]
+            k += 1
+            if code == "c":
+                let bb = list(bytes(v))
+                if len(bb) != 1:
+                    raise error("char format requires a bytes object of length 1")
+                out.append(bb[0])
+            elif code == "?":
+                out.append(1 if v else 0)
+            elif code == "d":
+                out = out + _int_bytes(__f64_bits(float(v)), 8, little, true, "q")
+            elif code == "f":
+                out = out + _int_bytes(__f32_bits(float(v)), 4, little, false, "I")
+            elif code == "e":
+                out = out + _int_bytes(_half_bits(float(v)), 2, little, false, "H")
+            else:
+                out = out + _int_bytes(v, size, little, code in _SIGNED, code)
+    return out
+
+fn pack(fmt, *vals):
+    let r = __st("pack", fmt, none, 0, vals)            # the C fast path; none: not handled there
+    if r != none:
+        return r
+    return bytes(_pack_list(fmt, list(vals)))
+
+fn pack_into(fmt, buf, offset, *vals):
+    if offset >= 0 and __st("pack", fmt, buf, offset, vals) != none:
+        return none
+    let b = _pack_list(fmt, list(vals), "pack_into")
+    var at = offset if offset >= 0 else len(buf) + offset
+    if at < 0:
+        raise error(f"offset {offset} out of range for {len(buf)}-byte buffer")
+    if at + len(b) > len(buf):
+        raise error(f"pack_into requires a buffer of at least {len(b) + at} bytes for packing {len(b)} bytes at offset {at} (actual buffer size is {len(buf)})")
+    for k in range(len(b)):
+        buf[at + k] = b[k]
+    return none
+
+fn unpack_from(fmt, data, offset=0):
+    if offset >= 0:
+        let r = __st("unpack", fmt, data, offset)
+        if r != none:
+            return r
+    let p = _parse(fmt)
+    let items = p[0]
+    let total = p[1]
+    let little = p[2]
+    let at0 = offset if offset >= 0 else len(data) + offset
+    if at0 < 0:
+        raise error(f"offset {offset} out of range for {len(data)}-byte buffer")
+    if at0 + total > len(data):
+        raise error(f"unpack_from requires a buffer of at least {total + at0} bytes for unpacking {total} bytes at offset {at0} (actual buffer size is {len(data)})")
+    var out = []
+    for it in items:
+        let code = it[0]
+        let count = it[1]
+        let size = it[2]
+        var at = at0 + it[3]
+        if code == "x":
+            continue
+        if code == "s":
+            out.append(bytes([data[at + q] for q in range(count)]))
+            continue
+        if code == "p":
+            let n = min(data[at], count - 1)
+            out.append(bytes([data[at + 1 + q] for q in range(n)]))
+            continue
+        for _ in range(count):
+            if code == "c":
+                out.append(bytes([data[at]]))
+            elif code == "?":
+                out.append(data[at] != 0)
+            elif code == "d":
+                out.append(__bits_f64(_from_bytes(data, at, 8, little, false)))
+            elif code == "f":
+                out.append(__bits_f32(_from_bytes(data, at, 4, little, false)))
+            elif code == "e":
+                out.append(_half_value(_from_bytes(data, at, 2, little, false)))
+            else:
+                out.append(_from_bytes(data, at, size, little, code in _SIGNED))
+            at += size
+    return tuple(out)
+
+fn unpack(fmt, data):
+    let n = calcsize(fmt)
+    if len(data) != n:
+        raise error(f"unpack requires a buffer of {n} bytes")
+    return unpack_from(fmt, data, 0)
+
+fn iter_unpack(fmt, data):
+    let n = calcsize(fmt)
+    if n == 0 or len(data) % n != 0:
+        raise error(f"iterative unpacking requires a buffer of a multiple of {n} bytes")
+    return [unpack_from(fmt, data, k * n) for k in range(len(data) // n)]
+
+class Struct:
+    fn __init__(self, format):
+        self.format = format
+        self.size = calcsize(format)
+    fn pack(self, *vals):
+        return bytes(_pack_list(self.format, list(vals)))
+    fn pack_into(self, buf, offset, *vals):
+        let b = _pack_list(self.format, list(vals), "pack_into")
+        for k in range(len(b)):
+            buf[offset + k] = b[k]
+        return none
+    fn unpack(self, data):
+        return unpack(self.format, data)
+    fn unpack_from(self, data, offset=0):
+        return unpack_from(self.format, data, offset)
+    fn iter_unpack(self, data):
+        return iter_unpack(self.format, data)

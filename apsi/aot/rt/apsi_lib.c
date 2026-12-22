@@ -54,6 +54,122 @@ static double now_s(void) {                 /* wall-clock seconds since 1970 */
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
 #endif
 }
+/* the bits of floating-point numbers (struct.pack / unpack in Apsi, _py/struct.apsi): IEEE 754, as stored */
+/* struct's fast path: formats with an explicit byte order (< > = !) and the codes x c b B ? h H i I l L q Q f d s.
+   __st("unpack", fmt, data, offset) -> tuple; __st("pack", fmt, buffer, offset, values) writes into a bytearray
+   (buffer none: returns bytes). Anything else, or a value out of range, gives none and the Apsi code in
+   _py/struct takes over (with Python's errors). */
+static int st_item(const char *f, int64_t *i, int64_t *count, char *code) {
+    while (f[*i] == ' ' || f[*i] == '\t' || f[*i] == '\n') (*i)++;
+    if (!f[*i]) return 0;
+    int64_t c = -1; while (f[*i] >= '0' && f[*i] <= '9') { c = (c < 0 ? 0 : c * 10) + (f[*i] - '0'); (*i)++; if (c > 1 << 24) return -1; }
+    if (!f[*i]) return -1;
+    *code = f[(*i)++]; *count = c < 0 ? 1 : c; return 1;
+}
+static int st_size(char c) {
+    switch (c) { case 'x': case 'c': case 'b': case 'B': case '?': case 's': return 1; case 'h': case 'H': return 2;
+                 case 'i': case 'I': case 'l': case 'L': case 'f': return 4; case 'q': case 'Q': case 'd': return 8; default: return 0; }
+}
+static int64_t st_calc(const char *f) {
+    if (!(f[0] == '<' || f[0] == '>' || f[0] == '=' || f[0] == '!')) return -1;
+    int64_t i = 1, total = 0, count; char code; int r;
+    while ((r = st_item(f, &i, &count, &code)) == 1) { int sz = st_size(code); if (!sz) return -1; total += sz * count; }
+    return r < 0 ? -1 : total;
+}
+static int st_u64(AV v, uint64_t *out) {                    /* an Int (or bool) as 64 bits; 1 if it is one */
+    if (v.t == T_INT || v.t == T_BOOL) { *out = (uint64_t)v.i; return v.i < 0 ? 2 : 1; }
+    if (a_is(v, O_BIG)) { char *t = a_big_text(v); if (t[0] == '-' || strlen(t) > 20) { free(t); return 0; }
+        errno = 0; unsigned long long x = strtoull(t, NULL, 10); int ok = errno == 0; free(t); *out = (uint64_t)x; return ok; }
+    return 0;
+}
+BI(lb_st) {
+    (void)self; (void)kw;
+    if (n < 4 || !a_is(a[0], O_STR) || !a_is(a[1], O_STR) || a[3].t != T_INT) return A_NONE;
+    const char *op = ((AStr *)a[0].o)->s, *f = ((AStr *)a[1].o)->s; int64_t off = a[3].i;
+    int64_t total = st_calc(f); if (total < 0 || off < 0) return A_NONE;
+    int little = f[0] == '<' || f[0] == '=';
+    if (!strcmp(op, "unpack")) {
+        AV d = a[2]; if (a_is(d, O_BYTEARRAY)) d = ((ABArr *)d.o)->data;
+        if (!a_is(d, O_BYTES)) return A_NONE;
+        AStr *b = (AStr *)d.o; if (off + total > b->len) return A_NONE;
+        const unsigned char *p = (const unsigned char *)b->s + off;
+        AV out = a_list(0, NULL); int sp = a_ntmp; A_PUSH(out);
+        int64_t i = 1, count; char code;
+        while (st_item(f, &i, &count, &code) == 1) {
+            int sz = st_size(code);
+            if (code == 'x') { p += count; continue; }
+            if (code == 's') { a_list_append((AList *)out.o, a_bytes((const char *)p, count)); p += count; continue; }
+            for (int64_t k = 0; k < count; k++, p += sz) {
+                if (code == 'c') { a_list_append((AList *)out.o, a_bytes((const char *)p, 1)); continue; }
+                uint64_t u = 0; for (int j = 0; j < sz; j++) u |= (uint64_t)p[little ? j : sz - 1 - j] << (8 * j);
+                AV v;
+                switch (code) {
+                case 'f': { uint32_t w = (uint32_t)u; float x; memcpy(&x, &w, 4); v = a_float(x); break; }
+                case 'd': { double x; memcpy(&x, &u, 8); v = a_float(x); break; }
+                case '?': v = a_bool(u != 0); break;
+                case 'b': v = a_int((int8_t)u); break; case 'h': v = a_int((int16_t)u); break;
+                case 'i': case 'l': v = a_int((int32_t)u); break; case 'q': v = a_int((int64_t)u); break;
+                case 'Q': if (u >> 63) { char t[24]; snprintf(t, sizeof t, "%llu", (unsigned long long)u); v = a_big_parse(t); } else v = a_int((int64_t)u); break;
+                default: v = a_int((int64_t)u); break;
+                }
+                a_list_append((AList *)out.o, v);
+            }
+        }
+        AList *l = (AList *)out.o; AV t = a_tuple(l->len, l->v); a_ntmp = sp; return t;
+    }
+    if (!strcmp(op, "pack") && n >= 5 && (a_is(a[4], O_LIST) || a_is(a[4], O_TUPLE))) {
+        AList *vals = (AList *)a[4].o; int64_t k = 0;
+        unsigned char tmp[256]; unsigned char *buf; int own = 0;
+        if (a[2].t == T_NONE) { if (off) return A_NONE; buf = total <= 256 ? tmp : (unsigned char *)malloc((size_t)total + 1); own = total > 256; }
+        else { if (!a_is(a[2], O_BYTEARRAY)) return A_NONE; AStr *b = (AStr *)((ABArr *)a[2].o)->data.o; if (off + total > b->len) return A_NONE; buf = (unsigned char *)b->s; }
+        /* check every value first, so a failure leaves the buffer as it was (and the Apsi code raises) */
+        for (int pass = 0; pass < 2; pass++) {
+            unsigned char *p = buf + (a[2].t == T_NONE ? 0 : off); int64_t i = 1, count; char code; k = 0;
+            while (st_item(f, &i, &count, &code) == 1) {
+                int sz = st_size(code);
+                if (code == 'x') { if (pass) memset(p, 0, (size_t)count); p += count; continue; }
+                if (code == 's') {
+                    if (k >= vals->len) goto fail;
+                    AV v = vals->v[k++]; if (a_is(v, O_BYTEARRAY)) v = ((ABArr *)v.o)->data;
+                    if (!a_is(v, O_BYTES)) goto fail;
+                    if (pass) { AStr *sv = (AStr *)v.o; int64_t m = sv->len < count ? sv->len : count; memcpy(p, sv->s, (size_t)m); memset(p + m, 0, (size_t)(count - m)); }
+                    p += count; continue;
+                }
+                for (int64_t c = 0; c < count; c++, p += sz) {
+                    if (k >= vals->len) goto fail;
+                    AV v = vals->v[k++]; uint64_t u = 0;
+                    if (code == 'f' || code == 'd') {
+                        double x; if (v.t == T_FLOAT) x = v.f; else if (v.t == T_INT) x = (double)v.i; else goto fail;
+                        if (code == 'f') { float y = (float)x; if (isinf(y) && !isinf(x)) goto fail; uint32_t w; memcpy(&w, &y, 4); u = w; } else memcpy(&u, &x, 8);
+                    } else if (code == 'c') {
+                        if (!a_is(v, O_BYTES) || ((AStr *)v.o)->len != 1) goto fail; u = (unsigned char)((AStr *)v.o)->s[0];
+                    } else if (code == '?') { u = a_truthy(v) ? 1 : 0; }
+                    else {
+                        int r = st_u64(v, &u); if (!r) goto fail;
+                        int sgn = code == 'b' || code == 'h' || code == 'i' || code == 'l' || code == 'q';
+                        if (r == 2 && !sgn) goto fail;                                       /* negative into unsigned */
+                        if (sz < 8) { int64_t x = (int64_t)u;
+                            if (sgn ? (x < -(1LL << (8 * sz - 1)) || x >= (1LL << (8 * sz - 1))) : (u >> (8 * sz)) != 0) goto fail; }
+                        else if (sgn && r == 1 && !(v.t == T_INT || v.t == T_BOOL)) goto fail;    /* a big Int into q */
+                    }
+                    if (pass) for (int j = 0; j < sz; j++) p[little ? j : sz - 1 - j] = (unsigned char)(u >> (8 * j));
+                }
+            }
+            if (k != vals->len) goto fail;
+        }
+        if (a[2].t == T_NONE) { AV r = a_bytes((const char *)buf, total); if (own) free(buf); return r; }
+        return a_bool(1);
+    fail:
+        if (own) free(buf);
+        return A_NONE;
+    }
+    if (!strcmp(op, "size")) return a_int(total);
+    return A_NONE;
+}
+BI(lb_f64_bits) { (void)self; (void)kw; (void)n; double d = a[0].t == T_INT ? (double)a[0].i : a[0].f; int64_t r; memcpy(&r, &d, 8); return a_int(r); }
+BI(lb_bits_f64) { (void)self; (void)kw; (void)n; int64_t b = a[0].i; double d; memcpy(&d, &b, 8); return a_float(d); }
+BI(lb_f32_bits) { (void)self; (void)kw; (void)n; float f = (float)(a[0].t == T_INT ? (double)a[0].i : a[0].f); uint32_t r; memcpy(&r, &f, 4); return a_int((int64_t)r); }
+BI(lb_bits_f32) { (void)self; (void)kw; (void)n; uint32_t b = (uint32_t)a[0].i; float f; memcpy(&f, &b, 4); return a_float((double)f); }
 BI(lb_time) { (void)self; (void)kw; (void)n; (void)a; return a_float(now_s()); }
 static int64_t mono_ns(void) {             /* a steady clock in nanoseconds (for real-time loops) */
 #ifdef _WIN32
@@ -200,7 +316,7 @@ BI(lb_fs) {
     (void)self; (void)kw; const char *op = lib_str(a[0], "fs")->s, *path = lib_str(a[1], "fs")->s; struct stat st;
     /* apsi run's policy: the path as the host reads it (from the program's folder), checked; messages keep the text */
     int fm = !strcmp(op, "mkdir") || !strcmp(op, "remove") || !strcmp(op, "rmdir") || !strcmp(op, "rename") || !strcmp(op, "append")
-             || !strcmp(op, "writeb") ? 2 : 1;
+             || !strcmp(op, "writeb") || !strcmp(op, "chmod") ? 2 : 1;
     const char *rp = strcmp(op, "cwd") ? a_fs_path(path, fm, "file access") : path;
     if (!strcmp(op, "list")) {
         DIR *d = opendir(rp); if (!d) a_error("FileNotFoundError", "cannot list the folder '%s': %s", path, strerror(errno));
@@ -236,6 +352,16 @@ BI(lb_fs) {
         fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET); if (sz < 0) sz = 0;
         char *buf = (char *)malloc((size_t)sz + 1); size_t got = fread(buf, 1, (size_t)sz, f); fclose(f);
         AV r = a_bytes(buf, (int64_t)got); free(buf); return r;
+    }
+    if (!strcmp(op, "chmod")) {                                      /* Windows keeps only the read-only bit */
+        if (a[2].t != T_INT) a_error("TypeError", "chmod mode must be an integer"); int mode = (int)a[2].i;
+#ifdef _WIN32
+        int r = _chmod(rp, (mode & 0200) ? 0x0180 : 0x0100);
+#else
+        int r = chmod(rp, (mode_t)mode);
+#endif
+        if (r != 0) a_error("FileNotFoundError", "[Errno %d] %s: '%s'", errno, strerror(errno), path);
+        return A_NONE;
     }
     if (!strcmp(op, "writeb")) {
         AStr *d = lib_str(a[2], "fs"); FILE *f = a_fopen_w(rp, "wb"); if (!f) a_error("OSError", "cannot write '%s': %s", path, strerror(errno));
@@ -1732,9 +1858,9 @@ extern int a_argc; extern char **a_argv;
 #ifndef _WIN32
 extern char **environ;
 #endif
-BI(lb_argv) {                                /* the program's arguments after its own name */
-    (void)self; (void)kw; (void)n; (void)a; AV l = a_list(0, NULL); int sp = a_ntmp; A_PUSH(l);
-    for (int i = 1; i < a_argc; i++) a_list_append((AList *)l.o, a_str(a_argv[i]));
+BI(lb_argv) {                                /* the program's arguments after its own name; __argv(true) keeps the name */
+    (void)self; (void)kw; AV l = a_list(0, NULL); int sp = a_ntmp; A_PUSH(l);
+    for (int i = n > 0 && a_truthy(a[0]) ? 0 : 1; i < a_argc; i++) a_list_append((AList *)l.o, a_str(a_argv[i]));
     a_ntmp = sp; return l;
 }
 BI(lb_environ_names) {
@@ -1958,7 +2084,7 @@ BI(lb_subclass) {                                             /* __subclass(C, B
     if (!a_is(a[0], O_CLASS)) a_error("TypeError", "issubclass() arg 1 must be a class");
     if (a_is(a[1], O_TUPLE) || a_is(a[1], O_LIST)) { AList *l = (AList *)a[1].o; for (int64_t i = 0; i < l->len; i++) { AV r = lb_subclass(2, (AV[]){a[0], l->v[i]}, NULL, self); if (r.i) return r; } return a_bool(0); }
     if (!a_is(a[1], O_CLASS)) return a_bool(0);
-    for (AClass *c = (AClass *)a[0].o; c; c = c->base) if ((AObj *)c == a[1].o) return a_bool(1);
+    A_EACH_CLASS(c, (AClass *)a[0].o) if ((AObj *)c == a[1].o) return a_bool(1);
     return a_bool(0);
 }
 BI(lb_pymode) { (void)self; (void)kw; if (n) a_pymode = a_truthy(a[0]); return a_bool(a_pymode); }
@@ -2053,6 +2179,7 @@ BI(lb_disk_free) {
 
 static const TEnt lib_builtins[] = {
     {"__hash", lb_hash}, {"__pbkdf2", lb_pbkdf2}, {"__hmac", lb_hmac}, {"__b64enc", lb_b64enc}, {"__b64dec", lb_b64dec}, {"__crc32", lb_crc32},
+    {"__st", lb_st}, {"__f64_bits", lb_f64_bits}, {"__bits_f64", lb_bits_f64}, {"__f32_bits", lb_f32_bits}, {"__bits_f32", lb_bits_f32},
     {"__secure_eq", lb_secure_eq}, {"__encrypt", lb_encrypt}, {"__decrypt", lb_decrypt}, {"__new_key", lb_new_key}, {"__pq_seal_keypair", lb_pq_seal_keypair}, {"__pq_seal", lb_pq_seal}, {"__pq_open", lb_pq_open}, {"__pq_kem_keypair", lb_pq_kem_keypair}, {"__pq_encapsulate", lb_pq_encapsulate}, {"__pq_decapsulate", lb_pq_decapsulate}, {"__pq_sign_keypair", lb_pq_sign_keypair}, {"__pq_sign", lb_pq_sign}, {"__pq_verify", lb_pq_verify}, {"__key_from_password", lb_key_from_password}, {"__random_bytes", lb_random_bytes}, {"__secure_randint", lb_secure_randint},
     {"__password_hash", lb_password_hash}, {"__password_verify", lb_password_verify},
     {"__la", lb_la}, {"__fft", lb_fft}, {"__special", lb_special}, {"__conv2d", lb_conv2d}, {"__maxpool2d", lb_maxpool2d},

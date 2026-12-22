@@ -1,0 +1,37 @@
+# anx_cc: ANX's C compiler as a native program (anxc, llvmlite_ir and ANX x64 converted with `apsi convert`;
+# tools/native_anx.py puts the tree together). One C file to an ELF object, as apsi/aot/anx_build.py does.
+#
+# usage: anx_cc FILE.c OUT.o INCLUDE_DIR [--ir] [--quick] [NAME=VALUE ...]
+#   --ir      also writes OUT.o.ll (the module's IR text)
+#   --quick   as the runtime is built: one code shape per function, every pass on functions up to 20,000 instructions
+import sys
+import "anxc/__init__.apsi" as anxc
+import "native/x64.apsi" as x64
+let os = pyimport("os")
+if len(sys.argv) < 4:
+    print("usage: anx_cc FILE.c OUT.o INCLUDE_DIR [--ir] [--quick] [NAME=VALUE ...]")
+    sys.exit(2)
+let path = sys.argv[1]
+let out = sys.argv[2]
+let flags = [a for a in sys.argv[4:] if a.startswith("--")]
+var defines = {}
+for a in [x for x in sys.argv[4:] if not x.startswith("--")]:
+    let kv = a.split("=", 1)
+    defines[kv[0]] = int(kv[1]) if len(kv) > 1 else 1
+let m = anxc.compile_file(path, include_dirs=[sys.argv[3], os.path.dirname(os.path.abspath(path))], defines=defines)
+if "--ir" in flags:
+    with open(out + ".ll", "w") as fh:
+        fh.write(str(m))
+var exported = {}
+for f in m.functions:
+    if f.blocks and f.linkage not in ("internal", "private"):
+        exported[f.name] = f.name
+if "--quick" in flags:
+    os.environ["APSI_X64_PICK"] = "0"
+    os.environ.setdefault("APSI_X64_BIG", "20000")
+let obj = x64.compile_module(m, exported, fmt="elf", fma=x64.has_fma() if "--fma" in flags else false,
+                             avx="--avx" in flags, c_code=true)
+let tmp = out + ".tmp"
+with open(tmp, "wb") as fh:
+    fh.write(obj)
+os.replace(tmp, out)

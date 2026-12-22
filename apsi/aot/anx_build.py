@@ -267,6 +267,23 @@ def warm(cache_root, targets=None):
     return _t.time() - t0, len(jobs)
 
 
+def _link_outside(tool, objects, out):
+    """Link with another program (APSI_ANX_LD): the ANX linker built as a native program reads a JSON file of
+    {objects, out, entry, export_all} - the step that lets builds run without Python's linker."""
+    import json
+    import subprocess
+    import tempfile
+    fd, args = tempfile.mkstemp(suffix=".json", prefix="anx-ld-")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"objects": list(objects), "out": out, "libs": None, "entry": "main", "export_all": True}, fh)
+        r = subprocess.run([tool, args], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise LinkError(f"{tool}: {(r.stderr or r.stdout).strip()}")
+    finally:
+        os.unlink(args)
+
+
 def _compile_many(jobs, quick=False):
     """[(C file, object[, extra environment])] compiled side by side, one process each (as many at once as there
     are cores)"""
@@ -359,6 +376,8 @@ def build_exe(cfile, out, extra, cache_root, report=None, units=None, quick=Fals
         elif WINDOWS:
             from ..anxld import pe
             pe.link(objs + ready + rt, out, exports=pe.dll_exports(cache=os.path.join(cache_root, "anx-dll-exports.json")))
+        elif os.environ.get("APSI_ANX_LD"):
+            _link_outside(os.environ["APSI_ANX_LD"], objs + ready + rt, out)
         else:
             link(objs + ready + rt, out)
     except LinkError as e:

@@ -1,0 +1,15 @@
+# apsi-ld: ANX's ELF linker as a native program (the linker's modules converted with `apsi convert`).
+#
+#   apsi convert apsi/anxld -o OUT     then copy this file into OUT and
+#   apsi build --native OUT/apsi_ld.apsi -o apsi-ld
+#   APSI_ANX_LD=apsi-ld/apsi_ld apsi build --native prog.apsi     builds link with it
+#
+# usage: apsi_ld ARGS.json   (keys: objects, out, libs, entry, export_all)
+import json
+import sys
+use elf
+if len(sys.argv) != 2:
+    print("usage: apsi_ld ARGS.json")
+    sys.exit(2)
+let d = json.loads(open(sys.argv[1]).read())
+elf.link(d["objects"], d["out"], libs=d.get("libs"), entry=d.get("entry", "main"), export_all=d.get("export_all", true))

@@ -1,0 +1,29 @@
+# Python's types module for native programs: MappingProxyType (a read-only view of a dict) and SimpleNamespace.
+
+class MappingProxyType:
+    fn __init__(self, mapping):
+        self._m = mapping
+    fn __getitem__(self, k) = self._m[k]
+    fn __setitem__(self, k, v):
+        raise TypeError("'mappingproxy' object does not support item assignment")
+    fn __delitem__(self, k):
+        raise TypeError("'mappingproxy' object does not support item deletion")
+    fn __contains__(self, k) = k in self._m
+    fn __iter__(self) = iter(self._m)
+    fn __len__(self) = len(self._m)
+    fn __eq__(self, other) = self._m == (other._m if isinstance(other, MappingProxyType) else other)
+    fn __repr__(self) = f"mappingproxy({self._m!r})"
+    fn get(self, k, default=none) = self._m.get(k, default)
+    fn keys(self) = self._m.keys()
+    fn values(self) = self._m.values()
+    fn items(self) = self._m.items()
+    fn copy(self) = dict(self._m)
+
+class SimpleNamespace:
+    fn __init__(self, **kw):
+        for k in kw:
+            setattr(self, k, kw[k])
+    fn __eq__(self, other) = isinstance(other, SimpleNamespace) and vars(self) == vars(other)
+    fn __repr__(self):
+        let parts = [f"{k}={v!r}" for k, v in vars(self).items()]
+        return "namespace(" + ", ".join(parts) + ")"

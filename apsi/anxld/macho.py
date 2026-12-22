@@ -230,8 +230,12 @@ def link(objects, out=None, entry="main", stack=256 << 20, ident=None, min_macos
                 rels.append((kind, base + off, typ, target, add))
     imports, got, stubs = [], [], []
 
+    seen = {}                                                 # id(list) -> its items, so need() is O(1)
+
     def need(lst, n):
-        if n not in lst:
+        have = seen.setdefault(id(lst), set())
+        if n not in have:
+            have.add(n)
             lst.append(n)
     for kind, off, typ, target, add in rels:
         if arm:                                                # (every GOT reference has a slot, own symbols too)

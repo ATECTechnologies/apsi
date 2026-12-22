@@ -55,7 +55,10 @@ typedef struct AFunc {
     int ndef; AV *defaults;               /* defaults of the last ndef parameters */
     int nreq;                             /* positional parameters without a default (-1: unknown) */
 } AFunc;
-typedef struct AClass { AObj h; AStr *name; struct AClass *base; ADict *attrs; int nfields; AStr **fields; int is_struct; int has_setattr; int has_descr; } AClass;
+typedef struct AClass { AObj h; AStr *name; struct AClass *base; ADict *attrs; int nfields; AStr **fields; int is_struct; int has_setattr; int has_descr;
+                       struct AClass **mro; struct AClass **bases; int nbases; int bkind; } AClass;   /* bkind: O_DICT / O_LIST / O_SET for class C(dict) */   /* mro: Python's C3 order, this class first, NULL at the end */
+/* each class of c's method resolution order, c first (one base: c, its base, ...; several: C3, as Python) */
+#define A_EACH_CLASS(x, c) for (AClass **x##_p = (c) ? ((AClass *)(c))->mro : NULL, *x = x##_p ? *x##_p : NULL; x; x = *++x##_p)
 typedef struct AInst { AObj h; AClass *cls; ADict *attrs; } AInst;
 typedef struct ABound { AObj h; AV self, fn; } ABound;
 typedef struct ARange { AObj h; int64_t start, stop, step; } ARange;
@@ -198,8 +201,8 @@ A_CC void a_setitem(AV o, AV i, AV v);
 A_CC AV a_getitem2(AV o, AV i, AV j);          /* x[i, j]: 2-d tensors without a tuple */
 A_CC void a_setitem2(AV o, AV i, AV j, AV v);
 A_CC void a_delitem(AV o, AV i);
-A_CC AV a_getattr(AV o, const char *name);
-A_CC void a_setattr(AV o, const char *name, AV v);
+A_CC AV a_getattr(AV o, const char *name); A_CC AV a_inst_base(AV o);
+A_CC void a_setattr(AV o, const char *name, AV v); A_CC void a_delattr(AV o, const char *name);
 A_CC AV a_call(AV f, int n, AV *args, ADict *kw);
 A_CC AV a_iter(AV o);
 A_CC int a_next(AV it, AV *out);
@@ -269,7 +272,7 @@ A_CC AV a_coro_new(AFunc *fn, AFnCode body, int n, AV *args, ADict *kw);   /* an
 A_CC AV a_await(AV x);
 A_CC AV a_gen_step(AV g, AV send);
 A_CC int a_is_coro(AV v);   /* a generator function's call */
-A_CC AV a_yield(AV v);                                                   /* yield v: the value sent back in */
+A_CC AV a_yield_from(AV src); A_CC AV a_yield(AV v);                                                   /* yield v: the value sent back in */
 A_CC int a_match_type(AV v, const char *t);
 A_CC AV a_match_field(AV v, int i);
 A_CC AV a_list_of(AV v);
@@ -279,7 +282,7 @@ A_CC AV a_cload_table(const ACSym *table);   /* the C sources built into this pr
 A_CC void *a_csym(AV lib, const char *name);
 A_CC double a_c_f64(AV v); A_CC int64_t a_c_i64(AV v); A_CC const char *a_c_str(AV v);
 A_CC void *a_tensor_ptr(AV v, int kind, const char *what);
-A_CC AV a_module(const char *name, int n, const char **names, AV *vals);
+A_CC void a_module_fill(AV m, int n, const char **names, AV *vals); A_CC void a_class_ready(AV cls); A_CC AV a_module(const char *name, int n, const char **names, AV *vals);
 A_CC uint64_t a_rand_u64(void); A_CC double a_rand_f(void); A_CC double a_rand_n(void); A_CC void a_seed(uint64_t x); A_CC int64_t a_rand_int(int64_t lo, int64_t hi); A_CC AV a_ellipsis(void); A_CC FILE *a_fopen_w(const char *path, const char *mode);
 extern AV (*a_tensor_random)(int kind, int n, AV *shape, AV lo, AV hi);           /* o.name, AttributeError if missing */
 

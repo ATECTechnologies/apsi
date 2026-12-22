@@ -15,6 +15,16 @@ class _Environ:
     fn __setitem__(self, k, v):
         __setenv(k, v)
     fn keys(self) = __environ_names()
+    fn setdefault(self, k, default=none):
+        let v = getenv(k)
+        if v != none:
+            return v
+        __setenv(k, default)
+        return default
+    fn items(self) = [(k, getenv(k)) for k in __environ_names()]
+    fn values(self) = [getenv(k) for k in __environ_names()]
+    fn __iter__(self) = iter(__environ_names())
+    fn __len__(self) = len(__environ_names())
 let environ = _Environ()
 fn getenv(k, default=none):
     let v = __builtin("getenv")(k)
@@ -35,6 +45,13 @@ fn unlink(p):
     __fs("remove", p)
 fn rename(a, b):
     __fs("rename", a, b)
+fn replace(a, b):
+    # rename over an existing file (Windows' rename refuses that)
+    if __fs("isfile", b) and __fs("isfile", a):
+        __fs("remove", b)
+    __fs("rename", a, b)
+fn chmod(p, mode):
+    __fs("chmod", p, mode)
 fn cpu_count() = __cpu_count()
 
 class _Path:

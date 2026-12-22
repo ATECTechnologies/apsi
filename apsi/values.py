@@ -235,8 +235,10 @@ class RangeVal:
 
 
 class Namespace:
-    def __init__(self, name, members):
+    def __init__(self, name, members, private=None):
         self.members = dict(members)
+        # a file's module (`import "f.apsi" as m`): its _private names too, as Python's m._name (not in dir())
+        self.private = private if private is not None else {}
         # members as instance attributes: `math.sqrt` is a plain dict lookup, not a __getattr__ call per access
         self.__dict__.update((k, v) for k, v in self.members.items()
                              if isinstance(k, str) and k != "members" and not k.startswith("__"))

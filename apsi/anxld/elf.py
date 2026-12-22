@@ -164,8 +164,12 @@ def link(objects, out, libs=None, entry="main", export_all=True):
     got = []                                                  # names with a GOT entry
     plt = []                                                  # imported functions called directly
 
+    seen = {}                                                 # id(list) -> its items, so need() is O(1)
+
     def need(lst, n):
-        if n not in lst:
+        have = seen.setdefault(id(lst), set())
+        if n not in have:
+            have.add(n)
             lst.append(n)
 
     def sym_of(i, si):
@@ -425,8 +429,9 @@ def link(objects, out, libs=None, entry="main", export_all=True):
                 continue
             (loc if bind == 0 else glob_).append((name, typ, base[kind] + off + value, size, kind))
     sec_of = {"text": 1, "rodata": 1, "data": 2, "bss": 2}
+    loc_set = set(loc)
     for name, typ, value, size, kind in loc + glob_:
-        bind = 0 if (name, typ, value, size, kind) in loc else 1
+        bind = 0 if (name, typ, value, size, kind) in loc_set else 1
         no = len(strtab)
         strtab.extend(name.encode() + b"\0")
         symtab += struct.pack("<IBBHQQ", no, (bind << 4) | typ, 0, sec_of[kind], value, size)

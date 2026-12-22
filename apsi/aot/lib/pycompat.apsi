@@ -28,7 +28,7 @@ fn frozenset(xs=[]):
     __setraw(f, "s", set(xs))
     return f
 fn ascii(x) = repr(x)
-fn vars(o) = __rec_dict(o) if __is_rec(o) else {}
+fn vars(o) = __rec_dict(o) if __is_rec(o) else o.__dict__          # (live, as Python: the object's or class's own)
 fn delattr(o, name):
     raise AttributeError(f"delattr('{name}') is not available in native programs")
 class property:

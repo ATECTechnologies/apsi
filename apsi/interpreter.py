@@ -106,7 +106,7 @@ _PENDING = [False]          # any A.Declare ran (then block-level definitions lo
 
 
 class Env:
-    __slots__ = ("vars", "consts", "parent", "module", "pending")
+    __slots__ = ("vars", "consts", "parent", "module", "pending", "all_vars")
 
     def __init__(self, parent=None):
         self.vars = {}
@@ -611,6 +611,7 @@ class Interpreter:
             self.dir_stack.pop()
         env = Env(self.globals)
         env.vars.update(comp.exports())
+        env.all_vars = lambda: comp.exports(private=True)     # m._name of `import "f" as m`, as Python
         env.module = comp.module
         return env
 
@@ -717,6 +718,12 @@ class Interpreter:
                 pass
 
         _sys.meta_path.insert(0, _Finder())
+
+    def module_vars(self, path):
+        """every top-level name of an imported file (after import_compiled / _file_public ran it)"""
+        env = self.module_cache[os.path.abspath(os.path.normpath(path))]
+        every = getattr(env, "all_vars", None)
+        return every() if every is not None else env.vars
 
     def import_compiled(self, path):
         path = os.path.abspath(os.path.normpath(path))    # one module per file, however the path is spelled
@@ -937,6 +944,8 @@ class Interpreter:
 
     def ex_AugAssign(self, s, env):
         fn = IOPS[s.op] if s.op in ("|", "&", "<<", ">>", "^") else BINOPS[s.op]
+        if s.op == "+":
+            fn = ops.iadd      # as Python (and the native engine): a list or bytearray grows in place
         t = s.target
         rhs = self.eval(s.value, env)
         if isinstance(t, A.Name):
@@ -1510,7 +1519,7 @@ class Interpreter:
         if s.names is not None:
             return self._bind_names(s, public, s.path, env)
         if s.alias:
-            env.define(s.alias, Namespace(os.path.basename(path), public))
+            env.define(s.alias, Namespace(os.path.basename(path), public, self.module_vars(path)))
         else:
             for k, v in public.items():
                 env.define(k, v)
@@ -2123,6 +2132,8 @@ class Interpreter:
         if isinstance(obj, Namespace):
             if name in obj.members:
                 return obj.members[name]
+            if name.startswith("_") and name in getattr(obj, "private", {}):
+                return obj.private[name]
             from .errors import did_you_mean
             err = NameErr(f"module '{obj.name}' has no member '{name}'" + did_you_mean(name, obj.members))
             err.focus = "." + name

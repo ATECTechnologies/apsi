@@ -6,6 +6,7 @@ Every value the program holds lives in a slot of its function's frame (locals fi
 frames are chained for the collector, so collection can run at any safe point (function entry, loop back edges).
 Variables captured by inner functions live in cells. Exceptions are setjmp / longjmp handlers that also undo
 frames and the runtime's temporary roots."""
+import copy
 import os
 import re
 
@@ -43,7 +44,7 @@ def _builtin_names():
     exc = re.search(r"a_exc_names\[A_NEXC\] = \{(.*?)\};", src, re.S).group(1)
     names |= set(re.findall(r'"([A-Za-z]+)"', exc))
     return names | {"cload", "ptr_f64", "ptr_f32", "ptr_i64", "ptr_i32", "ptr_u8", "ptr_void", "void", "cstr", "u8",
-                    "u16", "u32", "u64", "i8", "i16"} | {"pi", "e", "inf", "nan", "Ellipsis", "Error", "IOError", "EnvironmentError", "f64", "fp64", "f32", "fp32",
+                    "u16", "u32", "u64", "i8", "i16"} | {"pi", "e", "inf", "nan", "Ellipsis", "object", "Error", "IOError", "EnvironmentError", "f64", "fp64", "f32", "fp32",
                     "f16", "fp16", "bf16", "i64", "i32", "int8", "uint8", "int4"}
 
 
@@ -180,7 +181,8 @@ PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/colle
              "itertools": "_py/itertools", "typing": "_py/typing", "dataclasses": "_py/dataclasses", "copy": "_py/copy",
              "sys": "_py/sys", "random": "_py/random", "heapq": "_py/heapq", "bisect": "_py/bisect", "string": "_py/string",
              "operator": "_py/operator", "json": "_py/json", "time": "_py/time", "abc": "_py/abc",
-             "statistics": "_py/statistics", "os": "_py/os", "os.path": "_py/os", "re": "_py/re"}
+             "statistics": "_py/statistics", "os": "_py/os", "os.path": "_py/os", "re": "_py/re", "struct": "_py/struct",
+             "types": "_py/types", "contextlib": "_py/contextlib"}
 
 # C types in cload(...).fn(name, [types], result): C spelling, AV -> C, C -> AV
 FFI = {
@@ -325,8 +327,18 @@ def _mangle_private(body, cls):
     """Python's private names: inside class C, obj.__x is obj._C__x (`use pycompat`)."""
     def walk(n, cls):
         if isinstance(n, A.ClassDef):
-            for x in n.body:
-                walk(x, n.name.lstrip("_") or n.name)
+            own = n.name.lstrip("_") or n.name
+
+            def private(name):
+                return isinstance(name, str) and name.startswith("__") and not name.endswith("__")
+            for x in n.body:                            # the definitions too: def __new(...) is _C__new
+                if isinstance(x, A.FnDef) and private(x.name):
+                    x.name = f"_{own}{x.name}"
+                elif isinstance(x, A.Let):
+                    x.targets = [f"_{own}{t}" if private(t) else t for t in x.targets]
+                elif isinstance(x, A.FieldDef) and private(x.name):
+                    x.name = f"_{own}{x.name}"
+                walk(x, own)
             for x in (n.bases or []) + (n.decorators or []):
                 walk(x, cls)
             return
@@ -345,6 +357,44 @@ def _mangle_private(body, cls):
                 walk(x, cls)
     for st in body:
         walk(st, cls)
+
+
+def _local_class_super(body):
+    """In a class made inside a function, super() becomes super(C, first_param): the method then reads C through
+    a closure (C is a local of the function, not a global). Classes at module level keep super() as it is."""
+    def fix(e, cls, me):
+        if isinstance(e, A.Call) and isinstance(e.func, A.Name) and e.func.id == "super" and not e.args and not e.kwargs:
+            e.args = [A.Name(cls, line=e.line, col=e.col), A.Name(me, line=e.line, col=e.col)]
+        if isinstance(e, (A.FnDef, A.ClassDef, A.Lambda)):
+            return                                       # (their own super() is theirs)
+        if isinstance(e, A.AST):
+            for f in e._fields:
+                fix(getattr(e, f), cls, me)
+        elif isinstance(e, (list, tuple)):
+            for x in e:
+                fix(x, cls, me)
+
+    def walk(n, in_fn):
+        if isinstance(n, A.ClassDef):
+            for x in n.body:
+                if in_fn and isinstance(x, A.FnDef) and x.params and not x.is_expr:
+                    for st in x.body:
+                        fix(st, n.name, x.params[0].name)
+                elif in_fn and isinstance(x, A.FnDef) and x.params:
+                    fix(x.body, n.name, x.params[0].name)
+                walk(x, in_fn)
+            return
+        if isinstance(n, A.FnDef):
+            for x in (n.body if isinstance(n.body, list) else [n.body]):
+                walk(x, True)
+            return
+        if isinstance(n, A.AST):
+            for f in n._fields:
+                walk(getattr(n, f), in_fn)
+        elif isinstance(n, (list, tuple)):
+            for x in n:
+                walk(x, in_fn)
+    walk(body, False)
 
 
 class Analyzer:
@@ -373,6 +423,7 @@ class Analyzer:
         self.pyc = is_python_mode(prog)          # `use pycompat`: Python's late-binding closures, no per-iteration copy
         if self.pyc:
             _mangle_private(prog.body, None)
+        _local_class_super(prog.body)
         self.block(prog.body, mod)
         self.resolve_plain(mod)
         self.resolve(mod)
@@ -564,6 +615,9 @@ class Analyzer:
             self.block(s.body, sc)
         elif k == "Use":
             for n in self.use_names(s):
+                sc.bind(n)
+        elif k == "Import":
+            for n in self.use_names(s):                   # (the generator answers for `import "file"` too)
                 sc.bind(n)
         elif k == "Match":
             self.expr(s.subject, sc)
@@ -819,6 +873,9 @@ class CGen:
 
     def __init__(self, filename="<program>", source=""):
         self.filename = filename
+        self.import_chain = []   # files of `import "file"` being compiled, innermost last
+        self.uses_mo = False     # an `import "file" as m`: the program keeps module objects (MO)
+        self.py_mods = {}        # name -> (module, its names) of `let name = pyimport("m")` with a native stand-in
         self.source = source
         self.fns = []
         self.consts = {}         # (kind, value) -> index in K
@@ -907,7 +964,9 @@ class CGen:
         lib = os.path.join(os.path.dirname(__file__), "lib", s.path.replace(".", os.sep) + ".apsi")
         if s.py and s.path in PY_NATIVE:
             lib = os.path.join(os.path.dirname(__file__), "lib", PY_NATIVE[s.path].replace("/", os.sep) + ".apsi")
-        if os.path.isfile(lib) and (not s.py or s.path in PY_NATIVE) and local_module(s.path, self.base_dir) is None:
+        if s.py and s.path in PY_NATIVE and os.path.isfile(lib):
+            return ("local", os.path.abspath(lib))          # pyimport("types") is Python's, never a types.apsi nearby
+        if os.path.isfile(lib) and not s.py and local_module(s.path, self.base_dir) is None:
             return ("local", os.path.abspath(lib))
         if s.path in NATIVE_MODULES and not s.py:
             return ("native", s.path, NATIVE_MODULES[s.path])
@@ -930,6 +989,8 @@ class CGen:
                           f"{', '.join(have)}, and the program's own files. `apsi run` has every module.", s)
 
     def use_names(self, s):
+        if isinstance(s, A.Import):
+            return self.import_names(s)
         if s.path == "ffi" and not s.py:
             return [a for n, a in (s.names or []) if a and a != n]
         r = self.resolve_use(s)
@@ -944,6 +1005,72 @@ class CGen:
             names = list(static_public(parse(fh.read())))
         return names + ([s.path] if "." not in s.path and s.path not in names and s.path not in BUILTINS
                         and s.path not in prelude_names() else [])
+
+    def import_path(self, s):
+        """the file of `import "file.apsi"`: relative to the importing file, one module however it is spelled"""
+        p = s.path if os.path.isabs(s.path) else os.path.join(self.base_dir or ".", s.path)
+        p = os.path.abspath(os.path.normpath(p))
+        if not os.path.isfile(p):
+            raise NativeError(f"cannot find file '{s.path}'", s)
+        return p
+
+    def import_names(self, s):
+        if s.names is not None:
+            return [a or n for n, a in s.names]
+        if s.alias:
+            return [s.alias]
+        from ..parser import parse, static_public
+        with open(self.import_path(s), encoding="utf-8-sig") as fh:
+            return list(static_public(parse(fh.read())))
+
+    def module_names(self, path):
+        """every top-level name of a module file (for the module object of `import "f" as m`)"""
+        from ..parser import parse, static_names
+        with open(path, encoding="utf-8-sig") as fh:
+            return static_names(parse(fh.read()))
+
+    def s_Import(self, s):
+        path = self.import_path(s)
+        top = self.fn is None or str(getattr(self.fn, "name", "")).startswith("<module")
+        # an import inside a function runs when it is called, once the module around it has started: a new chain
+        saved = self.import_chain
+        if not top:
+            self.import_chain = [None]
+        chain = ([os.path.abspath(self.filename)] if self.import_chain[:1] != [None] else []) + \
+            [p for p in self.import_chain if p]
+        if path in chain:                                   # (as the Python host says it)
+            loop = chain[chain.index(path):] + [path]
+            self.import_chain = saved
+            raise NativeError("circular import: " + " -> ".join(os.path.basename(p) for p in loop)
+                              + "; move the shared code into a third file that both import", s)
+        self.import_chain = self.import_chain + [path]
+        try:
+            mid, cname, pub = self.local_module(path)
+        finally:
+            self.import_chain = saved
+        self.emit(f"if (!M[{mid}]) {{ M[{mid}] = 1; {cname}(NULL, 0, NULL, NULL); }}")
+        vals = [(n, f"a_gload(G[{self.gslot(n, mid)}], {cstr(n)})") for n in pub]
+        if s.names is not None:
+            every = self.module_names(path)
+            for n, a in s.names:
+                if n not in pub and n not in every:
+                    raise NativeError(f"'{s.path}' has no '{n}'", s)
+                self.store(a or n, f"a_gload(G[{self.gslot(n, mid)}], {cstr(n)})")
+            return
+        if s.alias:
+            # one live-ish module object per file: filled at every import, after the body has run, from the
+            # names bound so far (inside an import cycle a module can be imported before it is complete)
+            names = self.module_names(path)
+            self.uses_mo = True
+            arr = ", ".join(cstr(n) for n in names) or "NULL"
+            slots = ", ".join(f"G[{self.gslot(n, mid)}]" for n in names) or "A_NONE"
+            self.emit(f"{{ static const char *nm[] = {{{arr}}}; if (MO[{mid}].t != T_OBJ) MO[{mid}] = "
+                      f"a_module({cstr(os.path.basename(s.path))}, 0, NULL, NULL); "
+                      f"a_module_fill(MO[{mid}], {len(names)}, nm, (AV[]){{{slots}}}); }}")
+            self.store(s.alias, f"MO[{mid}]")
+            return
+        for n, v in vals:
+            self.store(n, v)
 
     def local_module(self, path):
         if path in self.local_mods:
@@ -966,9 +1093,15 @@ class CGen:
         self.fn = None
         self.mod_id = mid
         self.base_dir = os.path.dirname(path)
-        self.analyzer = Analyzer(self.use_names)
-        self.mod_scope = self.analyzer.run(prog)
-        self.function_body(cname, self.mod_scope, f"<module {os.path.basename(path)}>", None, prog.body, None)
+        try:
+            self.analyzer = Analyzer(self.use_names)
+            self.mod_scope = self.analyzer.run(prog)
+            self.function_body(cname, self.mod_scope, f"<module {os.path.basename(path)}>", None, prog.body, None)
+        except NativeError as e:
+            if not getattr(e, "file", None):               # say which file: the error is in an imported module
+                e.file = path
+                e.args = (f"{path}: {e.args[0]}",)
+            raise
         self.fn, self.mod_scope, self.analyzer, self.mod_id, self.base_dir = saved
         self.compiling.discard(path)
         return self.local_mods[path]
@@ -1092,6 +1225,8 @@ class CGen:
         out.append(f"static AV G[{max(1, len(self.globals))}];")
         out.append(f"static AV K[{max(1, len(self.consts))}];")
         out.append(f"static char M[{self.n_mods + 1}];")
+        if self.uses_mo:
+            out.append(f"static AV MO[{self.n_mods + 1}];                /* module objects of import \"file\" as m */")
         for fn in self.fns:
             out.append(f"static A_CC AV {fn.cname}(AFunc *self, int n, AV *args, ADict *kw);")
         out.append("#include <stdint.h>")
@@ -1126,6 +1261,8 @@ class CGen:
         out.append(f"    for (int i = 0; i < {max(1, len(self.globals))}; i++) {{ G[i].tw = 255; G[i].i = 0; }}")
         out.append(f"    a_root(G, {max(1, len(self.globals))});")
         out.append(f"    a_root(K, {max(1, len(self.consts))});")
+        if self.uses_mo:
+            out.append(f"    a_root(MO, {self.n_mods + 1});")
         for line in self.const_init:
             out.append("    " + line)
         out.append(f"    {main.cname}(NULL, 0, NULL, NULL);")
@@ -1324,9 +1461,26 @@ class CGen:
                         self.store(t, "a_undef()")
             return
         if len(s.targets) == 1:
-            self.assign_pattern(s.targets[0], self.expr(s.value))
+            t, v = s.targets[0], s.value
+            if isinstance(t, str) and isinstance(v, A.Call) and isinstance(v.func, A.Name) and v.func.id == "pyimport" \
+                    and len(v.args) == 1 and isinstance(v.args[0], A.Str) and v.args[0].value in PY_NATIVE \
+                    and self.mod_id in (0, None) and (self.fn is None or str(self.fn.name).startswith("<module")):
+                # let m = pyimport("contextlib"): what the native stand-in has is known, so m.name it lacks is
+                # found now (and apsi run takes the Python host) instead of failing while the program runs
+                r = self.resolve_use(A.Use(v.args[0].value, None, None, True))
+                if r[0] == "local":
+                    self.py_mods[t] = (v.args[0].value, set(self.module_names(r[1])))
+            self.assign_pattern(t, self.expr(v))
             return
         self.assign_many(s.targets, s.value)
+
+    def py_mod_check(self, e):
+        """m.name of a native stand-in module (see s_Let) that it does not have: needs the Python host"""
+        if isinstance(e, A.Attr) and isinstance(e.obj, A.Name) and e.obj.id in self.py_mods and \
+                not (e.name.startswith("__") and e.name.endswith("__")) and self.where(e.obj.id)[0] == "global":
+            mod, names = self.py_mods[e.obj.id]
+            if e.name not in names:
+                raise NativeError(f"{mod}.{e.name} is not in native programs' {mod} (it needs Python)", e)
 
     def assign_many(self, targets, value):
         if isinstance(value, A.TupleLit) and len(value.items) == len(targets) and \
@@ -1980,10 +2134,48 @@ if {done}:
             self.emit(f"a_dict_set(((AClass *){c}.o)->attrs, {self.k_str(m.name)}, {fv});")
             self.fn.t = t0
 
+    def class_scoped(self, e, cls_name, so_far):
+        """e with each name the class body defined above it read from the class (Python: a class body sees its
+        own names; functions and comprehensions inside it do not)"""
+        if not so_far:
+            return e
+
+        def walk(x):
+            if isinstance(x, A.Name):
+                if x.id in so_far:
+                    return A.Attr(A.Name(cls_name, line=x.line, col=x.col), x.id, None, line=x.line, col=x.col)
+                return x
+            if isinstance(x, (A.Lambda, A.ListComp, A.DictComp, A.SetComp, A.GenExp)):
+                if isinstance(x, A.Lambda):
+                    return x
+                y = copy.copy(x)
+                y.iter = walk(x.iter)                   # (only the first iterable is in the class's scope)
+                return y
+            if isinstance(x, A.AST):
+                y = copy.copy(x)
+                for f in x._fields:
+                    setattr(y, f, walk(getattr(x, f)))
+                return y
+            if isinstance(x, list):
+                return [walk(v) for v in x]
+            if isinstance(x, tuple):
+                return tuple(walk(v) for v in x)
+            return x
+        return walk(e)
+
     def s_ClassDef(self, s):
-        if len(s.bases) > 1:
-            raise NativeError("a class with several bases is not supported by the native backend yet", s)
-        base = self.hold(self.expr(s.bases[0])) if s.bases else "A_NONE"
+        if any(isinstance(b, A.Name) and b.id == "object" for b in s.bases) and "object" not in self.mod_scope.bound:
+            # class C(object): every class starts from the root already (Python 2 style, common in libraries)
+            s = copy.copy(s)
+            s.bases = [b for b in s.bases if not (isinstance(b, A.Name) and b.id == "object")]
+        if s.kwargs:                            # class C(metaclass=M) / class keywords: Python's object model
+            raise NativeError(f"class {s.name}(... {', '.join(k for k, _ in s.kwargs)}=...): class keywords "
+                              f"(metaclasses) need the Python host", s)
+        if len(s.bases) > 1:                    # class C(A, B): a tuple of bases, ordered by C3 as in Python
+            items = [self.hold(self.expr(b)) for b in s.bases]
+            base = self.hold(f"a_tuple({len(items)}, (AV[]){{{', '.join(items)}}})")
+        else:
+            base = self.hold(self.expr(s.bases[0])) if s.bases else "A_NONE"
         fields = [x.name for x in s.body if isinstance(x, A.FieldDef)]
         has_init = any(isinstance(x, A.FnDef) and x.name == "__init__" for x in s.body)
         is_struct = int(bool(fields) and not has_init)
@@ -1992,6 +2184,7 @@ if {done}:
         self.emit(f"{{ static const char *fl[] = {{{arr or 'NULL'}}}; {c} = a_class({cstr(s.name)}, {base}, "
                   f"{is_struct}, {len(fields) if is_struct else 0}, fl); }}")
         self.store(s.name, c)
+        so_far = set()                          # names the class body has defined (@name.setter reads them)
         for item in s.body:
             t0 = self.fn.t
             if isinstance(item, A.FnDef):
@@ -1999,25 +2192,33 @@ if {done}:
                                         item.body if item.is_expr else None, f"{s.name}.{item.name}")
                 for d in reversed(item.decorators or []):
                     dname = d.id if isinstance(d, A.Name) else None
-                    if dname in ("staticmethod",):
-                        continue
-                    dv = self.expr(d)
+                    if dname in ("staticmethod",) and "staticmethod" not in self.mod_scope.bound:
+                        continue                         # (with `use pycompat` it is a real staticmethod)
+                    dv = self.expr(self.class_scoped(d, s.name, so_far))   # @packed.setter: the class's own
                     t2 = self.tmp()
                     self.emit(f"{t2} = a_call({dv}, 1, &{fv}, NULL);")
                     fv = t2
                 self.emit(f"a_dict_set(((AClass *){c}.o)->attrs, {self.k_str(item.name)}, {fv});")
+                so_far.add(item.name)
             elif isinstance(item, A.FieldDef):
                 if item.value is not None:
-                    v = self.expr(item.value)
+                    v = self.expr(self.class_scoped(item.value, s.name, so_far))
                     self.emit(f"a_dict_set(((AClass *){c}.o)->attrs, {self.k_str(item.name)}, {v});")
+                    so_far.add(item.name)
             elif isinstance(item, A.Let) and item.value is not None and len(item.targets) == 1 and \
                     isinstance(item.targets[0], str):
-                v = self.expr(item.value)
+                v = self.expr(self.class_scoped(item.value, s.name, so_far))   # name = property(_get, _set)
                 self.emit(f"a_dict_set(((AClass *){c}.o)->attrs, {self.k_str(item.targets[0])}, {v});")
-            elif isinstance(item, A.Assign) and isinstance(item.target, A.Name):
-                v = self.expr(item.value)
-                self.emit(f"a_dict_set(((AClass *){c}.o)->attrs, {self.k_str(item.target.id)}, {v});")
+                so_far.add(item.targets[0])
+            elif isinstance(item, A.Assign) and isinstance(item.target, A.Name) and \
+                    all(isinstance(t, A.Name) for t in (item.more or [])):
+                v = self.hold(self.expr(self.class_scoped(item.value, s.name, so_far)))
+                for t in [item.target] + list(item.more or []):      # e_add = e_sub = _bin: each of them
+                    self.emit(f"a_dict_set(((AClass *){c}.o)->attrs, {self.k_str(t.id)}, {v});")
+                    so_far.add(t.id)
             self.fn.t = t0
+        if s.bases:                             # a base's __init_subclass__ (as Python, once the body is done)
+            self.emit(f"a_class_ready({c});")
         for d in reversed(s.decorators or []):
             dv = self.expr(d)
             t2 = self.tmp()
@@ -2039,9 +2240,8 @@ if {done}:
         return self.hold(f"a_await({self.expr(e.value)})")
 
     def e_YieldExpr(self, e):
-        if e.from_:
-            self.s_Yield(A.Yield(e.value, True))
-            return "A_NONE"
+        if e.from_:                                   # r = yield from g(): g's return value
+            return self.hold(f"a_yield_from({self.expr(e.value)})")
         v = self.expr(e.value) if e.value is not None else "A_NONE"
         return self.hold(f"a_yield({v})")
 
@@ -2211,6 +2411,9 @@ if {done}:
                 self.emit(f"a_delitem({o}, {i});")
             elif isinstance(t, A.Name):
                 self.store(t.id, "a_undef()")            # read again: NameError (UnboundLocalError in a function)
+            elif isinstance(t, A.Attr):
+                o = self.hold(self.expr(t.obj))
+                self.emit(f"a_delattr({o}, {cstr(t.name)});")
             else:
                 raise NativeError("cannot delete this", t)
 
@@ -2359,8 +2562,12 @@ finally:
         if isinstance(v, bool):
             return f"a_bool({int(v)})"
         if isinstance(v, int):
-            if not -(2 ** 63) <= v < 2 ** 63:
-                raise NativeError("integer constant does not fit in 64 bits", e)
+            if not -(2 ** 63) <= v < 2 ** 63:         # a big Int: made once at start-up, as any constant
+                key = ("big", v)
+                if key not in self.consts:
+                    self.consts[key] = len(self.consts)
+                    self.const_init.append(f'K[{self.consts[key]}] = a_big_parse("{v}");')
+                return f"K[{self.consts[key]}]"
             return f"a_int({v}LL)" if abs(v) > 2 ** 31 else f"a_int({v})"
         f = float(v)
         if f != f:
@@ -2405,6 +2612,10 @@ finally:
     def e_Name(self, e):
         if e.id == "__name__" and self.where("__name__")[0] in ("builtin", "global") and "__name__" not in self.mod_scope.bound:
             return self.k_str("__main__" if self.mod_id in (0, None) else os.path.splitext(os.path.basename(self.mod_info[self.mod_id][0]))[0])
+        if e.id == "__file__" and "__file__" not in self.mod_scope.bound and self.where("__file__")[0] in ("builtin", "global"):
+            # the module's source file, as Python's __file__ (where it was when the program was built)
+            path = self.filename if self.mod_id in (0, None) else self.mod_info[self.mod_id][0]
+            return self.k_str(os.path.abspath(path))
         return self.load(e.id, e)
 
     def e_FStr(self, e):
@@ -2639,7 +2850,8 @@ finally:
         return r
 
     def e_GenExp(self, e):
-        return self.e_ListComp(e)             # natively a generator expression is evaluated eagerly
+        # natively a generator expression is evaluated eagerly; what it gives is an iterator (next() works)
+        return self.hold(f"a_iter({self.e_ListComp(e)})")
 
     def e_SetComp(self, e):
         r = self.tmp()
@@ -2675,6 +2887,9 @@ finally:
                 raise NativeError(f"unknown unit u.{e.name}", e)
             scale, dim = found
             return self.e_Num(A.Num(1, "1", (e.name, scale, dim)))
+        if self.is_super(e.obj):                        # super().name as a value
+            return self.super_attr(e.obj, e.name, e)
+        self.py_mod_check(e)
         o = self.expr(e.obj)
         return self.hold_at(e, f"a_attrk({o}, {self.k_str(e.name)})", getattr(e, "ncol", None) or e.col)
 
@@ -2805,12 +3020,11 @@ finally:
             return self.hold(f"a_builtin({cstr(name)}, cthunk{k}, a_int((int64_t)(intptr_t)a_csym({lib}, {cstr(name)})))")
         meth = None
         # super().name(...) inside a method
-        if isinstance(f, A.Attr) and isinstance(f.obj, A.Call) and isinstance(f.obj.func, A.Name) and \
-                f.obj.func.id == "super" and not f.obj.args:
-            cls_name, self_name = self.method_owner(e)
-            fv = self.hold(f"a_super_attr({self.load(self_name)}, {self.load(cls_name)}, {cstr(f.name)})")
+        if isinstance(f, A.Attr) and self.is_super(f.obj):
+            fv = self.super_attr(f.obj, f.name, e)
         elif isinstance(f, A.Attr) and not (isinstance(f.obj, A.Name) and f.obj.id == "u"):
             # obj.method(...): a method found on the class is called with obj first, without making a bound method
+            self.py_mod_check(f)
             meth = (self.hold(self.expr(f.obj)), self.k_str(f.name))
             fv = None
         else:
@@ -2846,6 +3060,19 @@ finally:
         if meth is not None:
             return self.hold(f"a_callattr({meth[0]}, {meth[1]}, {len(e.args)}, &S[T+{base}], {kw})")
         return self.hold(f"a_call({fv}, {len(e.args)}, &S[T+{base}], {kw})")
+
+    def is_super(self, e):
+        """super() or super(Class, obj), and `super` is the built-in"""
+        return isinstance(e, A.Call) and isinstance(e.func, A.Name) and e.func.id == "super" and \
+            len(e.args) in (0, 2) and not e.kwargs and "super" not in self.mod_scope.bound
+
+    def super_attr(self, call, name, node):
+        if call.args:                                    # super(Class, obj): Class's next in type(obj)'s order
+            c = self.hold(self.expr(call.args[0]))
+            o = self.hold(self.expr(call.args[1]))
+            return self.hold(f"a_super_attr({o}, {c}, {cstr(name)})")
+        cls_name, self_name = self.method_owner(node)
+        return self.hold(f"a_super_attr({self.load(self_name)}, {self.load(cls_name)}, {cstr(name)})")
 
     def method_owner(self, node):
         """For super(): the class being defined and the method's first parameter."""

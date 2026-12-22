@@ -845,6 +845,18 @@ def gradient(u, dx, axis=0):
 
 
 # ------------------------------------------------------------- comparisons
+def iadd(a, b):
+    """a += b as Python does it: a list or bytearray is extended in place (aliases see it); anything else is a + b."""
+    t = type(a)
+    if t is list and not isinstance(b, (str, bytes, bytearray)):
+        a += b
+        return a
+    if t is bytearray and isinstance(b, (bytes, bytearray, memoryview)):
+        a += b
+        return a
+    return a + b
+
+
 def approx(a, b, rel=1e-6, atol=1e-12):
     if isinstance(a, Quantity) or isinstance(b, Quantity):
         da, db = dim_of(a), dim_of(b)

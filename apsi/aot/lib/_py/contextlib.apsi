@@ -1,0 +1,51 @@
+# Python's contextlib for native programs: contextmanager (a generator as a with-block), suppress, nullcontext,
+# closing.
+
+class _GeneratorCM:
+    fn __init__(self, gen):
+        self._gen = gen
+    fn __enter__(self):
+        return next(self._gen)
+    fn __exit__(self, typ, value, tb):
+        if typ is none:
+            try:
+                next(self._gen)
+            except StopIteration:
+                return false
+            raise RuntimeError("generator didn't stop")
+        try:
+            self._gen.throw(value)
+        except StopIteration:
+            return true
+        except BaseException as e:
+            if e is value:
+                return false
+            raise
+        raise RuntimeError("generator didn't stop after throw()")
+
+fn contextmanager(f):
+    fn make(*args, **kw):
+        return _GeneratorCM(f(*args, **kw))
+    return make
+
+class suppress:
+    fn __init__(self, *kinds):
+        self._kinds = tuple(kinds)
+    fn __enter__(self):
+        return none
+    fn __exit__(self, typ, value, tb):
+        return typ is not none and isinstance(value, self._kinds)
+
+class nullcontext:
+    fn __init__(self, enter_result=none):
+        self._r = enter_result
+    fn __enter__(self) = self._r
+    fn __exit__(self, *exc) = false
+
+class closing:
+    fn __init__(self, thing):
+        self._t = thing
+    fn __enter__(self) = self._t
+    fn __exit__(self, *exc):
+        self._t.close()
+        return false
