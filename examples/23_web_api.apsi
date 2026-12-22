@@ -72,9 +72,8 @@ test "endpoints work without a network":
     let y = app.handle("POST", "/predict", {"x": [0.25]}).body["y"][0]
     assert abs(y - 1.0) < 0.1
 
-if testing():
-    pass  # apsi test: do not start the real server
-elif "net" not in permissions():
-    print("run with --allow-net to start the server")
-else:
-    app.run(host="127.0.0.1", port=8080, workers=16)
+if not testing():  # apsi test: do not start the real server
+    try:
+        app.run(host="127.0.0.1", port=8080, workers=16)
+    except PermissionError:
+        print("run with --allow-net to start the server")

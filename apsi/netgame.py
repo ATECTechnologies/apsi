@@ -117,8 +117,9 @@ def _key(key):
 class Endpoint:
     def __init__(self, server, host, port, max_players, key, game, interp):
         if interp is not None:
-            from .security import check_net
-            check_net(interp, host or "0.0.0.0", port, "netgame.host() (listening)" if server else "netgame.connect()")
+            from .security import check_net, check_listen
+            (check_listen if server else check_net)(interp, host or "0.0.0.0", port,
+                                                    "netgame.host() (listening)" if server else "netgame.connect()")
         L = _load()
         self.server = server
         self.id = L.ng_open(1 if server else 0, (host or "").encode(), int(port), int(max_players),

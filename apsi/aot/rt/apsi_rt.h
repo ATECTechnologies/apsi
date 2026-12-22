@@ -85,6 +85,7 @@ typedef struct { const char *name; const unsigned char *data; int64_t size; } AE
 void a_embed_register(const AEmbed *table, int n);
 const unsigned char *a_embedded(const char *path, int64_t *size);
 void a_net_check(const char *host, int64_t port, const char *what);
+void a_listen_check(const char *host, int64_t port, const char *what);
 void a_net_ip_check(const char *host, const char *ip, int linklocal, int priv, const char *what);
 void a_env_check(const char *name);
 void a_py_need(const char *what, int all);

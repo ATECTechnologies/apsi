@@ -1,3 +1,4 @@
+# parity: skip a window by default (tests/test_gfx.py checks it: one frame off screen, saved as a PNG)
 # Materials: textures with mipmaps, normal maps, parallax bricks, light from a sky panorama, sun shadows and a
 # post pass (tone mapping, vignette) that keeps every pixel as sharp as it was drawn.
 #   apsi run examples/gfx_materials.apsi            a window (Escape quits)

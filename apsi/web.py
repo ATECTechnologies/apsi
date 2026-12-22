@@ -805,8 +805,8 @@ class App:
         uses one per CPU this process may run on. Each process has its own memory: share state through a
         database, memory.store() or rooms only within one process."""
         if self.interp is not None:
-            from .security import check_net
-            check_net(self.interp, host, int(port), "app.run() (listening)")
+            from .security import check_listen
+            check_listen(self.interp, host, int(port), "app.run() (listening)")
         if workers:
             self.workers = int(workers)
         ssl_ctx = None

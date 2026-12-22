@@ -1,3 +1,4 @@
+# parity: skip opens a window and runs until it is closed (APSI_DEMO_FRAMES=N with --allow-env: N frames, then it stops)
 # Gem Run - a small 3D game to try drawing and physics in Apsi.
 #   W A S D / arrows  move (relative to the camera)        Space  jump (hold: higher; land on a hunter: stomp)
 #   Shift             dash (stuns a hunter it hits)        Q / E  turn the camera

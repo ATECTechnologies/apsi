@@ -302,6 +302,16 @@ def resolve_checked(interp, host, port, what="network access"):
     return ips
 
 
+def check_listen(interp, host, port=None, what="listening"):
+    """A server: the default profile reaches the internet but opens no port; --allow-net (any form) does."""
+    pol = _policy(interp)
+    if pol.net is ALL and pol.block_private:
+        alt = f" or --allow-net=:{port}" if port and int(port) > 0 else ""
+        raise PermissionErr(f"{what} needs --allow-net: the default reaches the internet but opens no port to "
+                            f"others; run with --allow-net{alt}{_hint('net')}")
+    check_net(interp, host, port, what)
+
+
 def check_net(interp, host, port=None, what="network access"):
     pol = _policy(interp)
     if pol.net == []:

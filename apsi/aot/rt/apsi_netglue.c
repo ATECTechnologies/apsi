@@ -5,7 +5,8 @@ BI(lb_ng_open) {                                       /* __ng_open(server, host
     int server = a_truthy(a[0]);
     const char *host = a[1].t == T_NONE ? "" : STR(a[1])->s;
     int64_t port = a[2].i;
-    if (a_policy_on()) a_net_check(*host ? host : "0.0.0.0", port, server ? "netgame.host() (listening)" : "netgame.connect()");
+    if (server) a_listen_check(*host ? host : "0.0.0.0", port, "netgame.host() (listening)");
+    else if (a_policy_on()) a_net_check(*host ? host : "0.0.0.0", port, "netgame.connect()");
     uint8_t k[32], *kp = NULL;
     if (a[4].t != T_NONE) {                            /* any length: SHA3-256 of it (as apsi/netgame.py) */
         if (!a_is(a[4], O_BYTES) && !a_is(a[4], O_STR)) a_error("TypeError", "netgame: key is Bytes or a Str, not %s", a_tname(a[4]));

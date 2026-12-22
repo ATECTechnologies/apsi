@@ -144,7 +144,7 @@ fn lambert(r1, r2, tof, mu=MU_EARTH, prograde=true):
     while f_of(z) < 0.0 or y_of(z) < 0.0:                # the start: where the time of flight is first reached
         z = z + 0.1
         if z > 4.0 * pi * pi:
-            fail("space.lambert: no transfer orbit found for this time of flight")
+            raise ValueError("space.lambert: no transfer orbit found for this time of flight")
     var lo = z - 0.1
     var hi = z
     while y_of(lo) < 0.0:

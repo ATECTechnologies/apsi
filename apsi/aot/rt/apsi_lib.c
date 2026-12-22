@@ -1278,8 +1278,7 @@ static const char *nkids_note(int nproc) { return nproc > 1 ? " (in this process
 /* __http_serve(host, port, handler, options): runs until Ctrl+C (or SIGTERM); returns the number of requests served */
 BI(lb_http_serve) {
     (void)self; (void)kw; const char *host = lib_str(a[0], "serve")->s; int64_t port = a[1].i; AV opt = n > 3 ? a[3] : A_NONE;
-    if (a_policy_on()) a_net_check(host, port, "app.run() (listening)");     /* as apsi run */
-    else a_need(A_PERM_NET, "serving HTTP");
+    a_listen_check(host, port, "app.run() (listening)");                    /* as apsi run */
     Srv S = {a[2], 1 << 20, 10, 30, 15, 1, 0, A_NONE, 20.0, 16 << 20, 0.5, 0, 0, 1000}; int64_t maxc = 10000; const char *tls_cert = NULL, *tls_key = NULL; int tls_on = 0;
     int nproc = 1, is_child = 0;
     if (a_is(opt, O_DICT)) {

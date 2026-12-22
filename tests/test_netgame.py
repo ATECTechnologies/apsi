@@ -46,6 +46,6 @@ def test_compiled_program_speaks_the_same(tmp_path):
     b = subprocess.run([sys.executable, "-m", "apsi", "build", "--native", os.path.join(HERE, "chat.apsi"), "-o",
                         str(out)], cwd=ROOT, capture_output=True, text=True, timeout=900)
     assert b.returncode == 0, b.stderr[-2000:]
-    r = subprocess.run([str(out / "chat")], capture_output=True, text=True, timeout=300)
+    r = subprocess.run([str(out / "chat"), "--allow-net"], capture_output=True, text=True, timeout=300)
     assert r.returncode == 0, r.stderr
     assert r.stdout.splitlines() == WANT

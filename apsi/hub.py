@@ -1455,8 +1455,8 @@ def module(interp=None):
         /metrics). background=true returns the server (url, stop()) instead of serving until Ctrl+C."""
         from . import ai_server
         if interp is not None:
-            from .security import check_net
-            check_net(interp, str(host), int(port), "hub.serve()")
+            from .security import check_listen
+            check_listen(interp, str(host), int(port), "hub.serve() (listening)")
         return ai_server.serve(model, host, int(port), api_key, name, int(max_queue), int(max_tokens),
                                float(timeout.v if hasattr(timeout, "v") else timeout), bool(background), bool(log))
 

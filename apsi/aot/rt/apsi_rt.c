@@ -5081,6 +5081,22 @@ void a_net_check(const char *host, int64_t port, const char *what) {
     if (port >= 0) a_error("PermissionError", "%s: '%s:%lld' is not in --allow-net (%s)", what, host, (long long)port, t);
     a_error("PermissionError", "%s: '%s' is not in --allow-net (%s)", what, host, t);
 }
+/* a server (a listening port): the default profile reaches the internet but opens no port; --allow-net does */
+static _Noreturn void listen_refused(const char *what, int64_t port) {
+    char alt[64] = "";
+    if (port > 0) snprintf(alt, sizeof alt, " or --allow-net=:%lld", (long long)port);
+    a_error("PermissionError", "%s needs --allow-net: the default reaches the internet but opens no port to others; "
+            "run with --allow-net%s", what, alt);
+}
+void a_listen_check(const char *host, int64_t port, const char *what) {
+    if (pol.on) {
+        if (pol.net.all && pol.priv) listen_refused(what, port);   /* (the default profile's wildcard) */
+        a_net_check(host, port, what);
+        return;
+    }
+    a_need(A_PERM_NET, what);
+    if (!(a_perm & A_PERM_LAN) && (a_perm & A_PERM_ALL) != A_PERM_ALL) listen_refused(what, port);
+}
 /* security.resolve_checked: an address a wildcard grant must not reach (metadata, link-local; private under strict) */
 void a_net_ip_check(const char *host, const char *ip, int linklocal, int priv, const char *what) {
     if (!pol.on && (linklocal || priv) && (a_perm & A_PERM_NET) && !(a_perm & A_PERM_LAN) && (a_perm & A_PERM_ALL) != A_PERM_ALL)

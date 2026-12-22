@@ -1,3 +1,4 @@
+# parity: skip opens a window and runs until it is closed (APSI_DEMO_FRAMES=N with --allow-env: N frames, then it stops)
 # Ember Caves - a 2D platformer in Apsi with the Kenney Pixel Platformer art (CC0, assets/kenney_pixel_platformer,
 # read by gfx.image), lit by the shader: lit by the sun (a day passes in four minutes,
 # shafts of light under overhangs), torches, lava, glowing
