@@ -351,6 +351,193 @@ def dom_frontiers(f, idom, rpo):
 
 
 # --------------------------------------------------------------------------------------------------- mem2reg
+# ------------------------------------------------------------------------------- LLVM vectors as ANX's own
+_VSCRATCH = {}
+
+
+def _vfn(name, nargs):
+    """a declaration of one of ANX's vector operations (llvm.anx.*: memory to memory, see x64.vector_mem)"""
+    from .._vendor import llvmlite_ir as ir
+    f = _VSCRATCH.get(name)
+    if f is None:
+        m = _VSCRATCH.get("") or ir.Module("anx-vectors")
+        _VSCRATCH[""] = m
+        ptr = ir.IntType(8).as_pointer()
+        args = [ptr] * nargs if not name.startswith("llvm.anx.vsplat.") else [ptr, ir.DoubleType()]
+        f = ir.Function(m, ir.FunctionType(ir.VoidType(), args), name=name)
+        _VSCRATCH[name] = f
+    return f
+
+
+def vectors_to_memory(f):
+    """LLVM vectors of doubles (<N x double>: what the compiler makes of jammed loops) as ANX's vector operations:
+    every vector value gets 8N bytes of the frame, and + - * / sqrt, loads, stores, broadcasts and lanes become
+    llvm.anx.* operations on that memory (vaddpd ... on ymm registers), lane by lane the same IEEE operations as
+    the scalar code. Anything else of a vector type: Unsupported, and the function is made without vectors."""
+    from .._vendor.llvmlite_ir import types as T
+    from .._vendor import llvmlite_ir as ir
+
+    def vec(t):
+        return _tn(t) == "VectorType"
+    if not any(vec(i.type) or any(vec(getattr(o, "type", None)) for o in i.operands)
+               or (i.opname == "getelementptr" and vec(getattr(i, "source_etype", None)))
+               or (i.opname == "alloca" and vec(getattr(i, "allocated_type", None)))
+               for b in f.blocks for i in b.instructions):
+        return False
+    from .x64 import Unsupported
+    if os.environ.get("APSI_X64_VECMEM") != "1":
+        # (each vector in memory: lanes written one by one and read whole stall the store forwarding, so this
+        # is slower than the scalar lanes; kept for the day ANX keeps vectors in ymm registers)
+        raise Unsupported("vectors (APSI_X64_VECMEM=1 lowers them to memory)")
+    i8p = T.IntType(8).as_pointer()
+    dbl = T.DoubleType()
+    i64 = T.IntType(64)
+    entry = f.blocks[0]
+    slots, new_allocas = {}, []
+
+    def size_of(t):
+        if not (vec(t) and _tn(t.element) == "DoubleType"):
+            raise Unsupported(f"vector {t}")
+        return 8 * t.count
+
+    def frame(nbytes):
+        at = T.ArrayType(T.IntType(8), nbytes)
+        a = Instr("alloca", [], T.PointerType(at), allocated_type=at, align=32)
+        a.parent = entry
+        new_allocas.append(a)
+        return a
+
+    def undef(v):
+        return isinstance(v, Constant) and (v.constant is UNDEF or "undef" in str(v.constant) or
+                                            "poison" in str(v.constant))
+
+    out = {}                                      # id(block) -> new instruction list
+    replaced = {}                                 # id(scalar value) -> value (extractelement)
+    for b in f.blocks:
+        lst = []
+
+        def emit(i):
+            i.parent = b
+            lst.append(i)
+            return i
+
+        def call(name, args):
+            return emit(Instr("call", args, T.VoidType(), callee=_vfn(name, len(args))))
+
+        def loc(v, nbytes):                       # the memory holding vector v
+            if id(v) in slots:
+                return slots[id(v)]
+            if isinstance(v, Constant):
+                c = v.constant
+                m = frame(nbytes)
+                if c is None or undef(v) or str(c) in ("zeroinitializer", "0"):
+                    call(f"llvm.anx.vzero.{nbytes}", [m])
+                    return m
+                vals = c if isinstance(c, (list, tuple)) else None
+                if vals is None:
+                    raise Unsupported(f"vector constant {c}")
+                for k, e in enumerate(vals):
+                    g = emit(Instr("getelementptr", [m, Constant(i64, 8 * k)], i8p, source_etype=T.IntType(8)))
+                    q = emit(Instr("bitcast", [g], dbl.as_pointer()))
+                    x = e if hasattr(e, "type") else Constant(dbl, e)
+                    emit(Instr("store", [x, q], T.VoidType()))
+                return m
+            raise Unsupported("vector value from elsewhere")
+
+        for i in b.instructions:
+            op = i.opname
+            i.operands = [replaced.get(id(o), o) for o in i.operands]
+            if op == "alloca" and vec(getattr(i, "allocated_type", None)):
+                n = size_of(i.allocated_type)
+                at = T.ArrayType(T.IntType(8), n)
+                i.allocated_type, i.type, i.align = at, T.PointerType(at), max(getattr(i, "align", 0) or 0, 32)
+                lst.append(i)
+                continue
+            if op == "getelementptr" and vec(getattr(i, "source_etype", None)):
+                i.source_etype = T.ArrayType(dbl, i.source_etype.count)      # (the same size: 8N bytes)
+                lst.append(i)
+                continue
+            if op == "load" and vec(i.type):
+                n = size_of(i.type)
+                m = slots[id(i)] = frame(n)
+                call(f"llvm.anx.vcopy.{n}", [m, i.operands[0]])
+                continue
+            if op == "store" and vec(i.operands[0].type):
+                n = size_of(i.operands[0].type)
+                call(f"llvm.anx.vcopy.{n}", [i.operands[1], loc(i.operands[0], n)])
+                continue
+            if op in ("fadd", "fsub", "fmul", "fdiv") and vec(i.type):
+                n = size_of(i.type)
+                m = slots[id(i)] = frame(n)
+                call(f"llvm.anx.vop.{op[1:]}.f64.{n}", [m, loc(i.operands[0], n), loc(i.operands[1], n)])
+                continue
+            if op == "fneg" and vec(i.type):
+                n = size_of(i.type)
+                m = slots[id(i)] = frame(n)
+                neg = frame(n)
+                call(f"llvm.anx.vsplat.f64.{n}", [neg, Constant(dbl, -1.0)])
+                call(f"llvm.anx.vop.mul.f64.{n}", [m, loc(i.operands[0], n), neg])
+                continue
+            if op == "call" and vec(i.type) and getattr(i.callee, "name", "").startswith("llvm.sqrt.v"):
+                n = size_of(i.type)
+                m = slots[id(i)] = frame(n)
+                call(f"llvm.anx.vsqrt.f64.{n}", [m, loc(i.operands[0], n)])
+                continue
+            if op == "insertelement":
+                n = size_of(i.type)
+                v0, x, k = i.operands
+                kk = const_int(k)
+                if kk is None:
+                    raise Unsupported("insertelement at a run-time lane")
+                m = slots[id(i)] = frame(n)
+                if not undef(v0):
+                    call(f"llvm.anx.vcopy.{n}", [m, loc(v0, n)])
+                g = emit(Instr("getelementptr", [m, Constant(i64, 8 * kk)], i8p, source_etype=T.IntType(8)))
+                q = emit(Instr("bitcast", [g], dbl.as_pointer()))
+                emit(Instr("store", [x, q], T.VoidType()))
+                continue
+            if op == "extractelement":
+                v0, k = i.operands
+                kk = const_int(k)
+                if kk is None:
+                    raise Unsupported("extractelement at a run-time lane")
+                n = size_of(v0.type)
+                g = emit(Instr("getelementptr", [loc(v0, n), Constant(i64, 8 * kk)], i8p, source_etype=T.IntType(8)))
+                q = emit(Instr("bitcast", [g], dbl.as_pointer()))
+                ld = emit(Instr("load", [q], dbl))
+                replaced[id(i)] = ld
+                continue
+            if op == "shufflevector":
+                v1, _v2, mask = i.operands
+                ms = mask.constant if isinstance(mask, Constant) else None
+                lanes = [const_int(e) if hasattr(e, "type") else e for e in ms] if isinstance(ms, (list, tuple)) \
+                    else ([0] * i.type.count if str(ms) in ("zeroinitializer", "0", "None") else None)
+                if lanes is None or any(x != 0 for x in lanes):
+                    raise Unsupported("shufflevector other than a broadcast")
+                n = size_of(i.type)
+                m = slots[id(i)] = frame(n)
+                n1 = size_of(v1.type)
+                g = emit(Instr("bitcast", [loc(v1, n1)], dbl.as_pointer()))
+                x = emit(Instr("load", [g], dbl))
+                call(f"llvm.anx.vsplat.f64.{n}", [m, x])
+                continue
+            if op == "phi" and vec(i.type):
+                raise Unsupported("a vector phi")
+            if vec(i.type) or any(vec(getattr(o, "type", None)) for o in i.operands):
+                raise Unsupported(f"vector {op}")
+            lst.append(i)
+        out[id(b)] = lst
+    for b in f.blocks:
+        b.instructions = out[id(b)]
+        for i in b.instructions:                     # (phis and later blocks: the extracted lanes)
+            if i.opname == "phi":
+                i.incomings = [(replaced.get(id(v), v), blk) for v, blk in i.incomings]
+            else:
+                i.operands = [replaced.get(id(o), o) for o in i.operands]
+    entry.instructions[:0] = new_allocas
+    return True
+
+
 def _scalar_size(t):
     n = _tn(t)
     if n == "IntType":
@@ -2521,6 +2708,7 @@ def optimize(f, bodies=None, skip_extra=None, quick=False):
     on every function (mem2reg, folding, one value numbering) and no inlining into it"""
     if quick:
         f.optional_done = set()
+        vectors_to_memory(f)
         simplify(f)
         if "split_slots" not in set(os.environ.get("APSI_X64_SKIP", "").split(",")):
             split_slots(f)
@@ -2547,6 +2735,7 @@ def optimize(f, bodies=None, skip_extra=None, quick=False):
             rounds += 1
     skip = set(os.environ.get("APSI_X64_SKIP", "").split(",")) | set(skip_extra or ())   # (passes left out)
     f.optional_done = set()                           # the optional passes that changed something
+    vectors_to_memory(f)
     simplify(f)
     if "split_slots" not in skip:
         split_slots(f)

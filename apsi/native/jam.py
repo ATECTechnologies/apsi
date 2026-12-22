@@ -57,13 +57,13 @@ def jam(loop):
         return None
     key = id(loop)
     hit = _cache.get(key)
-    if hit is not None and hit[0] is loop:
+    if hit is not None and hit[0] is loop and (len(hit) < 3 or hit[2] == FOR_ANX):   # (ANX and LLVM: other lanes)
         return hit[1]
     try:
         out = _jam(loop)
     except Exception:                                   # noqa: BLE001 - anything unexpected: leave the loop alone
         out = None
-    _cache[key] = (loop, out)
+    _cache[key] = (loop, out, FOR_ANX)
     return out
 
 

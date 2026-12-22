@@ -352,8 +352,12 @@ def _constants(prog_body, table):
 
 def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
     from ..native import jam as _jam
-    _jam.FOR_ANX = backend_choice() == "apsi"           # (ANX's register budget for jammed loops)
-    return _compile_function_top(fd, cache_dir, auto, table, guess)
+    old = _jam.FOR_ANX
+    _jam.FOR_ANX = backend_choice() == "apsi"           # (ANX's register budget for jammed loops; this call only)
+    try:
+        return _compile_function_top(fd, cache_dir, auto, table, guess)
+    finally:
+        _jam.FOR_ANX = old
 
 
 def _compile_function_top(fd, cache_dir, auto=False, table=None, guess=None):
@@ -507,6 +511,11 @@ def _compile_function(fd, cache_dir, auto=False, table=None, guess=None, par=Non
         tag = hashlib.sha256(text.encode()).hexdigest()[:20]
         sym = f"apsi_direct_{tag}"
         text = text.replace("apsi_direct_HASH", sym)
+        dump = os.environ.get("APSI_DUMP_IR")                 # (a folder: each function's IR, for diagnosis)
+        if dump:
+            os.makedirs(dump, exist_ok=True)
+            with open(os.path.join(dump, f"{fd.name}-{tag}.ll"), "w", encoding="utf-8") as fh:
+                fh.write(text)
         for line in text.splitlines():           # nothing the runtime does not provide
             if line.startswith("declare"):
                 name = line.split("@", 1)[1].split("(", 1)[0].strip('"')

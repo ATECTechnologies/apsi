@@ -1287,6 +1287,9 @@ class FnEmitter:
         True when the loop was emitted."""
         if os.environ.get("APSI_JAM_VEC", "1") == "0" or self.mc.gpu:
             return False
+        from . import jam as _jam
+        if _jam.FOR_ANX and os.environ.get("APSI_X64_VECMEM") != "1":
+            return False            # (ANX has no vector registers for these yet: its memory form is slower)
         L = len(lanes)
         lane0 = set(lanes[0].values())
         orig = {v: k for k, v in lanes[0].items()}

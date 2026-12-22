@@ -604,7 +604,7 @@ def _is_vsqrt(v):
 
 
 # ANX's vector operations: they use rax, rcx, rdx and xmm0-1 (the kernels save what else they use)
-_VEC_INTR = ("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.", "llvm.anx.vzero.", "llvm.anx.gemmk.", "llvm.anx.gemms.",
+_VEC_INTR = ("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.", "llvm.anx.vzero.", "llvm.anx.vsqrt.", "llvm.anx.gemmk.", "llvm.anx.gemms.",
              "llvm.anx.gemmd.",
              "llvm.anx.vmuladd.", "llvm.anx.vdot.", "llvm.anx.axpy.")
 
@@ -3636,6 +3636,22 @@ class FnGen:
             for off in range(0, size, 16):
                 a.raw_rm([0x0F, 0x11], 0, RAX, off, w=False)       # movups [rax + off], xmm0
             return
+        if parts[2] == "vsqrt":                               # out = sqrt(x), lane by lane (correctly rounded)
+            kind, size = parts[3], int(parts[4])
+            out, x = args
+            self.int_into(RCX, x)
+            self.int_into(RAX, out)
+            pp = 1 if kind == "f64" else 0
+            if self.avx and size % 32 == 0:
+                for off in range(0, size, 32):
+                    a.vex(0x51, 0, 0, 0, L=1, pp=pp, mem=(RCX, off))       # vsqrtp? ymm0, [rcx + off]
+                    a.vex(0x11, 0, 0, 0, L=1, pp=pp, mem=(RAX, off))
+                a.vzeroupper()
+                return
+            for off in range(0, size, 16):
+                a.raw_rm([0x0F, 0x51], 0, RCX, off, w=False, pre=(0x66,) if kind == "f64" else ())   # sqrtp?
+                a.raw_rm([0x0F, 0x11], 0, RAX, off, w=False)
+            return
         if parts[2] == "vmuladd":                             # p = p + x * y (two roundings, as written)
             kind, size = parts[3], int(parts[4])
             p_, x, y = args
@@ -3975,7 +3991,7 @@ class FnGen:
             return self.dot_kernel(ins, name, args)
         if base == "anx" and name.startswith("llvm.anx.axpy."):
             return self.axpy_kernel(ins, name, args)
-        if base == "anx" and name.startswith(("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.",
+        if base == "anx" and name.startswith(("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.", "llvm.anx.vsqrt.",
                                                "llvm.anx.vzero.", "llvm.anx.vmuladd.")):
             return self.vector_mem(name, args)
         if base == "anx" and name == "llvm.anx.sha256":
