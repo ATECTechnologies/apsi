@@ -2,20 +2,24 @@
 # (apsi/selfhost: parse, check, write C), ANX's C compiler and ANX's linker, all in this one native program
 # (tools/native_anx.py --only native puts it together).
 #
-#   apsi_native build FILE.apsi [-o OUT] [--aot DIR] [--cache DIR] [--keep-c]
-#     --aot    apsi/aot (prelude.apsi, lib/, rt/): next to this program by default (aot/)
-#     --cache  where the runtime's objects are kept (built once): ~/.apsi/native-cache by default
+#   apsi_native build FILE.apsi [-o OUT] [--target linux|windows] [--aot DIR] [--cache DIR] [--keep-c]
+#     --target  the system the program is for (this one by default): x86-64 Linux (ELF) or Windows (PE, .exe)
+#     --aot     apsi/aot (prelude.apsi, lib/, rt/): next to this program by default (aot/)
+#     --cache   where the runtime's objects are kept (built once per target): ~/.apsi/native-cache by default
 #
-# Linux x86-64 for now. The program's @native functions take the plain compiled path (no LLVM here).
+# The program's @native functions take the plain compiled path (no LLVM here).
 use parser
 use checker
 use cgen
 import "anxc/__init__.apsi" as anxc
 import "native/x64.apsi" as x64
 import "anxld/elf.apsi" as elf
+import "anxld/pe.apsi" as pe
+import "anxc/ctype.apsi" as ctype
 let os = pyimport("os")
 let sys = pyimport("sys")
 let time = pyimport("time")
+let hashlib = pyimport("hashlib")
 
 let RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c"]
 
@@ -31,9 +35,13 @@ fn opt(argv, name, default):
         usage()
     return default
 
-fn compile_c_file(path, out, include_dirs, quick):
-    # as apsi/aot/anx_build.compile_c_file (Linux, no AVX: the objects run on any x86-64)
-    let m = anxc.compile_file(path, include_dirs=include_dirs, defines={})
+let HOST = "windows" if native_info().os == "windows" else "linux"
+
+fn compile_c_file(path, out, include_dirs, quick, target):
+    # as apsi/aot/anx_build.compile_c_file (no AVX: the objects run on any x86-64)
+    let win = target == "windows"
+    let m = anxc.compile_file(path, target=ctype.Target("windows") if win else none, include_dirs=include_dirs,
+                              defines={"APSI_MS_ABI": 1} if win else {})
     var exported = {}
     for f in m.functions:
         if f.blocks and f.linkage not in ("internal", "private"):
@@ -41,7 +49,7 @@ fn compile_c_file(path, out, include_dirs, quick):
     if quick:
         os.environ["APSI_X64_PICK"] = "0"
         os.environ.setdefault("APSI_X64_BIG", "20000")
-    let obj = x64.compile_module(m, exported, fmt="elf", c_code=true)
+    let obj = x64.compile_module(m, exported, fmt="coff" if win else "elf", c_code=true)
     if quick:
         os.environ["APSI_X64_PICK"] = "1"
     let tmp = out + ".tmp"
@@ -50,19 +58,23 @@ fn compile_c_file(path, out, include_dirs, quick):
     os.replace(tmp, out)
 
 fn stamp(paths):
-    # the runtime's sources by size and time: a new version of them builds a new runtime
-    var h = 1469598103934665603
+    # the runtime's sources by their contents: a new version of them is a new runtime (prebuilt ones too)
+    let h = hashlib.sha256()
     for p in paths:
-        for part in [p, str(os.path.getsize(p)), str(int(os.path.getmtime(p)))]:
-            for ch in part:
-                h = ((h ^ ord(ch)) * 1099511628211) & 18446744073709551615
-    return format(h, "016x")
+        h.update(os.path.basename(p).encode())
+        h.update(read_bytes(p))
+    return h.hexdigest()[:16]
 
-fn runtime(aot, cache):
+fn runtime(aot, cache, target):
     let rt = os.path.join(aot, "rt")
     let srcs = [os.path.join(rt, f) for f in RT_SRC] + [os.path.join(aot, "..", "anxc", "support", "anx_support.c")]
     let hdrs = [os.path.join(rt, f) for f in os.listdir(rt) if f.endswith(".h")]
-    let dir = os.path.join(cache, "rt-" + stamp(srcs + sorted(hdrs)))
+    let key = target + "-rt-" + stamp(srcs + sorted(hdrs))
+    # objects that came with this program (tools/native_anx.py --prebuild): no runtime to build at all
+    let shipped = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "runtime", key)
+    if all(os.path.isfile(os.path.join(shipped, os.path.basename(s)[:-2] + ".o")) for s in srcs):
+        return [os.path.join(shipped, os.path.basename(s)[:-2] + ".o") for s in srcs]
+    let dir = os.path.join(cache, key)
     os.makedirs(dir, exist_ok=true)
     var objs = []
     for s in srcs:
@@ -70,10 +82,22 @@ fn runtime(aot, cache):
         if not os.path.isfile(o):
             let t0 = time.time()
             print(f"  runtime {os.path.basename(s)} ...", flush=true)
-            compile_c_file(s, o, [rt, os.path.dirname(s)], true)
+            compile_c_file(s, o, [rt, os.path.dirname(s)], true, target)
             print(f"  runtime {os.path.basename(s)}: {time.time() - t0:.1f} s", flush=true)
         objs.append(o)
     return objs
+
+fn win_exports(here, cache):
+    # {function: DLL}: read from this Windows' own DLLs, or (building on another system) the table Apsi carries
+    if HOST == "windows":
+        return pe.dll_exports(cache=os.path.join(cache, "dll-exports.json"))
+    let t = json_parse(read_text(os.path.join(here, "win_exports.json")))
+    var out = {}
+    for dll in pe.DLLS:
+        for n in t["names"].get(dll, []):
+            if n not in out:
+                out[n] = dll
+    return out
 
 fn build(argv):
     if len(argv) < 2:
@@ -81,9 +105,16 @@ fn build(argv):
     let path = argv[1]
     let here = os.path.dirname(os.path.abspath(sys.argv[0]))
     let aot = opt(argv, "--aot", os.path.join(here, "aot"))
-    let cache = opt(argv, "--cache", os.path.join(os.environ.get("HOME", "."), ".apsi", "native-cache"))
+    let home = os.environ.get("HOME") or os.environ.get("USERPROFILE") or "."   # (Windows: USERPROFILE)
+    let cache = opt(argv, "--cache", os.path.join(home, ".apsi", "native-cache"))
     let stem = os.path.splitext(os.path.basename(path))[0]
-    let out = opt(argv, "-o", stem)
+    let target = opt(argv, "--target", HOST)
+    if target not in ("linux", "windows"):
+        print("apsi_native: --target linux or windows")
+        sys.exit(2)
+    var out = opt(argv, "-o", stem)
+    if target == "windows" and not out.lower().endswith(".exe"):
+        out = out + ".exe"
     let src = read_text(path)
     var prog = none
     try:
@@ -111,13 +142,16 @@ fn build(argv):
     let cfile = os.path.join(cache, stem + ".c")
     write_text(cfile, c)
     print(f"  C code: {time.time() - t0:.1f} s", flush=true)
-    let objs = runtime(aot, cache)
+    let objs = runtime(aot, cache, target)
     let t1 = time.time()
-    let pobj = os.path.join(cache, stem + ".o")
-    compile_c_file(cfile, pobj, [os.path.join(aot, "rt")], false)
+    let pobj = os.path.join(cache, stem + (".obj" if target == "windows" else ".o"))
+    compile_c_file(cfile, pobj, [os.path.join(aot, "rt")], false, target)
     print(f"  program: {time.time() - t1:.1f} s", flush=true)
     let t2 = time.time()
-    elf.link([pobj] + objs, out)
+    if target == "windows":
+        pe.link([pobj] + objs, out, exports=win_exports(here, cache))
+    else:
+        elf.link([pobj] + objs, out)
     print(f"  link: {time.time() - t2:.1f} s", flush=true)
     if not ("--keep-c" in argv):
         os.remove(cfile)

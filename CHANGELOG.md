@@ -22,10 +22,16 @@
   program built this way runs and prints the same as on the Python host. Measured on the 2-core test machine:
   the first build makes the runtime once (apsi_rt.c 53.5 s, apsi_tensor.c 216 s, the rest 15 s); after that a
   build takes 0.78 s. apsi_rt.c from the native compiler is byte-identical to the Python one's (1.58 MB).
-  Linux x86-64 only so far; @native functions take the ordinary compiled path there (no LLVM).
-- What that needed, now in every native program: `float.fromhex`, Python's `struct` (all formats; plain ones in C), `types`
+  `--target windows` builds a Windows .exe (PE) the same way, from Linux or on Windows; Windows objects from the
+  native compiler are byte-identical to the Python one's too (apsi_rt.c, apsi_gpu.c). With
+  `tools/native_anx.py --prebuild linux,windows` the runtime's objects come with the tool, so even a first build
+  takes under a second (hello world: 0.92 s for Linux, 0.84 s for Windows, measured from an empty cache).
+  @native functions take the ordinary compiled path there (no LLVM).
+- What that needed, now in every native program: `float.fromhex`, `bytes.ljust/rjust/center`, Python's
+  `hashlib`, `struct` (all formats; plain ones in C), `types`
   (MappingProxyType, SimpleNamespace) and `contextlib` (contextmanager, suppress, nullcontext, closing); `open()`
-  in binary modes; `os.chmod`, `os.replace`, `os.environ.setdefault`; `sys.argv` with the program name first;
+  in binary modes; `os.chmod`, `os.replace`, `os.environ.setdefault`, `os.path.normpath/isabs/relpath` (abspath normalises, and
+  knows `C:\\` paths); `sys.argv` with the program name first;
   big integer literals and `& | ^` of negative big integers (two's complement); `int.to_bytes`,
   `int.from_bytes`, `bit_length`, `bit_count`; `import "file.apsi" as m` (one module object per file, its
   `_private` names too, import cycles inside functions allowed, a cycle at the top level reported as on the
@@ -80,7 +86,8 @@
 - Python host: `int.from_bytes`.
 - `apsi build` put a program's built-in files list inside a string constant when the program held C code as text
   (the build then failed); `math.copysign(x, -0.0)` divided by zero in native programs; ANX's headers lacked
-  clock_nanosleep, sched_setscheduler and mlockall (a warning on every runtime build).
+  clock_nanosleep, sched_setscheduler, mlockall, SetWaitableTimer and GetThreadPriority (a warning on every
+  runtime build).
 
 ### Security
 - `app.run`, `netgame.host` and `hub.serve` open a port only with `--allow-net`: the default profile reaches the

@@ -3,10 +3,12 @@
 #
 # usage: anx_cc FILE.c OUT.o INCLUDE_DIR [--ir] [--quick] [NAME=VALUE ...]
 #   --ir      also writes OUT.o.ll (the module's IR text)
+#   --windows a Windows object (COFF, Windows' type sizes and calling convention for the runtime: APSI_MS_ABI)
 #   --quick   as the runtime is built: one code shape per function, every pass on functions up to 20,000 instructions
 import sys
 import "anxc/__init__.apsi" as anxc
 import "native/x64.apsi" as x64
+import "anxc/ctype.apsi" as ctype
 let os = pyimport("os")
 if len(sys.argv) < 4:
     print("usage: anx_cc FILE.c OUT.o INCLUDE_DIR [--ir] [--quick] [NAME=VALUE ...]")
@@ -18,7 +20,11 @@ var defines = {}
 for a in [x for x in sys.argv[4:] if not x.startswith("--")]:
     let kv = a.split("=", 1)
     defines[kv[0]] = int(kv[1]) if len(kv) > 1 else 1
-let m = anxc.compile_file(path, include_dirs=[sys.argv[3], os.path.dirname(os.path.abspath(path))], defines=defines)
+let win = "--windows" in flags
+if win:
+    defines["APSI_MS_ABI"] = 1
+let m = anxc.compile_file(path, target=ctype.Target("windows") if win else none,
+                          include_dirs=[sys.argv[3], os.path.dirname(os.path.abspath(path))], defines=defines)
 if "--ir" in flags:
     with open(out + ".ll", "w") as fh:
         fh.write(str(m))
@@ -29,7 +35,7 @@ for f in m.functions:
 if "--quick" in flags:
     os.environ["APSI_X64_PICK"] = "0"
     os.environ.setdefault("APSI_X64_BIG", "20000")
-let obj = x64.compile_module(m, exported, fmt="elf", fma=x64.has_fma() if "--fma" in flags else false,
+let obj = x64.compile_module(m, exported, fmt="coff" if win else "elf", fma=x64.has_fma() if "--fma" in flags else false,
                              avx="--avx" in flags, c_code=true)
 let tmp = out + ".tmp"
 with open(tmp, "wb") as fh:

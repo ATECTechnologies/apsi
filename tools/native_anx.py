@@ -94,7 +94,69 @@ def build_native(out, env):
     shutil.copy(os.path.join(APSI, "aot", "prelude.apsi"), os.path.join(dst, "aot"))
     copy_tree(os.path.join(APSI, "anxc", "support"), os.path.join(dst, "anxc", "support"))
     copy_tree(os.path.join(APSI, "anxc", "include"), os.path.join(dst, "anxc", "include"))
+    import gzip                                     # the DLLs' export table, for Windows programs built elsewhere
+    with gzip.open(os.path.join(APSI, "anxld", "win_exports.json.gz")) as fh, \
+            open(os.path.join(dst, "win_exports.json"), "wb") as w:
+        w.write(fh.read())
     return os.path.join(out, "build", "native", "apsi_native")
+
+
+RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c"]
+
+
+def _rt_sources(aot):
+    rt = os.path.join(aot, "rt")
+    srcs = [os.path.join(rt, f) for f in RT_SRC] + [os.path.join(aot, "..", "anxc", "support", "anx_support.c")]
+    hdrs = sorted(os.path.join(rt, f) for f in os.listdir(rt) if f.endswith(".h"))
+    return srcs, hdrs
+
+
+def _rt_key(target, paths):
+    """as apsi_native.apsi's stamp(): sha256 of each file's name and bytes, in order"""
+    import hashlib
+    h = hashlib.sha256()
+    for p in paths:
+        h.update(os.path.basename(p).encode())
+        with open(p, "rb") as fh:
+            h.update(fh.read())
+    return f"{target}-rt-{h.hexdigest()[:16]}"
+
+
+def _compile_rt(job):
+    """one runtime file as apsi_native compiles it: quick, no AVX (any x86-64)"""
+    src, out, target, rt = job
+    os.environ["APSI_X64_PICK"] = "0"
+    os.environ.setdefault("APSI_X64_BIG", "20000")
+    sys.path.insert(0, ROOT)
+    from apsi.anxc import compile_file
+    from apsi.anxc.ctype import Target
+    from apsi.native import x64
+    win = target == "windows"
+    m = compile_file(src, target=Target("windows") if win else None,
+                     include_dirs=[rt, os.path.dirname(src)],
+                     defines={"APSI_MS_ABI": 1} if win else {})
+    ex = {f.name: f.name for f in m.functions if f.blocks and f.linkage not in ("internal", "private")}
+    obj = x64.compile_module(m, ex, fmt="coff" if win else "elf", c_code=True)
+    with open(out, "wb") as fh:
+        fh.write(obj)
+    return out
+
+
+def prebuild(out, targets):
+    """the runtime's objects for each target, next to apsi_native (bin/runtime/KEY/): first builds need none"""
+    import multiprocessing
+    aot = os.path.join(out, "bin", "aot")
+    srcs, hdrs = _rt_sources(aot)
+    jobs = []
+    for t in targets:
+        d = os.path.join(out, "bin", "runtime", _rt_key(t, srcs + hdrs))
+        os.makedirs(d, exist_ok=True)
+        jobs += [(s, os.path.join(d, os.path.basename(s)[:-2] + ".o"), t, os.path.join(aot, "rt")) for s in srcs
+                 if not os.path.isfile(os.path.join(d, os.path.basename(s)[:-2] + ".o"))]
+    jobs.sort(key=lambda j: -os.path.getsize(j[0]))             # the biggest first
+    with multiprocessing.Pool(max(1, os.cpu_count() or 1)) as pool:
+        for o in pool.imap_unordered(_compile_rt, jobs):
+            print("  runtime", os.path.relpath(o, out))
 
 
 def main(argv=None):
@@ -102,6 +164,7 @@ def main(argv=None):
     ap.add_argument("-o", "--out", default=os.path.join(os.path.expanduser("~"), ".apsi", "native-anx"))
     ap.add_argument("--backend", choices=("anx", "c"), default="anx")
     ap.add_argument("--only", choices=("ld", "cc", "native"))
+    ap.add_argument("--prebuild", default="", help="runtime objects to ship with apsi_native: linux,windows")
     a = ap.parse_args(argv)
     env = dict(os.environ)
     if a.backend == "c":
@@ -114,6 +177,8 @@ def main(argv=None):
         dst = os.path.join(a.out, "bin", os.path.basename(exe))
         shutil.copy2(exe, dst)
         print("built", dst)
+    if a.prebuild:
+        prebuild(a.out, [t for t in a.prebuild.split(",") if t])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,34 @@
+# Python's hashlib for native programs: sha256, sha1, md5, sha512, sha3_256, sha3_512, blake2b, blake2s and new().
+# (update() keeps the bytes and hashes them all when asked: the same digests as Python)
+
+class _Hash:
+    fn __init__(self, name, data=b""):
+        self.name = name
+        self._parts = []
+        if len(data) > 0:
+            self._parts.append(bytes(data))
+    fn update(self, data):
+        self._parts.append(bytes(data))
+    fn _all(self) = b"".join(self._parts)
+    fn digest(self) = __hash(self._all(), self.name, "raw")
+    fn hexdigest(self) = __hash(self._all(), self.name)
+    fn copy(self):
+        let h = _Hash(self.name)
+        h._parts = list(self._parts)
+        return h
+    fn __getattr__(self, name):
+        if name == "digest_size":
+            return len(self.digest())
+        raise AttributeError(name)
+
+fn new(name, data=b"", usedforsecurity=true) = _Hash(name.lower().replace("-", "_"), data)
+fn sha256(data=b"", usedforsecurity=true) = _Hash("sha256", data)
+fn sha1(data=b"", usedforsecurity=true) = _Hash("sha1", data)
+fn md5(data=b"", usedforsecurity=true) = _Hash("md5", data)
+fn sha512(data=b"", usedforsecurity=true) = _Hash("sha512", data)
+fn sha3_256(data=b"", usedforsecurity=true) = _Hash("sha3_256", data)
+fn sha3_512(data=b"", usedforsecurity=true) = _Hash("sha3_512", data)
+fn blake2b(data=b"", usedforsecurity=true) = _Hash("blake2b", data)
+fn blake2s(data=b"", usedforsecurity=true) = _Hash("blake2s", data)
+let algorithms_available = {"sha256", "sha1", "md5", "sha512", "sha3_256", "sha3_512", "blake2b", "blake2s"}
+let algorithms_guaranteed = algorithms_available

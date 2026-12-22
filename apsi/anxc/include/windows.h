@@ -189,7 +189,8 @@ BOOL CreateProcessA(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES,
                     LPSTARTUPINFOA, LPPROCESS_INFORMATION);
 BOOL GetExitCodeProcess(HANDLE, LPDWORD); BOOL TerminateProcess(HANDLE, UINT); DWORD WaitForSingleObject(HANDLE, DWORD);
 HANDLE CreateThread(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD);
-BOOL SetThreadPriority(HANDLE, int); DWORD ResumeThread(HANDLE);
+BOOL SetThreadPriority(HANDLE, int); int GetThreadPriority(HANDLE); DWORD ResumeThread(HANDLE);
+BOOL SetWaitableTimer(HANDLE, const LARGE_INTEGER *, LONG, void *, void *, BOOL);
 void InitializeCriticalSection(LPCRITICAL_SECTION); void DeleteCriticalSection(LPCRITICAL_SECTION);
 void EnterCriticalSection(LPCRITICAL_SECTION); void LeaveCriticalSection(LPCRITICAL_SECTION);
 void InitializeSRWLock(PSRWLOCK); void AcquireSRWLockExclusive(PSRWLOCK); void ReleaseSRWLockExclusive(PSRWLOCK);

@@ -81,7 +81,41 @@ class _Path:
             return (p, "")
         let cut = len(p) - (len(b) - i)
         return (p[0:cut], p[cut:])
-    fn abspath(self, p) = p if p.startswith("/") else self.join(getcwd(), p)
+    fn isabs(self, p) = p.startswith("/") or p.startswith("\\") or (len(p) > 2 and p[1] == ":" and p[2] in "/\\")
+    fn normpath(self, p):
+        # a/./b/../c -> a/c (as Python's; on Windows with backslashes and the drive kept)
+        if p == "":
+            return "."
+        var drive = ""
+        var rest = p
+        if len(p) > 1 and p[1] == ":":
+            drive = p[0:2]
+            rest = p[2:]
+        let q = rest.replace("\\", "/")
+        let root = q.startswith("/")
+        var parts = []
+        for c in q.split("/"):
+            if c == "" or c == ".":
+                continue
+            if c == ".." and len(parts) > 0 and parts[-1] != "..":
+                parts.pop()
+            elif c == ".." and root:
+                continue
+            else:
+                parts.append(c)
+        let body = sep.join(parts)
+        let out = drive + (sep if root else "") + body
+        return out if out != "" else "."
+    fn abspath(self, p) = self.normpath(p if self.isabs(p) else self.join(getcwd(), p))
+    fn realpath(self, p) = self.abspath(p)
+    fn relpath(self, p, start=none):
+        let a = self.abspath(p).replace("\\", "/").split("/")
+        let b = self.abspath(start if start != none else getcwd()).replace("\\", "/").split("/")
+        var i = 0
+        while i < len(a) and i < len(b) and a[i] == b[i]:
+            i += 1
+        let parts = [".."] * (len(b) - i) + a[i:]
+        return sep.join(parts) if len(parts) > 0 else "."
     fn getsize(self, p) = __fs("size", p)
     fn getmtime(self, p) = __fs("mtime", p)
     fn expanduser(self, p) = p.replace("~", getenv("HOME", getenv("USERPROFILE", "~")), 1) if p.startswith("~") else p

@@ -182,7 +182,8 @@ PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/colle
              "sys": "_py/sys", "random": "_py/random", "heapq": "_py/heapq", "bisect": "_py/bisect", "string": "_py/string",
              "operator": "_py/operator", "json": "_py/json", "time": "_py/time", "abc": "_py/abc",
              "statistics": "_py/statistics", "os": "_py/os", "os.path": "_py/os", "re": "_py/re", "struct": "_py/struct",
-             "types": "_py/types", "contextlib": "_py/contextlib"}
+             "types": "_py/types", "contextlib": "_py/contextlib",
+             "hashlib": "_py/hashlib"}
 
 # C types in cload(...).fn(name, [types], result): C spelling, AV -> C, C -> AV
 FFI = {

@@ -3106,6 +3106,24 @@ static A_CC AV m_bytes_hex(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (v
 static AV affix_test(int n, AV *a, AV s, int end, int bytes);
 static A_CC AV m_bytes_startswith(int n, AV *a, ADict *kw, AV s) { (void)kw; return affix_test(n, a, s, 0, 1); }
 static A_CC AV m_bytes_endswith(int n, AV *a, ADict *kw, AV s) { (void)kw; return affix_test(n, a, s, 1, 1); }
+static AV bytes_pad(int n, AV *a, AV s, int how) {  /* b.ljust / rjust / center(width[, fill byte]) */
+    if (n < 1 || a[0].t != T_INT) a_error("TypeError", "%s() takes an integer width", how == 0 ? "ljust" : how == 1 ? "rjust" : "center");
+    char fill = ' ';
+    if (n > 1) { AV f = a[1]; if (a_is(f, O_BYTEARRAY)) f = ((ABArr *)f.o)->data;
+        if (!a_is(f, O_BYTES) || STR(f)->len != 1) a_error("TypeError", "the fill character must be a byte string of length 1");
+        fill = STR(f)->s[0]; }
+    AStr *t = STR(s); int64_t w = a[0].i;
+    if (w <= t->len) return a_bytes(t->s, t->len);
+    int64_t padn = w - t->len, left = how == 1 ? padn : how == 0 ? 0 : padn / 2 + (padn & w & 1);
+    char *buf = (char *)malloc((size_t)w + 1);
+    memset(buf, fill, (size_t)w); memcpy(buf + left, t->s, (size_t)t->len);
+    AV r = a_bytes(buf, w); free(buf); return r;
+}
+static A_CC AV m_bytes_ljust(int n, AV *a, ADict *kw, AV s) { (void)kw; return bytes_pad(n, a, s, 0); }
+static A_CC AV m_bytes_rjust(int n, AV *a, ADict *kw, AV s) { (void)kw; return bytes_pad(n, a, s, 1); }
+static A_CC AV m_bytes_center(int n, AV *a, ADict *kw, AV s) { (void)kw; return bytes_pad(n, a, s, 2); }
+static A_CC AV m_bytes_ljust_ba(int n, AV *a, ADict *kw, AV s) { (void)kw; AV r = bytes_pad(n, a, ((ABArr *)s.o)->data, 0); return ba_from(r); }
+static A_CC AV m_bytes_rjust_ba(int n, AV *a, ADict *kw, AV s) { (void)kw; AV r = bytes_pad(n, a, ((ABArr *)s.o)->data, 1); return ba_from(r); }
 static int64_t bytes_find(AStr *t, AStr *p, int64_t from) { for (int64_t i = from < 0 ? 0 : from; i + p->len <= t->len; i++) if (!memcmp(t->s + i, p->s, (size_t)p->len)) return i; return -1; }
 static A_CC AV m_bytes_find(int n, AV *a, ADict *kw, AV s) { (void)kw; return a_int(bytes_find(STR(s), need_bytes(a[0], "find"), n > 1 ? a[1].i : 0)); }
 static A_CC AV m_bytes_index(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t r = bytes_find(STR(s), need_bytes(a[0], "index"), n > 1 ? a[1].i : 0); if (r < 0) a_error("ValueError", "subsection not found"); return a_int(r); }
@@ -3755,11 +3773,13 @@ static AV method_of(AV o, const char *name) {
         M("decode", m_bytes_decode); M("hex", m_bytes_hex); M("startswith", m_bytes_startswith); M("endswith", m_bytes_endswith);
         M("find", m_bytes_find); M("count", m_bytes_count); M("index", m_bytes_index); M("split", m_bytes_split); M("join", m_bytes_join);
         M("replace", m_bytes_replace); M("strip", m_bytes_strip); M("lstrip", m_bytes_lstrip); M("rstrip", m_bytes_rstrip); M("upper", m_bytes_upper); M("lower", m_bytes_lower);
+        M("ljust", m_bytes_ljust); M("rjust", m_bytes_rjust); M("center", m_bytes_center);
         break;
     case O_BYTEARRAY:
         M("decode", m_bytes_decode_ba); M("hex", m_bytes_hex_ba); M("startswith", m_bytes_startswith_ba); M("endswith", m_bytes_endswith_ba);
         M("find", m_bytes_find_ba); M("count", m_bytes_count_ba); M("index", m_bytes_index_ba); M("split", m_bytes_split_ba); M("join", m_bytes_join_ba);
         M("replace", m_bytes_replace_ba); M("strip", m_bytes_strip_ba); M("lstrip", m_bytes_lstrip_ba); M("rstrip", m_bytes_rstrip_ba); M("upper", m_bytes_upper_ba); M("lower", m_bytes_lower_ba);
+        M("ljust", m_bytes_ljust_ba); M("rjust", m_bytes_rjust_ba);
         M("append", m_ba_append); M("extend", m_ba_extend); M("pop", m_ba_pop); M("insert", m_ba_insert); M("remove", m_ba_remove);
         M("reverse", m_ba_reverse); M("clear", m_ba_clear); M("copy", m_ba_copy);
         break;
