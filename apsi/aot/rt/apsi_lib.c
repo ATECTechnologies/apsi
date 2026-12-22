@@ -1514,8 +1514,13 @@ static const char *gk_errors[] = {"", "index %lld is out of range for an axis of
     "negative exponent %lld for an Int power", "shapes do not match: an axis of length %lld cannot broadcast to %lld",
     "out of memory allocating %lld bytes", "negative tensor size %lld", "the function ended without a return",
     "min/max/argmin/argmax of an empty tensor", "cannot convert NaN or infinity (or a too large number) to Int", "a condition failed"};
+/* APSI_GPU_TRACE=1: every step of a @gpu call on stderr, at once (where a stalled call stopped) */
+static int gk_trace = -1;
+#define GKT(...) do { if (gk_trace < 0) { const char *e_ = getenv("APSI_GPU_TRACE"); gk_trace = e_ && *e_ && strcmp(e_, "0"); } \
+                      if (gk_trace) { fprintf(stderr, "[gpu] " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } } while (0)
 int a_gpu_kernel_run(const AGk *g, AV *a, AV ranger, AV *out) {
     if (!a_gpu_available()) return 0;
+    GKT("%s: start", g->name);
     const AGkVar *v = NULL;
     for (int i = 0; i < g->nvar && !v; i++) if (gk_match(g->vars[i].kinds, g->nparams, a)) v = &g->vars[i];
     if (!v) return 0;
@@ -1528,6 +1533,7 @@ int a_gpu_kernel_run(const AGk *g, AV *a, AV ranger, AV *out) {
     if (sv.i == 0) a_error("ValueError", "range() step must not be zero");
     int64_t span = en.i - st.i, step = sv.i;
     int64_t trips = (span + (step > 0 ? step - 1 : step + 1)) / step; if (trips < 0) trips = 0;
+    GKT("%s: range %lld .. %lld step %lld: %lld threads", g->name, (long long)st.i, (long long)en.i, (long long)step, (long long)trips);
     AV init = g->ret_red >= 0 ? a_getitem(r, a_int(3)) : A_NONE; A_PUSH(init);
     int64_t nslots = 0;
     for (int i = 0; i < g->nparams; i++) nslots += is_t(a[i]) ? 2 + 2 * TT(a[i])->nd : 1;
@@ -1561,8 +1567,11 @@ int a_gpu_kernel_run(const AGk *g, AV *a, AV ranger, AV *out) {
     void *gr = a_gpu_user_global(mod, "apsi_krange", &gb); if (gr) a_gpu_upload(gr, kr, 16);
     void *ge = a_gpu_user_global(mod, "apsi_err", &gb); if (ge) a_gpu_upload(ge, zero, gb < 64 ? gb : 64);
     void *gred = a_gpu_user_global(mod, "apsi_red", &gb); if (gred) a_gpu_upload(gred, zero, gb < 128 ? gb : 128);
+    GKT("%s: arguments on the card, launching %lld blocks of 256", g->name, (long long)((trips + 255) / 256));
     if (trips > 0) a_gpu_user_launch(fn, (unsigned)((trips + 255) / 256), 256, dargs);
+    GKT("%s: launched, waiting for the card", g->name);
     a_gpu_sync();
+    GKT("%s: the card finished", g->name);
     int64_t err[8] = {0}, red[16] = {0};
     if (ge) a_gpu_download(err, ge, 64);
     if (gred && g->nred) a_gpu_download(red, gred, 128);
@@ -1572,6 +1581,7 @@ int a_gpu_kernel_run(const AGk *g, AV *a, AV ranger, AV *out) {
         a_gpu_free(tmp[i]);
     }
     a_gpu_free(dargs); free(slots); free(tmp);
+    GKT("%s: results back (error code %lld)", g->name, (long long)err[0]);
     if (err[0]) {
         int64_t c = err[0] > 0 && err[0] <= 12 ? err[0] : 0;
         if (c) a_error("RuntimeError", gk_errors[c], (long long)err[3], (long long)err[4]);
@@ -1622,7 +1632,9 @@ int a_gpu_kernels_run(const AGk *const *gs, int n, AV *a, AV rangers, AV *out) {
     for (int p = 0; p < n; p++) {
         const AGkVar *v = NULL; void *fn, *mod;
         for (int i = 0; i < gs[p]->nvar && !v; i++) if (gk_match(gs[p]->vars[i].kinds, gs[p]->nparams, a)) v = &gs[p]->vars[i];
+        GKT("%s: part %d of %d: %s", gs[p]->name, p + 1, n, v ? "loading the kernel" : "no variant for these arguments");
         if (!v || !a_gpu_user_kernel(v->ptx, &fn, &mod)) return 0;
+        GKT("%s: part %d of %d: kernel loaded", gs[p]->name, p + 1, n);
     }
     for (int p = 0; p < n; p++)
         if (!a_gpu_kernel_run(gs[p], a, a_getitem(rangers, a_int(p + 1)), out))

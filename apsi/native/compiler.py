@@ -1882,17 +1882,18 @@ class FnEmitter:
         run = self.f.fn.append_basic_block("gpu.iter")
         nxt = self.f.fn.append_basic_block("gpu.next")
         done = self.f.fn.append_basic_block("gpu.done")
-        bd.cbranch(bd.icmp_signed("<", k, khi), run, done)
-        bd.position_at_end(run)
-        sv = ir.Constant(i64t(), step_c) if step_c is not None else step.v
-        i = bd.add(start.v, bd.mul(k, sv))
         saved = {}
-        for rk in reds:
+        for rk in reds:                                # (set before the range test: threads past the end add 0)
             t = self.spec.slots[rk][0]
             loc = self.f.entry_b.alloca(lltype(t), name="red")
             saved[rk] = self.f.ptrs.get(rk)
             self.f.ptrs[rk] = loc
             bd.store(_identity("+", t), loc)
+        # threads past the end go straight to the reductions (they take part in the warp's sum), or are done
+        bd.cbranch(bd.icmp_signed("<", k, khi), run, nxt if reds else done)
+        bd.position_at_end(run)
+        sv = ir.Constant(i64t(), step_c) if step_c is not None else step.v
+        i = bd.add(start.v, bd.mul(k, sv))
         self.scopes.append({})
         self.f.loops.append((nxt, None, None))
         try:
@@ -1905,16 +1906,44 @@ class FnEmitter:
             bd.branch(nxt)
         bd.position_at_end(nxt)
         red = self.global_ptr(self.mc.gpu_global("apsi_red", 16))
+        # each warp adds up its 32 values first (shuffles over the active lanes, a 64-bit value as two 32-bit
+        # halves), then only its first lane adds the sum to apsi_red: 32 times fewer atomic adds on one address
+        # (a million threads adding to one place one by one is what stalled)
+        i32 = ir.IntType(32)
+        shfl = self.mc.decl("llvm.nvvm.shfl.sync.down.i32", i32, [i32, i32, i32, i32])
+        mask = bd.call(self.mc.decl("llvm.nvvm.activemask", i32, []), [])
+        lane = bd.call(self.mc.decl("llvm.nvvm.read.ptx.sreg.laneid", i32, []), [])
+
+        def down64(x, delta):
+            lo = bd.trunc(x, i32)
+            hi = bd.trunc(bd.lshr(x, ir.Constant(i64t(), 32)), i32)
+            c = [ir.Constant(i32, delta), ir.Constant(i32, 0x1F)]
+            lo2 = bd.call(shfl, [mask, lo, c[0], c[1]])
+            hi2 = bd.call(shfl, [mask, hi, c[0], c[1]])
+            return bd.or_(bd.zext(lo2, i64t()), bd.shl(bd.zext(hi2, i64t()), ir.Constant(i64t(), 32)))
+        sums = []
         for j, rk in enumerate(reds):
             t = self.spec.slots[rk][0]
             v = bd.load(self.f.ptrs[rk])
+            if t != I64:
+                v = v if t == F64 else bd.fpext(v, ir.DoubleType())
+            for delta in (16, 8, 4, 2, 1):
+                if t == I64:
+                    v = bd.add(v, down64(v, delta))
+                else:
+                    o = down64(bd.bitcast(v, i64t()), delta)
+                    v = bd.fadd(v, bd.bitcast(o, ir.DoubleType()))
+            sums.append((j, t, v))
+            self.f.ptrs[rk] = saved[rk] if saved[rk] is not None else self._alloca(rk)
+        first = self.f.fn.append_basic_block("gpu.first")
+        bd.cbranch(bd.icmp_unsigned("==", lane, ir.Constant(i32, 0)), first, done)
+        bd.position_at_end(first)
+        for j, t, v in sums:
             slot = bd.gep(red, [ir.Constant(i64t(), 0), ir.Constant(i64t(), j)])
             if t == I64:
                 bd.atomic_rmw("add", slot, v, "monotonic")
             else:
-                v = v if t == F64 else bd.fpext(v, ir.DoubleType())
                 bd.atomic_rmw("fadd", bd.bitcast(slot, ir.DoubleType().as_pointer()), v, "monotonic")
-            self.f.ptrs[rk] = saved[rk] if saved[rk] is not None else self._alloca(rk)
         bd.branch(done)
         bd.position_at_end(done)
 
