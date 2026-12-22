@@ -119,7 +119,10 @@ def c_functions(path):
 def with_symbol_table(c, sources):
     """The program's C with a table of the functions of the C sources built into it, so cload() finds them by
     name on every system (Windows does not look up a program's own functions unless they are exported)."""
-    if "a_cload(NULL)" not in c:
+    # the call cgen writes for cload("x.c"): (a_need(A_PERM_FFI, "cload(\"x.c\")"), a_cload(NULL)). Only that
+    # call is changed, never the same text inside a string constant (the self-hosted compiler's own source has it)
+    call = re.compile(r'(\(a_need\(A_PERM_FFI, "(?:[^"\\]|\\.)*"\), )a_cload\(NULL\)\)')
+    if not call.search(c):
         return c
     names = []
     for src in sources:
@@ -129,6 +132,6 @@ def with_symbol_table(c, sources):
     rows = "".join(f'    {{"{n}", (void *){n}}},\n' for n in names)
     table = f"\n/* the C functions built into this program, for cload() */\n{decl}" \
             f"static const ACSym apsi_csyms[] = {{\n{rows}    {{0, 0}}\n}};\n"
-    c = c.replace("a_cload(NULL)", "a_cload_table(apsi_csyms)")
+    c = call.sub(lambda m: m.group(1) + "a_cload_table(apsi_csyms))", c)
     at = c.index('#include "apsi_rt.h"\n') + len('#include "apsi_rt.h"\n')      # before any code uses it
     return c[:at] + table + c[at:]
