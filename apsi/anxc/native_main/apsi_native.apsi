@@ -3,6 +3,7 @@
 # (tools/native_anx.py --only native puts it together).
 #
 #   apsi_native build FILE.apsi [-o OUT] [--target linux|windows] [--aot DIR] [--cache DIR] [--keep-c]
+#                     [--permissions all | sandbox | env,net,ffi]   (what the program may do; default: files, internet)
 #     --target  the system the program is for (this one by default): x86-64 Linux (ELF) or Windows (PE, .exe)
 #     --aot     apsi/aot (prelude.apsi, lib/, rt/): next to this program by default (aot/)
 #     --cache   where the runtime's objects are kept (built once per target): ~/.apsi/native-cache by default
@@ -25,7 +26,7 @@ let re = pyimport("re")
 let RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c"]
 
 fn usage():
-    print("usage: apsi_native build FILE.apsi [-o OUT] [--aot DIR] [--cache DIR] [--keep-c]")
+    print("usage: apsi_native build FILE.apsi [-o OUT] [--target linux|windows] [--permissions all|sandbox|env,net,ffi] [--aot DIR] [--cache DIR] [--keep-c]")
     sys.exit(2)
 
 fn opt(argv, name, default):
@@ -227,6 +228,24 @@ fn build(argv):
     except ValueError as e:
         print("apsi_native: this program does not compile natively:", str(e))
         sys.exit(3)
+    # the permissions the program starts with, as apsi build's: files and the internet by default
+    # (--permissions, not --allow-*: a native program takes those for itself when it starts)
+    let want = opt(argv, "--permissions", "")
+    var perms = 0 if want == "sandbox" else 3
+    for w in want.split(","):
+        if w == "all":
+            perms = 15
+        elif w == "net":
+            perms = perms | 18
+        elif w == "env":
+            perms = perms | 4
+        elif w == "ffi":
+            perms = perms | 8
+        elif w != "" and w != "sandbox":
+            print(f"apsi_native: --permissions all, sandbox, or a list of env, net, ffi (not '{w}')")
+            sys.exit(2)
+    let init = "\n    a_init(argc, argv);\n"
+    c = c.replace(init, f"\n    a_perm = {perms};{init}", 1)
     if len(c_sources()) > 0:
         print("apsi_native: programs that build C files in (cload) are not supported here yet")
         sys.exit(3)

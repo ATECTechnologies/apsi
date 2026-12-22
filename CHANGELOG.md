@@ -30,8 +30,11 @@
   Windows the same way (24 MB).
 - The self-hosted front end now compiles `import "file" as m`, classes with several bases, `super(C, obj)`,
   class bodies that use their own names, `__file__`, `@staticmethod` under pycompat and the native stand-ins,
-  and writes the same C as the reference for apsi_native itself (about 140,000 lines): the Python-free toolchain
-  can build itself.
+  and writes the same C as the reference for apsi_native itself (about 140,000 lines). apsi_native has built
+  itself with no Python (59 parts, 1,424 s the first time on the 2-core test machine, 188 s after a change to
+  one part), and the tool it built writes byte-identical programs (Linux and Windows) to the first one.
+- `apsi_native build ... --permissions all | sandbox | env,net,ffi`: what the built program may do (files and
+  the internet by default, as `apsi build`).
 - What that needed, now in every native program: `float.fromhex`, `bytes.ljust/rjust/center`, Python's
   `hashlib`, `struct` (all formats; plain ones in C), `types`
   (MappingProxyType, SimpleNamespace) and `contextlib` (contextmanager, suppress, nullcontext, closing); `open()`
