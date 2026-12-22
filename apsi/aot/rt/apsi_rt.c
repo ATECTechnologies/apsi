@@ -4558,6 +4558,11 @@ void a_init(int argc, char **argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     SetUnhandledExceptionFilter(a_crash_filter);
 #endif
+    {   /* APSI_UNBUFFERED=1 (or PYTHONUNBUFFERED, as python -u): every print reaches a log file at once, so a run that
+           is stopped or hangs still shows how far it got */
+        const char *u = getenv("APSI_UNBUFFERED"); if (!u || !*u) u = getenv("PYTHONUNBUFFERED");
+        if (u && *u && strcmp(u, "0")) { setvbuf(stdout, NULL, _IONBF, 0); setvbuf(stderr, NULL, _IONBF, 0); }
+    }
     stack_init();
     /* machine code's recursion stops 2 MB above where the ordinary code's does: the ordinary body then runs the
        call and reports the depth */

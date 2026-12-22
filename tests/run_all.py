@@ -52,7 +52,7 @@ class Run:
         self.summary = os.path.join(out, "SUMMARY.txt")
         self.order = []                                   # log files in the order they were written
         self.counts = {"PASS": 0, "FAIL": 0, "SKIP": 0}
-        self.env = dict(os.environ, PYTHONPATH=ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""),
+        self.env = dict(os.environ, APSI_UNBUFFERED="1", PYTHONUNBUFFERED="1", PYTHONFAULTHANDLER="1", PYTHONPATH=ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""),
                         PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
         # "apsi run" in these tests runs on the own runtime (the default); the checks of the host say --python
 
