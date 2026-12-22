@@ -395,7 +395,12 @@ def stage_gpu(r):
         for label, extra in (("exact float32", {}), ("own kernels (APSI_CUBLAS=0)", {"APSI_CUBLAS": "0"}),
                              ("tf32", {"APSI_GPU_MATH": "tf32"}), ("bf16", {"APSI_GPU_MATH": "bf16"})):
             lg = r.log_path("gpu_native_" + label)
-            rc, sec = r.sh([exe], lg, timeout=900, env=dict(r.env, **extra))
+            if getattr(r, "_gpu_hung", False):           # (one stalled run is enough to look at: no 4 x 15 min)
+                r.item("gpu", "native card: " + label, "SKIP", 0.0, "the run before it stopped responding")
+                continue
+            rc, sec = r.sh([exe], lg, timeout=int(os.environ.get("APSI_TEST_GPU_TIMEOUT", "300")), env=dict(r.env, **extra))
+            if "*** stopped after" in _read(lg):
+                r._gpu_hung = True
             text = _read(lg)
             bad = rc != 0 or re.search(r"\bFAIL\b|Error:", text) or (card and "gpu: none" in text)   # a card the program did not use
             st = "FAIL" if bad else ("PASS" if card else "SKIP")
