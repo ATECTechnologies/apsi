@@ -2093,13 +2093,20 @@ def tail_dup(f, limit=10):
     return changed
 
 
+_SPLIT_N = [0]
+
+
 def split_logic(f):
     """`br (select a, b, false), T, F` (a and b) -> `br a, B2, F; B2: br b, T, F`, and `select a, true, b` (a or b)
     the same way: two jumps the processor predicts on their own, each one fused with its comparison, and a loop's
     own bound (`it < n and ...`) visible to the loop-counter check removal"""
     changed = False
     users = None
-    for b in list(f.blocks):
+    work = list(f.blocks)
+    rounds = 0
+    while work and rounds < 4 * len(f.blocks) + 64:
+        rounds += 1
+        b = work.pop(0)
         t = b.instructions[-1] if b.instructions else None
         if t is None or t.opname != "br" or len(t.operands) != 3:
             continue
@@ -2108,6 +2115,26 @@ def split_logic(f):
             continue
         a_, x, y = c.operands
         kx, ky = const_int(x), const_int(y)
+        # (a or b) or c -> a or (b or c), and the same for `and`: the chain is then split from the left, each new
+        # block taking the rest (a single-use inner select only: nothing else sees the regrouping)
+        while isinstance(a_, Instr) and a_.opname == "select" and a_.parent is b and (kx == 1 or ky == 0):
+            if users is None:
+                users = users_map(f)
+            p_, px, py = a_.operands
+            if len(users.get(id(a_), [])) != 1:
+                break
+            if kx == 1 and const_int(px) == 1 and const_int(py) is None:        # (p or py) or y
+                inner = Instr("select", [py, x, y], c.type)
+            elif ky == 0 and const_int(py) == 0 and const_int(px) is None:      # (p and px) and x
+                inner = Instr("select", [px, x, y], c.type)
+            else:
+                break
+            inner.parent = b
+            b.instructions.insert(b.instructions.index(c), inner)
+            b.instructions.remove(a_)
+            c.operands = [p_, x, inner] if kx == 1 else [p_, inner, y]
+            a_, x, y = c.operands
+            users = None
         if y is a_:
             ky = 0                                    # (select a, x, a: a and x)
         if x is a_:
@@ -2122,7 +2149,8 @@ def split_logic(f):
             users = users_map(f)
         if len(users.get(id(c), [])) != 1 or tb is fb:
             continue
-        b2 = Block(f"{b.name}.and" if is_and else f"{b.name}.or")
+        _SPLIT_N[0] += 1                              # (names are labels: each new block its own)
+        b2 = Block(f"{b.name}.and{_SPLIT_N[0]}" if is_and else f"{b.name}.or{_SPLIT_N[0]}")
         t2 = Instr("br", [second, tb, fb], None)
         t2.parent = b2
         b2.instructions.append(t2)
@@ -2158,6 +2186,7 @@ def split_logic(f):
         f.blocks.insert(f.blocks.index(b) + 1, b2)
         users = None
         changed = True
+        work[:0] = [b, b2]                           # (a or (b and c) ...: each part split in turn)
     return changed
 
 
@@ -2349,6 +2378,7 @@ def hoist_consts(f):
 
 
 _INLINE_TOTAL = int(os.environ.get("APSI_X64_INLINE_TOTAL", "3000"))   # instructions: no more inlining above it
+_INLINE_SMALL = int(os.environ.get("APSI_X64_INLINE_SMALL", "48"))      # ... except of functions this small
 
 
 def optimize(f, bodies=None, skip_extra=None, quick=False):
@@ -2372,6 +2402,11 @@ def optimize(f, bodies=None, skip_extra=None, quick=False):
         rounds = 0
         while sum(len(b.instructions) for b in f.blocks) < _INLINE_TOTAL and rounds < 16 and \
                 inline(f, bodies, rec_ok=rec_ok):            # (bounded: chains of calls must not grow without end)
+            rounds += 1
+        # a large function still takes the bodies of tiny ones (a random-number step, a clamp): a call costs more
+        # than them, and saving the caller's registers around it more again
+        while sum(len(b.instructions) for b in f.blocks) < 8 * _INLINE_TOTAL and rounds < 20 and \
+                inline(f, bodies, limit=_INLINE_SMALL):
             rounds += 1
     skip = set(os.environ.get("APSI_X64_SKIP", "").split(",")) | set(skip_extra or ())   # (passes left out)
     f.optional_done = set()                           # the optional passes that changed something

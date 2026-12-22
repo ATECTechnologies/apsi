@@ -1019,7 +1019,11 @@ class FnEmitter:
             return Val(t, None, d, npv=npv)
         if npv is DYN:
             npv = self.f.b.load(self._np_alloca(key))
-        return Val(t, self.f.b.load(self._alloca(key)), d, npv=npv)
+        v = self.f.b.load(self._alloca(key))
+        bound = self.key_lb.get(key)
+        if bound is not None:
+            self.set_lb(v, bound)
+        return Val(t, v, d, npv=npv)
 
     def s_Assign(self, s):
         tgt = s.target
@@ -1652,9 +1656,30 @@ class FnEmitter:
             return
         plan = self.bounds_plan(s, name, start, stop, step_c)
 
+        # lower bounds known in the body (see lb()): the counter >= start; a parameter that is the limit > start
+        s_lb = self.lb(start)
+        facts = {}
+        if step_c is not None and step_c > 0 and s_lb is not None:
+            facts[key] = s_lb
+            end = getattr(s.iter, "end", None) if isinstance(s.iter, A.Range) else None
+            if isinstance(end, A.Name) and end.id in {p.name for p in (self.spec.fndef.params or [])} and \
+                    not getattr(s.iter, "inclusive", False):
+                pk = self.find(end.id)
+                if pk is not None:
+                    facts[pk] = max(self.key_lb.get(pk, s_lb + 1), s_lb + 1)
+
         def body(i):
             self.declare(name, key, i, s)
-            self.block(s.body, new_scope=False)
+            saved = {k: self.key_lb.get(k) for k in facts}
+            self.key_lb.update(facts)
+            try:
+                self.block(s.body, new_scope=False)
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        self.key_lb.pop(k, None)
+                    else:
+                        self.key_lb[k] = v
         if plan is None:
             return self.counted_loop(s, start, stop, step_c, step, body)
         ok, proven = plan
@@ -2410,8 +2435,10 @@ class FnEmitter:
             known = proven or (owner is not None and (id(owner), k) in self.proven) or \
                 (iv.const is not None and iv.const >= 0 and False)
             if not known and not self.fast:
-                neg = bd.icmp_signed("<", i, ir.Constant(i64t(), 0))
-                i = bd.select(neg, bd.add(i, n), i)
+                ilb = self.lb(iv)
+                if ilb is None or ilb < 0:                  # (known >= 0: no counting from the end)
+                    neg = bd.icmp_signed("<", i, ir.Constant(i64t(), 0))
+                    i = bd.select(neg, bd.add(i, n), i)
                 self.check(bd.icmp_unsigned("<", i, n), E_INDEX, node, iv.v, n)
             off = bd.add(off, bd.mul(i, strides[axis]))
             axis += 1
@@ -2744,6 +2771,32 @@ class FnEmitter:
             r.flags.append("contract")
         return Val(t, r, d)
 
+    # ---- lower bounds of Int values (a loop's counter, its limit inside the body, sums and products of them):
+    # what lets x % n and t[x] skip Python's sign rules when x >= 0 and n >= 1
+    @property
+    def key_lb(self):
+        kl = self.__dict__.get("_key_lb")
+        if kl is None:
+            kl = self.__dict__["_key_lb"] = {}
+        return kl
+
+    def lb(self, val):
+        if val.const is not None and isinstance(val.const, int) and not isinstance(val.const, bool):
+            return val.const
+        if val.v is None:
+            return None
+        e = self.lo_facts.get(id(val.v)) if hasattr(self, "lo_facts") else None
+        return e[1] if e is not None and e[0] is val.v else None
+
+    def set_lb(self, v, bound):
+        if v is None or bound is None:
+            return None
+        if not hasattr(self, "lo_facts"):
+            self.lo_facts = {}
+        old = self.lo_facts.get(id(v))
+        self.lo_facts[id(v)] = (v, bound)
+        return old
+
     def int_arith(self, op, a, b, node, d=None, npv=False):
         """Int + - * // %: Python semantics (errors on overflow and division by zero) for Python numbers, NumPy
         semantics (wrap-around, x // 0 == x % 0 == 0) for NumPy scalars, decided at run time when npv is a flag."""
@@ -2754,6 +2807,24 @@ class FnEmitter:
             return Val(I64, None, d, npv=npv)
         bd = self.f.b
         python_only = npv is False
+        la, lb_ = self.lb(a), self.lb(b)
+        if op in ("+", "-", "*"):
+            res = self._int_arith3(op, a, b, node, d, npv, bd, python_only)
+            if la is not None and lb_ is not None and npv is not True:
+                bound = la + lb_ if op == "+" else (la - b.const if op == "-" and b.const is not None and
+                                                     isinstance(b.const, int) else
+                                                     (la * lb_ if op == "*" and la >= 0 and lb_ >= 0 else None))
+                self.set_lb(res.v, bound)
+            return res
+        if op in ("//", "%") and npv is False and la is not None and la >= 0 and lb_ is not None and lb_ >= 1:
+            # both sides known non-negative (a loop's counter mod its limit): C's division is Python's here,
+            # and the divisor cannot be zero
+            v = bd.srem(a.v, b.v) if op == "%" else bd.sdiv(a.v, b.v)
+            self.set_lb(v, 0)
+            return Val(I64, v, d, npv=npv)
+        return self._int_divmod(op, a, b, node, d, npv, bd, python_only)
+
+    def _int_arith3(self, op, a, b, node, d, npv, bd, python_only):
         if op in ("+", "-", "*"):
             if npv is True:
                 return Val(I64, {"+": bd.add, "-": bd.sub, "*": bd.mul}[op](a.v, b.v), d, npv=True)
@@ -2764,6 +2835,8 @@ class FnEmitter:
             res = f(a.v, b.v)
             self.py_check(npv, bd.not_(bd.extract_value(res, 1)), E_OVERFLOW, node, a.v, b.v)
             return Val(I64, bd.extract_value(res, 0), d, npv=npv)
+
+    def _int_divmod(self, op, a, b, node, d, npv, bd, python_only):
         if op not in ("//", "%"):
             raise Unsupported(f"integer '{op}'", node)
         zero = ir.Constant(i64t(), 0)

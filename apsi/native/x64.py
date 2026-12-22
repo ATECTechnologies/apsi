@@ -4156,6 +4156,9 @@ _TRACE = __import__("os").environ.get("APSI_X64_TRACE")              # each func
 _TRACE_TO = __import__("sys").stderr
 _COAL = __import__("os").environ.get("APSI_X64_COAL", "1") != "0"
 _BIG = int(__import__("os").environ.get("APSI_X64_BIG", "600"))     # instructions: above it, the quick passes
+# (for C code: the runtime's long functions are not hot loops; Apsi's own machine-code functions are, so they get
+# every pass up to a much larger size)
+_BIG_APSI = int(__import__("os").environ.get("APSI_X64_BIG_APSI", "12000"))
 
 
 def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=False):
@@ -4213,7 +4216,7 @@ def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=Fal
             print(f"x64: {f.name} ({sum(len(b.instructions) for b in f.blocks)} instructions)", file=_TRACE_TO,
                   flush=True)
         rt = _returns_twice(f)                                  # setjmp: a second return sees memory as it is then
-        big = sum(len(b.instructions) for b in f.blocks) > _BIG
+        big = sum(len(b.instructions) for b in f.blocks) > (_BIG if c_code else _BIG_APSI)
         g = optimize(convert(f), bodies, quick=big) if opt and not rt else f   # inlining, mem2reg, folding, GVN, LICM
         va = getattr(getattr(f, "function_type", None), "var_arg", False)
         if opt and not rt and not big and not va and _os.environ.get("APSI_X64_PICK", "1") != "0":
