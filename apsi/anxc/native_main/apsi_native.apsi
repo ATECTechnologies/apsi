@@ -197,6 +197,9 @@ fn build(argv):
         usage()
     let path = argv[1]
     let here = os.path.dirname(os.path.abspath(sys.argv[0]))
+    # ANX's own C headers: the ones that came with this program
+    if os.path.isdir(os.path.join(here, "anxc", "include")):
+        os.environ["APSI_ANX_INCLUDE"] = os.path.join(here, "anxc", "include")
     let aot = opt(argv, "--aot", os.path.join(here, "aot"))
     let home = os.environ.get("HOME") or os.environ.get("USERPROFILE") or "."   # (Windows: USERPROFILE)
     let cache = opt(argv, "--cache", os.path.join(home, ".apsi", "native-cache"))

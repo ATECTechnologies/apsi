@@ -45,7 +45,7 @@ typedef struct AStr { AObj h; int64_t len; int64_t nchars; uint64_t hash; int as
 typedef struct AList { AObj h; int64_t len, cap; AV *v; } AList;           /* list and tuple */
 typedef struct ABArr { AObj h; AV data; int64_t cap; } ABArr;              /* bytearray: an O_BYTES of cap bytes, len in use */
 typedef struct ADEnt { AV k, v; uint64_t hash; int used; } ADEnt;
-typedef struct ADict { AObj h; int64_t len, nent, cap; ADEnt *e; int64_t *idx; int64_t icap; ADEnt ie[4]; int64_t iidx[8]; } ADict;  /* dict, set: small ones inline */
+typedef struct ADict { AObj h; int64_t len, nent, cap; ADEnt *e; int32_t *idx; int64_t icap; ADEnt ie[4]; int32_t iidx[8]; } ADict;   /* idx: 4-byte slots (up to 2^31 entries) */  /* dict, set: small ones inline */
 typedef struct ACell { AObj h; AV v; } ACell;
 struct AFunc;
 typedef AV (A_CC *AFnCode)(struct AFunc *self, int n, AV *args, ADict *kw);

@@ -377,6 +377,11 @@ AV a_set(void) { return a_obj(new_dict(O_SET)); }
 /* where a hash starts its search in the index: the high bits mixed down (FNV's low bits follow the low bits of the
    text's bytes, so keys like "w0" ... "w999" would crowd a few slots) */
 static inline uint64_t slot_of(uint64_t h) { h ^= h >> 32; h *= 0x9e3779b97f4a7c15ull; return h ^ (h >> 29); }
+/* the index is probed as CPython's dict: the start is the hash's low bits (an Int's hash is itself, so the keys
+   0, 1, 2 ... sit side by side: no cache miss per key), then every step mixes in 5 more of the hash's bits, so
+   keys of one pattern (multiples of 1024) do not pile up on one run of slots */
+#define DPROBE_FIRST(h, mask) ((h) & (mask))
+#define DPROBE_NEXT(p, perturb, mask) ((perturb) >>= 5, (p) = ((p) * 5 + 1 + (perturb)) & (mask))
 static void dict_rehash(ADict *d) {
     /* compact the entries, then rebuild the index at twice the room */
     int64_t j = 0;
@@ -384,17 +389,18 @@ static void dict_rehash(ADict *d) {
     d->nent = j;
     int64_t old = d->icap;
     while (d->icap < (d->len + 1) * 3) d->icap *= 2;
-    if (d->idx == d->iidx) { if (d->icap > 8) d->idx = (int64_t *)xmalloc(sizeof(int64_t) * (size_t)d->icap); }
-    else if (d->icap != old) d->idx = (int64_t *)xrealloc(d->idx, sizeof(int64_t) * (size_t)d->icap);
+    if (d->len >= 0x7fffffff) a_error("MemoryError", "a dict or set of more than 2,147,483,647 entries");
+    if (d->idx == d->iidx) { if (d->icap > 8) d->idx = (int32_t *)xmalloc(sizeof(int32_t) * (size_t)d->icap); }
+    else if (d->icap != old) d->idx = (int32_t *)xrealloc(d->idx, sizeof(int32_t) * (size_t)d->icap);
     for (int64_t i = 0; i < d->icap; i++) d->idx[i] = -1;
     for (int64_t i = 0; i < d->nent; i++) {
-        uint64_t p = slot_of(d->e[i].hash) & (uint64_t)(d->icap - 1);
-        while (d->idx[p] >= 0) p = (p + 1) & (uint64_t)(d->icap - 1);
-        d->idx[p] = i;
+        uint64_t mask = (uint64_t)(d->icap - 1), perturb = d->e[i].hash, p = DPROBE_FIRST(perturb, mask);
+        while (d->idx[p] >= 0) DPROBE_NEXT(p, perturb, mask);
+        d->idx[p] = (int32_t)i;
     }
 }
 static int64_t dict_find(ADict *d, AV k, uint64_t h, uint64_t *slot) {
-    uint64_t p = slot_of(h) & (uint64_t)(d->icap - 1);
+    uint64_t mask = (uint64_t)(d->icap - 1), perturb = h, p = DPROBE_FIRST(h, mask);
     for (;;) {
         int64_t i = d->idx[p];
         if (i == -1) { if (slot) *slot = p; return -1; }
@@ -403,7 +409,7 @@ static int64_t dict_find(ADict *d, AV k, uint64_t h, uint64_t *slot) {
             if ((ek.t == k.t && ek.i == k.i) || (ek.t == T_OBJ && k.t == T_OBJ && ek.o->kind == O_STR && k.o->kind == O_STR
                     ? (STR(ek)->len == STR(k)->len && !memcmp(STR(ek)->s, STR(k)->s, (size_t)STR(k)->len)) : a_eq(ek, k))) { if (slot) *slot = p; return i; }
         }
-        p = (p + 1) & (uint64_t)(d->icap - 1);
+        DPROBE_NEXT(p, perturb, mask);
     }
 }
 static inline uint64_t hash_of(AV k);
@@ -422,7 +428,7 @@ void a_dict_set(ADict *d, AV k, AV v) {
     }
     i = d->nent++;
     d->e[i].k = k; d->e[i].v = v; d->e[i].hash = h; d->e[i].used = 1;
-    d->idx[slot] = i; d->len++;
+    d->idx[slot] = (int32_t)i; d->len++;
 }
 static inline uint64_t hash_of(AV k) {          /* a string's hash is kept in it */
     if (k.t == T_OBJ && k.o->kind == O_STR && ((AStr *)k.o)->hash) return ((AStr *)k.o)->hash;
@@ -893,15 +899,15 @@ int a_exc_matches_named(AV exc, AV cls, const char *name, int pos) {
 uint64_t a_hash(AV v) {
     switch (v.t) {
     case T_NONE: return 0x9e3779b97f4a7c15ull;
-    case T_BOOL: case T_INT: return (uint64_t)v.i * 0x9e3779b97f4a7c15ull + 1;
+    case T_BOOL: case T_INT: return (uint64_t)v.i;                 /* (an Int is its own hash, as Python's) */
     case T_FLOAT: {
-        if (v.f == floor(v.f) && fabs(v.f) < 9.2e18) return (uint64_t)(int64_t)v.f * 0x9e3779b97f4a7c15ull + 1;
+        if (v.f == floor(v.f) && fabs(v.f) < 9.2e18) return (uint64_t)(int64_t)v.f;
         uint64_t b; memcpy(&b, &v.f, 8); return b * 0xff51afd7ed558ccdull + 7;
     }
     default: break;
     }
     switch (v.o->kind) {
-    case O_STR: case O_BYTES: { AStr *s = STR(v); if (!s->hash) s->hash = fnv(s->s, s->len); return s->hash; }
+    case O_STR: case O_BYTES: { AStr *s = STR(v); if (!s->hash) s->hash = slot_of(fnv(s->s, s->len)) | 1; return s->hash; }   /* (mixed: FNV's low bits follow the last bytes) */
     case O_DEC: return a_dec_hash(v);
     case O_BIG: return a_big_hash(v);
     case O_COMPLEX: { double re = a_cplx_builtin("real", 1, &v, NULL).f, im = a_cplx_builtin("imag", 1, &v, NULL).f; if (im == 0) return a_hash(a_float(re)); uint64_t x, y; memcpy(&x, &re, 8); memcpy(&y, &im, 8); return x * 1000003ull ^ y; }
@@ -913,7 +919,7 @@ uint64_t a_hash(AV v) {
     case O_LIST: case O_DICT: case O_SET: case O_BYTEARRAY: a_error("TypeError", "unhashable type: '%s'", tname(v));
     case O_INST: {                                /* a class's own __hash__ (with its __eq__: equal objects meet) */
         AV h = a_getattr(v, "__hash__");
-        if (h.t != 255 && !a_is(h, O_BUILTIN)) { AV r = a_call(h, 0, NULL, NULL); if (r.t == T_INT) return (uint64_t)r.i * 0x9e3779b97f4a7c15ull + 1; }
+        if (h.t != 255 && !a_is(h, O_BUILTIN)) { AV r = a_call(h, 0, NULL, NULL); if (r.t == T_INT) return (uint64_t)r.i; }
         return (uint64_t)(uintptr_t)v.o * 0x9e3779b97f4a7c15ull;
     }
     default: return (uint64_t)(uintptr_t)v.o * 0x9e3779b97f4a7c15ull;
@@ -3064,8 +3070,63 @@ ADict *a_rest_kw(ADict *kw, int nnames, const char **names) {
 /* =================================================================== methods of built-in types */
 /* ---- bytes */
 static AStr *need_bytes(AV v, const char *what) { v = ba_bytes(v); if (!a_is(v, O_BYTES)) a_error("TypeError", "%s needs bytes, not '%s'", what, tname(v)); return STR(v); }
+/* UTF-16 / UTF-32 (le, be, or with a byte-order mark: "utf-16" / "utf-32", little-endian as Python on x86) */
+static int wide_codec(const char *enc, int *width, int *big, int *bom) {
+    char e[32]; int k = 0;
+    for (const char *p = enc; *p && k < 31; p++) if (*p != '-' && *p != '_') e[k++] = (char)(*p >= 'A' && *p <= 'Z' ? *p + 32 : *p);
+    e[k] = 0;
+    *bom = 0; *big = 0;
+    if (!strncmp(e, "utf16", 5)) *width = 2; else if (!strncmp(e, "utf32", 5)) *width = 4; else return 0;
+    const char *rest = e + 5;
+    if (!*rest) { *bom = 1; return 1; }
+    if (!strcmp(rest, "le")) return 1;
+    if (!strcmp(rest, "be")) { *big = 1; return 1; }
+    return 0;
+}
+static void wide_put(SB *b, uint32_t u, int width, int big) {
+    unsigned char o[4];
+    for (int i = 0; i < width; i++) o[big ? width - 1 - i : i] = (unsigned char)(u >> (8 * i));
+    sb_put(b, (const char *)o, width);
+}
+static AV wide_encode(AStr *t, int width, int big, int bom) {
+    SB b = {0}; const unsigned char *p = (const unsigned char *)t->s, *e = p + t->len;
+    if (bom) wide_put(&b, 0xFEFF, width, big);
+    while (p < e) {
+        uint32_t u; int k = *p < 0x80 ? 0 : (*p >> 5) == 6 ? 1 : (*p >> 4) == 14 ? 2 : 3;
+        u = k == 0 ? *p : k == 1 ? (*p & 31) : k == 2 ? (*p & 15) : (*p & 7);
+        for (int q = 1; q <= k && p + q < e; q++) u = (u << 6) | (p[q] & 63);
+        p += k + 1;
+        if (width == 2 && u >= 0x10000) { u -= 0x10000; wide_put(&b, 0xD800 | (u >> 10), 2, big); wide_put(&b, 0xDC00 | (u & 0x3FF), 2, big); }
+        else wide_put(&b, u, width, big);
+    }
+    AV r = a_bytes(b.p ? b.p : "", (int64_t)b.n); free(b.p); return r;
+}
+static AV wide_decode(AStr *t, int width, int big, int bom) {
+    const unsigned char *p = (const unsigned char *)t->s; int64_t n = t->len, i = 0;
+    if (n % width) a_error("UnicodeDecodeError", "'utf-%d' codec can't decode: truncated data", width * 8);
+    #define WGET(at) ({ uint32_t v_ = 0; for (int q = 0; q < width; q++) v_ |= (uint32_t)p[(at) + (big ? width - 1 - q : q)] << (8 * q); v_; })
+    if (bom && n >= width) {
+        uint32_t m = WGET(0);
+        if (m == 0xFEFF) i = width;
+        else { big = 1; if (WGET(0) == 0xFEFF) i = width; else big = 0; }
+    }
+    SB b = {0};
+    while (i < n) {
+        uint32_t u = WGET(i); i += width;
+        if (width == 2 && u >= 0xD800 && u < 0xDC00 && i < n) { uint32_t lo = WGET(i); if (lo >= 0xDC00 && lo < 0xE000) { u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00); i += 2; } }
+        char o[4]; int k;
+        if (u < 0x80) { o[0] = (char)u; k = 1; }
+        else if (u < 0x800) { o[0] = (char)(0xC0 | (u >> 6)); o[1] = (char)(0x80 | (u & 63)); k = 2; }
+        else if (u < 0x10000) { o[0] = (char)(0xE0 | (u >> 12)); o[1] = (char)(0x80 | ((u >> 6) & 63)); o[2] = (char)(0x80 | (u & 63)); k = 3; }
+        else { o[0] = (char)(0xF0 | (u >> 18)); o[1] = (char)(0x80 | ((u >> 12) & 63)); o[2] = (char)(0x80 | ((u >> 6) & 63)); o[3] = (char)(0x80 | (u & 63)); k = 4; }
+        sb_put(&b, o, k);
+    }
+    #undef WGET
+    return sb_done(&b);
+}
 static A_CC AV m_str_encode(int n, AV *a, ADict *kw, AV s) {
     (void)kw; const char *enc = n > 0 ? STR(a_to_str(a[0]))->s : "utf-8";
+    { int w, bg, bm; if (wide_codec(enc, &w, &bg, &bm)) return wide_encode(STR(s), w, bg, bm); }
     if (strcmp(enc, "utf-8") && strcmp(enc, "utf8") && strcmp(enc, "UTF-8") && strcmp(enc, "ascii") && strcmp(enc, "latin-1") && strcmp(enc, "latin1"))
         a_error("LookupError", "unknown encoding: %s", enc);
     AStr *t = STR(s);
@@ -3083,6 +3144,7 @@ static A_CC AV m_str_encode(int n, AV *a, ADict *kw, AV s) {
 static A_CC AV m_bytes_decode(int n, AV *a, ADict *kw, AV s) {
     (void)kw; const char *enc = n > 0 ? STR(a_to_str(a[0]))->s : "utf-8"; const char *errors = n > 1 ? STR(a_to_str(a[1]))->s : "strict";
     AStr *t = STR(s);
+    { int w, bg, bm; if (wide_codec(enc, &w, &bg, &bm)) return wide_decode(t, w, bg, bm); }
     if (!strncmp(enc, "latin", 5) || !strcmp(enc, "iso-8859-1")) {
         SB b = {0}; for (int64_t i = 0; i < t->len; i++) { unsigned char c = (unsigned char)t->s[i]; if (c < 128) { char ch = (char)c; sb_put(&b, &ch, 1); } else { char u[2] = {(char)(0xC0 | (c >> 6)), (char)(0x80 | (c & 63))}; sb_put(&b, u, 2); } }
         return sb_done(&b);
@@ -4109,7 +4171,15 @@ static A_CC AV b_input(int n, AV *a, ADict *kw, AV self) {
     while ((c = fgetc(stdin)) != EOF && c != '\n') { char ch = (char)c; sb_put(&b, &ch, 1); }
     return sb_done(&b);
 }
-static A_CC AV b_hash(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_int((int64_t)(a_hash(a[0]) >> 1)); }
+static A_CC AV b_hash(int n, AV *a, ADict *kw, AV self) {
+    (void)n; (void)kw; (void)self;
+    if (a[0].t == T_INT || a[0].t == T_BOOL) {        /* as Python: the number (mod 2^61 - 1), and -1 is -2 */
+        const int64_t P = (1LL << 61) - 1; int64_t x = a[0].i, r;
+        if (x == INT64_MIN) r = -(int64_t)(((uint64_t)1 << 63) % (uint64_t)P); else r = x < 0 ? -((-x) % P) : x % P;
+        return a_int(r == -1 ? -2 : r);
+    }
+    return a_int((int64_t)(a_hash(a[0]) >> 1));
+}
 static A_CC AV b_divmod(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; AV p[2] = {a_binop(OP_FLOORDIV, a[0], a[1]), a_binop(OP_MOD, a[0], a[1])}; return a_tuple(2, p); }
 static A_CC AV b_pow(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;

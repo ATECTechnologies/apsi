@@ -35,7 +35,8 @@
   one part), and the tool it built writes byte-identical programs (Linux and Windows) to the first one.
 - `apsi_native build ... --permissions all | sandbox | env,net,ffi`: what the built program may do (files and
   the internet by default, as `apsi build`).
-- What that needed, now in every native program: `float.fromhex`, `bytes.ljust/rjust/center`, Python's
+- What that needed, now in every native program: UTF-16 / UTF-32 `encode` / `decode` (le, be, with BOM),
+  `float.fromhex`, `bytes.ljust/rjust/center`, Python's
   `hashlib`, `struct` (all formats; plain ones in C), `types`
   (MappingProxyType, SimpleNamespace) and `contextlib` (contextmanager, suppress, nullcontext, closing); `open()`
   in binary modes; `os.chmod`, `os.replace`, `os.environ.setdefault`, `os.path.normpath/isabs/relpath` (abspath normalises, and
@@ -54,6 +55,10 @@
   metaclass, is found when it is compiled: `apsi run` then runs it on the Python host, as before.
 
 ### Faster (measured on a 2-core Xeon at 2.3 GHz, Linux; best of several runs, the machine is noisy)
+- Own runtime's dict: an Int key is its own hash and the index is probed as CPython's (the start from the low
+  bits, five more hash bits mixed in at each step), with 4-byte index slots: keys 0..n sit side by side instead
+  of one cache miss each. 1M Int keys: insert 0.233 -> 0.096 s, look up 0.238 -> 0.056 s (CPython 0.148 /
+  0.115 s, same machine). `hash(int)` is Python's value.
 - The ELF linker: 0.30 -> 0.08 s for hello world (the symbol table and GOT were built with list searches).
 - Own runtime's memory: the next collection comes after about 8 times the live objects (2 before; APSI_GC_GROW
   sets it): ANX's compiler running natively on apsi_gpu.c 2.7 -> 2.0 s (1.2 s with no collections at all).
@@ -97,6 +102,7 @@
 - ANX COFF objects with more than 65,535 relocations in a section (a large program in one object) are written
   with IMAGE_SCN_LNK_NRELOC_OVFL, and ANX's PE linker reads them (the build failed).
 - Self-hosted front end: a module imported by another took the importer's set of possibly-unbound names.
+- apsi_native.exe on Windows looked for ANX's C headers where it was built (APSI_ANX_INCLUDE: the ones beside it).
 - A large program built in parts (over 2,500 lines of C) that used `import "file" as m` gave each part its own
   table of module objects, and only one of them was kept from the collector: the table is shared now.
 - apsi_native splits a large program the same way and keeps each part by its text (it ran out of memory
