@@ -668,6 +668,12 @@ class FnGen:
             if c != r:
                 self.a.mov_rr(r, c)
             return
+        if getattr(v, "opname", None) == "bitcast" and _is_ptr(v.type) and \
+                _tn(v.operands[0]) in ("GlobalVariable", "Function"):
+            # a global's address under another pointer type: made again where it is needed (such values get
+            # no register and are not kept in their slot either, see plan_pool)
+            self.int_into(r, v.operands[0])
+            return
         if n == "Constant":
             c = v.constant
             if c is None or _tn(c) == "_Undefined" or str(c) in ("undef", "poison"):

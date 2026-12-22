@@ -141,7 +141,7 @@ fn lambert(r1, r2, tof, mu=MU_EARTH, prograde=true):
     fn y_of(z) = n1 + n2 + A * (z * _stumpff_s(z) - 1.0) / sqrt(_stumpff_c(z))
     fn f_of(z) = (y_of(z) / _stumpff_c(z)) ** 1.5 * _stumpff_s(z) + A * sqrt(y_of(z)) - sqrt(mu) * float(tof)
     var z = -100.0
-    while f_of(z) < 0.0 or y_of(z) < 0.0:                # the start: where the time of flight is first reached
+    while y_of(z) < 0.0 or f_of(z) < 0.0:                # the start: where the time of flight is first reached (y first: f needs y >= 0)
         z = z + 0.1
         if z > 4.0 * pi * pi:
             raise ValueError("space.lambert: no transfer orbit found for this time of flight")

@@ -33,6 +33,12 @@ int fileno(FILE *); FILE *open_memstream(char **, size_t *); int fscanf(FILE *, 
 int vsprintf(char *, const char *, va_list); int scanf(const char *, ...); int ungetc(int, FILE *); FILE *tmpfile(void);
 FILE *freopen(const char *, const char *, FILE *); int fgetpos(FILE *, void *); char *tmpnam(char *); void setbuf(FILE *, char *);
 int dprintf(int, const char *, ...); ssize_t getline(char **, size_t *, FILE *); FILE *popen(const char *, const char *); int pclose(FILE *); void rewind(FILE *);
+#ifdef _WIN32                    /* the Universal C Runtime's values (another value is an invalid parameter there) */
+#define _IOFBF 0x0000
+#define _IOLBF 0x0040
+#define _IONBF 0x0004
+#else
 #define _IOFBF 0
 #define _IOLBF 1
 #define _IONBF 2
+#endif

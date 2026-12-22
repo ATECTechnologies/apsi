@@ -1955,9 +1955,14 @@ def split_gep(f):
                     const_int(ix.operands[0]) is None):
                 continue
             x, y = ix.operands
-            if isinstance(x, Instr) and x.opname == "phi" and not (isinstance(y, Instr) and y.opname == "phi"):
+
+            def counter(v):                           # the loop variable, or it plus / minus a constant (j - 1)
+                return isinstance(v, Instr) and (v.opname == "phi" or (
+                    v.opname in ("add", "sub") and isinstance(v.operands[0], Instr) and
+                    v.operands[0].opname == "phi" and const_int(v.operands[1]) is not None))
+            if counter(x) and not counter(y):
                 x, y = y, x
-            if not (isinstance(y, Instr) and y.opname == "phi"):
+            if not counter(y) or counter(x):
                 continue
             g1 = Instr("getelementptr", [g.operands[0], x], g.type, source_etype=g.source_etype)
             g1.parent = b
@@ -2517,7 +2522,8 @@ def optimize(f, bodies=None, skip_extra=None, quick=False):
     if quick:
         f.optional_done = set()
         simplify(f)
-        split_slots(f)
+        if "split_slots" not in set(os.environ.get("APSI_X64_SKIP", "").split(",")):
+            split_slots(f)
         mem2reg(f)
         simplify(f)
         scale_gep(f)
