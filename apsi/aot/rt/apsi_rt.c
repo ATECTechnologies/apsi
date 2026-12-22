@@ -75,7 +75,14 @@ static void sweep_some(long k) {
         if (o->mark) { o->mark = 0; o->gcnext = a_objects; a_objects = o; sweep_live += 64; }
         else free_obj(o);
     }
-    if (!sweep_list && sweep_live) { if (a_threshold < sweep_live * 2) a_threshold = sweep_live * 2; sweep_live = 0; }
+    /* the next collection after about 8x the live objects (64 bytes each, as counted: lists and dicts hold more);
+       APSI_GC_GROW sets the factor. (A program building a large structure spent half its time collecting at 2x) */
+    if (!sweep_list && sweep_live) {
+        static size_t grow = 0;
+        if (!grow) { const char *e = getenv("APSI_GC_GROW"); grow = e && atoi(e) > 1 ? (size_t)atoi(e) : 8; }
+        if (a_threshold < sweep_live * grow) a_threshold = sweep_live * grow;
+        sweep_live = 0;
+    }
 }
 static void sweep_all(void) { while (sweep_list) sweep_some(1L << 30); }
 void *a_alloc(size_t size, AKind kind) {
@@ -109,6 +116,7 @@ static AV a_object_cls;                       /* `object`: object() a bare value
 static A_CC AV b_object_new(int n, AV *a, ADict *kw, AV self);
 static AV builtin_dunder(AV o, const char *name);
 static A_CC AV b_int_from_bytes(int n, AV *a, ADict *kw, AV self);
+static A_CC AV b_float_fromhex(int n, AV *a, ADict *kw, AV self);
 static AV a_intern(const char *name);
 static A_CC AV m_dict_update(int n, AV *a, ADict *kw, AV s);
 static const char *a_exc_names[A_NEXC] = {
@@ -2587,6 +2595,7 @@ AV a_getattr(AV o, const char *name) {
     if (a_is(o, O_BUILTIN) && strcmp(name, "__name__")) {
         const char *bn = ((ABuiltin *)o.o)->name;
         if (!strcmp(bn, "int") && !strcmp(name, "from_bytes")) return a_builtin("from_bytes", b_int_from_bytes, A_NONE);
+        if (!strcmp(bn, "float") && !strcmp(name, "fromhex")) return a_builtin("fromhex", b_float_fromhex, A_NONE);
         if (!strcmp(bn, "str") || !strcmp(bn, "list") || !strcmp(bn, "dict") || !strcmp(bn, "set") || !strcmp(bn, "bytes") || !strcmp(bn, "tuple") || !strcmp(bn, "int") || !strcmp(bn, "float"))
             return a_builtin(name, b_unbound, a_str(name));
     }
@@ -2819,6 +2828,15 @@ static A_CC AV im_bit_count(int n, AV *a, ADict *kw, AV x) {
     int sp = a_ntmp; AV v = int_abs(x); A_PUSH(v); int64_t c = 0;
     while (a_truthy(v)) { c += a_binop(OP_AND, v, a_int(1)).i; v = a_binop(OP_SHR, v, a_int(1)); a_ntmp = sp; A_PUSH(v); }
     a_ntmp = sp; return a_int(c);
+}
+static A_CC AV b_float_fromhex(int n, AV *a, ADict *kw, AV self) {   /* float.fromhex("0x1.8p+1"), as Python */
+    (void)kw; (void)self;
+    if (n < 1 || !a_is(a[0], O_STR)) a_error("TypeError", "fromhex() argument must be str");
+    const char *t = STR(a[0])->s; while (*t == ' ' || *t == '\t' || *t == '\n') t++;
+    char *end; double d = strtod(t, &end);
+    while (*end == ' ' || *end == '\t' || *end == '\n') end++;
+    if (end == t || *end) a_error("ValueError", "invalid hexadecimal floating-point string");
+    return a_float(d);
 }
 static A_CC AV b_int_from_bytes(int n, AV *a, ADict *kw, AV self) {
     (void)self;

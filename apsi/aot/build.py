@@ -287,13 +287,16 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
         LAST_REPORT.append(("C code", "rebuilt", _t.perf_counter() - t0))
     from .csource import with_symbol_table
     c = with_symbol_table(c, extra)                 # cload(): the built-in C functions by name
+    # (each rewrite is anchored at a line start: a program's string constants are one-line C literals, and a
+    # program can hold C code as text - the self-hosted compiler does)
+    init = "\n    a_init(argc, argv);\n"
     if perms is not None:                       # the permissions the program starts with
-        c = c.replace("    a_init(argc, argv);", f"    a_perm = {int(perms)};\n    a_init(argc, argv);", 1)
+        c = c.replace(init, f"\n    a_perm = {int(perms)};{init}", 1)
     emb = embed_files(src, path)                # the files it names, built in: one file to hand over
-    if emb and "    a_init(argc, argv);" in c:
-        main_at = c.rindex("int main(")
+    if emb and init in c and "\nint main(" in c:
+        main_at = c.index("\nint main(") + 1
         c = c[:main_at] + _embed_c(emb) + c[main_at:]
-        c = c.replace("    a_init(argc, argv);", f"    a_embed_register(apsi_embedded, {len(emb)});\n    a_init(argc, argv);", 1)
+        c = c.replace(init, f"\n    a_embed_register(apsi_embedded, {len(emb)});{init}", 1)
         LAST_REPORT.append((f"files built in: {len(emb)} ({sum(os.path.getsize(f) for _, f in emb) // 1024} KB)",
                             "note", 0.0))
     # the system the program is for: the target asked for, else APSI_ANX_TARGET, else this one (a Linux or macOS

@@ -25,6 +25,8 @@ size_t strftime(char *, size_t, const char *, const struct tm *); char *asctime(
 #ifndef _WIN32
 struct tm *localtime_r(const time_t *, struct tm *); struct tm *gmtime_r(const time_t *, struct tm *);
 time_t timegm(struct tm *); int clock_gettime(clockid_t, struct timespec *); int nanosleep(const struct timespec *, struct timespec *);
+#define TIMER_ABSTIME 1
+int clock_nanosleep(clockid_t, int, const struct timespec *, struct timespec *);
 char *strptime(const char *, const char *, struct tm *); void tzset(void);
 #ifdef __APPLE__
 #define CLOCK_REALTIME 0

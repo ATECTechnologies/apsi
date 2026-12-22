@@ -36,7 +36,7 @@ fn ceil(x) = _int(__builtin("ceil")(x))
 fn trunc(x) = _int(x)
 fn fabs(x) = _float(abs(x))
 fn pow(x, y) = _float(x) ** y
-fn copysign(x, y) = abs(_float(x)) if (y > 0 or (y == 0 and 1.0 / _float(y) > 0)) else -abs(_float(x))
+fn copysign(x, y) = -abs(_float(x)) if __f64_bits(_float(y)) < 0 else abs(_float(x))   # (the sign bit: -0.0, nan too)
 fn degrees(x) = x * 180.0 / pi
 fn radians(x) = x * pi / 180.0
 fn isfinite(x) = not (x != x or x == inf or x == -inf)

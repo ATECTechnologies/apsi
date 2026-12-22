@@ -83,5 +83,6 @@ class _Path:
         return (p[0:cut], p[cut:])
     fn abspath(self, p) = p if p.startswith("/") else self.join(getcwd(), p)
     fn getsize(self, p) = __fs("size", p)
+    fn getmtime(self, p) = __fs("mtime", p)
     fn expanduser(self, p) = p.replace("~", getenv("HOME", getenv("USERPROFILE", "~")), 1) if p.startswith("~") else p
 let path = _Path()

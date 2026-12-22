@@ -17,7 +17,13 @@
   `APSI_ANX_LD=path` makes builds link with the native linker. Not yet: the runtime's largest file, Windows
   (COFF) and ARM64 output, and speed (apsi_gemm.c: 8.5 s with the native compiler built by a C compiler, 2.8 s with the Python one;
   one run each on the 2-core test machine).
-- What that needed, now in every native program: Python's `struct` (all formats; plain ones in C), `types`
+- **A whole build with no Python**: `apsi_native build prog.apsi -o prog` (tools/native_anx.py --only native)
+  is one native program: the self-hosted front end (Apsi -> C), ANX's C compiler and ANX's linker. A test
+  program built this way runs and prints the same as on the Python host. Measured on the 2-core test machine:
+  the first build makes the runtime once (apsi_rt.c 53.5 s, apsi_tensor.c 216 s, the rest 15 s); after that a
+  build takes 0.78 s. apsi_rt.c from the native compiler is byte-identical to the Python one's (1.58 MB).
+  Linux x86-64 only so far; @native functions take the ordinary compiled path there (no LLVM).
+- What that needed, now in every native program: `float.fromhex`, Python's `struct` (all formats; plain ones in C), `types`
   (MappingProxyType, SimpleNamespace) and `contextlib` (contextmanager, suppress, nullcontext, closing); `open()`
   in binary modes; `os.chmod`, `os.replace`, `os.environ.setdefault`; `sys.argv` with the program name first;
   big integer literals and `& | ^` of negative big integers (two's complement); `int.to_bytes`,
@@ -35,6 +41,8 @@
 
 ### Faster (measured on a 2-core Xeon at 2.3 GHz, Linux; best of several runs, the machine is noisy)
 - The ELF linker: 0.30 -> 0.08 s for hello world (the symbol table and GOT were built with list searches).
+- Own runtime's memory: the next collection comes after about 8 times the live objects (2 before; APSI_GC_GROW
+  sets it): ANX's compiler running natively on apsi_gpu.c 2.7 -> 2.0 s (1.2 s with no collections at all).
 - Own runtime: `bytearray +=` grows in place and `b[i:j] = ...` moves only the tail (both copied the whole
   array); `==` on two strings or two ints and `x in list` take a short path.
 - ANX x64 optimises Apsi's machine-code functions whole up to 12,000 instructions (600 before: large `@native`
@@ -70,6 +78,9 @@
   now, and `next()` of something that is not an iterator raises TypeError, as Python); `"x".startswith(tuple)`
   read a tuple as text (garbage, never true).
 - Python host: `int.from_bytes`.
+- `apsi build` put a program's built-in files list inside a string constant when the program held C code as text
+  (the build then failed); `math.copysign(x, -0.0)` divided by zero in native programs; ANX's headers lacked
+  clock_nanosleep, sched_setscheduler and mlockall (a warning on every runtime build).
 
 ### Security
 - `app.run`, `netgame.host` and `hub.serve` open a port only with `--allow-net`: the default profile reaches the

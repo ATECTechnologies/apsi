@@ -1,7 +1,9 @@
 #pragma once
 #include <sys/types.h>
 void *mmap(void *, size_t, int, int, int, off_t); int munmap(void *, size_t); int mprotect(void *, size_t, int);
-int madvise(void *, size_t, int); int msync(void *, size_t, int);
+int madvise(void *, size_t, int); int msync(void *, size_t, int); int mlockall(int); int munlockall(void);
+#define MCL_CURRENT 1
+#define MCL_FUTURE 2
 #ifdef __APPLE__
 #define MS_ASYNC 1
 #define MS_SYNC 16
