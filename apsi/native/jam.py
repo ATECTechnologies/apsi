@@ -37,6 +37,11 @@ from .. import ast as A
 
 ENABLED = os.environ.get("APSI_JAM", "1") != "0"
 LANES = int(os.environ.get("APSI_JAM_LANES", "4"))
+_LANES_SET = "APSI_JAM_LANES" in os.environ
+# set by the ANX build (apsi/aot/llvm_native.py): ANX keeps fewer values in registers than LLVM, so a nest whose
+# lanes each hold many values through the inner loop gets 2 lanes instead of 4 (kmeans: 205 -> 140 ms)
+FOR_ANX = False
+_ANX_REGS = 12                  # float registers ANX has for values held through a loop (xmm2-xmm15, less scratch)
 PURE = {"sqrt", "abs", "min", "max", "exp", "log", "log2", "log10", "sin", "cos", "tan", "tanh", "atan", "atan2",
         "floor", "ceil", "float", "int", "round", "len", "pow", "hypot", "sinh", "cosh", "asin", "acos", "erf"}
 _EXPR = (A.Num, A.Name, A.Unary, A.Binary, A.Logic, A.IfExpr, A.Call, A.Index, A.Attr, A.TupleLit, A.Chain,
@@ -228,6 +233,7 @@ def _jam(loop):
             return None
     if bound_names & locals_ or bound_names & set(written):
         return None
+    LANES = _lanes_for(pre, inner, i)
     L, C = loop.line, loop.col
     base = f"__jam{next(_ids)}"
 
@@ -263,6 +269,24 @@ def _jam(loop):
     _cache[id(rest)] = (rest, None)                     # the remainder loop stays as it is
     out.append(rest)
     return out
+
+
+def _lanes_for(pre, inner, i):
+    """4 lanes, or 2 for ANX when 4 lanes would hold more values through the inner loop than it has registers for:
+    per lane, the variables the inner loop carries and the distinct elements it reads at the outer index"""
+    if _LANES_SET or not FOR_ANX:
+        return LANES
+    pre_vars = {t for st in pre if isinstance(st, A.Let) for t in st.targets}
+    carried = {n.target.id for n in _walk(list(inner.body))
+               if isinstance(n, (A.Assign, A.AugAssign)) and isinstance(n.target, A.Name) and n.target.id in pre_vars}
+    at_i = set()
+    for n in _walk(list(inner.body)):
+        if isinstance(n, A.Index) and isinstance(n.obj, A.Name):
+            first = _first_index(n.index)
+            if isinstance(first, A.Name) and first.id == i:
+                at_i.add(n.obj.id)
+    per_lane = len(carried) + len(at_i)
+    return 2 if per_lane * 4 > _ANX_REGS else 4
 
 
 def _clone(node, ren):

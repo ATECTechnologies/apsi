@@ -351,6 +351,12 @@ def _constants(prog_body, table):
 
 
 def compile_function(fd, cache_dir, auto=False, table=None, guess=None):
+    from ..native import jam as _jam
+    _jam.FOR_ANX = backend_choice() == "apsi"           # (ANX's register budget for jammed loops)
+    return _compile_function_top(fd, cache_dir, auto, table, guess)
+
+
+def _compile_function_top(fd, cache_dir, auto=False, table=None, guess=None):
     """(see _compile_function_any) A function whose jammed loops became vectors that the back end has no
     instructions for (ANX's x86-64 and ARM64 code takes scalars) is made again with the lanes kept scalar: still
     machine code, where it used to fall back to the C body (nbody-dense 2000x10: 20 s against C's 51 ms)."""
