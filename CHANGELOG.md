@@ -1,5 +1,51 @@
 # Changelog
 
+## 3.12.2 — faster ANX, Windows 11 and current Linux, safer servers (in progress, December 2026)
+
+### Supported systems
+- Windows 11 or later (x64); Windows 10 is no longer supported (the installer refuses it with a message).
+- Linux: Ubuntu 26.04 LTS and later, Debian 13 and later, current Fedora and Arch; macOS as before.
+- The Windows installer no longer brings a C toolchain (llvm-mingw): ANX builds every native program. A C
+  compiler of your own is used only when asked for (`APSI_BACKEND=c`).
+
+### Faster (measured on a 2-core Xeon at 2.3 GHz, Linux; best of several runs, the machine is noisy)
+- ANX x64 optimises Apsi's machine-code functions whole up to 12,000 instructions (600 before: large `@native`
+  functions had no inlining and no loop-invariant hoisting); tiny functions are inlined into large ones.
+- `x % n` and `x // n` are plain division when both are known non-negative (a loop counter and its limit); an index
+  known non-negative is not counted from the end.
+- Chains of `and` / `or` become branches; addresses `row + (j +- c)` split so stencils take the vector loop.
+- heavy.apsi through the own runtime: ising 282 -> 155 ms, jacobi-2d 666 -> 401 ms, kmeans 178 -> 152 ms.
+- The runtime is compiled with every ANX pass; small C structs passed by value stay in registers; `x op= y` on two
+  numbers and `d.get(k, default)` on a dict need no call: word count 38 -> 25-29 ms, sort 67 -> 57-66 ms.
+- Builds: programs with machine-code functions are split into parts of about 1,500 lines, compiled side by side and
+  kept by their text (an edit rebuilds only its part); the report says what came from the cache. ANX itself:
+  register allocation and GVN without quadratic steps (one 10,000-line unit: 11.1 -> 8.6 s).
+- The build cache prunes itself: the 4 newest runtimes and at most 2 GB of program parts (it had grown to 5.9 GB).
+
+### Fixed
+- `for` / `while` ... `else`: the else part was dropped in machine code.
+- The self-hosted compiler writes the same C as the reference again (top-level loops as functions): 394 of 394.
+- Sets compare as subsets (`<`, `<=`, `>`, `>=`) in the own runtime, as in Python.
+- `cload()` finds the C functions built into a program on Windows too (a table of them, Windows exports none).
+- `sci.minimize(method="bfgs")` on the Python host, with the strong-Wolfe line search (as the own runtime);
+  `pinn.stages` starts a stage again from other weights when it learns nothing.
+- `x ** y` with a negative `x` and a fractional `y` is a complex number on both engines (as Python), and
+  `0.0 ** -1.0` raises ZeroDivisionError.
+- `space.lambert` raised through an undefined `fail()`, and on the Python host a negative value reached `** 1.5`.
+- Windows: with `APSI_UNBUFFERED` set, programs built by ANX ended at once (ANX's `stdio.h` had glibc's buffering
+  constants); a global's address held across a call was read from an unwritten stack slot.
+- ANX: two new blocks could get the same label (a jump to the wrong block).
+
+### Security
+- `app.run`, `netgame.host` and `hub.serve` open a port only with `--allow-net`: the default profile reaches the
+  internet but opens no port to others (it did before). The examples print how to start their servers.
+
+### Tools
+- `python -m apsi` prints where a crash in machine code happened; on Windows no "Python has stopped working"
+  dialog waits for a click (`APSI_CRASH_DIALOG=1` keeps it).
+- `APSI_UNBUFFERED=1` (or `PYTHONUNBUFFERED`) makes built programs write every line at once; the test runner sets
+  it, and a stalled graphics-card run stops after 5 minutes (`APSI_TEST_GPU_TIMEOUT`).
+
 ## 3.09.5 — machine code by default, games with real materials, physics to 1e-10, trusted libraries (19 December 2026)
 
 ### Added (December 2026)

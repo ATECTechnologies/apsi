@@ -498,9 +498,17 @@ def _build_units(cmd, cfile, units, cc, work):
         ccid = cc
     root = os.path.join(_cache_root(), "units")
     os.makedirs(root, exist_ok=True)
+    # the headers the parts include are part of their text too: a runtime whose inline functions changed must
+    # not meet a part compiled against the old ones
+    hh = hashlib.sha256()
+    for f in sorted(os.listdir(RT)):
+        if f.endswith(".h"):
+            with open(os.path.join(RT, f), "rb") as fh:
+                hh.update(f.encode() + fh.read())
+    hdr = hh.hexdigest()
     jobs, objs, hits = [], [], 0
     for i, u in enumerate(units):
-        key = hashlib.sha256((ccid + repr(flags) + u).encode()).hexdigest()[:24]
+        key = hashlib.sha256((ccid + repr(flags) + hdr + u).encode()).hexdigest()[:24]
         o = os.path.join(root, key + ".o")
         objs.append(o)
         if os.path.isfile(o):

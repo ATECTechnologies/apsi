@@ -1,4 +1,4 @@
-"""Every benchmark section of apsi.dev/benchmarks on this machine, in one run, for Apsi 3.09.5 only (no comparison
+"""Every benchmark section of apsi.dev/benchmarks on this machine, in one run, for the current Apsi version only (no comparison
 with earlier versions): raw output of every command kept, one results file for the website.
 
     python benchmarks/bench_all.py [--out DIR] [--rounds 3] [--only SECTION,...] [--skip SECTION,...]
@@ -17,7 +17,7 @@ Sections (the website's tabs):
   cpu        the heavy CPU programs in Apsi and every other language installed (benchmarks/heavy/run.py)
 
 Every section that cannot run here (no card, no compiler, no Node.js) is listed as not measured with the reason.
-Results: DIR/results-3.09.5.json (read by the website's import script), DIR/RESULTS.md, DIR/logs/*.log.
+Results: DIR/results-<version>.json (read by the website's import script), DIR/RESULTS.md, DIR/logs/*.log.
 """
 import argparse
 import json
@@ -34,7 +34,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-VERSION = "3.09.5"
+sys.path.insert(0, ROOT)
+from apsi import __version__ as VERSION      # (this source tree's Apsi)
 WIN = os.name == "nt"
 EXE = ".exe" if WIN else ""
 PY = sys.executable

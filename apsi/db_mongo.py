@@ -337,7 +337,7 @@ class Mongo:
         self.req = 0
         try:
             hello = self.command({"hello": 1, "client": {"application": {"name": "apsi"},
-                                                         "driver": {"name": "apsi", "version": "3.09.5"}}}, db="admin")
+                                                         "driver": {"name": "apsi", "version": __import__("apsi").__version__}}}, db="admin")
             self.server = hello
             if user:
                 mechs = hello.get("saslSupportedMechs") or []

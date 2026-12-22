@@ -97,13 +97,14 @@ Download: [apsi.dev/download](https://apsi.dev/download) — every version, with
 
 | System | File | Install |
 |---|---|---|
-| Windows 10/11 (x64) | `ApsiSetup-3.09.5-x64.exe` | double-click (brings its own Python and C toolchain; no administrator rights) |
+| Windows 11 or later (x64) | `ApsiSetup-3.12.2-x64.exe` | double-click (no administrator rights; Windows 10 is not supported) |
 | Any Linux, also WSL | `ApsiSetup-3.09.5-linux.sh` | `sh ApsiSetup-3.09.5-linux.sh` (no root) |
 | Ubuntu / Debian | `apsi_3.09.5_all.deb` | `sudo apt install ./apsi_3.09.5_all.deb` |
 
 From this repository: `pip install numpy`, then `./apsi.sh run examples/01_hello.apsi` (Linux, macOS) or
-`apsi.bat run examples\01_hello.apsi` (Windows). Native builds on Linux and macOS use the system's `clang` or
-`gcc`; on Windows the toolchain is fetched once on first use when Apsi was not installed with the installer.
+`apsi.bat run examples\01_hello.apsi` (Windows). Native builds use ANX, Apsi's own compiler and linker, on every
+system: no C compiler or LLVM is installed with Apsi. A C compiler of your own is used only when asked for
+(`APSI_BACKEND=c`).
 Building the installers: [docs/BUILD.md](docs/BUILD.md).
 
 ## Quick start
@@ -216,8 +217,8 @@ these ways:
 
 - **No binary ABI between Apsi libraries.** Apsi modules are compiled from source together with your program, so a
   new Apsi version never meets an old compiled library.
-- **A pinned toolchain.** The C compiler that builds native programs is a fixed version shipped with Apsi, not
-  whatever happens to be installed.
+- **A pinned toolchain.** ANX, the compiler that builds native programs, is part of Apsi and has its version, not
+  whatever C compiler happens to be installed.
 - **One file to ship.** Native Windows programs are linked statically, so nothing else needs installing next to them.
 - **One checker, two engines.** `apsi run` and native builds share the parser and the checker, and native programs
   are tested for the same output as `apsi run`.
@@ -228,9 +229,9 @@ these ways:
 
 | | |
 |---|---|
-| Operating systems | Windows 10 / 11 (x64), Linux x86-64 and ARM64 (Ubuntu 22.04+, Debian 12+, Fedora, Arch, WSL), macOS on Apple silicon and Intel — each tested on every push |
+| Operating systems | Windows 11 or later (x64), Linux x86-64 and ARM64 (Ubuntu 26.04 LTS and later, Debian 13 and later, current Fedora and Arch, WSL), macOS on Apple silicon and Intel |
 | Python (host runtime) | 3.12, 3.13, 3.14 |
-| Native programs | `apsi build --native`: Windows x64 (the C toolchain comes with Apsi), Linux and macOS (the system's clang or gcc); x86-64 with AVX2 / AVX-512, ARM64 with NEON |
+| Native programs | `apsi build --native` with ANX on Windows x64, Linux and macOS (no C compiler needed); x86-64 with AVX2 / AVX-512, ARM64 with NEON |
 | `@native` functions | inside `apsi run`, through LLVM (`llvmlite`) |
 | GPUs | NVIDIA GTX 1660 and newer (training on Apsi's own tensor-core kernels; only the NVIDIA driver needed); AMD ROCm, Apple MPS, Intel XPU through the PyTorch backend |
 | Editors | VS Code, Cursor, Windsurf, VSCodium, Sublime Text, Vim/Neovim, Notepad++, JetBrains, Helix, Zed, Emacs |

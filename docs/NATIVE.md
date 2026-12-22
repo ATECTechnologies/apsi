@@ -167,7 +167,7 @@ backward pass walks its graph iteratively, so very deep graphs cannot overflow t
 | `sys`, `gpu` | `device`, `to_device`, `hardware`, `cpu_threads`, GPU info |
 | `tokens` | `pack` / `unpack`, `dedupe` / `expand`, `diff` / `patch`, `best`, `count` (the estimate), `savings` |
 | `dataframe` | typed columns, expressions, filter / select / group by / join / sort / window, CSV (parsed in C), JSON, the same table printout |
-| `db` | SQLite through the SQLite library the system already has (Windows 10+, Linux, macOS; `APSI_SQLITE` names another); PostgreSQL (the wire protocol: SCRAM-SHA-256 / md5 / password, prepared statements, arrays, json, bytea, LISTEN / NOTIFY) and Redis (pipelines, pub/sub, every command by name) written in Apsi on native TCP connections. `numeric` comes back as a float and dates as text |
+| `db` | SQLite through the SQLite library the system already has (Windows 11+, Linux, macOS; `APSI_SQLITE` names another); PostgreSQL (the wire protocol: SCRAM-SHA-256 / md5 / password, prepared statements, arrays, json, bytea, LISTEN / NOTIFY) and Redis (pipelines, pub/sub, every command by name) written in Apsi on native TCP connections. `numeric` comes back as a float and dates as text |
 | `net`, `http_get`, `http_post_json` | HTTP and HTTPS requests: WinHTTP on Windows; sockets and the system's OpenSSL on Linux and macOS (`HTTPS_PROXY` / `NO_PROXY`, `APSI_CA_FILE`); redirects, `HTTPError` |
 | `quantum` | grid Schrödinger solver, split-operator evolution, operators, `expm`, spins, qubits and gates, density matrices, entanglement, hydrogen (complex128 tensors; `measure` draws from the native generator) |
 | `rl` | CartPole, GridWorld and bandit environments, discounted returns, GAE, PPO, DQN, REINFORCE, evaluation, preference / DPO / IPO losses, KL-penalised rewards, GRPO advantages, PPO clip loss, sequence log-probabilities, MCTS, beam search, best-of-n |
@@ -597,7 +597,7 @@ fn sum_of_squares(x) -> Float:
 A `@gpu` function runs its `parallel for` with one GPU thread per iteration.
 
 - **Requirements:** an NVIDIA GPU with compute capability 7.5 or newer (GTX 1660 / RTX 20xx and every newer
-  generation) and the normal NVIDIA display driver, on Windows 10/11 or Linux. No CUDA toolkit: Apsi generates PTX
+  generation) and the normal NVIDIA display driver, on Windows 11 or later, or Linux. No CUDA toolkit: Apsi generates PTX
   itself (LLVM NVPTX backend, `sm_75`), and the driver compiles it for the installed GPU and caches it.
 - **Several GPUs:** the iterations are split evenly across all GPUs (choose them with `APSI_GPUS=0,1`). When every
   tensor write is to row `i` of the loop (`out[i] = …`, `out[i, j] = …`), each GPU copies back only its own rows;

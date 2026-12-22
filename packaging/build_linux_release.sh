@@ -63,7 +63,7 @@ tar -C "$ROOT/build/portable" -czf "$OUT/apsi-$V-linux-x86_64.tar.gz" "apsi-$V-l
 echo "== setup wizard (AppImage)"
 (cd installer && rm -rf payload release && cp -r "$P" payload && npm install --no-audit --no-fund --silent \
    && npx vite build >/dev/null && npx electron-builder --linux AppImage --x64 --publish never)
-for f in installer/release/*.AppImage; do cp "$f" "$OUT/ApsiSetup-$V-linux-x86_64.AppImage"; done   # (electron-builder writes 3.9.5 for 3.09.5)
+for f in installer/release/*.AppImage; do cp "$f" "$OUT/ApsiSetup-$V-linux-x86_64.AppImage"; done   # (electron-builder writes 3.12.2 for 3.12.2)
 rm -rf installer/payload
 
 echo "== one-file shell installer"

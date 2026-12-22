@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Apsi 3.09.5 — one-shot setup for Linux (run from the source folder).
+# Apsi 3.12.2 — one-shot setup for Linux (run from the source folder).
 #
 #   ./setup.sh                      install Apsi for development + run tests
 #   ./setup.sh --installer          also build the setup wizard (AppImage) and the Windows payload

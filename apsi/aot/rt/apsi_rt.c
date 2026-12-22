@@ -1687,7 +1687,13 @@ nums:;
         case OP_DIV: if (y == 0.0) a_error("ZeroDivisionError", "float division by zero"); return a_float(x / y);
         case OP_FLOORDIV: if (y == 0.0) a_error("ZeroDivisionError", "float floor division by zero"); return a_float(floor(x / y));
         case OP_MOD: return a_float(mod_f(x, y));
-        case OP_POW: return a_float(pow(x, y));
+        case OP_POW:
+            if (x == 0.0 && y < 0.0) a_error("ZeroDivisionError", "0.0 cannot be raised to a negative power");
+            if (x < 0.0 && isfinite(y) && y != floor(y)) {     /* as Python: a negative number to a fractional power is complex */
+                double m = pow(-x, y), t = y * 3.14159265358979323846;
+                return a_cplx(m * cos(t), m * sin(t));
+            }
+            return a_float(pow(x, y));
         default: break;
         }
     }

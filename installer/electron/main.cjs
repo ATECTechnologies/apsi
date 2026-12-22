@@ -302,8 +302,24 @@ function register() {
   ipcMain.on("window:close", (e) => trusted(e) && win.close());
 }
 
+// ------------------------------------------------------------------ the systems Apsi supports
+// Windows 11 or later (build 22000+); Windows 10 is not supported. os.release() is "10.0.<build>" on both.
+const os_ = require("os");
+function unsupportedWindows() {
+  if (!IS_WIN) return null;
+  const build = Number(String(os_.release()).split(".")[2] || 0);
+  return build >= 22000 ? null : `Apsi needs Windows 11 or later (this is Windows build ${build || "unknown"}).`;
+}
+
 // ------------------------------------------------------------------ start
-if (flag("--silent")) {
+const refuse = unsupportedWindows();
+if (refuse) {
+  app.whenReady().then(() => {
+    if (flag("--silent")) process.stderr.write(refuse + "\n");
+    else dialog.showErrorBox("Apsi Setup", refuse);
+    app.exit(1);
+  });
+} else if (flag("--silent")) {
   app.whenReady().then(async () => {
     const code = await silent().catch((e) => { process.stderr.write(String(e) + "\n"); return 1; });
     app.exit(code);

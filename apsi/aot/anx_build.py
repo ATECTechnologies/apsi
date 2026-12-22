@@ -330,6 +330,11 @@ def build_exe(cfile, out, extra, cache_root, report=None, units=None, quick=Fals
     else:
         srcs.append(cfile)
     tool = _tool_hash()
+    rt_dir = os.path.join(ANX, "aot", "rt")              # (the headers the parts include: part of their text)
+    for f in sorted(os.listdir(rt_dir)):
+        if f.endswith(".h"):
+            with open(os.path.join(rt_dir, f), "rb") as fh:
+                tool += hashlib.sha256(fh.read()).hexdigest()[:8]
     root = os.path.join(cache_root, "anx-units")
     os.makedirs(root, exist_ok=True)
     objs, jobs = [], []

@@ -1,6 +1,6 @@
 # Building Apsi 3.09.5 on Windows
 
-Requirements: Windows 10 or 11, Python 3.12 or newer (`winget install Python.Python.3.12`), and Node.js 20 or newer
+Requirements: Windows 11 or later, Python 3.12 or newer (`winget install Python.Python.3.12`), and Node.js 20 or newer
 for the setup wizard (`winget install OpenJS.NodeJS.LTS`).
 
 Open PowerShell in this folder and run:

@@ -2,7 +2,7 @@
 
 ## Requirements
 
-| | Windows 10/11 | Linux |
+| | Windows 11 or later | Linux |
 |---|---|---|
 | Python 3.11+ | `winget install Python.Python.3.12` | `sudo apt install python3 python3-venv` |
 | Node.js 20+ (installer only) | `winget install OpenJS.NodeJS.LTS` | `sudo apt install nodejs npm` (or nodejs.org) |
