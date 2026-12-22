@@ -4177,7 +4177,7 @@ class FnGen:
 _TRACE = __import__("os").environ.get("APSI_X64_TRACE")              # each function's name as it starts
 _TRACE_TO = __import__("sys").stderr
 _COAL = __import__("os").environ.get("APSI_X64_COAL", "1") != "0"
-_BIG = int(__import__("os").environ.get("APSI_X64_BIG", "600"))     # instructions: above it, the quick passes
+_BIG = int(__import__("os").environ.get("APSI_X64_BIG", "4000"))    # instructions: above it, the quick passes (600 before: converted Python's loops, as nbody, missed inlining and ran at 0.4x CPython)
 # (for C code: the runtime's long functions are not hot loops; Apsi's own machine-code functions are, so they get
 # every pass up to a much larger size)
 _BIG_APSI = int(__import__("os").environ.get("APSI_X64_BIG_APSI", "12000"))

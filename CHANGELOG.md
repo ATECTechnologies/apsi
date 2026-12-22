@@ -59,6 +59,16 @@
   bits, five more hash bits mixed in at each step), with 4-byte index slots: keys 0..n sit side by side instead
   of one cache miss each. 1M Int keys: insert 0.233 -> 0.096 s, look up 0.238 -> 0.056 s (CPython 0.148 /
   0.115 s, same machine). `hash(int)` is Python's value.
+- Regular expressions (own runtime): a greedy run of one character class is taken whole and given back one
+  character at a time (CPython's REPEAT_ONE; no backtracking entry per character), the backtracking stack starts
+  on the C stack (no allocation per place a search starts), a search that failed after a `C+` run skips the run,
+  and `re.findall` is one call into C (no Match object per match). Converted strs.py: findall 1.24 -> 0.10 s
+  (CPython 0.10 s).
+- Converted Python programs (benchmarks/python, built programs, best of 3, CPython on the same machine right
+  after): strs 0.375 s vs 0.301 s, objs 0.394 vs 0.255 s, nbody 0.815 vs 0.702 s (0.80x, 0.65x, 0.86x of
+  CPython's speed; 0.20x, 0.78x, 0.38x before, measured on another machine). What changed for them: `x / y` of
+  numbers, `xs[i]` and `xs[i] = v` of lists inline (no call), `math.sqrt` and the like read straight from the
+  native stand-in module, and ANX x64 optimises C functions whole up to 4,000 instructions (600 before).
 - The ELF linker: 0.30 -> 0.08 s for hello world (the symbol table and GOT were built with list searches).
 - Own runtime's memory: the next collection comes after about 8 times the live objects (2 before; APSI_GC_GROW
   sets it): ANX's compiler running natively on apsi_gpu.c 2.7 -> 2.0 s (1.2 s with no collections at all).

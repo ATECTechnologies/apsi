@@ -1883,7 +1883,8 @@ fn s_let(s):
             let mname = F(list_items(F(v, 1))[0], 0)
             let r = resolve_use(["Use", mname, none, none, true, 0, 0])
             if r[0] == "local":
-                G_py_mods[t] = [mname, set(module_names(r[1]))]
+                let mid = local_module(r[1])[0]
+                G_py_mods[t] = [mname, set(module_names(r[1])), mid]
         assign_pattern(t, expr(v))
         return
     assign_many(targets, F(s, 2))
@@ -3126,7 +3127,9 @@ fn e_attr(e):
         return e_num(1, F(e, 1))
     if is_super(obj):                           # super().name as a value
         return super_attr(obj, F(e, 1), e)
-    py_mod_check(e)
+    let direct = py_mod_check(e)
+    if direct != none:
+        return hold(direct)
     let o = expr(obj)
     let nc = F(e, 2)
     return hold_at(e, f"a_attrk({o}, {k_str(F(e, 1))})", nc if nc != none and nc != 0 else CL(e))
@@ -3261,8 +3264,11 @@ fn e_call_inner(e):
     if K(f, "Attr") and is_super(F(f, 0)):
         fv = super_attr(F(f, 0), F(f, 1), e)
     elif K(f, "Attr") and not (K(F(f, 0), "Name") and F(F(f, 0), 0) == "u"):
-        py_mod_check(f)
-        meth = [hold(expr(F(f, 0))), k_str(F(f, 1))]
+        let direct = py_mod_check(f)
+        if direct != none:
+            fv = hold(direct)
+        else:
+            meth = [hold(expr(F(f, 0))), k_str(F(f, 1))]
     else:
         fv = hold(expr(f))
     var kw_none = false
@@ -3335,6 +3341,9 @@ fn py_mod_check(e):
         let mn = G_py_mods[F(F(e, 0), 0)]
         if not (F(e, 1) in mn[1]):
             raise NativeError(f"{mn[0]}.{F(e, 1)} is not in native programs' {mn[0]} (it needs Python)", e)
+        # math.sqrt: the stand-in's own global, read directly (live, as Python's module attribute)
+        return f"a_gload(G[{gslot(F(e, 1), mn[2])}], {cstr(F(e, 1))})"
+    return none
 
 fn method_owner(node):
     let sc = G_fn["scope"]

@@ -1470,7 +1470,8 @@ class CGen:
                 # found now (and apsi run takes the Python host) instead of failing while the program runs
                 r = self.resolve_use(A.Use(v.args[0].value, None, None, True))
                 if r[0] == "local":
-                    self.py_mods[t] = (v.args[0].value, set(self.module_names(r[1])))
+                    mid = self.local_module(r[1])[0]
+                    self.py_mods[t] = (v.args[0].value, set(self.module_names(r[1])), mid)
             self.assign_pattern(t, self.expr(v))
             return
         self.assign_many(s.targets, s.value)
@@ -1479,9 +1480,12 @@ class CGen:
         """m.name of a native stand-in module (see s_Let) that it does not have: needs the Python host"""
         if isinstance(e, A.Attr) and isinstance(e.obj, A.Name) and e.obj.id in self.py_mods and \
                 not (e.name.startswith("__") and e.name.endswith("__")) and self.where(e.obj.id)[0] == "global":
-            mod, names = self.py_mods[e.obj.id]
+            mod, names, mid = self.py_mods[e.obj.id]
             if e.name not in names:
                 raise NativeError(f"{mod}.{e.name} is not in native programs' {mod} (it needs Python)", e)
+            # math.sqrt: the stand-in's own global, read directly (live, as Python's module attribute)
+            return f"a_gload(G[{self.gslot(e.name, mid)}], {cstr(e.name)})"
+        return None
 
     def assign_many(self, targets, value):
         if isinstance(value, A.TupleLit) and len(value.items) == len(targets) and \
@@ -2890,7 +2894,9 @@ finally:
             return self.e_Num(A.Num(1, "1", (e.name, scale, dim)))
         if self.is_super(e.obj):                        # super().name as a value
             return self.super_attr(e.obj, e.name, e)
-        self.py_mod_check(e)
+        direct = self.py_mod_check(e)
+        if direct is not None:
+            return self.hold(direct)
         o = self.expr(e.obj)
         return self.hold_at(e, f"a_attrk({o}, {self.k_str(e.name)})", getattr(e, "ncol", None) or e.col)
 
@@ -3025,9 +3031,12 @@ finally:
             fv = self.super_attr(f.obj, f.name, e)
         elif isinstance(f, A.Attr) and not (isinstance(f.obj, A.Name) and f.obj.id == "u"):
             # obj.method(...): a method found on the class is called with obj first, without making a bound method
-            self.py_mod_check(f)
-            meth = (self.hold(self.expr(f.obj)), self.k_str(f.name))
-            fv = None
+            direct = self.py_mod_check(f)
+            if direct is not None:
+                fv = self.hold(direct)
+            else:
+                meth = (self.hold(self.expr(f.obj)), self.k_str(f.name))
+                fv = None
         else:
             fv = self.hold(self.expr(f))
         if fv is None and (any(isinstance(a, A.Spread) for a in e.args) or any(k is None for k, _ in e.kwargs)):

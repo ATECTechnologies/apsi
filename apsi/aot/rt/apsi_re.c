@@ -17,7 +17,10 @@ typedef struct RxNode {
     struct RxNode **kids; int nk; int icase;
 } RxNode;
 enum { I_CHAR, I_ANY, I_ANYNL, I_CLASS, I_SPLIT, I_JMP, I_SAVE, I_BOL, I_EOL, I_BEGIN, I_END, I_WORDB, I_NWORDB, I_BACKREF,
-       I_LOOK, I_MARK, I_CHECK, I_MATCH, I_COUNT0, I_COUNTINC };
+       I_LOOK, I_MARK, I_CHECK, I_MATCH, I_COUNT0, I_COUNTINC, I_REPONE };
+/* I_REPONE (y: the instruction after the loop): a greedy x* of one character - the next instruction is that
+   character's test (I_CHAR / I_ANY / I_ANYNL / I_CLASS). The run is taken whole, then given back one character at
+   a time (CPython's REPEAT_ONE): no backtracking entry per character */
 typedef struct RxInst { int op; uint32_t c; int x, y; int icase; } RxInst;
 typedef struct RxProg {
     RxInst *code; int n, cap;
@@ -25,6 +28,7 @@ typedef struct RxProg {
     struct RxProg **subs; int nsub, capsub;               /* look-around programs */
     int *sublen; int *subahead; int *subneg;
     int ngroups, nregs;
+    int skip_run;                                          /* starts C C* (see rx_compile): skip a failed run */
     char **names; int *nameidx; int nnames;
     int flags;
 } RxProg;
@@ -215,6 +219,12 @@ static void rx_gen_rep(RxProg *p, RxNode *n, int flags) {
     RxNode *k = n->kids[0]; int mn = n->min, mx = n->max;
     if (mx >= 0 && mx > 2000) mx = -1 > mx ? mx : mx;           /* very large counts still unroll */
     for (int i = 0; i < mn; i++) rx_gen(p, k, flags);
+    if (mx < 0 && n->greedy && (k->type == N_CHAR || k->type == N_ANY || k->type == N_CLASS)) {
+        int rep = rx_emit(p, I_REPONE, 0, 0, 0);            /* k* of one character: REPONE; k; (out) */
+        rx_gen(p, k, flags);
+        p->code[rep].y = p->n;
+        return;
+    }
     if (mx < 0) {                                              /* k*: L1: SPLIT L2, L3; L2: MARK r; k; CHECK r -> L1 / L3 */
         int reg = p->nregs++;
         int split = rx_emit(p, I_SPLIT, 0, 0, 0);
@@ -321,7 +331,7 @@ static int rx_inclass(const RxClass *k, uint32_t c, int icase, int ascii) {
     return k->neg ? !in : in;
 }
 typedef struct { int pc, pos, kind, slot, old; } RxBT;      /* kind 0: a branch to try, 1: restore slot to old */
-typedef struct { const uint32_t *s; int n; int *slots; int nslots; int *regs; int flags; long steps; int adv, start; RxProg *root; } RxCtx;
+typedef struct { const uint32_t *s; int n; int *slots; int nslots; int *regs; int flags; long steps; int adv, start; RxProg *root; int run_end; } RxCtx;
 static int rx_run(RxCtx *cx, RxProg *p, int pc, int pos, int *endpos);
 static int rx_look(RxCtx *cx, RxProg *p, int k, int pos) {
     RxProg *sub = p->subs[k]; int ahead = p->subahead[k], neg = p->subneg[k], w = p->sublen[k], e;
@@ -336,12 +346,23 @@ static int rx_look(RxCtx *cx, RxProg *p, int k, int pos) {
     free(save);
     return neg ? !ok : ok;
 }
+/* one character against a one-character test (I_CHAR / I_ANY / I_ANYNL / I_CLASS) */
+static inline int rx_one(RxCtx *cx, RxProg *p, const RxInst *in, uint32_t c, int ascii) {
+    switch (in->op) {
+    case I_CHAR: return c == in->c || (in->icase && rx_lower(c) == rx_lower(in->c));
+    case I_ANY: return 1;
+    case I_ANYNL: return c != '\n';
+    default: return rx_inclass(&p->cls[in->x], c, in->icase, ascii);
+    }
+}
 static int rx_run(RxCtx *cx, RxProg *p, int pc, int pos, int *endpos) {
-    int cap = 64, top = 0; RxBT *st = (RxBT *)malloc(sizeof(RxBT) * (size_t)cap);
+    RxBT local[64];                     /* (the stack starts here: no allocation for each place a search starts) */
+    int cap = 64, top = 0; RxBT *st = local;
     int ascii = cx->flags & RX_A;
-#define PUSH(PC, POS, KIND, SLOT, OLD) do { if (top == cap) { cap *= 2; st = (RxBT *)realloc(st, sizeof(RxBT) * (size_t)cap); } st[top].pc = (PC); st[top].pos = (POS); st[top].kind = (KIND); st[top].slot = (SLOT); st[top].old = (OLD); top++; } while (0)
+#define FREE_ST() do { if (st != local) free(st); } while (0)
+#define PUSH(PC, POS, KIND, SLOT, OLD) do { if (top == cap) { cap *= 2; if (st == local) { st = (RxBT *)malloc(sizeof(RxBT) * (size_t)cap); memcpy(st, local, sizeof local); } else st = (RxBT *)realloc(st, sizeof(RxBT) * (size_t)cap); } st[top].pc = (PC); st[top].pos = (POS); st[top].kind = (KIND); st[top].slot = (SLOT); st[top].old = (OLD); top++; } while (0)
     for (;;) {
-        if (++cx->steps > 200000000L) { free(st); a_error("RecursionError", "regular expression too complex (more than 200 million steps)"); }
+        if (++cx->steps > 200000000L) { FREE_ST(); a_error("RecursionError", "regular expression too complex (more than 200 million steps)"); }
         RxInst *in = &p->code[pc]; int fail = 0;
         switch (in->op) {
         case I_CHAR:
@@ -350,6 +371,13 @@ static int rx_run(RxCtx *cx, RxProg *p, int pc, int pos, int *endpos) {
         case I_ANYNL: if (pos < cx->n && cx->s[pos] != '\n') { pos++; pc++; } else fail = 1; break;
         case I_CLASS: if (pos < cx->n && rx_inclass(&p->cls[in->x], cx->s[pos], in->icase, ascii)) { pos++; pc++; } else fail = 1; break;
         case I_SPLIT: PUSH(in->y, pos, 0, 0, 0); pc = in->x; break;
+        case I_REPONE: {                       /* the longest run, then one character less at each retry */
+            const RxInst *one = &p->code[pc + 1]; int from = pos;
+            while (pos < cx->n && rx_one(cx, p, one, cx->s[pos], ascii)) pos++;
+            if (pc == 2 && p == cx->root) cx->run_end = pos;
+            if (pos > from) PUSH(in->y, pos - 1, 3, from, 0);   /* (kind 3: retry at pos, down to `from`) */
+            pc = in->y; break;
+        }
         case I_JMP: pc = in->x; break;
         case I_SAVE: if (in->x < cx->nslots) { PUSH(0, 0, 1, in->x, cx->slots[in->x]); cx->slots[in->x] = pos; } pc++; break;
         case I_MARK: PUSH(0, 0, 2, in->x, cx->regs[in->x]); cx->regs[in->x] = pos; pc++; break;
@@ -371,20 +399,29 @@ static int rx_run(RxCtx *cx, RxProg *p, int pc, int pos, int *endpos) {
             break;
         }
         case I_LOOK: if (rx_look(cx, p, in->x, pos)) pc++; else fail = 1; break;
-        case I_MATCH: if (cx->adv && p == cx->root && pos == cx->start) { fail = 1; break; } free(st); *endpos = pos; return 1;
+        case I_MATCH: if (cx->adv && p == cx->root && pos == cx->start) { fail = 1; break; } FREE_ST(); *endpos = pos; return 1;
         default: fail = 1;
         }
         if (fail) {
             for (;;) {
-                if (top == 0) { free(st); return 0; }
+                if (top == 0) { FREE_ST(); return 0; }
                 RxBT b = st[--top];
                 if (b.kind == 1) { cx->slots[b.slot] = b.old; continue; }
                 if (b.kind == 2) { cx->regs[b.slot] = b.old; continue; }
+                if (b.kind == 3) {                     /* a REPONE run, one character shorter */
+                    int at = b.pos; const RxInst *nx = &p->code[b.pc];
+                    if (nx->op == I_CHAR && !nx->icase) /* the next is a literal: only where it is */
+                        while (at > b.slot && cx->s[at] != nx->c) at--;
+                    if (at > b.slot) PUSH(b.pc, at - 1, 3, b.slot, 0);
+                    if (nx->op == I_CHAR && !nx->icase && (at >= cx->n || cx->s[at] != nx->c)) continue;
+                    pc = b.pc; pos = at; break;
+                }
                 pc = b.pc; pos = b.pos; break;
             }
         }
     }
 #undef PUSH
+#undef FREE_ST
 }
 
 /* ------------------------------------------------------------------------------------------- the cache and __re */
@@ -414,6 +451,15 @@ static RxProg *rx_compile(const char *pat, int64_t plen, int flags) {
     rx_emit(p, I_SAVE, 0, 1, 0);
     rx_emit(p, I_MATCH, 0, 0, 0);
     rx_fix_classes(p, p);
+    /* SAVE 0; T; REPONE; T; ... with the same one-character test T, and no back-reference or look-around: a search
+       that failed from i after the run up to j fails from every start up to j too (the rest of the pattern sees the
+       same split points, fewer of them), so the next start is j + 1 */
+    if (p->n > 4 && p->code[2].op == I_REPONE && p->nsub == 0) {
+        const RxInst *a = &p->code[1], *b = &p->code[3]; int refs = 0;
+        for (int i = 0; i < p->n; i++) if (p->code[i].op == I_BACKREF || p->code[i].op == I_LOOK) refs = 1;
+        p->skip_run = !refs && (a->op == I_CHAR || a->op == I_CLASS || a->op == I_ANY || a->op == I_ANYNL) &&
+                      a->op == b->op && a->c == b->c && a->x == b->x && a->icase == b->icase;
+    }
     /* look-behind bodies must have one width */
     rx_free_node(root); free(cp);
     for (int i = 0; i < p->nsub; i++) if (!p->subahead[i] && p->sublen[i] < 0) { rx_prog_free(p, 1); a_error("ValueError", "re.error: look-behind requires fixed-width pattern"); }
@@ -426,6 +472,12 @@ static RxProg *rx_compile(const char *pat, int64_t plen, int flags) {
      "info"      -> [groups, {name: index}]
      "search" / "match" / "fullmatch" -> [start0, end0, start1, end1, …] in code points, -1 for unmatched; none
      "len"       -> the text's length in code points */
+static int64_t rx_byte_at(const unsigned char *t, int64_t len, int64_t cp, int64_t *ccp, int64_t *cb) {
+    /* the byte offset of code point cp in UTF-8 text, from a cursor (findall asks in nearly increasing order) */
+    if (cp < *ccp) { *ccp = 0; *cb = 0; }
+    while (*ccp < cp && *cb < len) { (*cb)++; while (*cb < len && (t[*cb] & 0xC0) == 0x80) (*cb)++; (*ccp)++; }
+    return *cb;
+}
 BI(lb_re) {
     (void)self; (void)kw;
     const char *op = lib_str(a[0], "__re")->s; AStr *pat = lib_str(a[1], "__re"); int flags = (int)a[2].i;
@@ -453,14 +505,52 @@ BI(lb_re) {
     int nslots = 2 * (p->ngroups + 1);
     RxCtx cx; cx.s = s; cx.n = endp; cx.nslots = nslots; cx.flags = p->flags; cx.steps = 0; cx.root = p; cx.adv = n > 6 && a_truthy(a[6]);
     cx.slots = (int *)malloc(sizeof(int) * (size_t)nslots); cx.regs = (int *)calloc((size_t)(p->nregs + 1), sizeof(int));
+    if (!strcmp(op, "findall")) {
+        /* the whole re.findall in one call (no Match object per match): the matches, their one group, or a tuple
+           of their groups ("" for a group that took no part), as Python. An empty match may not start where the
+           last match ended (the same rule as finditer above) */
+        AV out = a_list(0, NULL); int sp = a_ntmp; A_PUSH(out);
+        const unsigned char *tb = (const unsigned char *)text->s; int64_t tlen = text->len;
+        int64_t cur_cp = 0, cur_b = 0;                /* a cursor: code point -> byte offset (ASCII: the same) */
+        #define BYTE_AT(cp) (text->ascii ? (int64_t)(cp) : rx_byte_at(tb, tlen, (cp), &cur_cp, &cur_b))
+        int p0 = pos, adv = 0;
+        while (p0 <= endp) {
+            int found = 0;
+            for (int start = p0; start <= endp; start++) {
+                for (int i = 0; i < nslots; i++) cx.slots[i] = -1;
+                int e; cx.start = start; cx.adv = start == p0 && adv; cx.run_end = -1;
+                if (rx_run(&cx, p, 0, start, &e)) { found = 1; break; }
+                if (p->skip_run && cx.run_end > start) start = cx.run_end;
+            }
+            if (!found) break;
+            int g0 = p->ngroups == 0 ? 0 : 1, g1 = p->ngroups == 0 ? 0 : p->ngroups;
+            AV items[g1 - g0 + 1 > 0 ? g1 - g0 + 1 : 1]; int ni = 0;
+            for (int g = g0; g <= g1; g++) {
+                int a0 = cx.slots[2 * g], a1 = cx.slots[2 * g + 1];
+                if (a0 < 0 || a1 < 0) { items[ni++] = a_str(""); continue; }
+                int64_t b0 = BYTE_AT(a0), b1 = BYTE_AT(a1);
+                items[ni++] = a_strn((const char *)tb + b0, b1 - b0);
+                A_PUSH(items[ni - 1]);
+            }
+            a_list_append((AList *)out.o, ni == 1 ? items[0] : a_tuple(ni, items));
+            a_ntmp = sp + 1;
+            adv = cx.slots[1] == cx.slots[0];
+            p0 = cx.slots[1];
+        }
+        #undef BYTE_AT
+        free(cx.slots); free(cx.regs);
+        if (!cached) free(s);
+        a_ntmp = sp; return out;
+    }
     int anchored = !strcmp(op, "match") || !strcmp(op, "fullmatch"), found = 0;
     for (int start = pos; start <= endp; start++) {
         for (int i = 0; i < nslots; i++) cx.slots[i] = -1;
-        int e; cx.start = start; if (start > pos) cx.adv = 0;
+        int e; cx.start = start; if (start > pos) cx.adv = 0; cx.run_end = -1;
         if (rx_run(&cx, p, 0, start, &e)) {
             found = 1; break;
         }
         if (anchored) break;
+        if (p->skip_run && cx.run_end > start) start = cx.run_end;
     }
     AV r = A_NONE;
     if (found) {

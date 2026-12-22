@@ -2074,7 +2074,7 @@ static void slice_bounds(ASlice *s, int64_t n, int64_t *lo, int64_t *hi, int64_t
     }
     *lo = a; *hi = b; *st = step;
 }
-AV a_getitem(AV o, AV i) {
+AV a_getitem_x(AV o, AV i) {
     if (a_is_tn(o)) return a_tensor_getitem(o, i);
     if (a_is(o, O_CTENSOR)) return a_cplx_getitem(o, i);
     if (qt(o)) return a_qty_make(a_tensor_getitem(QTY(o)->tv, i), QTY(o)->dim);
@@ -2140,7 +2140,7 @@ AV a_getitem(AV o, AV i) {
     }
     a_error("TypeError", "'%s' object is not subscriptable", tname(o));
 }
-void a_setitem(AV o, AV i, AV v) {
+void a_setitem_x(AV o, AV i, AV v) {
     if (a_is_tn(o)) { a_tensor_setitem(o, i, v); return; }
     if (a_is(o, O_CTENSOR)) { a_cplx_setitem(o, i, v); return; }
     if (qt(o)) { same_or_fail(o, v, "assign"); a_tensor_setitem(QTY(o)->tv, i, qval(v)); return; }
@@ -5185,7 +5185,7 @@ void a_slice_bounds(AV sl, int64_t n, int64_t *lo, int64_t *hi, int64_t *st) { s
 /* ---- operations with their place in the source: the place is set only while the general path runs */
 #define AT_BEGIN(pos) AFrame *f_ = a_frame; int o_ = f_ ? f_->pos : 0; if (f_) f_->pos = pos;
 #define AT_END if (f_) f_->pos = o_;
-A_CC AV a_binop_at(int op, AV a, AV b, int pos) { AT_BEGIN(pos) AV r = a_binop(op, a, b); AT_END return r; }
+A_CC AV a_binop_at_x(int op, AV a, AV b, int pos) { AT_BEGIN(pos) AV r = a_binop(op, a, b); AT_END return r; }
 A_CC AV a_cmp_at(int op, AV a, AV b, int pos) { AT_BEGIN(pos) AV r = a_cmp_slow(op, a, b); AT_END return r; }
 A_CC AV a_getitem_at_slow(AV o, AV i, int pos) { AT_BEGIN(pos) AV r = a_getitem(o, i); AT_END return r; }
 A_CC AV a_getitem2_at(AV o, AV i, AV j, int pos) { AT_BEGIN(pos) AV r = a_getitem2(o, i, j); AT_END return r; }

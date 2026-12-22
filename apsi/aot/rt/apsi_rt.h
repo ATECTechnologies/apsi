@@ -196,8 +196,22 @@ A_CC int a_compare(int op, AV a, AV b);
 A_CC int a_eq(AV a, AV b);
 A_CC uint64_t a_hash(AV v);
 A_CC int a_contains(AV container, AV item);
-A_CC AV a_getitem(AV o, AV i);
-A_CC void a_setitem(AV o, AV i, AV v);
+A_CC AV a_getitem_x(AV o, AV i);
+static inline AV a_getitem(AV o, AV i) {                  /* a list or tuple with a whole number: no call */
+    if (o.t == T_OBJ && (o.o->kind == O_LIST || o.o->kind == O_TUPLE) && i.t == T_INT) {
+        AList *l = (AList *)o.o; int64_t k = i.i < 0 ? i.i + l->len : i.i;
+        if (k >= 0 && k < l->len) return l->v[k];
+    }
+    return a_getitem_x(o, i);
+}
+A_CC void a_setitem_x(AV o, AV i, AV v);
+static inline void a_setitem(AV o, AV i, AV v) {          /* a list with a whole number: no call */
+    if (o.t == T_OBJ && o.o->kind == O_LIST && i.t == T_INT) {
+        AList *l = (AList *)o.o; int64_t k = i.i < 0 ? i.i + l->len : i.i;
+        if (k >= 0 && k < l->len) { l->v[k] = v; return; }
+    }
+    a_setitem_x(o, i, v);
+}
 A_CC AV a_getitem2(AV o, AV i, AV j);          /* x[i, j]: 2-d tensors without a tuple */
 A_CC void a_setitem2(AV o, AV i, AV j, AV v);
 A_CC void a_delitem(AV o, AV i);
@@ -333,7 +347,17 @@ static inline AV a_cmpv(int op, AV a, AV b) {
 /* The same operations with the place they are written at (line << 12 | column): the fast paths are unchanged; only
    the general path records the place while it runs, so an error there is reported at the operator, the '[' or the
    attribute's name, as apsi run does (and the statement's place is back afterwards). */
-A_CC AV a_binop_at(int op, AV a, AV b, int pos);
+A_CC AV a_binop_at_x(int op, AV a, AV b, int pos);
+static inline AV a_binop_at(int op, AV a, AV b, int pos) {      /* x / y of two numbers: no call (as + - *) */
+    if (op == OP_DIV) {
+        if (a.t == T_FLOAT && b.t == T_FLOAT && b.f != 0.0) return a_float(a.f / b.f);
+        if (a.t == T_FLOAT && b.t == T_INT && b.i != 0 && b.i > -(1LL << 53) && b.i < (1LL << 53)) return a_float(a.f / (double)b.i);
+        if (a.t == T_INT && b.t == T_FLOAT && b.f != 0.0 && a.i > -(1LL << 53) && a.i < (1LL << 53)) return a_float((double)a.i / b.f);
+        if (a.t == T_INT && b.t == T_INT && b.i != 0 && a.i > -(1LL << 53) && a.i < (1LL << 53) && b.i > -(1LL << 53) && b.i < (1LL << 53))
+            return a_float((double)a.i / (double)b.i);   /* (exact below 2^53: correctly rounded, as Python) */
+    }
+    return a_binop_at_x(op, a, b, pos);
+}
 A_CC AV a_cmp_at(int op, AV a, AV b, int pos);
 A_CC AV a_getitem_at_slow(AV o, AV i, int pos);
 A_CC AV a_getitem2_at(AV o, AV i, AV j, int pos);

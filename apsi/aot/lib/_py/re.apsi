@@ -111,6 +111,8 @@ class Pattern:
             p = m.end()
         return iter(out)
     fn findall(self, string, pos=0, endpos=none):
+        if isinstance(string, str):
+            return __re("findall", self.pattern, self.flags, string, pos, endpos)   # (the whole scan in C)
         var out = []
         for m in self.finditer(string, pos, endpos):
             if self.groups == 0:
