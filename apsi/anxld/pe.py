@@ -60,7 +60,11 @@ class Coff:
             body = None if ch & 0x80 else data[rptr:rptr + rsz]
             self.sections[k + 1] = (nm, ch, body, rsz, al)
             rs = []
-            for j in range(nrel):
+            first = 0
+            if ch & 0x01000000 and nrel == 0xFFFF:            # IMAGE_SCN_LNK_NRELOC_OVFL: the count is in entry 0
+                nrel = struct.unpack_from("<I", data, relptr)[0]
+                first = 1
+            for j in range(first, nrel):
                 va, si, typ = struct.unpack_from("<IIH", data, relptr + 10 * j)
                 rs.append((va, si, typ))
             self.relocs[k + 1] = rs

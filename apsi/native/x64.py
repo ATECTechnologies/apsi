@@ -4647,7 +4647,7 @@ def _coff_full(text, syms, local_fns, relocs, datas):
     index = {}
     for sec in (".text", ".data", ".rdata"):                  # section symbols with their auxiliary records
         symbols += sec.encode().ljust(8, b"\0") + struct.pack("<IhHBB", 0, secnum[sec], 0, 3, 1)
-        symbols += struct.pack("<IHHIHB3x", sizes[sec], nrel[sec], 0, 0, 0, 0)
+        symbols += struct.pack("<IHHIHB3x", sizes[sec], min(nrel[sec], 0xFFFF), 0, 0, 0, 0)
 
     def add(n, value, sec, typ, cls):
         index[n] = len(symbols) // 18
@@ -4662,12 +4662,20 @@ def _coff_full(text, syms, local_fns, relocs, datas):
     for n in refs:
         if n not in index:
             symbols += add(n, 0, 0, 0, 2)                      # undefined, external
+    def ovfl(n):
+        """more than 65,535 relocations (a large program in one object): COFF's IMAGE_SCN_LNK_NRELOC_OVFL - the
+        count field says 0xFFFF and the first relocation holds the real count (+1, itself)"""
+        return n > 0xFFFF
     rtext = bytearray()
+    if ovfl(len(relocs)):
+        rtext += struct.pack("<IIH", len(relocs) + 1, 0, 0)
     for pos, s_, kind in relocs:
         rtext += struct.pack("<IIH", pos, index[s_], 4)        # IMAGE_REL_AMD64_REL32
     rd = {}
     for sec in (".data", ".rdata"):
         r = bytearray()
+        if ovfl(len(drel[sec])):
+            r += struct.pack("<IIH", len(drel[sec]) + 1, 0, 0)
         for off, s_, _ in drel[sec]:
             r += struct.pack("<IIH", off, index[s_], 1)        # IMAGE_REL_AMD64_ADDR64
         rd[sec] = r
@@ -4686,14 +4694,19 @@ def _coff_full(text, syms, local_fns, relocs, datas):
     pos += len(rd[".rdata"])
     o_sym = pos
     hdr = struct.pack("<HHIIIHH", 0x8664, 3, 0, o_sym, len(symbols) // 18, 0, 0)
+    def count(n):
+        return 0xFFFF if ovfl(n) else n
+
+    def fl(n, ch):
+        return ch | (0x01000000 if ovfl(n) else 0)
     sh = b".text\0\0\0" + struct.pack("<IIIIIIHHI", 0, 0, len(text), o_text, o_rtext if relocs else 0, 0,
-                                       len(relocs), 0, 0x60500020)                  # code, align 16, exec, read
+                                       count(len(relocs)), 0, fl(len(relocs), 0x60500020))   # code, align 16, exec, read
     sh += b".data\0\0\0" + struct.pack("<IIIIIIHHI", 0, 0, len(secs[".data"]), o_data,
-                                        o_rdata_rel if drel[".data"] else 0, 0, len(drel[".data"]), 0,
-                                        0xC0500040)                                 # data, align 16, read, write
+                                        o_rdata_rel if drel[".data"] else 0, 0, count(len(drel[".data"])), 0,
+                                        fl(len(drel[".data"]), 0xC0500040))         # data, align 16, read, write
     sh += b".rdata\0\0" + struct.pack("<IIIIIIHHI", 0, 0, len(secs[".rdata"]), o_rdata,
-                                      o_rr if drel[".rdata"] else 0, 0, len(drel[".rdata"]), 0,
-                                      0x40500040)                                   # data, align 16, read
+                                      o_rr if drel[".rdata"] else 0, 0, count(len(drel[".rdata"])), 0,
+                                      fl(len(drel[".rdata"]), 0x40500040))          # data, align 16, read
     return hdr + sh + text + bytes(rtext) + bytes(secs[".data"]) + bytes(rd[".data"]) + bytes(secs[".rdata"]) + \
         bytes(rd[".rdata"]) + bytes(symbols) + struct.pack("<I", len(strtab) + 4) + bytes(strtab)
 

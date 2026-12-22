@@ -84,7 +84,8 @@ let PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/c
                  "dataclasses": "_py/dataclasses", "copy": "_py/copy", "sys": "_py/sys", "random": "_py/random",
                  "heapq": "_py/heapq", "bisect": "_py/bisect", "string": "_py/string", "operator": "_py/operator",
                  "json": "_py/json", "time": "_py/time", "abc": "_py/abc", "statistics": "_py/statistics",
-                 "os": "_py/os", "os.path": "_py/os", "re": "_py/re"}
+                 "os": "_py/os", "os.path": "_py/os", "re": "_py/re", "struct": "_py/struct", "types": "_py/types",
+                 "contextlib": "_py/contextlib", "hashlib": "_py/hashlib"}
 
 let FFI = {
     "f64": ["double", "a_c_f64({})", "a_float({})"], "f32": ["float", "(float)a_c_f64({})", "a_float({})"],
@@ -568,12 +569,58 @@ fn python_mode(prog):
             return true
     return false
 
+fn is_private(name) = type(name) == type("") and name.startswith("__") and not name.endswith("__")
+
+# In a class made inside a function, super() becomes super(C, first_param): the method then reads C through a
+# closure (C is a local of the function, not a global). Classes at module level keep super() as it is.
+fn lcs_fix(e, cls, me):
+    if K(e, "Call") and K(F(e, 0), "Name") and F(F(e, 0), 0) == "super" and len(list_items(F(e, 1))) == 0 and len(list_items(F(e, 2) ?? [])) == 0:
+        setF(e, 1, [["Name", cls, LN(e), e[-1]], ["Name", me, LN(e), e[-1]]])
+    if K(e, "FnDef") or K(e, "ClassDef") or K(e, "Lambda"):
+        return
+    if is_node(e):
+        for k in range(nfields(e)):
+            lcs_fix(F(e, k), cls, me)
+    elif is_list(e):
+        for x in list_items(e):
+            lcs_fix(x, cls, me)
+
+fn lcs_walk(n, in_fn):
+    if K(n, "ClassDef"):
+        for x in F(n, 3):
+            let ps = list_items(F(x, 2)) if K(x, "FnDef") else []
+            if in_fn and K(x, "FnDef") and len(ps) > 0 and not F(x, 5):
+                for st in F(x, 4):
+                    lcs_fix(st, F(n, 0), F(ps[0], 0))
+            elif in_fn and K(x, "FnDef") and len(ps) > 0:
+                lcs_fix(F(x, 4), F(n, 0), F(ps[0], 0))
+            lcs_walk(x, in_fn)
+        return
+    if K(n, "FnDef"):
+        let b = F(n, 4)
+        for x in (list_items(b) if is_list(b) else [b]):
+            lcs_walk(x, true)
+        return
+    if is_node(n):
+        for k in range(nfields(n)):
+            lcs_walk(F(n, k), in_fn)
+    elif is_list(n):
+        for x in list_items(n):
+            lcs_walk(x, in_fn)
+
 fn mangle_walk(n, cls):
     # Python's private names: inside class C, obj.__x is obj._C__x
     if K(n, "ClassDef"):
         let nm = F(n, 0).lstrip("_")
-        for x in F(n, 3):
-            mangle_walk(x, nm if nm != "" else F(n, 0))
+        let own = nm if nm != "" else F(n, 0)
+        for x in F(n, 3):                       # the definitions too: def __new(...) is _C__new
+            if K(x, "FnDef") and is_private(F(x, 0)):
+                setF(x, 0, f"_{own}{F(x, 0)}")
+            elif K(x, "Let"):
+                setF(x, 0, [f"_{own}{t}" if is_private(t) else t for t in F(x, 0)])
+            elif K(x, "FieldDef") and is_private(F(x, 0)):
+                setF(x, 0, f"_{own}{F(x, 0)}")
+            mangle_walk(x, own)
         for x in list(F(n, 1) ?? []) + list(F(n, 4) ?? []):
             mangle_walk(x, cls)
         return
@@ -598,6 +645,7 @@ fn analyze(prog):
     if AN_pyc:
         for st in F(prog, 0):
             mangle_walk(st, none)
+    lcs_walk(F(prog, 0), false)
     a_block(F(prog, 0), mod)
     resolve_plain(mod)
     resolve_cells(mod)
@@ -831,12 +879,8 @@ fn a_stmt(s, sc):
         for n in use_names(s):
             bind(sc, n)
     elif k == "Import":
-        # (the reference compiles import "file"; here only its error for a file that is not there is the same)
-        let p = F(s, 0)
-        let full = p if is_abs(p) else join_path(G_base_dir, p)
-        if not is_file(full):
-            raise NativeError(f"cannot find file '{p}'", s)
-        raise NativeError("'Import' is not supported by the self-hosted compiler yet", s)
+        for n in import_names(s):
+            bind(sc, n)
     elif k == "Match":
         a_expr(F(s, 0), sc)
         for c in F(s, 1):
@@ -1221,18 +1265,26 @@ fn local_module(path):
     let internal = ap.startswith(abspath(lib_dir()) + SEP) or ap == prelude_path()
     G_mod_info[mid] = [path, none if internal else text, internal]
     G_compiling.add(path)
-    let saved = [G_fn, G_mod_scope, G_mod_id, G_base_dir, AN_scopes, AN_comp_n]
+    let saved = [G_fn, G_mod_scope, G_mod_id, G_base_dir, AN_scopes, AN_comp_n, AN_unbound, AN_pyc]   # (per module, as the reference's analyzers)
     G_fn = none
     G_mod_id = mid
     G_base_dir = dirname(path)
-    G_mod_scope = analyze(prog)
-    function_body(cname, G_mod_scope, f"<module {basename(path)}>", none, F(prog, 0), none)
+    try:
+        G_mod_scope = analyze(prog)
+        function_body(cname, G_mod_scope, f"<module {basename(path)}>", none, F(prog, 0), none)
+    except ValueError as e:
+        let m = str(e)
+        if m.startswith(path + ": ") or m.startswith("/"):
+            raise
+        raise ValueError(f"{path}: {m}")
     G_fn = saved[0]
     G_mod_scope = saved[1]
     G_mod_id = saved[2]
     G_base_dir = saved[3]
     AN_scopes = saved[4]
     AN_comp_n = saved[5]
+    AN_unbound = saved[6]
+    AN_pyc = saved[7]
     if path in G_compiling:
         G_compiling.remove(path)
     return G_local_mods[path]
@@ -1293,6 +1345,131 @@ fn s_use(s):
         store(nv[0], nv[1])
     if not ("." in path) and not (path in pub) and not (path in CG_BUILTINS) and not (path in prelude_names()):
         store(path, module_obj(path, vals))
+
+# ---------------------------------------------------------------- import "file.apsi" [as m] (as apsi/aot/cgen.py)
+fn static_names(prog):
+    # every name a file binds at its top level, private ones too (if / try / for / with / while blocks included)
+    var out = []
+    fn add(n):
+        if type(n) == type("") and not (n in out):
+            out.append(n)
+    fn target(t):
+        if type(t) == type(""):
+            if not t.startswith("$"):           # (a pattern list's tag)
+                add(t)
+        elif is_node(t):
+            if K(t, "Name"):
+                add(F(t, 0))
+            elif K(t, "TupleLit") or K(t, "ListLit"):
+                for x in list_items(F(t, 0)):
+                    target(x)
+        elif is_list(t):
+            for x in list_items(t):
+                target(x)
+    fn names_of(na):
+        for x in na:
+            add(x[2] if x[2] != none and x[2] != "" else x[1])
+    fn walk(body):
+        for st in body ?? []:
+            if K(st, "Let"):
+                for t in F(st, 0):
+                    target(t)
+            elif K(st, "Assign"):
+                target(F(st, 0))
+            elif K(st, "FnDef") or K(st, "StructDef") or K(st, "ClassDef"):
+                add(F(st, 0))
+            elif K(st, "Use") or K(st, "Import"):
+                if F(st, 2) != none:
+                    names_of(F(st, 2))
+                elif F(st, 1) != none and F(st, 1) != "":
+                    add(F(st, 1))
+            elif K(st, "If"):
+                for br in F(st, 0):
+                    walk(br[1])
+                walk(F(st, 1))
+            elif K(st, "Try"):
+                walk(F(st, 0))
+                for h in F(st, 1) ?? []:
+                    walk(h[2])
+                walk(F(st, 2))
+                walk(F(st, 3))
+            elif K(st, "With"):
+                walk(F(st, 1))
+                for it in F(st, 0):
+                    target(it[1])
+            elif K(st, "For"):
+                walk(F(st, 2))
+                walk(F(st, 4))
+                target(F(st, 0))
+            elif K(st, "While"):
+                walk(F(st, 1))
+                walk(F(st, 2))
+    walk(F(prog, 0))
+    return out
+
+fn import_path(s):
+    let p = F(s, 0)
+    let full = norm_path(p if is_abs(p) else join_path(G_base_dir if G_base_dir != "" else ".", p))
+    let ap = abspath(full)
+    if not is_file(ap):
+        raise NativeError(f"cannot find file '{p}'", s)
+    return ap
+
+fn module_names(path) = static_names(parse(read_text(path)))
+
+fn import_names(s):
+    if F(s, 2) != none:
+        return [na[2] if na[2] != none and na[2] != "" else na[1] for na in F(s, 2)]
+    if F(s, 1) != none and F(s, 1) != "":
+        return [F(s, 1)]
+    return list(static_public(parse(read_text(import_path(s)))).keys())
+
+var G_import_chain = []
+var G_uses_mo = false
+
+fn s_import(s):
+    let path = import_path(s)
+    let top = G_fn == none or str(G_fn["name"]).startswith("<module")
+    # an import inside a function runs when it is called, once the module around it has started: a new chain
+    let saved = G_import_chain
+    if not top:
+        G_import_chain = [none]
+    var chain = [p for p in G_import_chain if p != none]
+    if len(G_import_chain) == 0 or G_import_chain[0] != none:
+        chain = [abspath(G_filename)] + chain
+    if path in chain:
+        let loop = chain[chain.index(path):] + [path]
+        G_import_chain = saved
+        raise NativeError("circular import: " + " -> ".join([basename(p) for p in loop]) + "; move the shared code into a third file that both import", s)
+    G_import_chain = G_import_chain + [path]
+    var lm = none
+    try:
+        lm = local_module(path)
+    finally:
+        G_import_chain = saved
+    let mid = lm[0]
+    let pub = lm[2]
+    mod_init(mid, lm[1])
+    let vals = [[n, gload_of(n, mid)] for n in pub]     # (the public names' slots first, as the reference)
+    let names = F(s, 2)
+    let alias = F(s, 1)
+    if names != none:
+        let every = module_names(path)
+        for na in names:
+            if not (na[1] in pub) and not (na[1] in every):
+                raise NativeError(f"'{F(s, 0)}' has no '{na[1]}'", s)
+            store(na[2] if na[2] != none and na[2] != "" else na[1], gload_of(na[1], mid))
+        return
+    if alias != none and alias != "":
+        let all_names = module_names(path)
+        G_uses_mo = true
+        let arr = ", ".join([cstr(n) for n in all_names]) if len(all_names) > 0 else "NULL"
+        let slots = ", ".join([f"G[{gslot(n, mid)}]" for n in all_names]) if len(all_names) > 0 else "A_NONE"
+        emit(f"{{ static const char *nm[] = {{{arr}}}; if (MO[{mid}].t != T_OBJ) MO[{mid}] = a_module({cstr(basename(F(s, 0)))}, 0, NULL, NULL); a_module_fill(MO[{mid}], {len(all_names)}, nm, (AV[]){{{slots}}}); }}")
+        store(alias, f"MO[{mid}]")
+        return
+    for nv in vals:
+        store(nv[0], nv[1])
 
 fn module_obj(name, items):
     let base = block_of([x[1] for x in items]) if len(items) > 0 else "S[0]"
@@ -1385,6 +1562,8 @@ fn program(prog0):
     out.append(f"static AV G[{ng}];")
     out.append(f"static AV K[{max(1, len(G_consts))}];")
     out.append(f"static char M[{G_n_mods + 1}];")
+    if G_uses_mo:
+        out.append(f"static AV MO[{G_n_mods + 1}];                /* module objects of import \"file\" as m */")
     for f in G_fns:
         out.append(f"static A_CC AV {f['cname']}(AFunc *self, int n, AV *args, ADict *kw);")
     out.append("#include <stdint.h>")
@@ -1432,6 +1611,8 @@ fn program(prog0):
     out.append(f"    for (int i = 0; i < {ng}; i++) {{ G[i].tw = 255; G[i].i = 0; }}")
     out.append(f"    a_root(G, {ng});")
     out.append(f"    a_root(K, {max(1, len(G_consts))});")
+    if G_uses_mo:
+        out.append(f"    a_root(MO, {G_n_mods + 1});")
     for line in G_const_init:
         out.append("    " + line)
     out.append(f"    {main['cname']}(NULL, 0, NULL, NULL);")
@@ -1680,6 +1861,8 @@ fn stmt(s):
         s_with(s)
     elif k == "Use":
         s_use(s)
+    elif k == "Import":
+        s_import(s)
     else:
         raise NativeError(f"'{k}' is not supported by the native backend yet", s)
     G_stmt_pos = saved
@@ -1694,7 +1877,14 @@ fn s_let(s):
         return
     let targets = F(s, 0)
     if len(targets) == 1:
-        assign_pattern(targets[0], expr(F(s, 2)))
+        let t = targets[0]
+        let v = F(s, 2)
+        if type(t) == type("") and K(v, "Call") and K(F(v, 0), "Name") and F(F(v, 0), 0) == "pyimport" and len(list_items(F(v, 1))) == 1 and K(list_items(F(v, 1))[0], "Str") and F(list_items(F(v, 1))[0], 0) in PY_NATIVE and (G_mod_id == 0 or G_mod_id == none) and (G_fn == none or str(G_fn["name"]).startswith("<module")):
+            let mname = F(list_items(F(v, 1))[0], 0)
+            let r = resolve_use(["Use", mname, none, none, true, 0, 0])
+            if r[0] == "local":
+                G_py_mods[t] = [mname, set(module_names(r[1]))]
+        assign_pattern(t, expr(v))
         return
     assign_many(targets, F(s, 2))
 
@@ -2173,6 +2363,8 @@ fn s_class(s):
     let c = tmp()
     emit(f"{{ static const char *fl[] = {{{arr if arr != '' else 'NULL'}}}; {c} = a_class({cstr(F(s, 0))}, {base}, {is_struct}, {len(fields) if is_struct == 1 else 0}, fl); }}")
     store(F(s, 0), c)
+    var so_far = set()                          # names the class body has defined (@name.setter reads them)
+    let cname = F(s, 0)
     for item in F(s, 3):
         let t0 = G_fn["t"]
         if K(item, "FnDef"):
@@ -2183,25 +2375,30 @@ fn s_class(s):
                 let d = decos[i]
                 i -= 1
                 let dname = F(d, 0) if K(d, "Name") else none
-                if dname == "staticmethod":
-                    continue
-                let dv = expr(d)
+                if dname == "staticmethod" and not ("staticmethod" in G_mod_scope["bound_set"]):
+                    continue                    # (with `use pycompat` it is a real staticmethod)
+                let dv = expr(class_scoped(d, cname, so_far))
                 let t2 = tmp()
                 emit(f"{t2} = a_call({dv}, 1, &{fv}, NULL);")
                 fv = t2
             emit(f"a_dict_set(((AClass *){c}.o)->attrs, {k_str(F(item, 0))}, {fv});")
+            so_far.add(F(item, 0))
         elif K(item, "FieldDef"):
             if F(item, 2) != none:
-                let v = expr(F(item, 2))
+                let v = expr(class_scoped(F(item, 2), cname, so_far))
                 emit(f"a_dict_set(((AClass *){c}.o)->attrs, {k_str(F(item, 0))}, {v});")
+                so_far.add(F(item, 0))
         elif K(item, "Let") and F(item, 2) != none and len(F(item, 0)) == 1 and type(F(item, 0)[0]) == type(""):
-            let v = expr(F(item, 2))
+            let v = expr(class_scoped(F(item, 2), cname, so_far))
             emit(f"a_dict_set(((AClass *){c}.o)->attrs, {k_str(F(item, 0)[0])}, {v});")
-        elif K(item, "Assign") and K(F(item, 0), "Name"):
-            let v = expr(F(item, 1))
-            emit(f"a_dict_set(((AClass *){c}.o)->attrs, {k_str(F(F(item, 0), 0))}, {v});")
+            so_far.add(F(item, 0)[0])
+        elif K(item, "Assign") and K(F(item, 0), "Name") and all_names(F(item, 2)):
+            let v = hold(expr(class_scoped(F(item, 1), cname, so_far)))
+            for t in [F(item, 0)] + list(list_items(F(item, 2) ?? [])):     # e_add = e_sub = _bin: each of them
+                emit(f"a_dict_set(((AClass *){c}.o)->attrs, {k_str(F(t, 0))}, {v});")
+                so_far.add(F(t, 0))
         G_fn["t"] = t0
-    if len(F(s, 1)) > 0:                        # a base's __init_subclass__ (as Python, once the body is done)
+    if len(bases) > 0:                          # a base's __init_subclass__ (as Python, once the body is done)
         emit(f"a_class_ready({c});")
     let decos = F(s, 4) ?? []
     var i = len(decos) - 1
@@ -2211,6 +2408,45 @@ fn s_class(s):
         emit(f"{t2} = a_call({dv}, 1, &{c}, NULL);")
         store(F(s, 0), t2)
         i -= 1
+
+fn all_names(more):
+    for t in list_items(more ?? []):
+        if not K(t, "Name"):
+            return false
+    return true
+
+fn class_scoped(e, cls_name, so_far):
+    # e with each name the class body defined above it read from the class (Python: a class body sees its own
+    # names; functions and comprehensions inside it do not)
+    if len(so_far) == 0:
+        return e
+    return cs_walk(e, cls_name, so_far)
+
+fn cs_walk(x, cls_name, so_far):
+    if is_node(x):
+        if K(x, "Name"):
+            if F(x, 0) in so_far:
+                return ["Attr", ["Name", cls_name, LN(x), x[-1]], F(x, 0), none, LN(x), x[-1]]
+            return x
+        if K(x, "Lambda"):
+            return x
+        if K(x, "ListComp") or K(x, "SetComp") or K(x, "GenExp"):
+            var y = list(x)
+            y[3] = cs_walk(x[3], cls_name, so_far)          # (only the first iterable is in the class's scope)
+            return y
+        if K(x, "DictComp"):
+            var y = list(x)
+            y[4] = cs_walk(x[4], cls_name, so_far)
+            return y
+        var y = [x[0]]
+        for k in range(nfields(x)):
+            y.append(cs_walk(F(x, k), cls_name, so_far))
+        y.append(x[-2])
+        y.append(x[-1])
+        return y
+    if is_list(x):                              # (tags such as "$t" stay: a string walks to itself)
+        return [cs_walk(v, cls_name, so_far) for v in x]
+    return x
 
 fn s_yield(value, from_):
     if from_:
@@ -2663,6 +2899,9 @@ fn e_name(e):
         if G_mod_id == 0 or G_mod_id == none:
             return k_str("__main__")
         return k_str(splitext_root(basename(G_mod_info[G_mod_id][0])))
+    if F(e, 0) == "__file__" and not ("__file__" in G_mod_scope["bound_set"]) and where_("__file__")[0] in ("builtin", "global"):
+        # the module's source file, as Python's __file__ (where it was when the program was built)
+        return k_str(abspath(G_filename if G_mod_id == 0 or G_mod_id == none else G_mod_info[G_mod_id][0]))
     return load(F(e, 0), e)
 
 fn e_fstr(e):
@@ -2885,6 +3124,9 @@ fn e_attr(e):
     if K(obj, "Name") and F(obj, 0) == "u" and not ("u" in G_mod_scope["bound_set"]) and (sc["kind"] != "fn" or (not ("u" in sc["bound_set"]) and not ("u" in sc["free"]))):
         let found = lookup_unit(F(e, 1))
         return e_num(1, F(e, 1))
+    if is_super(obj):                           # super().name as a value
+        return super_attr(obj, F(e, 1), e)
+    py_mod_check(e)
     let o = expr(obj)
     let nc = F(e, 2)
     return hold_at(e, f"a_attrk({o}, {k_str(F(e, 1))})", nc if nc != none and nc != 0 else CL(e))
@@ -3016,10 +3258,10 @@ fn e_call_inner(e):
         return hold(f"a_builtin({cstr(name)}, cthunk{k}, a_int((int64_t)(intptr_t)a_csym({lib}, {cstr(name)})))")
     var meth = none
     var fv = none
-    if K(f, "Attr") and K(F(f, 0), "Call") and K(F(F(f, 0), 0), "Name") and F(F(F(f, 0), 0), 0) == "super" and len(F(F(f, 0), 1)) == 0:
-        let ow = method_owner(e)
-        fv = hold(f"a_super_attr({load(ow[1])}, {load(ow[0])}, {cstr(F(f, 1))})")
+    if K(f, "Attr") and is_super(F(f, 0)):
+        fv = super_attr(F(f, 0), F(f, 1), e)
     elif K(f, "Attr") and not (K(F(f, 0), "Name") and F(F(f, 0), 0) == "u"):
+        py_mod_check(f)
         meth = [hold(expr(F(f, 0))), k_str(F(f, 1))]
     else:
         fv = hold(expr(f))
@@ -3068,6 +3310,31 @@ fn all_ffi(items):
         if not ffi_types(x):
             return false
     return true
+
+fn is_super(e):
+    # super() or super(Class, obj), and `super` is the built-in
+    if not (K(e, "Call") and K(F(e, 0), "Name") and F(F(e, 0), 0) == "super"):
+        return false
+    let n = len(list_items(F(e, 1)))
+    return (n == 0 or n == 2) and len(list_items(F(e, 2) ?? [])) == 0 and not ("super" in G_mod_scope["bound_set"])
+
+fn super_attr(call, name, node):
+    let a = list_items(F(call, 1))
+    if len(a) > 0:                              # super(Class, obj): Class's next in type(obj)'s order
+        let c = hold(expr(a[0]))
+        let o = hold(expr(a[1]))
+        return hold(f"a_super_attr({o}, {c}, {cstr(name)})")
+    let ow = method_owner(node)
+    return hold(f"a_super_attr({load(ow[1])}, {load(ow[0])}, {cstr(name)})")
+
+var G_py_mods = {}
+
+fn py_mod_check(e):
+    # m.name of a native stand-in module (let m = pyimport("contextlib")) that it does not have: needs Python
+    if K(e, "Attr") and K(F(e, 0), "Name") and F(F(e, 0), 0) in G_py_mods and not (F(e, 1).startswith("__") and F(e, 1).endswith("__")) and where_(F(F(e, 0), 0))[0] == "global":
+        let mn = G_py_mods[F(F(e, 0), 0)]
+        if not (F(e, 1) in mn[1]):
+            raise NativeError(f"{mn[0]}.{F(e, 1)} is not in native programs' {mn[0]} (it needs Python)", e)
 
 fn method_owner(node):
     let sc = G_fn["scope"]
@@ -3253,6 +3520,9 @@ fn compile_c(src, filename, aot, typed=false):
     G_c_sources = []
     G_thunks = []
     G_gemm_done = set()
+    G_py_mods = {}
+    G_import_chain = []
+    G_uses_mo = false
     G_n_mods = 0
     G_stmt_pos = none
     G_for_tpos = none

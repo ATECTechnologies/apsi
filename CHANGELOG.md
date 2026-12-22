@@ -26,7 +26,12 @@
   native compiler are byte-identical to the Python one's too (apsi_rt.c, apsi_gpu.c). With
   `tools/native_anx.py --prebuild linux,windows` the runtime's objects come with the tool, so even a first build
   takes under a second (hello world: 0.92 s for Linux, 0.84 s for Windows, measured from an empty cache).
-  @native functions take the ordinary compiled path there (no LLVM).
+  @native functions take the ordinary compiled path there (no LLVM). `apsi_native.exe` itself is built for
+  Windows the same way (24 MB).
+- The self-hosted front end now compiles `import "file" as m`, classes with several bases, `super(C, obj)`,
+  class bodies that use their own names, `__file__`, `@staticmethod` under pycompat and the native stand-ins,
+  and writes the same C as the reference for apsi_native itself (about 140,000 lines): the Python-free toolchain
+  can build itself.
 - What that needed, now in every native program: `float.fromhex`, `bytes.ljust/rjust/center`, Python's
   `hashlib`, `struct` (all formats; plain ones in C), `types`
   (MappingProxyType, SimpleNamespace) and `contextlib` (contextmanager, suppress, nullcontext, closing); `open()`
@@ -84,6 +89,11 @@
   now, and `next()` of something that is not an iterator raises TypeError, as Python); `"x".startswith(tuple)`
   read a tuple as text (garbage, never true).
 - Python host: `int.from_bytes`.
+- `apsi build --native --target windows` from Linux: native functions were made by LLVM as ELF (the target named
+  no processor), the build then failed and quietly fell back to clang; now ANX makes them as COFF.
+- ANX COFF objects with more than 65,535 relocations in a section (a large program in one object) are written
+  with IMAGE_SCN_LNK_NRELOC_OVFL, and ANX's PE linker reads them (the build failed).
+- Self-hosted front end: a module imported by another took the importer's set of possibly-unbound names.
 - `apsi build` put a program's built-in files list inside a string constant when the program held C code as text
   (the build then failed); `math.copysign(x, -0.0)` divided by zero in native programs; ANX's headers lacked
   clock_nanosleep, sched_setscheduler, mlockall, SetWaitableTimer and GetThreadPriority (a warning on every

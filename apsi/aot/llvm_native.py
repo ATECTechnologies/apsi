@@ -596,9 +596,10 @@ def target_arch():
     """the processor the machine code is for: APSI_TARGET's (a cross build: apsi build --native --target T), else
     this machine's"""
     t = os.environ.get("APSI_TARGET", "").strip().lower()
-    if t:
-        a = t.split("-")[0]
-    else:
+    a = t.split("-")[0] if t else ""
+    if a in ("windows", "linux", "macos", "darwin", "mingw", "win64", "apple"):
+        a = os.environ.get("APSI_ANX_ARCH", "")  # (--target windows: a system, no processor named: this one's)
+    if not a:
         import platform
         import sys
         a = platform.machine().lower()
