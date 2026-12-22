@@ -351,6 +351,132 @@ def dom_frontiers(f, idom, rpo):
 
 
 # --------------------------------------------------------------------------------------------------- mem2reg
+def _scalar_size(t):
+    n = _tn(t)
+    if n == "IntType":
+        return t.width // 8 if t.width in (8, 16, 32, 64) else None
+    if n == "PointerType" or n == "DoubleType":
+        return 8
+    if n == "FloatType":
+        return 4
+    return None
+
+
+def split_slots(f):
+    """A local of a few bytes that is only written in whole 8-byte words and read from the start of a word (C's
+    small structs passed by value: written from two registers, read as a tag byte, a pointer, a number) becomes
+    one 8-byte local per word; a narrower read is the word truncated (little-endian: the low bytes come first).
+    mem2reg then keeps the words in registers instead of in the stack frame."""
+    from .._vendor.llvmlite_ir import types as T
+    only = os.environ.get("APSI_X64_SPLIT_ONLY")
+    if only is not None and not (f.name.startswith(only) if only else False):
+        return False
+    users = users_map(f)
+    i64 = T.IntType(64)
+    changed = False
+    entry = f.blocks[0] if f.blocks else None
+    for b in f.blocks:
+        for a in list(b.instructions):
+            if a.opname != "alloca" or a.operands:
+                continue
+            # every pointer made from the alloca, with its byte offset
+            offs, work, acc, ok = {id(a): 0}, [a], [], True
+            while work and ok:
+                p_ = work.pop()
+                for u in users.get(id(p_), []):
+                    if u.opname == "bitcast" and u.operands[0] is p_:
+                        offs[id(u)] = offs[id(p_)]
+                        work.append(u)
+                    elif u.opname == "getelementptr" and u.operands[0] is p_ and len(u.operands) == 2 and \
+                            _tn(getattr(u, "source_etype", None)) == "IntType" and u.source_etype.width == 8 and \
+                            const_int(u.operands[1]) is not None:
+                        offs[id(u)] = offs[id(p_)] + sx(const_int(u.operands[1]), 64)
+                        work.append(u)
+                    elif u.opname == "load" and u.operands[0] is p_:
+                        acc.append(("load", u, offs[id(p_)], _scalar_size(u.type)))
+                    elif u.opname == "store" and u.operands[1] is p_ and u.operands[0] is not p_:
+                        acc.append(("store", u, offs[id(p_)], _scalar_size(u.operands[0].type)))
+                    else:
+                        ok = False
+                        break
+            if not ok or not acc or not any(k == "store" for k, *_ in acc):
+                continue
+            if any(sz is None or off % 8 or off < 0 or (k == "store" and sz != 8) or (k == "load" and sz > 8)
+                   for k, _, off, sz in acc):
+                continue
+            def ty(k, i):
+                return i.type if k == "load" else i.operands[0].type
+            lane_t = {}                                   # a word read and written as one type keeps it
+            for k, i, off, _ in acc:
+                t = ty(k, i)
+                if off not in lane_t:
+                    lane_t[off] = t
+                elif lane_t[off] is not None and str(lane_t[off]) != str(t):
+                    lane_t[off] = None
+            if len(lane_t) == 1 and 0 in lane_t and lane_t[0] is not None and \
+                    str(lane_t[0]) == str(getattr(a, "allocated_type", None)):
+                continue                                  # (one word of the alloca's own type: mem2reg's)
+            if os.environ.get("APSI_X64_SPLIT_DEBUG"):
+                print("split", f.name, str(getattr(a, "allocated_type", "?")), sorted((k, off, sz, str(ty(k, i))) for k, i, off, sz in acc))
+            lanes = {}
+            for off in sorted(lane_t):
+                lt = lane_t[off] if lane_t[off] is not None else i64
+                na = Instr("alloca", [], T.PointerType(lt), allocated_type=lt, align=8)
+                na.parent = entry
+                entry.instructions.insert(0, na)
+                lanes[off] = na
+            for k, i, off, sz in acc:
+                blk = i.parent
+                at = blk.instructions.index(i)
+                lane = lanes[off]
+                if lane_t[off] is not None:               # (the same type throughout: no conversion)
+                    if k == "store":
+                        i.operands = [i.operands[0], lane]
+                    else:
+                        i.operands = [lane]
+                    continue
+                if k == "store":
+                    v = i.operands[0]
+                    tn = _tn(v.type)
+                    if tn == "PointerType":
+                        c = Instr("ptrtoint", [v], i64)
+                    elif tn == "DoubleType":
+                        c = Instr("bitcast", [v], i64)
+                    else:
+                        c = None
+                    if c is not None:
+                        c.parent = blk
+                        blk.instructions.insert(at, c)
+                        v = c
+                    i.operands = [v, lane]
+                else:
+                    ld = Instr("load", [lane], i64)
+                    ld.parent = blk
+                    blk.instructions.insert(at, ld)
+                    tn = _tn(i.type)
+                    if tn == "IntType" and i.type.width == 64:
+                        res = ld
+                    elif tn == "IntType":
+                        res = Instr("trunc", [ld], i.type)
+                    elif tn == "PointerType":
+                        res = Instr("inttoptr", [ld], i.type)
+                    elif tn == "DoubleType":
+                        res = Instr("bitcast", [ld], i.type)
+                    else:                                  # float: the low four bytes
+                        t32 = Instr("trunc", [ld], T.IntType(32))
+                        t32.parent = blk
+                        blk.instructions.insert(at + 1, t32)
+                        res = Instr("bitcast", [t32], i.type)
+                    if res is not ld:
+                        res.parent = blk
+                        blk.instructions.insert(blk.instructions.index(ld) + 1 + (1 if tn == "FloatType" else 0), res)
+                    replace_all(f, i, res, users)
+                    blk.instructions.remove(i)
+            changed = True
+            users = users_map(f)
+    return changed
+
+
 def mem2reg(f):
     idom, rpo = dominators(f)
     reach = {id(b) for b in rpo}
@@ -2387,6 +2513,7 @@ def optimize(f, bodies=None, skip_extra=None, quick=False):
     if quick:
         f.optional_done = set()
         simplify(f)
+        split_slots(f)
         mem2reg(f)
         simplify(f)
         scale_gep(f)
@@ -2411,6 +2538,8 @@ def optimize(f, bodies=None, skip_extra=None, quick=False):
     skip = set(os.environ.get("APSI_X64_SKIP", "").split(",")) | set(skip_extra or ())   # (passes left out)
     f.optional_done = set()                           # the optional passes that changed something
     simplify(f)
+    if "split_slots" not in skip:
+        split_slots(f)
     mem2reg(f)
     simplify(f)
     if "split_logic" not in skip and split_logic(f):

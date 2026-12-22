@@ -4216,7 +4216,8 @@ def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=Fal
             print(f"x64: {f.name} ({sum(len(b.instructions) for b in f.blocks)} instructions)", file=_TRACE_TO,
                   flush=True)
         rt = _returns_twice(f)                                  # setjmp: a second return sees memory as it is then
-        big = sum(len(b.instructions) for b in f.blocks) > (_BIG if c_code else _BIG_APSI)
+        big = sum(len(b.instructions) for b in f.blocks) > (
+            int(_os.environ.get("APSI_X64_BIG", _BIG)) if c_code else _BIG_APSI)
         g = optimize(convert(f), bodies, quick=big) if opt and not rt else f   # inlining, mem2reg, folding, GVN, LICM
         va = getattr(getattr(f, "function_type", None), "var_arg", False)
         if opt and not rt and not big and not va and _os.environ.get("APSI_X64_PICK", "1") != "0":

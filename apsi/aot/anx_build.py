@@ -157,8 +157,13 @@ def compile_c_file(path, out, defines=None, quick=False):
                      include_dirs=[RT, os.path.dirname(os.path.abspath(path))], defines=d)
     exported = {f.name: f.name for f in m.functions if f.blocks and f.linkage not in ("internal", "private")}
     old = os.environ.get("APSI_X64_PICK")
+    old_big = os.environ.get("APSI_X64_BIG")
     if quick:                                       # the runtime: one code shape per function (compiled once)
         os.environ["APSI_X64_PICK"] = "0"
+        # ... but every optimising pass on all but its very longest functions: it is built once per machine and
+        # version and runs in every program (word counting 25% faster, sorting 11%, on the 2-core test machine)
+        if old_big is None:
+            os.environ["APSI_X64_BIG"] = "20000"
     try:
         obj = x64.compile_module(m, exported, fmt="coff" if WINDOWS else "elf", fma=x64.has_fma(), avx=_avx(),
                                  c_code=True)
@@ -168,6 +173,8 @@ def compile_c_file(path, out, defines=None, quick=False):
                 os.environ.pop("APSI_X64_PICK", None)
             else:
                 os.environ["APSI_X64_PICK"] = old
+            if old_big is None:
+                os.environ.pop("APSI_X64_BIG", None)
     tmp = out + f".{os.getpid()}.tmp"
     with open(tmp, "wb") as fh:
         fh.write(obj)
@@ -189,6 +196,39 @@ def _runtime_plan(cache_root):
     return outs, [(s, o) for s, o in zip(srcs, outs) if not os.path.isfile(o)]
 
 
+def prune_cache(cache_root, keep_runtimes=4, max_bytes=2 << 30):
+    """The cache stays small: the newest few runtimes (one per ANX version and system) are kept, and of the
+    program parts and programs the most recently used up to max_bytes. Run after a new runtime is built."""
+    import shutil
+    try:
+        rts = sorted((os.path.join(cache_root, d) for d in os.listdir(cache_root) if d.startswith("anx-rt-")),
+                     key=os.path.getmtime, reverse=True)
+    except OSError:
+        return
+    for d in rts[keep_runtimes:]:
+        shutil.rmtree(d, ignore_errors=True)
+    files = []
+    for sub in ("anx-units", "programs"):
+        root = os.path.join(cache_root, sub)
+        if os.path.isdir(root):
+            for f in os.listdir(root):
+                p = os.path.join(root, f)
+                try:
+                    st = os.stat(p)
+                    files.append((st.st_atime if st.st_atime > st.st_mtime else st.st_mtime, st.st_size, p))
+                except OSError:
+                    pass
+    total = sum(sz for _, sz, _ in files)
+    for _, sz, p in sorted(files):                          # the least recently used first
+        if total <= max_bytes:
+            break
+        try:
+            os.remove(p)
+            total -= sz
+        except OSError:
+            pass
+
+
 def runtime_objects(cache_root, report=None):
     """the runtime compiled by ANX once (side by side, one process per file) and kept by its sources and ANX's"""
     outs, todo = _runtime_plan(cache_root)
@@ -201,6 +241,7 @@ def runtime_objects(cache_root, report=None):
             _compile_many(todo, quick=True)
         except AnxUnsupported as e:
             raise AnxUnsupported(f"the runtime does not compile with ANX yet: {e}")
+        prune_cache(cache_root)
     return outs
 
 

@@ -4601,7 +4601,7 @@ static ABuiltinFn *mo_out;
 static ABuiltinFn method_fn(AV o, const char *name) { ABuiltinFn f = NULL; mo_out = &f; method_of(o, name); mo_out = NULL; return f; }
 /* o.key(args): a function found on o's class is called with o first; a list / str / dict ... method is called on o
    directly (the C function found once per call site's name); anything else as o.key, then called */
-AV a_callattr(AV o, AV key, int n, AV *args, ADict *kw) {
+AV a_callattr_any(AV o, AV key, int n, AV *args, ADict *kw) {
     if (o.t == T_OBJ) {
         uint8_t kd = o.o->kind;
         if (kd == O_LIST || kd == O_STR || kd == O_DICT || kd == O_SET || kd == O_TUPLE || kd == O_BYTES || kd == O_BYTEARRAY) {
@@ -4645,7 +4645,7 @@ AV a_call_spread(AV f, AV args, AV kw) {
     AV r = a_call(f, (int)LIST(args)->len, LIST(args)->v, kw.t == T_NONE ? NULL : DICT(kw));
     a_ntmp = sp; return r;
 }
-AV a_inplace(int op, AV a, AV b) {
+AV a_inplace_any(int op, AV a, AV b) {
     if (op == OP_ADD && a_is(a, O_LIST)) { int sp = a_ntmp; AV it = a_iter(b), x; A_PUSH(it); while (a_next(it, &x)) a_list_append(LIST(a), x); a_ntmp = sp; return a; }
     if (op == OP_OR && a_is(a, O_DICT) && a_is(b, O_DICT)) { m_dict_update(1, &b, NULL, a); return a; }
     if (a_is(a, O_INST)) {

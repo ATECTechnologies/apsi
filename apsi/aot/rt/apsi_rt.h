@@ -221,10 +221,22 @@ A_CC AV a_super_attr(AV self, AV cls, const char *name);
 A_CC void a_init(int argc, char **argv);
 A_CC AV a_attr(AV o, const char *name);           /* o.name, AttributeError if missing */
 A_CC AV a_attrk(AV o, AV key);
-A_CC AV a_callattr(AV o, AV key, int n, AV *args, ADict *kw);                    /* o.key with a prebuilt name string */
+A_CC AV a_callattr_any(AV o, AV key, int n, AV *args, ADict *kw);                /* o.key with a prebuilt name string */
+/* d.get(k[, default]) on a dict: here, without the method lookup and call (the commonest method of all) */
+static inline AV a_callattr(AV o, AV key, int n, AV *args, ADict *kw) {
+    if (!kw && (n == 1 || n == 2) && o.t == T_OBJ && o.o->kind == O_DICT) {
+        const AStr *k = (const AStr *)key.o;
+        if (k->len == 3 && k->s[0] == 'g' && k->s[1] == 'e' && k->s[2] == 't') {
+            AV v;
+            if (a_dict_get((ADict *)o.o, args[0], &v)) return v;
+            return n > 1 ? args[1] : A_NONE;
+        }
+    }
+    return a_callattr_any(o, key, n, args, kw);
+}
 A_CC void a_setattrk(AV o, AV key, AV v);
 A_CC AV a_call_spread(AV f, AV args, AV kw);      /* f(*args, **kw): a tuple/list and a dict (or None) */
-A_CC AV a_inplace(int op, AV a, AV b);            /* a op= b: lists and dicts change in place */
+A_CC AV a_inplace_any(int op, AV a, AV b);        /* a op= b: lists and dicts change in place */
 A_CC AV a_range_val(AV start, AV end, int inclusive);
 A_CC void a_unpack_star(AV v, int before, int after, AV *out);   /* a, *b, c = v */
 A_CC AV a_gundef(const char *name);
@@ -323,6 +335,20 @@ A_CC AV a_cmp_at(int op, AV a, AV b, int pos);
 A_CC AV a_getitem_at_slow(AV o, AV i, int pos);
 A_CC AV a_getitem2_at(AV o, AV i, AV j, int pos);
 A_CC AV a_attrk_at(AV o, AV key, int pos);
+/* a op= b: two Ints or two Floats here (no call), everything else in a_inplace_any */
+static inline AV a_inplace(int op, AV a, AV b) {
+    int64_t r;
+    if (a.t == T_INT && b.t == T_INT) {
+        if (op == OP_ADD && !__builtin_add_overflow(a.i, b.i, &r)) return a_int(r);
+        if (op == OP_SUB && !__builtin_sub_overflow(a.i, b.i, &r)) return a_int(r);
+        if (op == OP_MUL && !__builtin_mul_overflow(a.i, b.i, &r)) return a_int(r);
+    } else if (a.t == T_FLOAT && b.t == T_FLOAT) {
+        if (op == OP_ADD) return a_float(a.f + b.f);
+        if (op == OP_SUB) return a_float(a.f - b.f);
+        if (op == OP_MUL) return a_float(a.f * b.f);
+    }
+    return a_inplace_any(op, a, b);
+}
 static inline AV a_add_at(AV a, AV b, int pos) { int64_t r; if (a.t == T_INT && b.t == T_INT && !__builtin_add_overflow(a.i, b.i, &r)) return a_int(r); if (a.t == T_FLOAT && b.t == T_FLOAT) return a_float(a.f + b.f); return a_binop_at(OP_ADD, a, b, pos); }
 static inline AV a_sub_at(AV a, AV b, int pos) { int64_t r; if (a.t == T_INT && b.t == T_INT && !__builtin_sub_overflow(a.i, b.i, &r)) return a_int(r); if (a.t == T_FLOAT && b.t == T_FLOAT) return a_float(a.f - b.f); return a_binop_at(OP_SUB, a, b, pos); }
 static inline AV a_mul_at(AV a, AV b, int pos) { int64_t r; if (a.t == T_INT && b.t == T_INT && !__builtin_mul_overflow(a.i, b.i, &r)) return a_int(r); if (a.t == T_FLOAT && b.t == T_FLOAT) return a_float(a.f * b.f); return a_binop_at(OP_MUL, a, b, pos); }
