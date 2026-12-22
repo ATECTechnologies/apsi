@@ -128,8 +128,10 @@ def split_c(c, parts):
     except ValueError:
         return None
     head, body, main = lines[:cut + 1], lines[cut + 1:mi], lines[mi:]
-    glob = [ln for ln in head if re.match(r"static (AV|char) [GKM]\[\d+\];$", ln)]
-    if len(glob) != 3:
+    # the program's arrays: G K M, and MO (module objects of import "file" as m) - defined once, declared in
+    # every unit (a unit of its own MO would give each part other module objects, and only one is a GC root)
+    glob = [ln for ln in head if re.match(r"static (AV|char) (G|K|M|MO)\[\d+\];( +/\*.*\*/)?$", ln)]
+    if len(glob) not in (3, 4):
         return None
     hid = "__attribute__((visibility(\"hidden\"))) " if os.name != "nt" else ""
     # the top level between the declarations and main: functions (the compiled ones, machine-code glue, helpers)
@@ -171,7 +173,7 @@ def split_c(c, parts):
         return None
     # the arrays without their sizes, and in each unit only the prototypes it uses: a change elsewhere in the
     # program leaves a unit's text, and so its cached object, as it was
-    base = [("extern " + re.sub(r"\[\d+\]", "[]", ln[len("static "):])) if ln in glob else ln
+    base = [("extern " + re.sub(r"\[\d+\];.*$", "[];", ln[len("static "):])) if ln in glob else ln
             for ln in head if not ln.startswith("static A_CC AV ")]
 
     def with_protos(code_lines):

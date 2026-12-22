@@ -20,6 +20,7 @@ let os = pyimport("os")
 let sys = pyimport("sys")
 let time = pyimport("time")
 let hashlib = pyimport("hashlib")
+let re = pyimport("re")
 
 let RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c"]
 
@@ -87,6 +88,97 @@ fn runtime(aot, cache, target):
         objs.append(o)
     return objs
 
+fn split_c(c, parts, target):
+    # as apsi/aot/build.split_c: [declarations + the arrays + main, functions ..., functions ...] that compile one
+    # at a time (a large program in one piece takes too much memory); none when the C lacks the plain layout
+    let lines = c.split("\n")
+    if not ("#include <stdint.h>" in lines) or not ("int main(int argc, char **argv) {" in lines):
+        return none
+    let cut = lines.index("#include <stdint.h>")
+    let mi = lines.index("int main(int argc, char **argv) {")
+    let head = lines[0:cut + 1]
+    let body = lines[cut + 1:mi]
+    let main = lines[mi:]
+    let glob_re = re.compile(r"static (AV|char) (G|K|M|MO)\[\d+\];( +/\*.*\*/)?$")
+    let glob = [ln for ln in head if glob_re.match(ln)]
+    if len(glob) != 3 and len(glob) != 4:
+        return none
+    let hid = "" if target == "windows" else "__attribute__((visibility(\"hidden\"))) "
+    let proto_re = re.compile(r"static A_CC AV (\w+)\(")
+    var protos = {}
+    for ln in head:
+        if ln.startswith("static A_CC AV "):
+            protos[proto_re.match(ln).group(1)] = hid + ln[len("static "):]
+    var funcs = []
+    var cur = none
+    var depth = 0
+    let sig = re.compile(r"static ((?:A_CC |_Noreturn |inline )*[\w\* ]*?\b(\w+)\([^)]*\))\s*\{")
+    let decl_names = re.compile(r"\b(\w+)\s*(?:\(|\[)")
+    for ln in body:
+        if cur != none:
+            cur.append(ln)
+            depth += ln.count("{") - ln.count("}")
+            if depth <= 0:
+                funcs.append(cur)
+                cur = none
+            continue
+        if ln.strip() == "":
+            continue
+        if ln[0] == " " or ln[0] == "\t":
+            return none
+        let m = sig.match(ln)
+        if m != none:
+            let name = m.group(2)
+            if not (name in protos):
+                protos[name] = hid + m.group(1) + ";"
+            cur = [ln]
+            depth = ln.count("{") - ln.count("}")
+            if depth <= 0:
+                funcs.append(cur)
+                cur = none
+            continue
+        if ln.endswith(";") and not ("{" in ln):
+            let names = decl_names.findall(ln)
+            protos[names[0] if len(names) == 1 else ln] = ln
+            continue
+        return none
+    if cur != none:
+        return none
+    let sized = re.compile(r"\[\d+\];.*$")
+    var base = []
+    for ln in head:
+        if ln in glob:
+            base.append("extern " + sized.sub("[];", ln[len("static "):]))
+        elif not ln.startswith("static A_CC AV "):
+            base.append(ln)
+    let ident = re.compile(r"[A-Za-z_]\w*")
+    fn with_protos(code_lines):
+        let used_names = set(ident.findall("\n".join(code_lines)))
+        var used = []
+        for name in protos:
+            if name == protos[name] or name in used_names:
+                used.append(protos[name])
+        return base + used + code_lines
+    let unit0 = with_protos([ln[len("static "):] for ln in glob] + main)
+    var size = 0
+    for f in funcs:
+        size += len(f)
+    let nparts = max(parts, min(64, size // 1500))
+    let per = max(1, size // max(1, nparts) + 1)
+    var units = []
+    var chunk = []
+    var n = 0
+    for f in funcs:
+        chunk = chunk + [hid + f[0][len("static "):]] + f[1:]
+        n += len(f)
+        if n >= per:
+            units.append(with_protos(chunk))
+            chunk = []
+            n = 0
+    if len(chunk) > 0:
+        units.append(with_protos(chunk))
+    return ["\n".join(unit0)] + ["\n".join(u) for u in units]
+
 fn win_exports(here, cache):
     # {function: DLL}: read from this Windows' own DLLs, or (building on another system) the table Apsi carries
     if HOST == "windows":
@@ -144,14 +236,34 @@ fn build(argv):
     print(f"  C code: {time.time() - t0:.1f} s", flush=true)
     let objs = runtime(aot, cache, target)
     let t1 = time.time()
-    let pobj = os.path.join(cache, stem + (".obj" if target == "windows" else ".o"))
-    compile_c_file(cfile, pobj, [os.path.join(aot, "rt")], false, target)
+    # a large program in parts (each compiled alone, kept by its text: an edit rebuilds only its part)
+    let units = split_c(c, 2, target) if c.count("\n") >= 2500 else none
+    var pobjs = []
+    if units == none:
+        let pobj = os.path.join(cache, stem + (".obj" if target == "windows" else ".o"))
+        compile_c_file(cfile, pobj, [os.path.join(aot, "rt")], false, target)
+        pobjs = [pobj]
+    else:
+        let udir = os.path.join(cache, "units")
+        os.makedirs(udir, exist_ok=true)
+        var rebuilt = 0
+        for u in units:
+            let key = hashlib.sha256((target + "\n" + u).encode()).hexdigest()[:24]
+            let o = os.path.join(udir, key + ".o")
+            if not os.path.isfile(o):
+                let uc = os.path.join(udir, key + ".c")
+                write_text(uc, u)
+                compile_c_file(uc, o, [os.path.join(aot, "rt")], false, target)
+                os.remove(uc)
+                rebuilt += 1
+            pobjs.append(o)
+        print(f"  program: {len(units)} parts, {rebuilt} rebuilt", flush=true)
     print(f"  program: {time.time() - t1:.1f} s", flush=true)
     let t2 = time.time()
     if target == "windows":
-        pe.link([pobj] + objs, out, exports=win_exports(here, cache))
+        pe.link(pobjs + objs, out, exports=win_exports(here, cache))
     else:
-        elf.link([pobj] + objs, out)
+        elf.link(pobjs + objs, out)
     print(f"  link: {time.time() - t2:.1f} s", flush=true)
     if not ("--keep-c" in argv):
         os.remove(cfile)

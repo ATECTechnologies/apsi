@@ -94,6 +94,10 @@
 - ANX COFF objects with more than 65,535 relocations in a section (a large program in one object) are written
   with IMAGE_SCN_LNK_NRELOC_OVFL, and ANX's PE linker reads them (the build failed).
 - Self-hosted front end: a module imported by another took the importer's set of possibly-unbound names.
+- A large program built in parts (over 2,500 lines of C) that used `import "file" as m` gave each part its own
+  table of module objects, and only one of them was kept from the collector: the table is shared now.
+- apsi_native splits a large program the same way and keeps each part by its text (it ran out of memory
+  compiling apsi_native itself in one piece).
 - `apsi build` put a program's built-in files list inside a string constant when the program held C code as text
   (the build then failed); `math.copysign(x, -0.0)` divided by zero in native programs; ANX's headers lacked
   clock_nanosleep, sched_setscheduler, mlockall, SetWaitableTimer and GetThreadPriority (a warning on every
