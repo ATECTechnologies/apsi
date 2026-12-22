@@ -375,6 +375,7 @@ def split_slots(f):
     i64 = T.IntType(64)
     changed = False
     entry = f.blocks[0] if f.blocks else None
+    before, gone, touched, new_allocas = {}, set(), {}, []
     for b in f.blocks:
         for a in list(b.instructions):
             if a.opname != "alloca" or a.operands:
@@ -423,36 +424,30 @@ def split_slots(f):
                 lt = lane_t[off] if lane_t[off] is not None else i64
                 na = Instr("alloca", [], T.PointerType(lt), allocated_type=lt, align=8)
                 na.parent = entry
-                entry.instructions.insert(0, na)
+                new_allocas.append(na)
                 lanes[off] = na
             for k, i, off, sz in acc:
                 blk = i.parent
-                at = blk.instructions.index(i)
                 lane = lanes[off]
                 if lane_t[off] is not None:               # (the same type throughout: no conversion)
-                    if k == "store":
-                        i.operands = [i.operands[0], lane]
-                    else:
-                        i.operands = [lane]
+                    i.operands = [i.operands[0], lane] if k == "store" else [lane]
                     continue
+                pre = before.setdefault(id(i), [])        # (put in place below, a block at a time)
+                touched[id(blk)] = blk
                 if k == "store":
                     v = i.operands[0]
                     tn = _tn(v.type)
-                    if tn == "PointerType":
-                        c = Instr("ptrtoint", [v], i64)
-                    elif tn == "DoubleType":
-                        c = Instr("bitcast", [v], i64)
-                    else:
-                        c = None
+                    c = Instr("ptrtoint", [v], i64) if tn == "PointerType" else \
+                        (Instr("bitcast", [v], i64) if tn == "DoubleType" else None)
                     if c is not None:
                         c.parent = blk
-                        blk.instructions.insert(at, c)
+                        pre.append(c)
                         v = c
                     i.operands = [v, lane]
                 else:
                     ld = Instr("load", [lane], i64)
                     ld.parent = blk
-                    blk.instructions.insert(at, ld)
+                    pre.append(ld)
                     tn = _tn(i.type)
                     if tn == "IntType" and i.type.width == 64:
                         res = ld
@@ -465,15 +460,24 @@ def split_slots(f):
                     else:                                  # float: the low four bytes
                         t32 = Instr("trunc", [ld], T.IntType(32))
                         t32.parent = blk
-                        blk.instructions.insert(at + 1, t32)
+                        pre.append(t32)
                         res = Instr("bitcast", [t32], i.type)
                     if res is not ld:
                         res.parent = blk
-                        blk.instructions.insert(blk.instructions.index(ld) + 1 + (1 if tn == "FloatType" else 0), res)
+                        pre.append(res)
                     replace_all(f, i, res, users)
-                    blk.instructions.remove(i)
-            changed = True
-            users = users_map(f)
+                    gone.add(id(i))
+            changed = True        # (the use map stays valid for the other locals: only this one's loads
+                                  # and stores changed, and no pointer into another local passes through them)
+    for blk in touched.values():
+        out = []
+        for i in blk.instructions:
+            out.extend(before.get(id(i), ()))
+            if id(i) not in gone:
+                out.append(i)
+        blk.instructions = out
+    if new_allocas:
+        entry.instructions[:0] = new_allocas
     return changed
 
 
