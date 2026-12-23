@@ -239,6 +239,29 @@ Measured on an AMD EPYC 7763 GitHub Actions runner (4 vCPU) with a Node.js 22 cl
 echoed at 50,591 messages/s, in order; 1,000 concurrent connections all answered. Reproduce with
 `benchmarks/websocket/`.
 
+## A front-end with an Apsi API: `apsi web`
+
+One command serves any front-end folder and an Apsi program's functions on the same port (no CORS, no second
+server):
+
+```
+apsi web site/                        # site/index.html at http://127.0.0.1:5173
+apsi web dist/ --spa --api app.apsi   # a React / Vite / Vue build + app.apsi's functions at /api/<name>
+apsi web site/ --reload               # the page reloads itself when a file changes
+```
+
+- **A built app** (Vite, Next export, Create React App, Angular, Svelte): point it at the build folder with `--spa`:
+  a path that is not a file (`/users/7`) gets `index.html`, so client-side routes work on reload.
+- **JSX without a build step**: `<script type="text/babel" src="app.jsx">` in `index.html` (Babel standalone in
+  the page turns it into JavaScript); `.jsx`, `.tsx`, `.mjs` and `.ts` files are served as JavaScript.
+- **Calling Apsi from the page**: `fetch("/api/total", {method: "POST", body: JSON.stringify({args: [2, 3]})})`
+  answers `{"result": 5}`; `GET /api` lists the functions. Errors come back as `{"error": ..., "kind": ...}` with
+  status 400 (a wrong type is refused by the function's annotations).
+- The API program runs with the permissions given on the command line (`--allow-net`, `--allow-read` ...); no path
+  leaves the folder; request bodies are limited to 1 MB.
+
+For production behind a domain, the full server (`use web`, below) adds TLS, rate limits and the native event loop.
+
 ## Talking to Next.js / JavaScript / Java
 
 See [`INTEROP.md`](INTEROP.md). Values with units always travel as `{"value": 9.0, "unit": "J"}`.

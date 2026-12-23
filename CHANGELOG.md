@@ -181,6 +181,9 @@
   internet but opens no port to others (it did before). The examples print how to start their servers.
 
 ### Tools
+- `apsi web DIR [--api app.apsi] [--spa] [--reload]`: any front-end (plain HTML, JSX through Babel in the page, a
+  React / Vite / Vue build) served with an Apsi program's functions at `/api/<name>` on the same port; client-side
+  routes get `index.html`; the page reloads when a file changes (docs/SERVER.md).
 - `python -m apsi` prints where a crash in machine code happened; on Windows no "Python has stopped working"
   dialog waits for a click (`APSI_CRASH_DIALOG=1` keeps it).
 - `APSI_UNBUFFERED=1` (or `PYTHONUNBUFFERED`) makes built programs write every line at once; the test runner sets

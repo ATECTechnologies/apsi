@@ -1461,6 +1461,8 @@ def _parser(light=False):
 
     from . import tunnel as _tunnel
     _tunnel.add_parser(sub)
+    from . import webdev as _webdev
+    _webdev.add_parser(sub, perm_flags)
 
     p = sub.add_parser("ast", help="print the syntax tree of a file")
     p.add_argument("file")
