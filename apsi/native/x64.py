@@ -1813,7 +1813,7 @@ class FnGen:
                                                                                          "llvm.anx.gemmd.",
                                                                                          "llvm.anx.vdot.",
                                                                                          "llvm.anx.axpy.")):
-                    self.slots[("tmp", id(ins))] = self.alloc(16 * 15, 16)
+                    self.slots[("tmp", id(ins))] = self.alloc(16 * 22, 16)
                 if ins.opname == "alloca":
                     if ins.operands:                          # a run-time size (C's VLAs, alloca()): below rsp
                         continue
@@ -4442,11 +4442,18 @@ class FnGen:
     def gemm_kernel(self, ins, name, args, strided=False, direct=False):
         """the matrix product's micro-kernel (apsi_gemm.c's kern_*): 6 rows x 2 vectors of accumulators in ymm0-11,
         the two vectors of B in ymm12-13, A's element broadcast in ymm14; kc steps; then the accumulators to c0[] and
-        c1[]. Each step is one fused multiply-add where the processor has FMA3 (else a multiply and an add)."""
+        c1[], or (direct) to C itself. Each step is one fused multiply-add where the processor has FMA3 (else a
+        multiply and an add). Kinds after the type letter: 1 one vector of columns; m an edge tile (C written in
+        place, the last vector's columns masked with vmaskmov through ymm15, B's loads of it too, mr of the rows,
+        the rows skipped first); a A read in place (row-major: lda from add >> 32)."""
         if name.rsplit(".", 1)[1][:2] in ("zd", "zf"):
             return self.gemm_kernel_z(ins, name, args, strided, direct)
         a = self.a
-        dbl = name.endswith(".d")
+        kind = name.rsplit(".", 1)[1]
+        dbl = kind[0] == "d"
+        masked = "m" in kind
+        ain = "a" in kind[1:]
+        nv = 1 if kind.endswith("1") else 2
         if direct:                                            # (and the 6 x 2 vectors written to C itself: rows
             kc, pa, pb, ldb, pc, ldc, add = args              # ldc bytes apart, added to what is there when add)
         elif strided:                                         # (B read in place: its rows ldb bytes apart)
@@ -4456,34 +4463,97 @@ class FnGen:
         fma = os.environ.get("APSI_X64_FMA") != "0" and cpu_fma()   # (as a C compiler's -march=native makes this
         # loop: a matrix product's sums are not in the order of three plain loops anyway; APSI_X64_FMA=0: never)
         t = self.slots[("tmp", id(ins))]
+        HOW, ROWS, SKIP, RSAVE, MASK = t + 240, t + 248, t + 256, t + 264, t + 288
+        es = 8 if dbl else 4
+        vl = 32 // es
+        pp = 1 if dbl else 0
         for k in range(2, 16):                                # (the function's own values in xmm2-15 are kept)
             a.raw_rm([0x0F, 0x11], k, RBP, t + 16 * (k - 2), w=False)
         if strided:                                           # (the row stride kept in the slot: added from memory)
             self.int_into(RAX, ldb)
             a.store(RBP, t + 224, RAX)
+        if masked or ain:                                     # (read before r8-r10 become the rows' addresses)
+            self.int_into(RCX, add)
+            a.store(RBP, HOW, RCX)
+        if masked:                                            # the mask: lanes j < the last vector's columns
+            a.mov_rr(RDX, RCX)
+            a.raw_rr([0xC1], 5, RDX)                          # shr rdx, 8
+            a.b.append(8)
+            a.alu_imm("and", RDX, 0xFF)
+            if nv == 2:
+                a.alu_imm("sub", RDX, vl)
+            for j in range(vl):
+                a.mov_imm(RAX, 0)
+                a.alu_imm("cmp", RDX, j)
+                a.raw_rr([0x0F, 0x9F], 0, RAX, w=False)       # setg al
+                a.raw_rr([0xF7], 3, RAX)                      # neg rax
+                a.store(RBP, MASK + es * j, RAX, es)
+            a.mov_rr(RDX, RCX)                                # rows, skipped rows
+            a.raw_rr([0xC1], 5, RDX)
+            a.b.append(16)
+            a.alu_imm("and", RDX, 0xFF)
+            a.store(RBP, ROWS, RDX)
+            a.mov_rr(RDX, RCX)
+            a.raw_rr([0xC1], 5, RDX)
+            a.b.append(24)
+            a.alu_imm("and", RDX, 0xFF)
+            a.store(RBP, SKIP, RDX)
         self.int_into(RCX, kc)
         self.int_into(RAX, pa)
         self.int_into(RDX, pb)
-        pp = 1 if dbl else 0
+        if ain:                                               # r8 = lda bytes, r9 = 3 lda, r10 = A + 3 lda: rows at
+            for j, r in enumerate((8, 9, 10)):                # [rax] [rax+r8] [rax+2r8] [rax+r9] [rax+4r8] [r10+2r8]
+                a.store(RBP, RSAVE + 8 * j, r)
+            a.load(8, RBP, HOW)
+            a.raw_rr([0xC1], 5, 8)                            # shr r8, 32
+            a.b.append(32)
+            a.raw_rr([0xC1], 4, 8)                            # shl r8, log2(es)
+            a.b.append(3 if dbl else 2)
+            a.mov_rr(9, 8)
+            a.alu("add", 9, 8)
+            a.alu("add", 9, 8)
+            a.mov_rr(10, RAX)
+            a.alu("add", 10, 9)
+        rowsib = [(RAX, None, 1), (RAX, 8, 1), (RAX, 8, 2), (RAX, 9, 1), (RAX, 8, 4), (10, 8, 2)]
+        mload = 0x2D if dbl else 0x2C                         # vmaskmovp? ymm, mask, [m]
+        mstore = 0x2F if dbl else 0x2E                        # vmaskmovp? [m], mask, ymm
+
+        def mask_in():                                        # ymm15: the mask (kept with FMA; else made again)
+            a.vex(0x10, 15, 0, 0, L=1, pp=0, mem=(RBP, MASK))
+        if masked and fma:
+            mask_in()
         for k in range(12):
-            a.vex(0x57, k, k, k, L=1, pp=0)                   # vxorps ymm_k
+            if nv == 2 or k % 2 == 0:
+                a.vex(0x57, k, k, k, L=1, pp=0)               # vxorps ymm_k
         a.alu("test", RCX, RCX)
         done, top = self.newlab(), self.newlab()
         a.jcc(CC["le"], done)
         a.align16()
         a.label(top)
-        a.vex(0x10, 12, 0, 0, L=1, pp=pp, mem=(RDX, 0))         # vmovup? ymm12, [rdx]
-        a.vex(0x10, 13, 0, 0, L=1, pp=pp, mem=(RDX, 32))        # vmovup? ymm13, [rdx + 32]
-        es = 8 if dbl else 4
+        for h in range(nv):                                   # vmovup? ymm12 / 13, [rdx (+ 32)]; the last masked
+            if masked and h == nv - 1:
+                if not fma:
+                    mask_in()
+                a.vex(mload, 12 + h, 15, 0, L=1, mmmmm=2, pp=1, mem=(RDX, 32 * h))
+            else:
+                a.vex(0x10, 12 + h, 0, 0, L=1, pp=pp, mem=(RDX, 32 * h))
         for i in range(6):
-            a.vex(0x19 if dbl else 0x18, 14, 0, 0, L=1, mmmmm=2, pp=1, mem=(RAX, es * i))   # vbroadcasts? ymm14
-            for j, b in ((2 * i, 12), (2 * i + 1, 13)):
+            if ain:
+                bs, ix, sc = rowsib[i]
+                m = (bs, 0) if ix is None else (bs, ix, sc, 0)
+            else:
+                m = (RAX, es * i)
+            a.vex(0x19 if dbl else 0x18, 14, 0, 0, L=1, mmmmm=2, pp=1, mem=m)   # vbroadcasts? ymm14
+            for h in range(nv):
+                j, b = 2 * i + h, 12 + h
                 if fma:
                     a.vex(0xB8, j, 14, b, L=1, mmmmm=2, pp=1, W=1 if dbl else 0)   # vfmadd231p? ymm_j, ymm14, b
                 else:
                     a.vex(0x59, 15, 14, b, L=1, pp=pp)          # vmulp? ymm15, ymm14, ymm_b
                     a.vex(0x58, j, j, 15, L=1, pp=pp)           # vaddp? ymm_j, ymm_j, ymm15
-        a.alu_imm("add", RAX, 6 * es)
+        a.alu_imm("add", RAX, es if ain else 6 * es)
+        if ain:
+            a.alu_imm("add", 10, es)
         if strided:
             a.alu_m("add", RDX, RBP, t + 224)
         else:
@@ -4491,35 +4561,65 @@ class FnGen:
         a.alu_imm("sub", RCX, 1)
         a.jcc(CC["ne"], top)
         a.label(done)
+        if ain:
+            for j, r in enumerate((8, 9, 10)):
+                a.load(r, RBP, RSAVE + 8 * j)
         if direct:
             self.int_into(RAX, ldc)
             a.store(RBP, t + 232, RAX)
-            self.int_into(RCX, add)
+            if masked or ain:
+                a.load(RCX, RBP, HOW)
+                a.alu_imm("and", RCX, 1)                      # (the rest: columns, rows, lda)
+            else:
+                self.int_into(RCX, add)
             self.int_into(RAX, pc)
             plain, out = self.newlab(), self.newlab()
             a.alu("test", RCX, RCX)
             a.jcc(CC["e"], plain)
-            for i in range(6):                                # C += the sums
-                if i:
-                    a.alu_m("add", RAX, RBP, t + 232)
-                for half in (0, 1):
-                    r = 2 * i + half
-                    a.vex(0x58, r, r, 0, L=1, pp=pp, mem=(RAX, 32 * half))      # vaddp? ymm_r, ymm_r, [rax + ..]
-                    a.vex(0x11, r, 0, 0, L=1, pp=pp, mem=(RAX, 32 * half))
+
+            def rows(addup):
+                for i in range(6):
+                    if i:
+                        if masked:                            # (rows past mr: not written)
+                            a.load(RDX, RBP, ROWS)
+                            a.alu_imm("cmp", RDX, i)
+                            a.jcc(CC["le"], out)
+                        a.alu_m("add", RAX, RBP, t + 232)
+                    nxt = None
+                    if masked and i < 5:                      # (rows the block before did: skipped)
+                        nxt = self.newlab()
+                        a.load(RDX, RBP, SKIP)
+                        a.alu_imm("cmp", RDX, i)
+                        a.jcc(CC["g"], nxt)
+                    for h in range(nv):
+                        r = 2 * i + h
+                        last = masked and h == nv - 1
+                        if last and not fma:
+                            mask_in()
+                        if addup:                             # C += the sums
+                            if last:
+                                a.vex(mload, 14, 15, 0, L=1, mmmmm=2, pp=1, mem=(RAX, 32 * h))
+                                a.vex(0x58, r, r, 14, L=1, pp=pp)
+                            else:
+                                a.vex(0x58, r, r, 0, L=1, pp=pp, mem=(RAX, 32 * h))   # vaddp? ymm_r, ymm_r, [..]
+                        if last:
+                            a.vex(mstore, r, 15, 0, L=1, mmmmm=2, pp=1, mem=(RAX, 32 * h))
+                        else:
+                            a.vex(0x11, r, 0, 0, L=1, pp=pp, mem=(RAX, 32 * h))
+                    if nxt is not None:
+                        a.label(nxt)
+            rows(True)
             a.jmp(out)
             a.label(plain)
-            for i in range(6):                                # C = the sums
-                if i:
-                    a.alu_m("add", RAX, RBP, t + 232)
-                a.vex(0x11, 2 * i, 0, 0, L=1, pp=pp, mem=(RAX, 0))
-                a.vex(0x11, 2 * i + 1, 0, 0, L=1, pp=pp, mem=(RAX, 32))
+            rows(False)
             a.label(out)
         else:
             self.int_into(RAX, c0)
             self.int_into(RDX, c1)
             for i in range(6):
                 a.vex(0x11, 2 * i, 0, 0, L=1, pp=pp, mem=(RAX, 32 * i))
-                a.vex(0x11, 2 * i + 1, 0, 0, L=1, pp=pp, mem=(RDX, 32 * i))
+                if nv == 2:
+                    a.vex(0x11, 2 * i + 1, 0, 0, L=1, pp=pp, mem=(RDX, 32 * i))
         a.vzeroupper()
         for k in range(2, 16):
             a.raw_rm([0x0F, 0x10], k, RBP, t + 16 * (k - 2), w=False)

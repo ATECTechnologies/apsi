@@ -145,6 +145,9 @@ void a_parallel(PoolFn fn, void *ctx, int64_t ntasks) {
 #define NC 2048
 #ifndef DIRECT_WORK
 #define DIRECT_WORK 4.5e6        /* M * N * K up to about 165^3: B read in place (packing it would cost more) */
+#ifndef A2_DIRECT_WORK
+#define A2_DIRECT_WORK 2e7       /* the same with ANX's AVX2 kernels */
+#endif
 #ifndef Z_DIRECT_WORK
 #define Z_DIRECT_WORK 2e7        /* the same with AVX-512, A read in place too: up to about 270^3 */
 #endif
@@ -189,7 +192,7 @@ static inline void kern_##S(int64_t kc, const T *a, const T *b, T *c, int64_t ld
         return;                                                                                                   \
     }                                                                                                             \
     VT c0[MR], c1[MR];                                                                                            \
-    if (ANX_KERNEL && VB == 64) {                         /* AVX-512: an edge tile written in place too: mr  \
+    if (ANX_KERNEL) {                                     /* an edge tile written in place too: mr            \
         rows, nr columns (the last vector masked), one vector when nr fits in one */                              \
         int64_t lb = (int64_t)NR_##S * (int64_t)sizeof(T), lc = ldc * (int64_t)sizeof(T);                         \
         int64_t how = add | (nr << 8) | (mr << 16);                                                               \
@@ -223,7 +226,7 @@ static inline void kerns_##S(int64_t kc, const T *a, const T *b, int64_t ldb, T 
         __builtin_anx_gemmd(GKS(T), kc, a, b, ldb * (int64_t)sizeof(T), c, ldc * (int64_t)sizeof(T), add); \
         return;                                                                                                   \
     }                                                                                                             \
-    if (ANX_KERNEL && VB == 64) {                     /* AVX-512: the first mr rows straight to C as well */     \
+    if (ANX_KERNEL) {                                 /* the first mr rows straight to C as well */              \
         __builtin_anx_gemmd(GKS(T) + 400, kc, a, b, ldb * (int64_t)sizeof(T), c, ldc * (int64_t)sizeof(T),       \
                             add | (NR_##S << 8) | (mr << 16));                                                    \
         return;                                                                                                   \
@@ -429,7 +432,7 @@ static void direct_task_##S(void *p, int64_t ib) {                              
     int64_t i0 = ib * MR, mr = g->M - i0 < MR ? g->M - i0 : MR;                                                   \
     for (int64_t pc = 0; pc < g->K; pc += KC) {                                                                   \
         int64_t kc = g->K - pc < KC ? g->K - pc : KC; int add = g->add || pc > 0;                                 \
-        if (ANX_KERNEL && VB == 64 && g->M >= MR && !g->ta) {   /* AVX-512: A's rows read in place, no packing \
+        if (ANX_KERNEL && g->M >= MR && !g->ta) {   /* ANX's kernels: A's rows read in place, no packing        \
             (for small products packing A cost more than the multiply-adds); a last block of fewer rows is the    \
             matrix's last 8 rows, the ones the block before did skipped (bits 24-31) */                           \
             int64_t skip = MR - mr, r0 = i0 - skip;                                                               \
@@ -476,8 +479,8 @@ static void direct_task_##S(void *p, int64_t ib) {                              
 static void direct_##S(const GemmP *g, int th) {                                                                  \
     Dir_##S d = {g, g->N / NR_##S * NR_##S, NULL};                                                                \
     T *bt = NULL;                                                                                                 \
-    if (d.nfull < g->N && !(ANX_KERNEL && VB == 64)) {   /* (packed per row block it cost more than the product \
-        for N = 100; with AVX-512 read in place, the last vector's loads masked) */                               \
+    if (d.nfull < g->N && !ANX_KERNEL) {   /* (packed per row block it cost more than the product              \
+        for N = 100; ANX's kernels read it in place, the last vector's loads masked) */                           \
         bt = (T *)ALLOC64(sizeof(T) * (size_t)(g->K * NR_##S));                                                   \
         for (int64_t pc = 0; pc < g->K; pc += KC) {                                                               \
             int64_t kc = g->K - pc < KC ? g->K - pc : KC;                                                         \
@@ -494,7 +497,8 @@ static void run_##S(const GemmP *g, int parallel) {                             
     if (g->M <= 0 || g->N <= 0) return;                                                                           \
     if (g->K <= 0) { if (!g->add) for (int64_t i = 0; i < g->M; i++) memset((T *)g->C + i * g->ldc, 0, sizeof(T) * (size_t)g->N); return; } \
     if (VB == 32 && z_try_##S(g, parallel)) return;          /* AVX-512: from 8 x 8 up (tiny ones included) */  \
-    if (VB == 64 && !g->tb && (double)g->M * g->N * g->K <= Z_DIRECT_WORK) {                                     \
+    if (ANX_KERNEL && !g->tb && g->M >= 2 && g->N >= 2 && g->M * g->N * g->K >= 32 &&                            \
+        (double)g->M * g->N * g->K <= (VB == 64 ? Z_DIRECT_WORK : A2_DIRECT_WORK)) {                              \
         direct_##S(g, parallel && (double)g->M * g->N * g->K > 1.5e6 ? a_threads() : 1); return; }              \
     if (!g->ta && !g->tb && g->M <= 16 && g->N <= 16 && g->K <= 16 && g->M * g->N * g->K <= 1024) {   /* tiny: straight from A and B, no set-up */ \
         const T *A = (const T *)g->A, *B = (const T *)g->B; T *C = (T *)g->C; int64_t N = g->N;                  \

@@ -130,6 +130,14 @@
   is always kept (the code-size estimate cannot see unpredictable branches). benchmarks/heavy/heavy.c built by
   ANX against gcc -O2 on the same machine: levenshtein 920 ms to 445-510 ms (gcc 496-625), k-means 162 ms to
   84-117 ms (gcc 74-102).
+- The AVX2 kernels (processors without AVX-512: the owner's Ryzen 5 5500, Zen 3) get what the AVX-512 ones got:
+  A and B read in place up to M*N*K = 2e7, edge tiles written into C with vmaskmov (the last vector's columns,
+  B's loads of it too, mr rows, rows the block before did skipped), A's 6 rows from lda, products from 2 x 2 up.
+  On the same VM with APSI_AVX512=0 (the AVX2 code; numpy there uses AVX-512, so it is ahead of an AVX2-only
+  machine's numpy), `a @ b`, one core, GFLOP/s before / now [numpy]: float32 n=8 0.6 / 3.5 [2.5], 20 9.5 / 22.2
+  [21.5], 31 15.4 / 51 [39], 48 49 / 92 [72], 100 33.5 / 94-100 [90-92], 256 52.7 / 94 [107-110], 1024 76 / 78-82
+  [103-106]; float64 n=16 10.9 / 15-16 [12.5], 48 35.8 / 47-50 [38], 100 36.2 / 43-47 [48-49], 1024 37.3 / 34
+  [52]. Above 128 the AVX2 code is still behind numpy's AVX-512 here; not measured on a Zen 3.
 - Matrix products of every size, fourth round: a last block of fewer than 8 rows is the matrix's last 8 rows with
   the ones the block before did skipped (A stays in place for every block), products from 2 x 2 up go through the
   AVX-512 tile when they are small, and `a @ b` of two matrices of one type goes straight to the product. `a @ b`

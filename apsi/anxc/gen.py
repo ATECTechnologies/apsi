@@ -265,7 +265,9 @@ class Gen:
             v = es.constant
         return {8: "d", 4: "f", 40: "zd", 36: "zf", 140: "zd1", 136: "zf1", 340: "zdm1", 336: "zfm1",
                 440: "zdm2", 436: "zfm2", 540: "zda", 536: "zfa", 640: "zdam1", 636: "zfam1", 740: "zdam2",
-                736: "zfam2"}.get(v, "f")
+                736: "zfam2",
+                308: "dm1", 304: "fm1", 408: "dm2", 404: "fm2", 508: "da", 504: "fa", 608: "dam1", 604: "fam1",
+                708: "dam2", 704: "fam2"}.get(v, "f")
 
     def const_value(self, e):
         from .parse import Parser
