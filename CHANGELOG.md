@@ -130,6 +130,13 @@
   is always kept (the code-size estimate cannot see unpredictable branches). benchmarks/heavy/heavy.c built by
   ANX against gcc -O2 on the same machine: levenshtein 920 ms to 445-510 ms (gcc 496-625), k-means 162 ms to
   84-117 ms (gcc 74-102).
+- PINNs (`use pinn`) in native programs: the whole network in one runtime operation. `__taylor_mlp(x, [W0, b0,
+  ...], act)` carries values, first and second derivatives along each input through every layer and back in a few
+  matrix products, with the activation's derivatives kept from the forward pass. The example of docs/PINN.md
+  (1 -> 24 -> 24 -> 1, 40 points, 1500 steps) on the same 2-core VM: 0.27-0.28 s instead of 0.52-0.65 s; 1.76M
+  instead of 3.28M instructions per step (callgrind, 100 steps). Values, derivatives and gradients agree with the
+  layer-by-layer path to 1e-12 / 1e-10 for tanh, sin, sigmoid, softplus, silu and linear
+  (tests/native_aot/pinn_fused.apsi). `pinn.use_fused(false)` keeps the old path.
 - AVX-512 matrix products. Where the processor has AVX-512 and the system saves its registers (checked at run
   time; `APSI_AVX512=0` turns it off), ANX's runtime multiplies with an 8-row x 2-vector kernel in zmm16-31 with
   A's elements broadcast from memory into the fused multiply-adds. One core, best of 5 runs, same machine (Xeon

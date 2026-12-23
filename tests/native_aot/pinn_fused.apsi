@@ -1,0 +1,19 @@
+# pinn's fused network (__taylor_mlp, native programs) against the layer-by-layer path: values, derivatives, gradients
+use pinn
+for act in ["tanh", "sin", "sigmoid", "softplus", "silu", "linear"]:
+    let net = pinn.mlp([2, 7, 5, 3], act=act, seed=3)
+    let x = tensor(randn(9, 2, seed=5))
+    fn lossf(q):
+        let r = pinn.taylor(net, q, x)
+        return sum(r.u * r.u) + 0.3 * sum(r.du * sin(r.du)) + 0.7 * sum(r.d2u * r.d2u * 0.5 + r.d2u)
+    pinn.use_fused(true)
+    let a = pinn.taylor(net, net.params, x)
+    let ga = grad(lossf)(net.params)
+    pinn.use_fused(false)
+    let b = pinn.taylor(net, net.params, x)
+    let gb = grad(lossf)(net.params)
+    var e = max(abs(a.u - b.u)) + max(abs(a.du - b.du)) + max(abs(a.d2u - b.d2u))
+    var eg = 0.0
+    for i in range(3):
+        eg = max(eg, max(abs(ga.layers[i].w - gb.layers[i].w)) + max(abs(ga.layers[i].b - gb.layers[i].b)))
+    print(act, e < 1e-12, eg < 1e-10, shape(a.du), shape(ga.layers[0].w))

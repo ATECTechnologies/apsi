@@ -720,6 +720,10 @@ def _fsum(x):
     return math.fsum(float(ops.raw(v)) for v in vals)
 
 
+
+def _taylor_mlp_native_only(*_a):
+    raise RuntimeError("__taylor_mlp is part of native programs (apsi build --native); use pinn")
+
 def _clock():
     return Quantity(_time.perf_counter(), parse_unit("s")[1])
 
@@ -1754,6 +1758,7 @@ def core_builtins():
         "gpu_tensor": _gpu_tensor, "gpu_device": _gpu_device,
         "__backend": lambda: "apsi run",          # shared modules: which runtime they are in ("native" there)
         "__card": lambda: False,                  # shared modules: whether their tensors can live on a card (native)
+        "__taylor_mlp": _taylor_mlp_native_only,  # (pinn's fused network: native programs only; pinn checks)
         "list": _list, "pmap": _pmap, "unique": _unique, "chars": _chars, "join": _join, "map": _map, "filter": _filter, "enumerate": _enumerate, "zip": _zip,
         "sorted": _sorted, "reversed": _reversed, "keys": _keys, "record": _record,
         **_python_compat(),

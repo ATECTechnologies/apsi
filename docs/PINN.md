@@ -55,6 +55,11 @@ print(net.u(t))
   input in one stacked matrix product (Taylor mode). `u [N, m]`, `du [N, d, m]`, `d2u [N, d, m]`; with
   `hessian=true` the loss also gets `hess [N, d, d, m]` with the mixed derivatives (elasticity, cross-diffusion,
   Navier–Stokes in primitive variables). They agree with nested `grad` to rounding.
+- **The whole network in one operation (native programs).** Without `hessian=` and Fourier features, on the
+  processor, `fit` sends the network to one runtime operation (`__taylor_mlp`): all layers forward in Taylor mode and
+  their gradient back in a few matrix products, in float64. On a 2-core cloud VM the example above trains in
+  0.28 s instead of 0.55-0.65 s (181 µs per step instead of 346-433 µs; same result, max error 2.74e-04).
+  `pinn.use_fused(false)` goes back to the layer-by-layer path, which also allows grad of grad through the network.
 - **Networks.** `act=` `tanh`, `sin`, `cos`, `sigmoid`, `softplus`, `silu`, `linear`; `fourier=F, sigma=s` maps the
   inputs to `sin` / `cos` of `2πxB` first (B random, fixed), so a network learns fine detail and high frequencies;
   any number of outputs for systems of equations; `dtype="float64"` by default.

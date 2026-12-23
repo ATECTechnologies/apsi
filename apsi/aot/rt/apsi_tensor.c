@@ -1500,7 +1500,7 @@ static AV d_where(AV c, AV a, AV b) {
 
 /* ================================================================== automatic differentiation */
 enum { N_LEAF, N_ADD, N_SUB, N_MUL, N_DIV, N_POW, N_NEG, N_MATMUL, N_UNARY, N_SUM, N_MEAN, N_RESHAPE, N_TRANSPOSE,
-       N_INDEX, N_SOFTMAX, N_LOGSOFTMAX, N_MAXRED, N_CONCAT, N_STACK, N_WHERE, N_MAXIMUM, N_PERMUTE, N_ABS, N_SQRT_Q, N_CONV2D, N_MAXPOOL, N_SEGSUM, N_SCATTER };
+       N_INDEX, N_SOFTMAX, N_LOGSOFTMAX, N_MAXRED, N_CONCAT, N_STACK, N_WHERE, N_MAXIMUM, N_PERMUTE, N_ABS, N_SQRT_Q, N_CONV2D, N_MAXPOOL, N_SEGSUM, N_SCATTER, N_TAYLOR };
 static void conv_backward(AV g, AV a, AV b, AV opts); static void pool_backward(AV g, AV a, AV idx);
 static int64_t node_ids = 0;
 static AV node_new(AV val, int op, AV a, AV b, AV x) {
@@ -1573,7 +1573,7 @@ static void collect_nodes(AV v, AList *out) {
         if (n->seen) { top--; continue; }             /* already placed through another path */
         n->seen = 1; expanded[top - 1] = 1;
         AV kids[2] = {n->a, n->b}; AList *l = NULL;
-        if (n->op == N_CONCAT || n->op == N_STACK) l = (AList *)n->a.o;
+        if (n->op == N_CONCAT || n->op == N_STACK || n->op == N_TAYLOR) l = (AList *)n->a.o;
         int64_t count = l ? l->len : 2;
         for (int64_t i = 0; i < count; i++) {
             AV c = l ? l->v[i] : kids[i];
@@ -1682,6 +1682,7 @@ static AV expand_axis(AV g, AV like, AV axis, int keep) {   /* the gradient of a
     return r;
 }
 static AV t_softmax(AV v, int ax, int logsm);
+static void taylor_backward(ANode *n, AV g);
 static void backward_one(ANode *n) {
     AV g = n->grad, a = n->a, b = n->b, va = val_of(a), vb = val_of(b);
     AV dva = deepval(va), dvb = deepval(vb);
@@ -1753,6 +1754,7 @@ static void backward_one(ANode *n) {
         acc_grad(a, z); break;
     }
     case N_SCATTER: acc_grad(a, a_tensor_getitem(g, n->x)); break;   /* zeros with g placed at x */
+    case N_TAYLOR: taylor_backward(n, g); break;
     case N_SOFTMAX: {        /* g_x = y * (g - sum(g * y, axis)) */
         int ax = (int)n->x.i; AV y = n->val;
         AV gy = gv_mul(g, y); A_PUSH(gy);
@@ -2268,6 +2270,172 @@ BI(tb_logsumexp) {
     return reduce(R_LOGSUMEXP, x, axis_kw(n, a, kw, 1), 0, 0);
 }
 static A_CC AV tb_cumsum_h(int n, AV *a, ADict *kw, AV self);
+/* ================================================================== physics-informed networks: a whole network
+   in Taylor mode. __taylor_mlp(x [N, d], [W0, b0, W1, b1, ...], act) is Y [1 + 2d, N, m]: the outputs u, then
+   their first derivatives along each input axis, then the second ones (d2u/dx_k^2, no mixed ones), for a network
+   of linear layers with act between them. Forward and backward are a few matrix products over all 1 + 2d stacks
+   at once and one pass over the elements per layer, in float64 (float32 weights give a float32 Y); the gradient
+   reaches every W and b. One differentiation only (the gradient of the training loss), not grad of grad. */
+enum { TA_TANH, TA_SIN, TA_COS, TA_SIGMOID, TA_SOFTPLUS, TA_SILU, TA_LINEAR };
+static int taylor_act(AV name) {
+    static const char *nm[] = {"tanh", "sin", "cos", "sigmoid", "softplus", "silu", "linear"};
+    if (name.t == T_OBJ && name.o->kind == O_STR) {
+        const char *s = ((AStr *)name.o)->s;
+        for (int i = 0; i < 7; i++) if (!strcmp(s, nm[i])) return i;
+        if (!strcmp(s, "swish")) return TA_SILU;
+        if (!strcmp(s, "identity")) return TA_LINEAR;
+    }
+    a_error("ValueError", "__taylor_mlp: activation tanh, sin, cos, sigmoid, softplus, silu or linear");
+    return 0;
+}
+static inline void taylor_f(int act, double z, double *f) {     /* f, f', f'', f''' at z */
+    switch (act) {
+    case TA_TANH: { double t = tanh(z), f1 = 1 - t * t, f2 = -2 * t * f1; f[0] = t; f[1] = f1; f[2] = f2; f[3] = -2 * (f1 * f1 + t * f2); break; }
+    case TA_SIN: { double sn = sin(z), c = cos(z); f[0] = sn; f[1] = c; f[2] = -sn; f[3] = -c; break; }
+    case TA_COS: { double sn = sin(z), c = cos(z); f[0] = c; f[1] = -sn; f[2] = -c; f[3] = sn; break; }
+    case TA_SIGMOID: { double sg = 1 / (1 + exp(-z)), f1 = sg * (1 - sg), f2 = f1 * (1 - 2 * sg); f[0] = sg; f[1] = f1; f[2] = f2; f[3] = f2 * (1 - 2 * sg) - 2 * f1 * f1; break; }
+    case TA_SOFTPLUS: { double sg = 1 / (1 + exp(-z)), f2 = sg * (1 - sg); f[0] = (z > 0 ? z : 0) + log1p(exp(-fabs(z))); f[1] = sg; f[2] = f2; f[3] = f2 * (1 - 2 * sg); break; }
+    case TA_SILU: { double sg = 1 / (1 + exp(-z)), s1 = sg * (1 - sg), s2 = s1 * (1 - 2 * sg), s3 = s2 * (1 - 2 * sg) - 2 * s1 * s1;
+        f[0] = z * sg; f[1] = sg + z * s1; f[2] = 2 * s1 + z * s2; f[3] = 3 * s2 + z * s3; break; }
+    default: f[0] = z; f[1] = 1; f[2] = 0; f[3] = 0; break;
+    }
+}
+static AV taylor_f64(AV v, const char *what) {          /* a contiguous float64 copy of a tensor's value */
+    AV t = as_tensor(deepval(v));
+    if (!is_t(t) || TT(t)->dev) a_error("TypeError", "__taylor_mlp: %s must be a tensor on the processor", what);
+    return tcopy(TT(t), DT_F64);
+}
+BI(tb_taylor_mlp) {
+    (void)self; (void)kw;
+    if (n < 3 || !(a[1].t == T_OBJ && a[1].o->kind == O_LIST)) a_error("TypeError", "__taylor_mlp(x, [W0, b0, W1, b1, ...], act)");
+    int sp = a_ntmp;
+    AList *pl = (AList *)a[1].o; int64_t L = pl->len / 2; int act = taylor_act(a[2]);
+    if (L < 1 || pl->len % 2) a_error("ValueError", "__taylor_mlp: the weights and biases of each layer, in turn");
+    if (L > 64) a_error("ValueError", "__taylor_mlp: at most 64 layers");
+    AV xv = taylor_f64(a[0], "x"); A_PUSH(xv);
+    ATensor *X = TT(xv);
+    if (X->nd != 2) a_error("ValueError", "__taylor_mlp: x must be [N, d]");
+    int64_t N = X->sh[0], d = X->sh[1], S = 1 + 2 * d, Ns = S * N;
+    int64_t size[65];
+    size[0] = d; int f32 = 0; int64_t total = 0;
+    for (int64_t l = 0; l < L; l++) {                  /* the shapes, and the room for what backward needs */
+        AV w = deepval(pl->v[2 * l]), b = deepval(pl->v[2 * l + 1]);
+        if (!is_t(w) || TT(w)->nd != 2 || TT(w)->sh[0] != size[l])
+            a_error("ValueError", "__taylor_mlp: layer %lld: W must be [%lld, out]", (long long)l, (long long)size[l]);
+        size[l + 1] = TT(w)->sh[1];
+        if (is_t(b) && TT(b)->n != size[l + 1])
+            a_error("ValueError", "__taylor_mlp: layer %lld: b must have %lld values", (long long)l, (long long)size[l + 1]);
+        if (l == 0) f32 = TT(w)->dt == DT_F32;
+        total += size[l] * size[l + 1] + Ns * size[l] + Ns * size[l + 1] + (l ? 3 * N * size[l] : 0);
+        /* W, the input stack S, the sums Z, and the derivatives 1-3 of act at the layer's input sums (backward) */
+    }
+    int64_t tsh[1] = {total}; ATensor *keep = t_new(DT_F64, 1, tsh); AV kv = a_obj(keep); A_PUSH(kv);
+    double *at = (double *)keep->p;
+    double *Sl = at + size[0] * size[1];                                     /* S_0: x, the unit directions, 0 */
+    for (int64_t q = 0; q < N * d; q++) Sl[q] = ((const double *)X->p)[q];
+    for (int64_t k = 0; k < d; k++) for (int64_t q = 0; q < N; q++) for (int64_t j = 0; j < d; j++) {
+        Sl[((1 + k) * N + q) * d + j] = j == k; Sl[((1 + d + k) * N + q) * d + j] = 0; }
+    double *Z = NULL;
+    for (int64_t l = 0; l < L; l++) {
+        int64_t H = size[l], O = size[l + 1];
+        double *W = at; Sl = at + H * O; Z = Sl + Ns * H;
+        if (l > 0) {                                                         /* S_l from the previous sums */
+            double *F = W - 3 * N * H, *Zp = F - Ns * H;
+            for (int64_t q = 0; q < N; q++) for (int64_t j = 0; j < H; j++) {
+                double f[4]; taylor_f(act, Zp[q * H + j], f);
+                F[3 * (q * H + j)] = f[1]; F[3 * (q * H + j) + 1] = f[2]; F[3 * (q * H + j) + 2] = f[3];
+                Sl[q * H + j] = f[0];
+                for (int64_t k = 0; k < d; k++) {
+                    double dz = Zp[((1 + k) * N + q) * H + j], d2z = Zp[((1 + d + k) * N + q) * H + j];
+                    Sl[((1 + k) * N + q) * H + j] = f[1] * dz;
+                    Sl[((1 + d + k) * N + q) * H + j] = f[2] * dz * dz + f[1] * d2z;
+                }
+            }
+        }
+        AV wv = taylor_f64(pl->v[2 * l], "W"); memcpy(W, TT(wv)->p, sizeof(double) * (size_t)(H * O));
+        a_gemm_ex_d(0, 0, Ns, O, H, Sl, H, W, O, Z, O, 0, 1);
+        AV bd = deepval(pl->v[2 * l + 1]);
+        if (is_t(bd)) {
+            AV bv = taylor_f64(bd, "b"); const double *bb = (const double *)TT(bv)->p;
+            for (int64_t q = 0; q < N; q++) for (int64_t j = 0; j < O; j++) Z[q * O + j] += bb[j];
+        } else if (is_num(bd)) {
+            double bb = bd.t == T_FLOAT ? bd.f : (double)bd.i;
+            for (int64_t q = 0; q < N * O; q++) Z[q] += bb;
+        }
+        at = Z + Ns * O + (l + 1 < L ? 3 * N * O : 0);
+    }
+    int64_t m = size[L], ysh[3] = {S, N, m};
+    ATensor *Y = t_new(f32 ? DT_F32 : DT_F64, 3, ysh);
+    if (f32) for (int64_t i = 0; i < Ns * m; i++) ((float *)Y->p)[i] = (float)Z[i];
+    else memcpy(Y->p, Z, sizeof(double) * (size_t)(Ns * m));
+    AV yv = a_obj(Y); A_PUSH(yv);
+    int any = 0; for (int64_t i = 0; i < pl->len; i++) if (is_n(pl->v[i])) any = 1;
+    if (!any) { a_ntmp = sp; return yv; }
+    AV ctx = a_list(0, NULL); A_PUSH(ctx);
+    a_list_append((AList *)ctx.o, kv); a_list_append((AList *)ctx.o, a_int(act)); a_list_append((AList *)ctx.o, a_int(N));
+    a_list_append((AList *)ctx.o, a_int(d));
+    AV pc = a_list(pl->len, pl->v); A_PUSH(pc);                             /* (the list as it is now) */
+    AV r = node_new(yv, N_TAYLOR, pc, A_NONE, ctx);
+    a_ntmp = sp; return r;
+}
+static void taylor_backward(ANode *nd, AV g) {
+    if (is_n(g)) a_error("NotImplementedError", "a second derivative through pinn's fused network (__taylor_mlp): use the processor path with grad of grad");
+    int sp = a_ntmp;
+    AList *pl = (AList *)nd->a.o, *cx = (AList *)nd->x.o;
+    double *buf = (double *)TT(cx->v[0])->p; int64_t N = cx->v[2].i, d = cx->v[3].i;
+    int64_t L = pl->len / 2, S = 1 + 2 * d, Ns = S * N, size[65], off[65];
+    size[0] = d; off[0] = 0;
+    for (int64_t l = 0; l < L; l++) {
+        size[l + 1] = TT(deepval(pl->v[2 * l]))->sh[1];
+        off[l + 1] = off[l] + size[l] * size[l + 1] + Ns * size[l] + Ns * size[l + 1] + (l + 1 < L ? 3 * N * size[l + 1] : 0);
+    }
+    AV gv = taylor_f64(g, "the gradient"); A_PUSH(gv);
+    int64_t maxw = 0; for (int64_t l = 0; l <= L; l++) if (size[l] > maxw) maxw = size[l];
+    double *G = (double *)malloc(sizeof(double) * (size_t)(Ns * maxw)), *GS = (double *)malloc(sizeof(double) * (size_t)(Ns * maxw));
+    if (!G || !GS) a_error("MemoryError", "__taylor_mlp: no memory for the gradient");
+    memcpy(G, TT(gv)->p, sizeof(double) * (size_t)(Ns * size[L]));
+    for (int64_t l = L - 1; l >= 0; l--) {
+        int64_t H = size[l], O = size[l + 1];
+        double *W = buf + off[l], *Sl = W + H * O;
+        AV wn = pl->v[2 * l], bn = pl->v[2 * l + 1];
+        if (is_n(wn)) {                                                      /* dW = S^T G */
+            ATensor *WT = TT(deepval(wn)); int64_t sh[2] = {H, O};
+            ATensor *gw = t_new(DT_F64, 2, sh); AV gwv = a_obj(gw); A_PUSH(gwv);
+            a_gemm_ex_d(1, 0, H, O, Ns, Sl, H, G, O, (double *)gw->p, O, 0, 1);
+            if (WT->dt == DT_F32) { gwv = tcopy(gw, DT_F32); A_PUSH(gwv); }
+            acc_grad(wn, gwv);
+        }
+        if (is_n(bn)) {                                                      /* db: the column sums of G's values */
+            AV bd = deepval(bn); int64_t sh[1] = {O};
+            ATensor *gb = t_zeros(DT_F64, 1, sh); AV gbv = a_obj(gb); A_PUSH(gbv);
+            double *o = (double *)gb->p;
+            for (int64_t q = 0; q < N; q++) for (int64_t j = 0; j < O; j++) o[j] += G[q * O + j];
+            if (!is_t(bd)) { double t = 0; for (int64_t j = 0; j < O; j++) t += o[j]; gbv = a_float(t); }
+            else {
+                if (TT(bd)->dt == DT_F32) { gbv = tcopy(gb, DT_F32); A_PUSH(gbv); }
+                if (TT(bd)->nd != 1) { gbv = t_reshape_any(gbv, TT(bd)->nd, TT(bd)->sh); A_PUSH(gbv); }
+            }
+            acc_grad(bn, gbv);
+        }
+        if (l == 0) break;
+        a_gemm_ex_d(0, 1, Ns, H, O, G, O, W, O, GS, H, 0, 1);              /* through the layer: G W^T */
+        double *F = W - 3 * N * H, *Zp = F - Ns * H;                        /* the previous sums, H wide */
+        for (int64_t q = 0; q < N; q++) for (int64_t j = 0; j < H; j++) {
+            const double *f = F + 3 * (q * H + j) - 1;                       /* f[1], f[2], f[3] as forward made them */
+            double gz = GS[q * H + j] * f[1];
+            for (int64_t k = 0; k < d; k++) {
+                int64_t i1 = ((1 + k) * N + q) * H + j, i2 = ((1 + d + k) * N + q) * H + j;
+                double dz = Zp[i1], d2z = Zp[i2], gdh = GS[i1], gd2h = GS[i2];
+                gz += gdh * f[2] * dz + gd2h * (f[3] * dz * dz + f[2] * d2z);
+                G[i1] = gdh * f[1] + gd2h * 2 * f[2] * dz;
+                G[i2] = gd2h * f[1];
+            }
+            G[q * H + j] = gz;
+        }
+    }
+    free(G); free(GS);
+    a_ntmp = sp;
+}
 /* segment_sum(data, ids, n): out[k] = the sum of the rows data[i] with ids[i] == k (differentiable) */
 static AV seg_sum_any(AV data, AV ids, int64_t n) {
     if (is_n(data)) {
@@ -3116,7 +3284,7 @@ static const TEnt tensor_builtins[] = {
     {"concat", tb_concat}, {"stack", tb_stack}, {"matmul", tb_matmul}, {"dot", tb_dot}, {"outer", tb_outer},
     {"softmax", tb_softmax}, {"log_softmax", tb_log_softmax}, {"mean", tb_mean}, {"prod", tb_prod}, {"std", tb_std},
     {"var", tb_var}, {"argmax", tb_argmax}, {"argmin", tb_argmin}, {"norm", tb_norm}, {"logsumexp", tb_logsumexp},
-    {"cumsum", tb_cumsum}, {"segment_sum", tb_segment_sum}, {"where", tb_where}, {"clip", tb_clip}, {"sort", tb_sort}, {"relu", tb_relu},
+    {"cumsum", tb_cumsum}, {"segment_sum", tb_segment_sum}, {"__taylor_mlp", tb_taylor_mlp}, {"where", tb_where}, {"clip", tb_clip}, {"sort", tb_sort}, {"relu", tb_relu},
     {"sigmoid", tb_sigmoid}, {"softplus", tb_softplus}, {"silu", tb_silu}, {"gelu", tb_gelu}, {"sign", tb_sign},
     {"grad", tb_grad}, {"value_and_grad", tb_value_and_grad}, {"stop_gradient", tb_stop_gradient},
     {"record", tb_record}, {"item", tb_item}, {"to_float", tb_to_float}, {"tolist", tb_tolist},

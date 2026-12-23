@@ -144,10 +144,29 @@ fn _lin_stack(h, dh, d2h, w, b):
     let z3 = reshape(all, 1 + 2 * D, N, O)
     return [z3[0] + b, z3[1:1 + D], z3[1 + D:1 + 2 * D]]
 
+let _FUSED_ACTS = ["tanh", "sin", "cos", "sigmoid", "softplus", "silu", "swish", "linear", "identity"]
+let _FUSED = [true]     # native programs: the whole network in one runtime operation
+
+fn use_fused(on):
+    # pinn.use_fused(false): layer by layer as before (to compare, or for grad of grad through the network)
+    _FUSED[0] = bool(on)
+
+fn _fused_ok(net, hessian):
+    return _FUSED[0] and not hessian and net.fourier is none and net.device == "cpu" and __backend() == "native" and \
+        net.act in _FUSED_ACTS
+
 fn taylor(net, params, x, hessian=false):
     # u [N, m], du [N, d, m], d2u [N, d, m] (and hess [N, d, d, m] with hessian=true) of the network at x [N, d]
     let N = shape(x)[0]
     let d = shape(x)[1]
+    if _fused_ok(net, hessian):
+        # values, first and second derivatives of every layer in a few matrix products (apsi_tensor.c)
+        var pl = []
+        for ly in params.layers:
+            pl.append(ly.w)
+            pl.append(ly.b)
+        let y = __taylor_mlp(_pts(net, x), pl, net.act)
+        return record(u=y[0], du=permute(y[1:1 + d], 1, 0, 2), d2u=permute(y[1 + d:1 + 2 * d], 1, 0, 2))
     let dirs = _directions(d, hessian)
     let D = len(dirs)
     var h = _pts(net, x)
