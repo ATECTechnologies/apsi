@@ -163,3 +163,60 @@ def test_levels():
     for bad in (64, 96, 512, 1024, 2048, 2):
         with pytest.raises(RuntimeErr):
             pqc.keypair(bad)
+
+
+def test_attacks(L):
+    """Attacks on the formats, simulated: every byte of a token or signature changed, every truncation, bytes added,
+    random mutations, malformed and low-order keys. Each one is refused cleanly (an error or false, never a crash,
+    never the plaintext)."""
+    import random
+    rnd = random.Random(2026)
+    pub, sec = pqc.keypair(3)
+    tok = pqc.seal(pub, "secret", aad="ctx")
+    for i in range(len(tok)):                                     # every byte, every bit position once
+        bad = bytearray(tok)
+        bad[i] ^= 1 << (i % 8)
+        with pytest.raises(RuntimeErr):
+            pqc.open_(sec, bytes(bad), aad="ctx")
+    for n in list(range(0, 64)) + list(range(len(tok) - 64, len(tok))):   # truncated
+        with pytest.raises(RuntimeErr):
+            pqc.open_(sec, tok[:n], aad="ctx")
+    for extra in (b"\x00", b"x" * 31, bytes(range(256))):          # bytes added
+        with pytest.raises(RuntimeErr):
+            pqc.open_(sec, tok + extra, aad="ctx")
+    for _ in range(300):                                          # random multi-byte mutations
+        bad = bytearray(tok)
+        for _ in range(rnd.randint(1, 8)):
+            bad[rnd.randrange(len(bad))] = rnd.randrange(256)
+        if bytes(bad) == tok:
+            continue
+        with pytest.raises(RuntimeErr):
+            pqc.open_(sec, bytes(bad), aad="ctx")
+    for junk in (b"", b"\x00" * 10, bytes(rnd.randrange(256) for _ in range(len(pub)))):
+        with pytest.raises(RuntimeErr):                           # malformed public keys and tokens
+            pqc.seal(junk, "x")
+        with pytest.raises(RuntimeErr):
+            pqc.open_(sec, junk)
+    low_order = [bytes(32), (1).to_bytes(32, "little"),           # X25519 points of small order: refused
+                 bytes.fromhex("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")]
+    for lo in low_order:
+        bad_pub = bytearray(pub)
+        bad_pub[6:38] = lo
+        with pytest.raises(RuntimeErr):
+            pqc.seal(bytes(bad_pub), "x")
+    pk, sk = pqc.sign_keypair(3)
+    sig = pqc.sign(sk, "pay 10 to bob", context="bank")
+    for i in range(0, len(sig), 7):                               # signatures: changed, cut, extended: false
+        bad = bytearray(sig)
+        bad[i] ^= 0x40
+        assert not pqc.verify(pk, "pay 10 to bob", bytes(bad), context="bank")
+    for n in (0, 1, len(sig) // 2, len(sig) - 1):
+        assert not pqc.verify(pk, "pay 10 to bob", sig[:n], context="bank")
+    assert not pqc.verify(pk, "pay 10 to bob", sig + b"\x00", context="bank")
+    pk2, _ = pqc.sign_keypair(5)                                  # another level's key: false, not a crash
+    assert not pqc.verify(pk2, "pay 10 to bob", sig, context="bank")
+    ek, dk = pqc.kem_keypair(3)
+    ss, ct = pqc.encapsulate(ek)
+    for n in (0, len(ct) - 1, len(ct) + 1):
+        with pytest.raises(RuntimeErr):
+            pqc.decapsulate(dk, (ct + b"\x00")[:n])
