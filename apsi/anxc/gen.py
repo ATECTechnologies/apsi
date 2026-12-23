@@ -1593,6 +1593,12 @@ class Gen:
             self.b.call(f, [self.int_cast(self.expr(a[1]), I64, True)] +
                         [self.b.bitcast(self.expr(x), P8) for x in a[2:6]])
             return ir.Constant(I32, 0)
+        if name == "__builtin_anx_vbin":                         # (ANX x64 with AVX: r[i] = x[i] op y[i] over n,
+            code = int(self.const_value(a[0]))                   # in 256-bit vectors; code: float32 + 2 op + 8 mode)
+            f = intr(f"llvm.anx.vbin.{code}", VOID, [I64, P8, P8, P8])
+            self.b.call(f, [self.int_cast(self.expr(a[1]), I64, True)] +
+                        [self.b.bitcast(self.expr(x), P8) for x in a[2:5]])
+            return ir.Constant(I32, 0)
         if name == "__builtin_anx_cpuid":                        # (ANX x64 only: cpuid into four words)
             f = intr("llvm.anx.cpuid", VOID, [I32, I32, P8])
             self.b.call(f, [self.int_cast(self.expr(a[0]), I32, False), self.int_cast(self.expr(a[1]), I32, False),

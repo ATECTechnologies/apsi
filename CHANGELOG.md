@@ -130,6 +130,11 @@
   is always kept (the code-size estimate cannot see unpredictable branches). benchmarks/heavy/heavy.c built by
   ANX against gcc -O2 on the same machine: levenshtein 920 ms to 445-510 ms (gcc 496-625), k-means 162 ms to
   84-117 ms (gcc 74-102).
+- Elementwise + - * / of float64 / float32 tensors (two arrays, or an array and one number) in ANX-built
+  programs: one ANX kernel per op and type (`__builtin_anx_vbin`): 32 bytes a step in ymm0, the last elements one
+  by one (C loops were one element at a time: ANX does not vectorize loops). 1M elements, same VM: float32 a + b
+  1631 -> 503 us; float64 a * b 1432 -> 1318 us (24 MB per op: memory-bound). Checked against the element-by-
+  element values for n = 1 ... 1001 (tests/native_aot/tensor_ewise_simd.apsi).
 - The AVX2 kernels (processors without AVX-512: the owner's Ryzen 5 5500, Zen 3) get what the AVX-512 ones got:
   A and B read in place up to M*N*K = 2e7, edge tiles written into C with vmaskmov (the last vector's columns,
   B's loads of it too, mr rows, rows the block before did skipped), A's 6 rows from lda, products from 2 x 2 up.

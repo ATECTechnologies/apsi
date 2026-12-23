@@ -397,6 +397,16 @@ static int same_shape(ATensor *a, ATensor *b) {
     for (int i = 0; i < a->nd; i++) if (a->sh[i] != b->sh[i]) return 0;
     return 1;
 }
+/* ANX with AVX: the four arithmetic ops over arrays in 256-bit vectors (one kernel per op, type and form:
+   code = float32 + 2 op + 8 mode, mode 0 two arrays, 1 y one number, 2 x one number). 1 when done */
+#if defined(__ANXC__) && defined(__AVX__)
+#define VB4(F, M, n, x, y, r) (op == E_ADD ? (__builtin_anx_vbin(F + 8 * M, n, x, y, r), 1) :              \
+    op == E_SUB ? (__builtin_anx_vbin(F + 2 + 8 * M, n, x, y, r), 1) :                                        \
+    op == E_MUL ? (__builtin_anx_vbin(F + 4 + 8 * M, n, x, y, r), 1) :                                        \
+    op == E_DIV ? (__builtin_anx_vbin(F + 6 + 8 * M, n, x, y, r), 1) : 0)
+#else
+#define VB4(F, M, n, x, y, r) 0
+#endif
 static AV ewise(int op, AV av, AV bv) {
     if (on_dev(av) || on_dev(bv)) return d_ewise(op, av, bv);
     ATensor *a = TT(av), *b = TT(bv);
@@ -412,6 +422,7 @@ static AV ewise(int op, AV av, AV bv) {
         int64_t n = o->n, sa = a->n == 1 ? 0 : 1, sb = b->n == 1 ? 0 : 1;
         if (sb == 0 && sa == 1) {            /* tensor op number: a loop the compiler vectorizes */
             double v = y[0];
+            if (VB4(0, 1, n, x, &v, r)) return a_obj(o);
             switch (op) {
             case E_ADD: for (int64_t i = 0; i < n; i++) r[i] = x[i] + v; return a_obj(o);
             case E_SUB: for (int64_t i = 0; i < n; i++) r[i] = x[i] - v; return a_obj(o);
@@ -421,6 +432,7 @@ static AV ewise(int op, AV av, AV bv) {
             }
         } else if (sa == 0 && sb == 1) {
             double v = x[0];
+            if (VB4(0, 2, n, &v, y, r)) return a_obj(o);
             switch (op) {
             case E_ADD: for (int64_t i = 0; i < n; i++) r[i] = v + y[i]; return a_obj(o);
             case E_SUB: for (int64_t i = 0; i < n; i++) r[i] = v - y[i]; return a_obj(o);
@@ -429,6 +441,7 @@ static AV ewise(int op, AV av, AV bv) {
             default: break;
             }
         } else if (sa == 1 && sb == 1) {
+            if (VB4(0, 0, n, x, y, r)) return a_obj(o);
             switch (op) {
             case E_ADD: for (int64_t i = 0; i < n; i++) r[i] = x[i] + y[i]; return a_obj(o);
             case E_SUB: for (int64_t i = 0; i < n; i++) r[i] = x[i] - y[i]; return a_obj(o);
@@ -449,7 +462,10 @@ static AV ewise(int op, AV av, AV bv) {
         float *r = (float *)o->p; int64_t n = o->n;
         if (a->dt == DT_F32 && b->dt == DT_F32) {
             float *x = (float *)a->p, *y = (float *)b->p; int64_t sa = a->n == 1 ? 0 : 1, sb = b->n == 1 ? 0 : 1;
-            if (sa == 1 && sb == 1 && op <= E_DIV) {
+            if (sa == 1 && sb == 1 && op <= E_DIV && VB4(1, 0, n, x, y, r)) {
+            } else if (sa == 1 && sb == 0 && op <= E_DIV && VB4(1, 1, n, x, y, r)) {
+            } else if (sa == 0 && sb == 1 && op <= E_DIV && VB4(1, 2, n, x, y, r)) {
+            } else if (sa == 1 && sb == 1 && op <= E_DIV) {
                 switch (op) {
                 case E_ADD: for (int64_t i = 0; i < n; i++) r[i] = x[i] + y[i]; break;
                 case E_SUB: for (int64_t i = 0; i < n; i++) r[i] = x[i] - y[i]; break;
@@ -459,6 +475,7 @@ static AV ewise(int op, AV av, AV bv) {
             } else for (int64_t i = 0; i < n; i++) r[i] = (float)eop(op, x[i * sa], y[i * sb]);
         } else if (a->dt == DT_F32) {
             float *x = (float *)a->p; double y = t_get(b, 0); float yf = (float)y;
+            if (op < E_DIV && VB4(1, 1, n, x, &yf, r)) return a_obj(o);   /* (x / y: in double, as below) */
             switch (op) {
             case E_ADD: for (int64_t i = 0; i < n; i++) r[i] = x[i] + yf; break;
             case E_SUB: for (int64_t i = 0; i < n; i++) r[i] = x[i] - yf; break;

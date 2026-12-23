@@ -672,7 +672,7 @@ def _is_vsqrt(v):
 # ANX's vector operations: they use rax, rcx, rdx and xmm0-1 (the kernels save what else they use)
 _VEC_INTR = ("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.", "llvm.anx.vzero.", "llvm.anx.vsqrt.", "llvm.anx.gemmk.", "llvm.anx.gemms.",
              "llvm.anx.gemmd.",
-             "llvm.anx.vmuladd.", "llvm.anx.vdot.", "llvm.anx.axpy.")
+             "llvm.anx.vmuladd.", "llvm.anx.vdot.", "llvm.anx.axpy.", "llvm.anx.vbin.")
 
 # condition codes
 CC = {"o": 0, "no": 1, "b": 2, "ae": 3, "e": 4, "ne": 5, "be": 6, "a": 7, "s": 8, "ns": 9, "p": 10, "np": 11,
@@ -1812,7 +1812,8 @@ class FnGen:
                                                                                          "llvm.anx.gemms.",
                                                                                          "llvm.anx.gemmd.",
                                                                                          "llvm.anx.vdot.",
-                                                                                         "llvm.anx.axpy.")):
+                                                                                         "llvm.anx.axpy.",
+                                                                                         "llvm.anx.vbin.")):
                     self.slots[("tmp", id(ins))] = self.alloc(16 * 22, 16)
                 if ins.opname == "alloca":
                     if ins.operands:                          # a run-time size (C's VLAs, alloca()): below rsp
@@ -4800,6 +4801,82 @@ class FnGen:
         a.label(done)
         a.vzeroupper()
 
+    def vbin_kernel(self, ins, name, args):
+        """r[i] = x[i] op y[i], i < n (apsi_tensor.c's elementwise loops): code = float32 + 2 op (add sub mul div)
+        + 8 mode (0 two arrays, 1 y one number, 2 x one number). 32 bytes a step in ymm0 (the number in ymm1), the
+        last elements one by one; r8 is kept in the slot"""
+        a = self.a
+        code = int(name.rsplit(".", 1)[1])
+        f32, op, mode = code & 1, (code >> 1) & 3, code >> 3
+        n, x, y, r = args
+        t = self.slots[("tmp", id(ins))]
+        pp = 0 if f32 else 1
+        es = 4 if f32 else 8
+        opc = (0x58, 0x5C, 0x59, 0x5E)[op]                    # add sub mul div
+        sp = 0xF3 if f32 else 0xF2                            # (the scalar form's prefix: ss / sd)
+        a.store(RBP, t, 8)
+        self.int_into(RCX, n)
+        a.store(RBP, t + 8, RCX)
+        self.int_into(RAX, x)
+        a.store(RBP, t + 16, RAX)
+        self.int_into(RDX, y)
+        a.store(RBP, t + 24, RDX)
+        self.int_into(8, r)
+        a.load(RAX, RBP, t + 16)
+        a.load(RDX, RBP, t + 24)
+        a.load(RCX, RBP, t + 8)
+        if mode == 1:                                         # ymm1 = y[0] in every lane
+            a.vex(0x18 if f32 else 0x19, 1, 0, 0, L=1, mmmmm=2, pp=1, mem=(RDX, 0))
+        elif mode == 2:
+            a.vex(0x18 if f32 else 0x19, 1, 0, 0, L=1, mmmmm=2, pp=1, mem=(RAX, 0))
+        top, tail, ttop, done = self.newlab(), self.newlab(), self.newlab(), self.newlab()
+        a.alu_imm("cmp", RCX, 32 // es)
+        a.jcc(CC["l"], tail)
+        a.align16()
+        a.label(top)
+        if mode == 2:                                         # ymm0 = x op [y]
+            a.vex(opc, 0, 1, 0, L=1, pp=pp, mem=(RDX, 0))
+        else:
+            a.vex(0x10, 0, 0, 0, L=1, pp=pp, mem=(RAX, 0))        # vmovup? ymm0, [x]
+            if mode == 1:
+                a.vex(opc, 0, 0, 1, L=1, pp=pp)
+            else:
+                a.vex(opc, 0, 0, 0, L=1, pp=pp, mem=(RDX, 0))
+        a.vex(0x11, 0, 0, 0, L=1, pp=pp, mem=(8, 0))              # vmovup? [r], ymm0
+        if mode != 2:
+            a.alu_imm("add", RAX, 32)
+        if mode != 1:
+            a.alu_imm("add", RDX, 32)
+        a.alu_imm("add", 8, 32)
+        a.alu_imm("sub", RCX, 32 // es)
+        a.alu_imm("cmp", RCX, 32 // es)
+        a.jcc(CC["ge"], top)
+        a.label(tail)                                         # the rest, one element at a time (vmovs? / vop s?)
+        a.alu("test", RCX, RCX)
+        a.jcc(CC["le"], done)
+        a.label(ttop)
+        lds = lambda reg, base: a.vex(0x10, reg, 0, 0, L=0, pp=2 if f32 else 3, mem=(base, 0))   # vmovs? xmm, [m]
+        if mode == 2:
+            a.vex(opc, 0, 1, 0, L=0, pp=2 if f32 else 3, mem=(RDX, 0))
+        else:
+            lds(0, RAX)
+            if mode == 1:
+                a.vex(opc, 0, 0, 1, L=0, pp=2 if f32 else 3)
+            else:
+                a.vex(opc, 0, 0, 0, L=0, pp=2 if f32 else 3, mem=(RDX, 0))
+        a.vex(0x11, 0, 0, 0, L=0, pp=2 if f32 else 3, mem=(8, 0))     # vmovs? [r], xmm0
+        if mode != 2:
+            a.alu_imm("add", RAX, es)
+        if mode != 1:
+            a.alu_imm("add", RDX, es)
+        a.alu_imm("add", 8, es)
+        a.alu_imm("sub", RCX, 1)
+        a.jcc(CC["ne"], ttop)
+        a.label(done)
+        a.vzeroupper()
+        a.load(8, RBP, t)
+        del sp
+
     def intrinsic(self, ins, name, args):
         a = self.a
         base = name.split(".")[1]
@@ -4829,6 +4906,8 @@ class FnGen:
             return self.dot_kernel(ins, name, args)
         if base == "anx" and name.startswith("llvm.anx.axpy."):
             return self.axpy_kernel(ins, name, args)
+        if base == "anx" and name.startswith("llvm.anx.vbin."):
+            return self.vbin_kernel(ins, name, args)
         if base == "anx" and name.startswith(("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.", "llvm.anx.vsqrt.",
                                                "llvm.anx.vzero.", "llvm.anx.vmuladd.")):
             return self.vector_mem(name, args)
