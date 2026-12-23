@@ -507,6 +507,16 @@ class Asm:
         self.relocs.append((len(self.b), sym, "tpoff"))
         self.b.extend(b"\0\0\0\0")
 
+    def rip_rm(self, ops, reg, sym, add, w=True, pre=()):    # op reg, [rip + sym + add] (a static datum of this
+        self.b.extend(pre)                                     # object: one instruction, no address register)
+        rex = 0x40 | (8 if w else 0) | (4 if reg & 8 else 0)
+        if rex != 0x40:
+            self.b.append(rex)
+        self.b.extend(ops)
+        self.b.append(0x05 | ((reg & 7) << 3))
+        self.relocs.append((len(self.b), sym, "pc32"))
+        self.b.extend(struct.pack("<i", add))                  # (the addend: COFF reads it here, ELF from RELA)
+
     def load_sym_addr(self, r, sym):                # r = &sym (through the GOT on ELF, directly on COFF)
         self.b.append(0x48 | (4 if r & 8 else 0))
         self.b.extend([0x8B, 0x05 | ((r & 7) << 3)])   # mov r, [rip + disp32]  (patched to lea for COFF)
@@ -563,6 +573,7 @@ class Asm:
         self.e(0xC3)
 
 
+_RIP = os.environ.get("APSI_X64_RIP", "1") == "1"                # static data addressed from rip
 _MOVE_COAL = os.environ.get("APSI_X64_MOVE_COAL", "1") == "1"   # a move's result in its source's register
 _MOVES = ("zext", "trunc", "ptrtoint", "inttoptr", "bitcast", "freeze")
 _SHARE = os.environ.get("APSI_X64_SHARE_SLOTS", "1") == "1"      # values whose ranges do not overlap: one slot
@@ -1082,6 +1093,67 @@ class FnGen:
                 last = max(kk for _, _, kk in us)
                 self.agep[id(g)] = (g.pointer, var, scale, disp, last)
 
+    def rip_global(self, v):
+        """a static (internal) datum of this object, addressed from rip: (symbol, 0)"""
+        if _RIP and _tn(v) == "GlobalVariable" and not getattr(v, "_anx_tls", False) and \
+                getattr(v, "linkage", "") in ("internal", "private") and getattr(v, "initializer", None) is not None:
+            return v.name, 0
+        return None
+
+    def rip_addr(self, p):
+        """(symbol, offset) when p is a static datum or a constant getelementptr of one"""
+        r = self.rip_global(p)
+        if r is not None:
+            return r
+        return self.ripinfo.get(id(p))
+
+    def plan_rip(self):
+        """constant getelementptrs of static data (K[59], a field of a static struct): their loads and stores
+        address [rip + symbol + offset] directly; one read only that way is not computed at all"""
+        self.ripinfo, self.ripskip = {}, set()
+        if not _RIP:
+            return
+        for bb in self.fn.blocks:
+            for g in bb.instructions:
+                if g.opname != "getelementptr" or (id(g) in self.agep and self.agep[id(g)][1] is not None):
+                    continue
+                b = self.rip_addr(g.pointer)
+                if b is None or any(self.const_of(ix) is None for ix in g.indices):
+                    continue
+                try:
+                    off = b[1] + self.gep_const(g)
+                except Unsupported:
+                    continue
+                if -(1 << 30) < off < (1 << 30):
+                    self.ripinfo[id(g)] = (b[0], off)
+                    self.agep.pop(id(g), None)                # ([rip + x] instead of a base register)
+        if not self.ripinfo:
+            return
+        users = {}
+        for bb in self.fn.blocks:
+            for i in bb.instructions:
+                for v in ([x for x, _ in i.incomings] if i.opname == "phi" else i.operands):
+                    users.setdefault(id(v), []).append(i)
+
+        def direct(u, k):                                     # a load / store of 1-8 bytes through it
+            if u.opname == "load" and u.operands[0] is k and id(u) in self.lazy:
+                return True                                   # (its fields are read where they are used)
+            if u.opname == "load" and u.operands[0] is k:
+                t = u.type
+            elif u.opname == "store" and u.operands[1] is k and u.operands[0] is not k:
+                t = u.operands[0].type
+            elif u.opname == "getelementptr" and id(u) in self.ripinfo and u.operands[0] is k:
+                return True
+            else:
+                return False
+            return (_scalar_int(t) and size_align(t)[0] in (1, 2, 4, 8)) or _is_dbl(t)
+        for bb in reversed(self.fn.blocks):                   # (users first: a getelementptr of one)
+            for g in reversed(bb.instructions):
+                k = id(g)
+                if k in self.ripinfo and all(direct(u, g) and (u.opname != "getelementptr" or id(u) in self.ripskip)
+                                             for u in users.get(k, [])):
+                    self.ripskip.add(k)
+
     def plan_overflow(self):
         """`call llvm.sadd.with.overflow; extractvalue [1]; (xor true;) br`: the arithmetic and one `jo` to the
         failure block, the result straight into the extractvalue [0] that reads it"""
@@ -1188,7 +1260,7 @@ class FnGen:
                 if ins.opname == "call" and not self._call_result_in_reg(ins):
                     continue
                 if id(ins) in self.k or id(ins) in self.addr or id(ins) in self.fused or id(ins) in self.agep or \
-                        id(ins) in self.addfold:
+                        id(ins) in self.addfold or id(ins) in self.ripskip:
                     continue
                 cand[id(ins)] = ins
         for arg in self.fn.args:                       # an argument: live from the entry
@@ -1201,7 +1273,7 @@ class FnGen:
         self.slot_share = _SHARE and n <= _SHARE_MAX and not getattr(self.fn, "_anx_returns_twice", False)
         if self.slot_share:
             skip = set(self.k) | set(self.addr) | set(self.fused) | set(self.agep) | set(self.addfold) | \
-                set(self.lazy) | set(self.early)
+                set(self.lazy) | set(self.early) | set(self.ripskip)
             for bb in blocks:
                 for ins in bb.instructions:
                     if id(ins) in skip or id(ins) in allv or ins.opname == "alloca" or ins.type is None or \
@@ -1641,6 +1713,7 @@ class FnGen:
         self.plan_addr()
         self.plan_overflow()
         self.plan_lazy()
+        self.plan_rip()
         self.plan_pool()
         if not early_slots:
             for arg in fn.args:
@@ -1936,7 +2009,7 @@ class FnGen:
         a = self.a
         op = ins.opname
         if id(ins) in self.k or id(ins) in self.fused or id(ins) in self.addr or id(ins) in self.agep or \
-                id(ins) in self.addfold:
+                id(ins) in self.addfold or id(ins) in self.ripskip:
             return
         if op in _I128_OPS and (_is_i128(ins.type) or (op in ("trunc", "sitofp", "uitofp", "icmp")
                                                         and _is_i128(ins.operands[0].type))):
@@ -2768,6 +2841,19 @@ class FnGen:
             return
         t = ins.type
         sc = _scalar_int(t) or _is_fp(t)
+        rp = self.rip_addr(ins.operands[0]) if sc else None
+        if rp is not None and ((_scalar_int(t) and size_align(t)[0] in (1, 2, 4, 8)) or _is_dbl(t)):
+            s = size_align(t)[0]
+            if _is_dbl(t):
+                d = self.dest(ins, "x")
+                a.rip_rm([0x0F, 0x10], d, rp[0], rp[1], w=False, pre=(0xF2,))     # movsd d, [rip + x]
+                return self.put_dbl(ins, d)
+            d = self.dest(ins, "i")
+            ops = {8: [0x8B], 4: [0x8B], 2: [0x0F, 0xB7], 1: [0x0F, 0xB6]}[s]
+            a.rip_rm(ops, d, rp[0], rp[1], w=s == 8)
+            if _is_int(t) and 1 < t.width < 8 * s:
+                self.mask(d, t.width)
+            return self.put_int(ins, r=d, clean=True)
         base, disp = self.ptr_base(ins.operands[0], scalar=sc, rax_ok=sc)
         s, _ = size_align(t)
         if _scalar_int(t):
@@ -2794,6 +2880,24 @@ class FnGen:
         val, ptr = ins.operands
         t = val.type
         s, _ = size_align(t)
+        rp = self.rip_addr(ptr) if not atomic and id(ptr) not in self.preg and id(ptr) not in self.xreg else None
+        if rp is not None and ((_scalar_int(t) and s in (1, 2, 4, 8)) or _is_dbl(t)):
+            if _is_dbl(t):
+                w = self.where(val, "x") if (hasattr(val, "opname") or _tn(val) == "Argument") else None
+                src = w[1] if w is not None and w[0] == "reg" else None
+                if src is None:
+                    self.dbl_into(1, val)
+                    src = 1
+                a.rip_rm([0x0F, 0x11], src, rp[0], rp[1], w=False, pre=(0xF2,))   # movsd [rip + x], src
+                return
+            w = self.where(val, "i") if (hasattr(val, "opname") or _tn(val) == "Argument") else None
+            r = w[1] if w is not None and w[0] == "reg" else None
+            if r is None or (s == 1 and r in (4, 5, 6, 7)):  # (sil / dil as bytes need a REX: cl instead)
+                self.int_into(RCX, val)
+                r = RCX
+            ops = [0x88] if s == 1 else [0x89]
+            a.rip_rm(ops, r, rp[0], rp[1], w=s == 8, pre=(0x66,) if s == 2 else ())
+            return
         r = self.preg.get(id(ptr))
         if r is not None:
             self.int_into(r, val)
@@ -2971,16 +3075,25 @@ class FnGen:
             raise Unsupported("extractvalue of a constant")
         off, t = self._path(agg.type, ins.indices)
         s, _ = size_align(t)
+        rp = self.rip_addr(agg.operands[0]) if id(agg) in self.lazy else None
+        if rp is not None and _scalar_int(t) and s in (1, 2, 4, 8):   # a field of static data: [rip + x + off]
+            d = self.dest(ins, "i")
+            self.a.rip_rm({8: [0x8B], 4: [0x8B], 2: [0x0F, 0xB7], 1: [0x0F, 0xB6]}[s], d, rp[0], rp[1] + off,
+                          w=s == 8)
+            if _is_int(t) and 1 < t.width < 8 * s:
+                self.mask(d, t.width)
+            return self.put_int(ins, r=d, clean=True)
         if id(agg) in self.lazy:                              # a field read straight from where it was loaded
             base, disp = self.ptr_base(agg.operands[0])
             disp += off
         else:
             base, disp = RBP, self.slot(agg) + off
         if _scalar_int(t):
-            self.a.load(RAX, base, disp, s)
+            d = self.dest(ins, "i")                           # (in the result's own register)
+            self.a.load(d, base, disp, s)
             if _is_int(t) and 1 < t.width < 8 * s:              # (an i1 in memory is always 0 or 1)
-                self.mask(RAX, t.width)
-            return self.put_int(ins, clean=True)
+                self.mask(d, t.width)
+            return self.put_int(ins, r=d, clean=True)
         if _is_fp(t):
             self.fmem_load(0, base, disp, t)
             return self.put_dbl(ins)
@@ -4642,8 +4755,11 @@ def _elf_full(text, syms, local_fns, relocs, datas):
             symtab += struct.pack("<IBBHQQ", sname(n), 0x16 if n in tls_names else 0x10, 0, 0, 0, 0)   # undefined
     rtext = bytearray()
     for pos, sname_, kind in relocs:
-        typ = {"call": 4, "gotpc": 9, "tpoff": 23}[kind]     # PLT32, GOTPCREL, TPOFF32 (no pc: addend 0)
-        rtext += struct.pack("<QQq", pos, (index[sname_] << 32) | typ, 0 if kind == "tpoff" else -4)
+        typ = {"call": 4, "gotpc": 9, "tpoff": 23, "pc32": 2}[kind]     # PLT32, GOTPCREL, TPOFF32, PC32
+        add = 0 if kind == "tpoff" else -4
+        if kind == "pc32":                                    # (its offset, written in the instruction)
+            add += struct.unpack_from("<i", text, pos)[0]
+        rtext += struct.pack("<QQq", pos, (index[sname_] << 32) | typ, add)
     rdata = {}
     for sec in (".data", ".rodata"):
         r = bytearray()
