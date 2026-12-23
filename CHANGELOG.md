@@ -110,6 +110,9 @@
   from rax / rdx straight to where its fields are read. Binary-tree program: 143.9 M instructions, now 137.1 M.
 - `self.a, self.b = a, b` with locals or constants on the right sets the attributes straight from them (no
   copies first: setting an attribute cannot change a local). 137.1 M to 136.0 M on the binary-tree program.
+- ANX x64 divides unsigned numbers by a constant with a multiply by its magic number (as it did for signed ones),
+  not `div` (tens of cycles): writing a number's digits, hash buckets. f-strings of a few parts write the digits
+  of an int straight into the new string. 200,000 `f"item-{i}"` and a join: 17 ms to 14 ms (best of 5).
 - `sorted()` / `.sort()` of numbers with no key: their bits sorted by digits (radix), not compared n log n
   times. 300,000 floats: 68-74 ms before, 23 ms after (CPython 68 ms on the same machine).
 - ANX keeps the machine code of each function between builds (`~/.apsi/native-cache/fn`; `APSI_X64_FNCACHE=0`

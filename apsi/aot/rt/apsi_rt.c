@@ -1386,7 +1386,41 @@ AV a_format(AV v, const char *spec) {
     }
     return sb_done(&b);
 }
+static inline int ndigits_u64(uint64_t u) { int d = 1; while (u >= 10) { u /= 10; d++; } return d; }
+static inline void put_digits(char *end, uint64_t u) {   /* the digits of u, written backwards from end */
+    do { *--end = (char)('0' + u % 10); u /= 10; } while (u);
+}
+static AV concat_small(int n, AV *parts) {     /* (the usual f"item-{i}": no buffers, digits written in place) */
+    {
+        int64_t total = 0, chars = 0; int ascii = 1, dl[4];
+        for (int i = 0; i < n; i++) {
+            if (parts[i].t == T_INT) {
+                int64_t v = parts[i].i;
+                uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+                dl[i] = ndigits_u64(u) + (v < 0);
+                total += dl[i]; chars += dl[i];
+                continue;
+            }
+            dl[i] = -1;
+            if (!a_is(parts[i], O_STR)) parts[i] = a_to_str(parts[i]);    /* the slots keep it alive */
+            AStr *t = STR(parts[i]); total += t->len; chars += t->nchars; ascii &= t->ascii;
+        }
+        AStr *o = (AStr *)a_alloc(sizeof(AStr) + (size_t)total + 1, O_STR);
+        char *w = o->s;
+        for (int i = 0; i < n; i++) {
+            if (dl[i] >= 0) {
+                int64_t v = parts[i].i;
+                if (v < 0) *w = '-';
+                put_digits(w + dl[i], v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v);
+                w += dl[i];
+            } else { AStr *t = STR(parts[i]); memcpy(w, t->s, (size_t)t->len); w += t->len; }
+        }
+        *w = 0; o->len = total; o->nchars = chars; o->ascii = ascii; o->hash = 0;
+        return a_obj(o);
+    }
+}
 AV a_concat_strs(int n, AV *parts) {           /* an f-string: one allocation, the lengths known up front */
+    if (n <= 4) return concat_small(n, parts);
     if (n > 16) { SB b = {0}; for (int i = 0; i < n; i++) { AV s = a_to_str(parts[i]); sb_put(&b, STR(s)->s, STR(s)->len); } return sb_done(&b); }
     char num[16][24]; int nl[16]; int64_t total = 0, chars = 0; int ascii = 1;
     for (int i = 0; i < n; i++) {

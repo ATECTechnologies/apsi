@@ -162,6 +162,17 @@ def _sdiv_magic(d):
     return (m - (1 << 64) if m >= 1 << 63 else m), p - 64
 
 
+def _udiv_magic(d):
+    """(M, s) for unsigned 64-bit division by d > 2, not a power of two: q = hi(M * n) >> s when M < 2^64, else
+    the 65-bit form (Hacker's Delight 10-8)"""
+    n_ = 64
+    nc = (1 << n_) - 1 - ((1 << n_) - d) % d
+    p = n_
+    while (1 << p) <= nc * (d - 1 - ((1 << p) - 1) % d):
+        p += 1
+    return ((1 << p) + d - 1 - ((1 << p) - 1) % d) // d, p - n_
+
+
 def _is_i128(t):
     return _is_int(t) and t.width == 128
 
@@ -2256,6 +2267,42 @@ class FnGen:
                 a.mov_rr(RAX, RCX)
                 a.alu("sub", RAX, RDX)
             return self.put_int(ins)
+        if w in (32, 64) and op in ("udiv", "urem") and c is not None and 1 < c < (1 << w):
+            # unsigned division by a constant (the digits of a number, a hash bucket): a multiply by its magic
+            # number and shifts, no div (tens of cycles). (an i32 is kept zero-extended: the 64-bit way holds)
+            self.int_into(RCX, ins.operands[0])
+            if c & (c - 1) == 0:
+                k = c.bit_length() - 1
+                a.mov_rr(RAX, RCX)
+                if op == "udiv":
+                    a.shift_imm("shr", RAX, k)
+                else:
+                    a.mov_imm(RDX, c - 1)
+                    a.alu("and", RAX, RDX)
+                return self.put_int(ins, clean=True)
+            M, sh = _udiv_magic(c)
+            a.mov_imm(RAX, M & ((1 << 64) - 1))
+            if a.pending is not None:
+                a.flush()
+            a.e(0x48, 0xF7, 0xE1)                           # mul rcx: rdx:rax = rax * rcx (unsigned)
+            if M < (1 << 64):
+                if sh:
+                    a.shift_imm("shr", RDX, sh)
+                a.mov_rr(RAX, RDX)
+            else:                                           # (a 65-bit magic: q = ((x - t) / 2 + t) >> (s - 1))
+                a.mov_rr(RAX, RCX)
+                a.alu("sub", RAX, RDX)
+                a.shift_imm("shr", RAX, 1)
+                a.alu("add", RAX, RDX)
+                if sh > 1:
+                    a.shift_imm("shr", RAX, sh - 1)
+            if op == "urem":
+                a.mov_imm(RDX, c)
+                a.imul(RAX, RDX)
+                a.mov_rr(RDX, RAX)
+                a.mov_rr(RAX, RCX)
+                a.alu("sub", RAX, RDX)
+            return self.put_int(ins, clean=True)
         if w == 64 and op in ("shl", "lshr", "ashr") and c is not None and 0 <= c < 64:
             d = self.dest(ins, "i")                         # in the result's own register
             self.int_into(d, ins.operands[0])
