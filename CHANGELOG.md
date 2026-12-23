@@ -125,6 +125,11 @@
 - ANX x64: an address `p + i * size` is one `lea` into its own register, and a store keeps its pointer where it
   is (no copy to rdx). Value slots of Apsi functions are marked for ANX (`A_FRAME_SLOTS`): a load of one is reused
   across calls that are not given a pointer into it. Binary-tree program: 110.2 M to 104.7 M instructions.
+- ANX x64: C's `fmin` / `fmax` inline (no call, no registers saved around it), `c ? x : y` of the two compared
+  doubles is one `minsd` / `maxsd`, other double selects take no branch, and the if-conversion of short branches
+  is always kept (the code-size estimate cannot see unpredictable branches). benchmarks/heavy/heavy.c built by
+  ANX against gcc -O2 on the same machine: levenshtein 920 ms to 445-510 ms (gcc 496-625), k-means 162 ms to
+  84-117 ms (gcc 74-102).
 - Objects are made in one allocation with the dict of their fields inside them (the GC marks the dict through
   its object). Binary-tree program: 136.0 M instructions to 110.2 M, 0.346 s against CPython's 0.274 s (it was
   1.07 s at the start of this version's work).

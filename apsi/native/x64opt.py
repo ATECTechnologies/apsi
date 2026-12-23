@@ -2658,8 +2658,11 @@ def if_convert(f, limit=6, checks_ok=False):
         if j is h or any(x is j for s in sides for x, _ in s[0]):
             continue
         n = sum(len(x.instructions) - 1 for s in sides for x, _ in s[0])
-        if n == 0 or n > limit:
+        if n > limit:
             continue
+        if n == 0 and not any(i.opname == "phi" for i in j.instructions):
+            continue                                  # (nothing chosen: `if (d < best) {best = d; at = c;}` is
+                                                      # all phis, and becomes two selects)
         if not checks_ok and any(ck for s in sides for _, ck in s[0]):
             continue                                  # (combined checks cost more than the branch saves here)
         ends = [s[0][-1][0] if s[0] else h for s in sides]

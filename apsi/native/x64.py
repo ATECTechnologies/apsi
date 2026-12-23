@@ -162,6 +162,13 @@ def _sdiv_magic(d):
     return (m - (1 << 64) if m >= 1 << 63 else m), p - 64
 
 
+def _inline_fminmax(i):
+    """a call of C's fmin / fmax on doubles: done inline (op_call), so it is no call for the registers"""
+    f = getattr(i, "callee", None)
+    return i.opname == "call" and _tn(f) == "Function" and f.name in ("fmin", "fmax") and \
+        len(i.operands) == 2 and all(_is_dbl(x.type) for x in i.operands) and _is_dbl(i.type)
+
+
 def _udiv_magic(d):
     """(M, s) for unsigned 64-bit division by d > 2, not a power of two: q = hi(M * n) >> s when M < 2^64, else
     the 65-bit form (Hacker's Delight 10-8)"""
@@ -1299,7 +1306,7 @@ class FnGen:
             _tn(i.callee) == "Function" and i.callee.name.split(".")[0] == "llvm" and len(i.callee.name.split(".")) > 1
             and (i.callee.name.split(".")[1] in ("sadd", "ssub", "smul", "uadd", "usub", "umul", "sqrt", "fabs",
                                                  "lifetime", "assume")
-                 or i.callee.name.startswith(_VEC_INTR)))]
+                 or i.callee.name.startswith(_VEC_INTR))) and not _inline_fminmax(i)]
         cand = {}
         for bb in blocks:
             for ins in bb.instructions:
@@ -1960,7 +1967,8 @@ class FnGen:
         """llvm.sqrt / llvm.fabs on a double: done inline, no call"""
         f = ins.callee
         n = f.name if _tn(f) == "Function" else ""
-        return n.startswith("llvm.") and n.split(".")[1:2] in (["sqrt"], ["fabs"]) and _is_dbl(ins.type)
+        return (n.startswith("llvm.") and n.split(".")[1:2] in (["sqrt"], ["fabs"]) and _is_dbl(ins.type)) or \
+            _inline_fminmax(ins)
 
     def _arg_regs(self):
         return set(INT_REGS_WIN[:4] if self.win else INT_REGS_SYSV[:6]) | {RAX}
@@ -2872,6 +2880,27 @@ class FnGen:
             a.alu("test", RDX, RDX)
             a.cmov(CC["e"], RAX, RCX)
             return self.put_int(ins, clean=True)
+        if _is_dbl(ins.type) and getattr(cond, "opname", None) == "fcmp" and cond.op in ("olt", "ogt") and \
+                {id(cond.operands[0]), id(cond.operands[1])} == {id(x), id(y)} and x is not y:
+            # c ? x : y of the two compared doubles: a min or a max, exactly (minsd gives its second operand when
+            # the two are not ordered, as the select does)
+            lo = (cond.op == "olt") == (cond.operands[0] is x)    # (x < y ? x : y) or (y > x ? x : y): the min
+            self.dbl_into(1, y)
+            self.dbl_into(0, x)
+            a.sse("min" if lo else "max", 0, 1)
+            self.last = None
+            return self.put_dbl(ins)
+        if _is_dbl(ins.type):                         # no branch (the condition is often unpredictable): the
+            self.dbl_into(0, y)                           # two doubles' bits chosen by cmov
+            self.dbl_into(1, x)
+            a._rr([0x0F, 0x7E], 0, RCX, w=True, pre=(0x66,))   # movq rcx, xmm0 (y)
+            a._rr([0x0F, 0x7E], 1, RAX, w=True, pre=(0x66,))   # movq rax, xmm1 (x)
+            self.int_into(RDX, cond)
+            a.alu("test", RDX, RDX)
+            a.cmov(CC["e"], RAX, RCX)
+            a._rr([0x0F, 0x6E], 0, RAX, w=True, pre=(0x66,))   # movq xmm0, rax
+            self.last = None
+            return self.put_dbl(ins)
         if _is_fp(ins.type):
             l1 = self.newlab()
             self.int_into(RDX, cond)
@@ -3817,6 +3846,18 @@ class FnGen:
             return self.intrinsic(ins, name, args)
         if name == "memset" and len(args) == 3 and self.zero_fill(ins, args):
             return
+        if name in ("fmin", "fmax") and len(args) == 2 and all(_is_dbl(x.type) for x in args) and _is_dbl(ins.type):
+            # C's fmin / fmax, inline: a NaN y gives x (ucomisd y, y sets PF), otherwise minsd / maxsd, which give y
+            # when x is NaN; no call, no registers saved around one
+            self.dbl_into(1, args[1])
+            self.dbl_into(0, args[0])
+            a._rr([0x0F, 0x2E], 1, 1, w=False, pre=(0x66,))  # ucomisd xmm1, xmm1
+            a.e(0x7A, 0)                                       # jp over the min
+            at = len(a.b)
+            a.sse("min" if name == "fmin" else "max", 0, 1)
+            a.b[at - 1] = len(a.b) - at
+            self.last = None
+            return self.put_dbl(ins, 0)
         if id(f) in self.internal and id(f) in self.cconv:   # one of the module's functions, numbers only:
             return self.c_call(name, args, ins, label=self.internal[id(f)])   # arguments in registers
         if id(f) in self.internal:                            # one of the module's functions: our convention
@@ -5061,7 +5102,8 @@ def _pick(module, f, g, bodies, win, labels, avx, cconv):
     """passes help one function and hurt another (their effects do not add up): with each optional pass that
     changed g left out in turn, the version with the cheapest estimated loops is kept (ties: all passes)"""
     from .x64opt import convert, loop_depths, optimize
-    tried = sorted(getattr(g, "optional_done", ()))
+    tried = sorted(x for x in getattr(g, "optional_done", ()) if x != "if_convert")   # (branchless choices are kept:
+    # code size says nothing of the branches the processor cannot predict, as the nearest of k centres)
     if not tried or not any(loop_depths(g).values()):
         return g
     best, best_cost = g, _cost(module, f, g, win, labels, avx, cconv)
