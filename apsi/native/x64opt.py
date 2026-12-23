@@ -294,7 +294,21 @@ def sx(c, w):
 
 # ---------------------------------------------------------------------------------------------- dominators
 def dominators(f):
-    """(idom: {id(block): block or None}, order: reverse postorder blocks) of the blocks reachable from entry"""
+    """(idom: {id(block): block or None}, order: reverse postorder blocks) of the blocks reachable from entry;
+    kept on f while its blocks and edges stay the same (several passes in a row ask for them)"""
+    sig = tuple((b, tuple(succs(b))) for b in f.blocks)
+    memo = getattr(f, "_dom_memo", None)
+    if memo is not None and memo[0] == sig:
+        return dict(memo[1]), list(memo[2])
+    idom, rpo = _dominators(f)
+    try:
+        f._dom_memo = (sig, dict(idom), list(rpo))
+    except AttributeError:
+        pass
+    return idom, rpo
+
+
+def _dominators(f):
     entry = f.blocks[0]
     seen, post = set(), []
     stack = [(entry, iter(succs(entry)))]

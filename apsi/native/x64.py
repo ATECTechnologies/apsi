@@ -4706,16 +4706,18 @@ def _prep(module, win, opt):
         for _, tgt, _ in getattr(gv, "_anx_relocs", []):
             if _tn(tgt) == "Function" and getattr(tgt, "blocks", None):
                 addr_taken.add(id(tgt))
+    called = set()
     for f in fns:                                             # (a called function counts too, as it always did:
         for b in f.blocks:                                    # the C convention between the module's functions)
             for i in b.instructions:
                 ops = [v for v, _ in i.incomings] if i.opname == "phi" else list(i.operands)
-                if i.opname == "call" and getattr(i, "callee", None) is not None:
-                    ops.append(i.callee)
+                c = getattr(i, "callee", None) if i.opname == "call" else None
                 for o in ops:
                     if _tn(o) == "Function" and getattr(o, "blocks", None):
-                        addr_taken.add(id(o))
-    cconv = set(addr_taken)
+                        (called if o is c else addr_taken).add(id(o))
+                if c is not None and _tn(c) == "Function" and getattr(c, "blocks", None):
+                    called.add(id(c))
+    cconv = set(addr_taken) | called
     for f in fns:
         if getattr(getattr(f, "function_type", None), "var_arg", False) or f.linkage not in ("internal", "private") \
                 or _regs_only(f, win):
