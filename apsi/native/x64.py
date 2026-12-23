@@ -587,7 +587,9 @@ class Asm:
 _RIP = os.environ.get("APSI_X64_RIP", "1") == "1"
 _PRESET = os.environ.get("APSI_X64_PRESET", "1") == "1"         # a struct result's fields straight from rax / rdx                # static data addressed from rip
 _MOVE_COAL = os.environ.get("APSI_X64_MOVE_COAL", "1") == "1"   # a move's result in its source's register
-_MOVES = ("zext", "trunc", "ptrtoint", "inttoptr", "bitcast", "freeze")
+_MOVES = ("zext", "trunc", "ptrtoint", "inttoptr", "bitcast", "freeze",
+          "add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr")   # (an operation: its first operand's)
+_CALLEE_SPILL = os.environ.get("APSI_X64_CALLEE_POOL", "1") == "1"
 _SHARE = os.environ.get("APSI_X64_SHARE_SLOTS", "1") == "1"      # values whose ranges do not overlap: one slot
 _SHARE_MAX = int(os.environ.get("APSI_X64_SHARE_MAX", "6000"))    # (instructions: liveness of every value costs)
 
@@ -851,6 +853,9 @@ class FnGen:
     def sext(self, r, w):
         if w >= 64:
             return
+        if w in (8, 16, 32):                                  # movsx / movsxd r, r: one instruction
+            self.a.raw_rr({32: [0x63], 16: [0x0F, 0xBF], 8: [0x0F, 0xBE]}[w], r, r, w=True)
+            return
         self.a.shift_imm("shl", r, 64 - w)
         self.a.shift_imm("sar", r, 64 - w)
 
@@ -1055,13 +1060,16 @@ class FnGen:
                 if g.opname != "getelementptr" or id(g) in self.addr or id(g) in self.k:
                     continue
                 us = users.get(id(g), [])
-                if not us or any(b is not bb or kk <= k or not (
+                const_off = all(self.const_of(ix) is not None for ix in list(g.indices)[1:]) and \
+                    self.const_of(list(g.indices)[0]) is not None
+                if not us or any((not const_off and (b is not bb or kk <= k)) or not (
                         (u.opname in ("load", "load atomic") and u.operands[0] is g) or
                         (u.opname == "store" and u.operands[1] is g and u.operands[0] is not g))
                         or not (_scalar_int(u.type if u.opname != "store" else u.operands[0].type)
                                 or _is_fp(u.type if u.opname != "store" else u.operands[0].type))
                         for u, b, kk in us):
-                    continue
+                    continue                          # (a constant offset: its loads and stores anywhere use
+                                                      # [base + offset], the base kept alive to them)
                 t = g.source_etype if hasattr(g, "source_etype") else g.pointer.type.pointee
                 idxs = list(g.indices)
                 try:
@@ -1102,7 +1110,7 @@ class FnGen:
                         if -(1 << 31) < d2 < (1 << 31):
                             self.addfold.add(id(var))
                             disp, var = d2, var.operands[0]
-                last = max(kk for _, _, kk in us)
+                last = max([kk for _, b, kk in us if b is bb] or [k])
                 self.agep[id(g)] = (g.pointer, var, scale, disp, last)
 
     def rip_global(self, v):
@@ -1348,7 +1356,14 @@ class FnGen:
                     at = start[id(bb)] + self.agep[id(ins)][4]
                 if id(ins) in self.addfold:                 # (folded into such an address)
                     at = end[id(bb)]
-                for v in ins.operands:
+                ops = list(ins.operands)
+                for v in ins.operands:                      # an address folded into this load / store: its base is
+                    ag = self.agep.get(id(v))               # read here (where the getelementptr is not)
+                    if ag is not None:
+                        ops.append(ag[0])
+                        if ag[1] is not None:
+                            ops.append(ag[1])
+                for v in ops:
                     if id(v) in allv:
                         use_at.setdefault(id(v), []).append(at)
                         if id(v) not in defined:
@@ -1534,6 +1549,9 @@ class FnGen:
                 r = [r for r in free["i"] if r in (10, 11)][-1]          # argument register, no save)
                 free["i"].remove(r)
                 free["i"].append(r)
+            if kind == "i" and not free["i"] and free["c"] and _CALLEE_SPILL:
+                kind = "c"                             # (the scratch registers taken: a callee-saved one, saved
+                                                       # once in the prologue, rather than the frame)
             cls_of[k] = kind
             rk = "x" if kind == "x" else "i"
             if free[kind]:
@@ -2179,7 +2197,27 @@ class FnGen:
         if not _is_int(t):
             raise Unsupported(f"{op} on {t}")
         w = t.width
-        if w == 64 and op in ("add", "sub", "and", "or", "xor", "mul"):
+        if w == 32 and op in ("shl", "lshr", "ashr") and self.const_of(ins.operands[1]) is not None and \
+                0 <= self.const_of(ins.operands[1]) < 32:
+            # a 32-bit shift by a constant: the 32-bit instruction on the result's register (its top half cleared)
+            k = self.const_of(ins.operands[1])
+            d = self.dest(ins, "i")
+            wx = self.where(ins.operands[0], "i")
+            if wx is not None and wx[0] == "reg":
+                if wx[1] != d:
+                    a.raw_rr([0x8B], d, wx[1], w=False)
+            elif wx is not None and wx[0] == "mem":
+                a.load(d, RBP, wx[1], 4)
+            else:
+                self.int_into(d, ins.operands[0])
+            if k:
+                a.raw_rr([0xC1], {"shl": 4, "lshr": 5, "ashr": 7}[op], d, w=False)
+                a.b.append(k)
+            elif wx is None or wx[0] != "mem":
+                a.raw_rr([0x8B], d, d, w=False)
+            return self.put_int(ins, r=d, clean=True)
+        if w in (32, 64) and op in ("add", "sub", "and", "or", "xor", "mul"):
+            W = w == 64                                   # (32 bits: the 32-bit instructions, which clear the top)
             x, y = ins.operands
             wx, wy = self.where(x, "i"), self.where(y, "i")
             if op in ("add", "and", "or", "xor", "mul") and wx is not None and wx[0] == "imm" and \
@@ -2193,39 +2231,46 @@ class FnGen:
                     x, y, wx, wy = y, x, wy, wx
             if wx is not None and wx[0] == "reg":
                 if wx[1] != d:
-                    a.mov_rr(d, wx[1])
+                    a.raw_rr([0x8B], d, wx[1], w=W)
             elif wx is not None and wx[0] == "mem":
-                a.load(d, RBP, wx[1])
+                a.load(d, RBP, wx[1], 8 if W else 4)
             else:
                 self.int_into(d, x)
             if wy is not None and wy[0] == "imm" and op != "mul":
                 if wy[1] != 0 or op in ("and",):
-                    a.alu_imm(op, d, wy[1])
+                    a.raw_rr([0x81], {"add": 0, "or": 1, "and": 4, "sub": 5, "xor": 6}[op], d, w=W)
+                    a.b.extend(struct.pack("<i", wy[1] if W else (wy[1] - (1 << 32) if wy[1] >= 1 << 31 else wy[1])))
+                elif not W:
+                    a.raw_rr([0x8B], d, d, w=False)          # (x + 0: the top half still cleared)
             elif wy is not None and wy[0] == "imm":                 # x * constant: a shift, or imul d, d, imm32
-                c_ = wy[1]
+                c_ = wy[1] if W else (wy[1] - (1 << 32) if wy[1] >= 1 << 31 else wy[1])
                 if c_ > 0 and c_ & (c_ - 1) == 0:
                     if c_ > 1:
-                        a.shift_imm("shl", d, c_.bit_length() - 1)
+                        a.raw_rr([0xC1], 4, d, w=W)
+                        a.b.append(c_.bit_length() - 1)
+                    elif not W:
+                        a.raw_rr([0x8B], d, d, w=False)
                 else:
-                    a.raw_rr([0x69], d, d)
+                    a.raw_rr([0x69], d, d, w=W)
                     a.b.extend(struct.pack("<i", c_))
             elif wy is not None and wy[0] == "reg":
                 if op == "mul":
-                    a.imul(d, wy[1])
+                    a.raw_rr([0x0F, 0xAF], d, wy[1], w=W)
                 else:
-                    a.alu(op, d, wy[1])
+                    a.raw_rr([{"add": 0x01, "or": 0x09, "and": 0x21, "sub": 0x29, "xor": 0x31}[op]], wy[1], d, w=W)
             elif wy is not None and wy[0] == "mem":
                 if op == "mul":
-                    a.imul_m(d, RBP, wy[1])
+                    a.raw_rm([0x0F, 0xAF], d, RBP, wy[1], w=W)
                 else:
-                    a.alu_m(op, d, RBP, wy[1])
+                    a.raw_rm([{"add": 0x03, "or": 0x0B, "and": 0x23, "sub": 0x2B, "xor": 0x33}[op]], d, RBP, wy[1],
+                             w=W)
             else:
                 r = next(q for q in (RCX, RDX, RAX) if q != d)
                 self.int_into(r, y)
                 if op == "mul":
-                    a.imul(d, r)
+                    a.raw_rr([0x0F, 0xAF], d, r, w=W)
                 else:
-                    a.alu(op, d, r)
+                    a.raw_rr([{"add": 0x01, "or": 0x09, "and": 0x21, "sub": 0x29, "xor": 0x31}[op]], r, d, w=W)
             return self.put_int(ins, r=d, clean=True)
         c = self.const_of(ins.operands[1])
         if w == 64 and op in ("sdiv", "srem") and c is not None and 1 < c < (1 << 62) and c & (c - 1) == 0:

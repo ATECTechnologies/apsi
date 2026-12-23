@@ -144,6 +144,7 @@ static void mark_obj(AObj *o) {
         }
         case O_DICT: case O_SET: {
             ADict *d = (ADict *)o;
+            if (d->owner) { o->mark = 0; o = d->owner; continue; }   /* (an object's own fields: the object) */
             for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { mark(d->e[i].k); mark(d->e[i].v); }
             return;
         }
@@ -164,7 +165,15 @@ static void mark_obj(AObj *o) {
             o = (AObj *)c->base;
             continue;
         }
-        case O_INST: { AInst *s = (AInst *)o; mark_obj((AObj *)s->cls); o = (AObj *)s->attrs; continue; }
+        case O_INST: {
+            AInst *s = (AInst *)o; mark_obj((AObj *)s->cls);
+            ADict *d = s->attrs;
+            if (d->owner == o) {                       /* its fields' dict, made inside it: marked through it */
+                for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { mark(d->e[i].k); mark(d->e[i].v); }
+                return;
+            }
+            o = (AObj *)d; continue;
+        }
         case O_BOUND: { ABound *b = (ABound *)o; mark(b->self); mark(b->fn); return; }
         case O_BUILTIN: mark(((ABuiltin *)o)->self); return;
         case O_ITER: { AIter *it = (AIter *)o; mark(it->src); mark(it->aux); return; }
@@ -186,6 +195,11 @@ static void free_obj(AObj *o) {
     switch (o->kind) {
     case O_LIST: case O_TUPLE: free(((AList *)o)->v); break;
     case O_DICT: case O_SET: { ADict *d = (ADict *)o; if (d->e != d->ie) free(d->e); if (d->idx != d->iidx) free(d->idx); break; }
+    case O_INST: {                                     /* the fields' dict made inside it: its tables */
+        ADict *d = ((AInst *)o)->attrs;
+        if (d && d->owner == o) { if (d->e != d->ie) free(d->e); if (d->idx != d->iidx) free(d->idx); }
+        break;
+    }
     case O_FUNC: free(((AFunc *)o)->cells); free(((AFunc *)o)->defaults); break;
     case O_CLASS: free(((AClass *)o)->fields); free(((AClass *)o)->mro); free(((AClass *)o)->bases); break;
     case O_GEN: gen_free((struct AGen *)o); break;
@@ -599,8 +613,13 @@ AV a_class(const char *name, AV base, int is_struct, int nfields, const char **f
     return a_obj(c);
 }
 static AV new_inst(AClass *c) {
-    AInst *s = (AInst *)a_alloc(sizeof(AInst), O_INST);
-    s->cls = c; s->attrs = new_dict(O_DICT);
+    /* the object and the dict of its fields in one allocation (one pool block): one allocation per object */
+    AInst *s = (AInst *)a_alloc(sizeof(AInst) + sizeof(ADict), O_INST);
+    ADict *fd = (ADict *)(s + 1);
+    fd->h.kind = O_DICT; fd->owner = (AObj *)s;
+    fd->cap = 4; fd->e = fd->ie; fd->icap = 8; fd->idx = fd->iidx;
+    for (int i = 0; i < 8; i++) fd->iidx[i] = -1;
+    s->cls = c; s->attrs = fd;
     if (c->ntmpl > 0) {                                /* places for the fields its objects set, in their order */
         ADict *d = s->attrs;
         for (int j = 0; j < c->ntmpl; j++) {

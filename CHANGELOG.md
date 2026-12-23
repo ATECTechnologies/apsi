@@ -115,6 +115,16 @@
   `pqc.seal` of 1 KB 3,022 us to 729 us, `pqc.open` 1,822 us to 632 us. Checked against the old code on 3,000
   random keys and points (low-order and non-canonical points among them) and RFC 7748's vector; tests/test_pqc.py
   passes.
+- ANX x64 code, closer to GCC's (measured on the same kernels, ANX object linked with the same main, gcc -O2 for
+  the other): 32-bit integer arithmetic and shifts in the 32-bit instructions (no copies through rax / rcx, no
+  masks), sign extension in one `movsx`, an operation's result in its first operand's register when that dies
+  there, the callee-saved registers used for ordinary values when the scratch ones are taken, and constant-offset
+  addresses folded into every load and store that uses them (the base kept, not each address). ML-KEM NTT and
+  inverse: 12.4 us before, 6.2 us after (gcc -O2: 4.5 us); X25519 76 us (gcc 82 us); ML-KEM-512 key pair in a built
+  program 118 us to 44 us.
+- Objects are made in one allocation with the dict of their fields inside them (the GC marks the dict through
+  its object). Binary-tree program: 136.0 M instructions to 110.2 M, 0.346 s against CPython's 0.274 s (it was
+  1.07 s at the start of this version's work).
 - ANX x64 divides unsigned numbers by a constant with a multiply by its magic number (as it did for signed ones),
   not `div` (tens of cycles): writing a number's digits, hash buckets. f-strings of a few parts write the digits
   of an int straight into the new string. 200,000 `f"item-{i}"` and a join: 17 ms to 14 ms (best of 5).
