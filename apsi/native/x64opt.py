@@ -1432,7 +1432,8 @@ def _key(i):
     for v in i.operands:
         if isinstance(v, Constant):
             c = v.constant
-            ops.append(("k", str(v.type), c if isinstance(c, (int, float, type(None))) else id(v)))
+            ops.append(("k", str(v.type), repr(c) if isinstance(c, float) else      # (-0.0 is not 0.0)
+                        c if isinstance(c, (int, type(None))) else id(v)))
         else:
             ops.append(("v", id(v)))
     if i.opname in ("add", "mul", "and", "or", "xor", "fadd", "fmul") and len(ops) == 2:

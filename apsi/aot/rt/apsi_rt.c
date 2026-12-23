@@ -3654,8 +3654,54 @@ static int typed_kind(AV *k, int64_t n) {         /* 1 floats, 2 ints, 3 strings
     }
     return kind;
 }
+/* numbers sorted by their own value (no key): their 64 bits made to order as unsigned numbers and sorted by
+   their digits (radix, 11 bits at a time, a pass left out when every number has the same digit there) - a few
+   passes over the array instead of n log n comparisons. Equal numbers are the same value, so the order among them
+   cannot show; -0.0 next to 0.0 could, so a list holding -0.0 keeps the merge sort. */
+static int radix_numbers(AList *l, int kind, int rev) {
+    int64_t n = l->len;
+    if (n < 64) return 0;
+    uint64_t *a = (uint64_t *)malloc(sizeof(uint64_t) * (size_t)n * 2), *b;
+    if (!a) return 0;
+    b = a + n;
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t u = (uint64_t)l->v[i].i;
+        if (kind == 1) {
+            if (u == 0x8000000000000000ull) { free(a); return 0; }     /* -0.0 */
+            u = (u >> 63) ? ~u : (u | 0x8000000000000000ull);
+        } else u ^= 0x8000000000000000ull;
+        a[i] = u;
+    }
+    int64_t (*cnt)[2048] = (int64_t (*)[2048])calloc(6 * 2048, sizeof(int64_t));   /* (threads sort too) */
+    if (!cnt) { free(a); return 0; }
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t u = a[i];
+        for (int d = 0; d < 6; d++) cnt[d][(u >> (11 * d)) & 2047]++;
+    }
+    for (int d = 0; d < 6; d++) {
+        int64_t *c = cnt[d];
+        if (c[(a[0] >> (11 * d)) & 2047] == n) continue;            /* (all the same digit: nothing to do) */
+        int64_t sum = 0;
+        for (int k = 0; k < 2048; k++) { int64_t t = c[k]; c[k] = sum; sum += t; }
+        for (int64_t i = 0; i < n; i++) { uint64_t u = a[i]; b[c[(u >> (11 * d)) & 2047]++] = u; }
+        uint64_t *t = a; a = b; b = t;
+    }
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t u = a[rev ? n - 1 - i : i];
+        if (kind == 1) { u = (u >> 63) ? (u & 0x7FFFFFFFFFFFFFFFull) : ~u; l->v[i].tw = T_FLOAT; }
+        else { u ^= 0x8000000000000000ull; l->v[i].tw = T_INT; }
+        l->v[i].i = (int64_t)u;
+    }
+    free(a < b ? a : b);
+    free(cnt);
+    return 1;
+}
 static void sort_list(AList *l, AV key, int rev) {
     int64_t n = l->len;
+    if (key.t == T_NONE && n >= 64) {
+        int kind = typed_kind(l->v, n);
+        if ((kind == 1 || kind == 2) && radix_numbers(l, kind, rev)) return;
+    }
     int sp = a_ntmp; A_PUSH(a_obj(l));
     AList *keys = new_list(n, O_LIST); A_PUSH(a_obj(keys));     /* keys survive the key calls */
     for (int64_t i = 0; i < n; i++) keys->v[i] = A_NONE;

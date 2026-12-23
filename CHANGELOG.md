@@ -110,6 +110,8 @@
   from rax / rdx straight to where its fields are read. Binary-tree program: 143.9 M instructions, now 137.1 M.
 - `self.a, self.b = a, b` with locals or constants on the right sets the attributes straight from them (no
   copies first: setting an attribute cannot change a local). 137.1 M to 136.0 M on the binary-tree program.
+- `sorted()` / `.sort()` of numbers with no key: their bits sorted by digits (radix), not compared n log n
+  times. 300,000 floats: 68-74 ms before, 23 ms after (CPython 68 ms on the same machine).
 - ANX keeps the machine code of each function between builds (`~/.apsi/native-cache/fn`; `APSI_X64_FNCACHE=0`
   turns it off): a function is compiled again only when its text, or the text of a function it can inline,
   changed. A converted 40-line program built again after a one-line edit: 1.04 s (8 s before, every function
@@ -126,6 +128,8 @@
 ### Fixed
 - An exception class of your own made from a built-in one (`class Plain(ValueError)`) has the built-in
   kind in machine code too (`e.kind` is `ValueError`, as with the Python host).
+- `[-0.0, 0.0]` printed `[-0.0, -0.0]` in machine code: ANX's value numbering took -0.0 and 0.0 for the same
+  constant. Now they stay apart (`sorted([-0.0, 0.0, -0.0])` keeps its order, as Python).
 - `for` / `while` ... `else`: the else part was dropped in machine code.
 - The self-hosted compiler writes the same C as the reference again (top-level loops as functions): 394 of 394.
 - Sets compare as subsets (`<`, `<=`, `>`, `>=`) in the own runtime, as in Python.
