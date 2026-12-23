@@ -127,6 +127,9 @@ def split_c(c, parts):
         mi = lines.index("int main(int argc, char **argv) {")
     except ValueError:
         return None
+    emb = "/* files built into the program (apsi build: the files it names) */"
+    if emb in lines[cut + 1:mi]:                 # (the built-in files, just before main: they go with main)
+        mi = lines.index(emb, cut + 1)
     head, body, main = lines[:cut + 1], lines[cut + 1:mi], lines[mi:]
     # the program's arrays: G K M, and MO (module objects of import "file" as m) - defined once, declared in
     # every unit (a unit of its own MO would give each part other module objects, and only one is a GC root)
@@ -186,7 +189,8 @@ def split_c(c, parts):
     unit0 = with_protos(defs + main)
     size = sum(len(f) for f in funcs)
     # at least one part per core, and parts of about 1500 lines: an edit rebuilds only the part it is in
-    parts = max(parts, min(64, size // 1500))
+    most = int(os.environ.get("APSI_ANX_PARTS_MAX", "64") or 64)   # (more, smaller parts: less memory each)
+    parts = max(parts, min(most, size // 1500))
     per = max(1, size // max(1, parts) + 1)
     units, chunk, n = [], [], 0
     for f in funcs:
@@ -341,7 +345,10 @@ def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
                     shutil.copy2(cached, out)
                     LAST_REPORT.append(("program and link (ANX)", "from the cache", _t.perf_counter() - t0))
                 else:
-                    plain = all(x.lower().endswith((".o", ".obj")) for x in extra)   # (machine-code objects only)
+                    # (machine-code objects only; or a program so large that one unit would not fit in memory:
+                    # 266k lines of C took more than 8 GB in one piece, under 1 GB in 61)
+                    plain = all(x.lower().endswith((".o", ".obj")) for x in extra) or \
+                        c.count("\n") > 50000 or os.environ.get("APSI_ANX_SPLIT") == "1"
                     units = None if not plain or c.count("\n") < 2500 else split_c(c, max(2, min(16, os.cpu_count() or 2)))
                     AB.build_exe(cfile, out, extra, _cache_root(), LAST_REPORT, units, quick=opt != "-O3")
                     LAST_REPORT.append(("program and link (ANX)", "rebuilt", _t.perf_counter() - t0))

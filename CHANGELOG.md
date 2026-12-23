@@ -130,6 +130,23 @@
   is always kept (the code-size estimate cannot see unpredictable branches). benchmarks/heavy/heavy.c built by
   ANX against gcc -O2 on the same machine: levenshtein 920 ms to 445-510 ms (gcc 496-625), k-means 162 ms to
   84-117 ms (gcc 74-102).
+- AVX-512 matrix kernel, second round: A's element broadcast once into a register for both FMAs of its row
+  (18 loads per step before: past two a cycle), two k steps per turn, a one-vector form for a narrow last panel,
+  and every tile written into C by the kernel itself, edges included (the last vector masked with k1, only the
+  tile's rows): no copy of the sums through memory and C. One core, same VM, GFLOP/s before / now: float64
+  n=512 56-59 / 69-74, n=256 58-62 / 64-73; float32 n=512 138-144 / 139-155, n=127 68 / 82-84, n=100 59-63 /
+  66-70, n=48 28-31 / 38. Small odd sizes (31, 33, 65) and float32 below 100 are still behind numpy here
+  (numpy 2.5 / OpenBLAS: float32 n=33 48, n=48 74, n=100 93-97).
+- ANX x64: a call's argument that is dead after the call goes in any scratch register that call does not put
+  an argument in (r10 / r11 only before), instead of a callee-saved register or the frame.
+- ANX builds of very large programs (more than 50,000 lines of C) are split into parts even when they bring C
+  files of their own; the split also takes the files built into a program (`apsi build` embedding). apsi_native
+  for Windows (266,000 lines of C) needed more than 8 GB as one part and under 1 GB as 61. `APSI_ANX_PROCS=N`:
+  at most N compilers at once; `APSI_ANX_PARTS_MAX`: the most parts (64).
+- Fixed: `apsi_native.exe` (the build with no Python) stopped on Windows with "cannot find the header <stdint.h>"
+  although its headers were beside it. It found them through an environment variable it set itself, and on
+  Windows that value was not read back. ANX's headers now go to the compiler by name, `setenv` / `os.environ[...]
+  = ...` also set the process's own copy on Windows (SetEnvironmentVariableA), and `getenv` falls back to it.
 - PINNs (`use pinn`) in native programs: the whole network in one runtime operation. `__taylor_mlp(x, [W0, b0,
   ...], act)` carries values, first and second derivatives along each input through every layer and back in a few
   matrix products, with the activation's derivatives kept from the forward pass. The example of docs/PINN.md

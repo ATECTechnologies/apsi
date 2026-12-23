@@ -254,13 +254,15 @@ class Gen:
             self.const_init(kid, f[1], data, off + f[2], relocs)
 
     def _gemm_kind(self, e):
-        """the element size of an ANX matrix builtin: 8 double, 4 float; 40 / 36: the same with 512-bit vectors"""
+        """the element size of an ANX matrix builtin: 8 double, 4 float; 40 / 36: the same with 512-bit vectors
+        (140 / 136: one 512-bit vector of columns)"""
         try:
             v = int(self.const_value(e))
         except Exception:                                     # noqa: BLE001 - not a constant: as before
             es = self.expr(e)
             v = es.constant if isinstance(es, ir.Constant) else 4
-        return {8: "d", 4: "f", 40: "zd", 36: "zf"}.get(v, "f")
+        return {8: "d", 4: "f", 40: "zd", 36: "zf", 140: "zd1", 136: "zf1", 340: "zdm1", 336: "zfm1",
+                440: "zdm2", 436: "zfm2"}.get(v, "f")
 
     def const_value(self, e):
         from .parse import Parser

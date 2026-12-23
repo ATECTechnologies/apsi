@@ -85,7 +85,10 @@ static void sweep_some(long k) {
     }
 }
 static void sweep_all(void) { while (sweep_list) sweep_some(1L << 30); }
-void *a_alloc(size_t size, AKind kind) {
+static void *a_alloc_z(size_t size, AKind kind, size_t zero);
+void *a_alloc(size_t size, AKind kind) { return a_alloc_z(size, kind, (size_t)-1); }
+/* zero: how many leading bytes are cleared (the rest the caller fills; -1: all) */
+static void *a_alloc_z(size_t size, AKind kind, size_t zero) {
     AObj *o;
     if (sweep_list) sweep_some(16 + (long)(size >> 5));     /* in step with the bytes allocated: done well before the next collection */
     unsigned cls = size <= 16 * POOL_CLASSES ? (unsigned)((size + 15) / 16) : 0;
@@ -93,7 +96,8 @@ void *a_alloc(size_t size, AKind kind) {
     int slab = 0;
     if (cls) { o = pool_free[cls]; pool_free[cls] = o->gcnext; pool_n[cls]--; slab = o->slab; }
     else o = (AObj *)xmalloc(size);
-    memset(o, 0, cls ? cls * 16 : size);
+    size_t z = cls ? cls * 16 : size;
+    memset(o, 0, zero < z ? zero : z);
     o->slab = (uint8_t)slab;
     o->pool = (uint8_t)cls;
     o->kind = (uint8_t)kind;
@@ -614,9 +618,10 @@ AV a_class(const char *name, AV base, int is_struct, int nfields, const char **f
 }
 static AV new_inst(AClass *c) {
     /* the object and the dict of its fields in one allocation (one pool block): one allocation per object */
-    AInst *s = (AInst *)a_alloc(sizeof(AInst) + sizeof(ADict), O_INST);
+    /* (cleared up to the dict's entries: the entries in use are written below or when set, the index here) */
+    AInst *s = (AInst *)a_alloc_z(sizeof(AInst) + sizeof(ADict), O_INST, sizeof(AInst) + offsetof(ADict, ie));
     ADict *fd = (ADict *)(s + 1);
-    fd->h.kind = O_DICT; fd->owner = (AObj *)s;
+    fd->h.kind = O_DICT; fd->owner = (AObj *)s; fd->is_cls = 0;
     fd->cap = 4; fd->e = fd->ie; fd->icap = 8; fd->idx = fd->iidx;
     for (int i = 0; i < 8; i++) fd->iidx[i] = -1;
     s->cls = c; s->attrs = fd;
@@ -625,7 +630,7 @@ static AV new_inst(AClass *c) {
         for (int j = 0; j < c->ntmpl; j++) {
             ADEnt *e = &d->e[j];
             AStr *k = (AStr *)c->tmpl[j];
-            e->k.tw = T_OBJ; e->k.o = (AObj *)k; e->v.tw = A_RESERVED; e->hash = k->hash;
+            e->k.tw = T_OBJ; e->k.o = (AObj *)k; e->v.tw = A_RESERVED; e->v.i = 0; e->hash = k->hash; e->used = 0;
         }
         memcpy(d->iidx, c->tidx, sizeof d->iidx);       /* (the index as made once for the class) */
         d->nent = c->ntmpl;
@@ -4817,10 +4822,23 @@ static A_CC AV b_clock(int n, AV *a, ADict *kw, AV self) {
     struct timespec ts; timespec_get(&ts, TIME_UTC); static const int16_t sec[7] = {0, 0, 60, 0, 0, 0, 0};
     return a_qty((double)ts.tv_sec + ts.tv_nsec * 1e-9, sec, NULL, 1.0);       /* seconds, as in apsi run */
 }
-static A_CC AV b_getenv(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; const char *v = getenv(STR(a_to_str(a[0]))->s);
+/* getenv, and on Windows the process's own variables too: a value set by the program (setenv, os.environ[...]) may
+   live in another C runtime's copy than the one this getenv reads */
+static const char *env_get(const char *k) {
+    const char *v = getenv(k);
+#ifdef _WIN32
+    if (!v) {
+        static _Thread_local char buf[32768];
+        DWORD r = GetEnvironmentVariableA(k, buf, (DWORD)sizeof buf);
+        if (r > 0 && r < sizeof buf) v = buf;
+    }
+#endif
+    return v;
+}
+static A_CC AV b_getenv(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; const char *v = env_get(STR(a_to_str(a[0]))->s);
     if (strncmp(STR(a_to_str(a[0]))->s, "APSI_", 5)) a_env_check(STR(a_to_str(a[0]))->s);
     return v ? a_str(v) : (n > 1 ? a[1] : A_NONE); }
-static A_CC AV b_getenv_lib(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; const char *v = getenv(STR(a_to_str(a[0]))->s); return v ? a_str(v) : (n > 1 ? a[1] : A_NONE); }
+static A_CC AV b_getenv_lib(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; const char *v = env_get(STR(a_to_str(a[0]))->s); return v ? a_str(v) : (n > 1 ? a[1] : A_NONE); }
 static A_CC AV b_program_dir(int n, AV *a, ADict *kw, AV self) {      /* the folder of the program's source file */
     (void)n; (void)a; (void)kw; (void)self;
     const char *f = a_file; const char *cut = NULL;

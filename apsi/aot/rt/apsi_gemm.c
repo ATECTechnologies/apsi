@@ -180,7 +180,20 @@ enum { VL_##S = VB / (int)sizeof(T), NR_##S = 2 * VL_##S };                     
 static inline T at_a_##S(const GemmP *g, int64_t i, int64_t k) { const T *A = (const T *)g->A; return g->ta ? A[k * g->lda + i] : A[i * g->lda + k]; } \
 static inline T at_b_##S(const GemmP *g, int64_t k, int64_t j) { const T *B = (const T *)g->B; return g->tb ? B[j * g->ldb + k] : B[k * g->ldb + j]; } \
 static inline void kern_##S(int64_t kc, const T *a, const T *b, T *c, int64_t ldc, int mr, int nr, int add) {    \
+    if (ANX_KERNEL && mr == MR && nr == NR_##S) {         /* a whole tile: the kernel writes C itself (a packed  \
+        panel of B is B in place with rows NR apart): no copy of the sums through memory */                      \
+        __builtin_anx_gemmd(GKS(T), kc, a, b, (int64_t)NR_##S * (int64_t)sizeof(T), c, ldc * (int64_t)sizeof(T), add); \
+        return;                                                                                                   \
+    }                                                                                                             \
     VT c0[MR], c1[MR];                                                                                            \
+    if (ANX_KERNEL && VB == 64) {                         /* AVX-512: an edge tile written in place too: mr  \
+        rows, nr columns (the last vector masked), one vector when nr fits in one */                              \
+        int64_t lb = (int64_t)NR_##S * (int64_t)sizeof(T), lc = ldc * (int64_t)sizeof(T);                         \
+        int64_t how = add | (nr << 8) | (mr << 16);                                                               \
+        if (nr <= VL_##S) __builtin_anx_gemmd(GKS(T) + 300, kc, a, b, lb, c, lc, how);                            \
+        else __builtin_anx_gemmd(GKS(T) + 400, kc, a, b, lb, c, lc, how);                                         \
+        return;                                                                                                   \
+    }                                                                                                             \
     if (ANX_KERNEL) __builtin_anx_gemmk(GKS(T), kc, a, b, c0, c1);  /* ANX: its own machine code for this */ \
     else {                                                                                                        \
     for (int i = 0; i < MR; i++) { c0[i] = (VT){0}; c1[i] = (VT){0}; }                                            \
@@ -205,6 +218,11 @@ static inline void kern_##S(int64_t kc, const T *a, const T *b, T *c, int64_t ld
 static inline void kerns_##S(int64_t kc, const T *a, const T *b, int64_t ldb, T *c, int64_t ldc, int mr, int add) { \
     if (ANX_KERNEL && mr == MR) {                     /* a whole tile: the sums go straight to C */               \
         __builtin_anx_gemmd(GKS(T), kc, a, b, ldb * (int64_t)sizeof(T), c, ldc * (int64_t)sizeof(T), add); \
+        return;                                                                                                   \
+    }                                                                                                             \
+    if (ANX_KERNEL && VB == 64) {                     /* AVX-512: the first mr rows straight to C as well */     \
+        __builtin_anx_gemmd(GKS(T) + 400, kc, a, b, ldb * (int64_t)sizeof(T), c, ldc * (int64_t)sizeof(T),       \
+                            add | (NR_##S << 8) | (mr << 16));                                                    \
         return;                                                                                                   \
     }                                                                                                             \
     VT c0[MR], c1[MR];                                                                                            \

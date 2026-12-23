@@ -39,10 +39,14 @@ fn opt(argv, name, default):
 
 let HOST = "windows" if native_info().os == "windows" else "linux"
 
+let ANX_INC = []        # ANX's own C headers (<stdint.h> ...): the ones that came with this program
+
 fn compile_c_file(path, out, include_dirs, quick, target):
     # as apsi/aot/anx_build.compile_c_file (no AVX: the objects run on any x86-64)
     let win = target == "windows"
-    let m = anxc.compile_file(path, target=ctype.Target("windows") if win else none, include_dirs=include_dirs,
+    # (the headers' folder goes in by name: an environment variable set by this program is not seen by every
+    # runtime's os.environ.get, which failed with "cannot find the header <stdint.h>" on Windows)
+    let m = anxc.compile_file(path, target=ctype.Target("windows") if win else none, include_dirs=ANX_INC + include_dirs,
                               defines={"APSI_MS_ABI": 1} if win else {})
     var exported = {}
     for f in m.functions:
@@ -198,8 +202,13 @@ fn build(argv):
     let path = argv[1]
     let here = os.path.dirname(os.path.abspath(sys.argv[0]))
     # ANX's own C headers: the ones that came with this program
-    if os.path.isdir(os.path.join(here, "anxc", "include")):
-        os.environ["APSI_ANX_INCLUDE"] = os.path.join(here, "anxc", "include")
+    for inc in [os.path.join(here, "anxc", "include"), os.path.join(here, "include")]:
+        if os.path.isfile(os.path.join(inc, "stdint.h")) and len(ANX_INC) == 0:
+            ANX_INC.append(inc)
+            os.environ["APSI_ANX_INCLUDE"] = inc
+    if len(ANX_INC) == 0:
+        print(f"apsi_native: ANX's C headers are missing: {os.path.join(here, 'anxc', 'include')} (stdint.h ...)")
+        sys.exit(2)
     let aot = opt(argv, "--aot", os.path.join(here, "aot"))
     let home = os.environ.get("HOME") or os.environ.get("USERPROFILE") or "."   # (Windows: USERPROFILE)
     let cache = opt(argv, "--cache", os.path.join(home, ".apsi", "native-cache"))

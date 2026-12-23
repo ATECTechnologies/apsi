@@ -1845,10 +1845,15 @@ static const TEnt lib_globals[] = {
 BI(lb_gen_step) { (void)self; (void)kw; return a_gen_step(a[0], n > 1 ? a[1] : A_NONE); }
 BI(lb_is_coro) { (void)self; (void)kw; (void)n; return a_bool(a_is_coro(a[0])); }
 BI(lb_builtin) { (void)self; (void)kw; (void)n; return a_global_builtin(lib_str(a[0], "builtin")->s); }
+#ifdef _WIN32
+int __stdcall SetEnvironmentVariableA(const char *, const char *);   /* (kernel32) */
+#endif
 BI(lb_setenv) {
     (void)self; (void)kw; (void)n; const char *k = lib_str(a[0], "setenv")->s;
 #ifdef _WIN32
     _putenv_s(k, a[1].t == T_NONE ? "" : lib_str(a[1], "setenv")->s);
+    /* (and the process's own copy: child processes and every C runtime in it see the value) */
+    SetEnvironmentVariableA(k, a[1].t == T_NONE ? NULL : lib_str(a[1], "setenv")->s);
 #else
     if (a[1].t == T_NONE) unsetenv(k); else setenv(k, lib_str(a[1], "setenv")->s, 1);
 #endif

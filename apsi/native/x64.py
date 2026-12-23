@@ -442,7 +442,7 @@ class Asm:
         if imm is not None:
             self.b.append(imm & 255)
 
-    def evex(self, op, reg, vvvv, rm, mm=1, pp=0, W=0, mem=None, bcst=False, L=2):
+    def evex(self, op, reg, vvvv, rm, mm=1, pp=0, W=0, mem=None, bcst=False, L=2, k=0):
         """an EVEX-encoded (AVX-512) instruction on registers 0-31: reg in modrm.reg, vvvv the second source, rm a
         register or mem=(base, disp) (disp32, so no scaled disp8); bcst: one element of memory to every lane"""
         R, R2, V2 = (reg >> 3) & 1, (reg >> 4) & 1, (vvvv >> 4) & 1
@@ -453,7 +453,7 @@ class Asm:
         self.b.append(0x62)
         self.b.append(((R ^ 1) << 7) | ((X ^ 1) << 6) | ((B ^ 1) << 5) | ((R2 ^ 1) << 4) | mm)
         self.b.append((W << 7) | (((~vvvv) & 15) << 3) | 4 | pp)
-        self.b.append((L << 5) | (int(bcst) << 4) | ((V2 ^ 1) << 3))
+        self.b.append((L << 5) | (int(bcst) << 4) | ((V2 ^ 1) << 3) | (k & 7))   # (k: an opmask, merging)
         self.b.append(op)
         if mem is None:
             self.b.append(0xC0 | ((reg & 7) << 3) | (rm & 7))
@@ -614,6 +614,8 @@ class Asm:
 
 _RIP = os.environ.get("APSI_X64_RIP", "1") == "1"
 _PRESET = os.environ.get("APSI_X64_PRESET", "1") == "1"         # a struct result's fields straight from rax / rdx                # static data addressed from rip
+_ARG_POOL = os.environ.get("APSI_X64_ARG_POOL", "1") == "1"   # a call's argument in any register the call leaves be
+_WPOW = float(os.environ.get("APSI_X64_WPOW", "1"))   # spill weight: uses per (range length ** this)
 _MOVE_COAL = os.environ.get("APSI_X64_MOVE_COAL", "1") == "1"   # a move's result in its source's register
 _MOVES = ("zext", "trunc", "ptrtoint", "inttoptr", "bitcast", "freeze",
           "add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr")   # (an operation: its first operand's)
@@ -1380,6 +1382,7 @@ class FnGen:
         gen = {id(bb): set() for bb in blocks}        # used in the block before / without a definition there
         phi_out = {id(bb): set() for bb in blocks}    # values a successor's phi takes from this block
         bad = set()
+        arg_regs = {}                                 # a call's argument: the registers those calls' arguments go in
         for bb in blocks:
             term_i = end[id(bb)]
             defined = set()
@@ -1412,6 +1415,7 @@ class FnGen:
                             gen[id(bb)].add(id(v))
                         if ins.opname == "call" and id(v) in cand and not self._pure_intrinsic(ins):
                             bad.add(id(v))
+                            arg_regs.setdefault(id(v), set()).update(self._call_arg_regs(ins))
                 defined.add(id(ins))
         live_in = {id(bb): set() for bb in blocks}
         live_out = {id(bb): set() for bb in blocks}
@@ -1510,7 +1514,7 @@ class FnGen:
         for k in cand:
             w = sum(8.0 ** min(depth.get(blk_at.get(q), 0), 6) for q in use_at.get(k, []))
             w += 8.0 ** min(depth.get(blk_at.get(pos[k]), 0), 6)
-            weight[k] = w / (hi[k] - lo[k] + 1)
+            weight[k] = w / (hi[k] - lo[k] + 1) ** _WPOW
         # coalescing: a value whose only use is one phi's incoming, defined after the phi's last use, takes the
         # phi's register (the copy on the loop's back edge disappears)
         into_phi = {}
@@ -1586,9 +1590,11 @@ class FnGen:
             if kind == "c" and getattr(ck, "opname", None) == "getelementptr" and \
                     _tn(ck.operands[0]) == "GlobalVariable" and all(_tn(x) == "Constant" for x in ck.operands[1:]):
                 continue                               # a global's address: cheaper to make again than to keep
-            if kind == "c" and k not in across and not dbl and any(r in (10, 11) for r in free["i"]):
-                kind = "i"                             # only a call's argument, dead after it: r10 / r11 (no
-                r = [r for r in free["i"] if r in (10, 11)][-1]          # argument register, no save)
+            okr = [r for r in free["i"] if r not in arg_regs.get(k, ())] if _ARG_POOL else \
+                [r for r in free["i"] if r in (10, 11)]
+            if kind == "c" and k not in across and not dbl and okr:
+                kind = "i"                             # only calls' argument, dead after them: a scratch register
+                r = okr[-1]                            # none of those calls puts an argument in (no save)
                 free["i"].remove(r)
                 free["i"].append(r)
             if kind == "i" and not free["i"] and free["c"] and _CALLEE_SPILL:
@@ -3960,6 +3966,34 @@ class FnGen:
             self.put_int(ins)
         return True
 
+    def _call_arg_regs(self, ins):
+        """the integer registers a call writes before it reads its arguments' values (c_call's order: each into its
+        register in turn), or every pool register when unsure"""
+        f = ins.operands[-1] if getattr(ins, "indirect", False) else ins.callee
+        allr = {RSI, RDI, 8, 9}                        # (r10 / r11: no argument register anywhere)
+        if _tn(f) == "Function":
+            n = f.name
+            if n.startswith("llvm.") or n in ("memset", "fmin", "fmax"):
+                return allr                            # (intrinsics and inline forms: their own registers)
+            if id(f) in self.internal and id(f) not in self.cconv:
+                return allr                            # (our convention: kept as it was)
+        regs = set()
+        ints = INT_REGS_WIN if self.win else INT_REGS_SYSV
+        ni = 0
+        for k, x in enumerate(ins.args):
+            if not (_is_fp(x.type) or _scalar_int(x.type)):
+                return allr
+            if self.win:
+                if k < 4:
+                    regs.add(ints[k])
+            elif not _is_fp(x.type):
+                if ni < 6:
+                    regs.add(ints[ni])
+                ni += 1
+        if _tn(f) != "Function":
+            regs.add(11)                               # (the called pointer: r11)
+        return regs
+
     def c_call(self, name, args, ins, label=None, target=None):
         """a C function: arguments in registers by the platform's convention (target: a pointer to call)"""
         a = self.a
@@ -4217,7 +4251,10 @@ class FnGen:
         zmm16-31, B's two vectors in zmm0-1, each element of A broadcast from memory into its fused multiply-add;
         kc steps. zmm16-31 are no register of the function's (nothing saved around)."""
         a = self.a
-        dbl = name.endswith("d")
+        kind = name.rsplit(".", 1)[1]                         # zd zf, zd1 zf1 (one vector of columns), zdm1 zdm2
+        dbl = kind[1] == "d"                                  # zfm1 zfm2 (C written in place: the last vector of
+        masked = "m" in kind                                  # columns masked, mr of the 8 rows: a tile's edge)
+        nv = 1 if kind.endswith("1") else 2
         if direct:
             kc, pa, pb, ldb, pc, ldc, add = args
         elif strided:
@@ -4227,6 +4264,10 @@ class FnGen:
         t = self.slots[("tmp", id(ins))]
         W, pp = (1, 1) if dbl else (0, 0)
         es = 8 if dbl else 4
+        zbc = os.environ.get("APSI_X64_ZBC", "1") == "1"
+        if zbc:
+            for k in range(2, 6):                             # (the function's own values in xmm2-5 are kept)
+                a.raw_rm([0x0F, 0x11], k, RBP, t + 16 * (k - 2), w=False)
         if strided:
             self.int_into(RAX, ldb)
             a.store(RBP, t + 224, RAX)
@@ -4234,61 +4275,125 @@ class FnGen:
         self.int_into(RAX, pa)
         self.int_into(RDX, pb)
         for k in range(16, 32):
-            a.evex(0xEF, k, k, k, mm=1, pp=1)                 # vpxord zmm_k, zmm_k, zmm_k
-        a.alu("test", RCX, RCX)
+            if nv == 2 or k % 2 == 0:
+                a.evex(0xEF, k, k, k, mm=1, pp=1)             # vpxord zmm_k, zmm_k, zmm_k
         done, top = self.newlab(), self.newlab()
-        a.jcc(CC["le"], done)
-        a.align16()
-        a.label(top)
-        a.evex(0x10, 0, 0, 0, mm=1, pp=pp, W=W, mem=(RDX, 0))       # vmovup? zmm0, [rdx]
-        a.evex(0x10, 1, 0, 0, mm=1, pp=pp, W=W, mem=(RDX, 64))      # vmovup? zmm1, [rdx + 64]
-        for i in range(8):
-            for half in (0, 1):                               # vfmadd231p? zmm_acc, zmm_b, [rax + es i]{1toN}
-                a.evex(0xB8, 16 + 2 * i + half, half, 0, mm=2, pp=1, W=W, mem=(RAX, es * i), bcst=True)
-        a.alu_imm("add", RAX, 8 * es)
-        if strided:
-            a.alu_m("add", RDX, RBP, t + 224)
-        else:
+
+        def step(da, db):                                     # one k: B's row, then the 8 rows' FMAs
+            a.evex(0x10, 0, 0, 0, mm=1, pp=pp, W=W, mem=(RDX, db))       # vmovup? zmm0, [rdx + db]
+            if nv == 2:
+                a.evex(0x10, 1, 0, 0, mm=1, pp=pp, W=W, mem=(RDX, db + 64))  # vmovup? zmm1, [rdx + db + 64]
+            for i in range(8):
+                if zbc:                                       # A's element once into zmm2-5, then two FMAs
+                    x = 2 + (i & 3)                           # (18 loads a step otherwise: past 2 a cycle)
+                    a.evex(0x19 if dbl else 0x18, x, 0, 0, mm=2, pp=1, W=W, mem=(RAX, da + es * i))
+                    for half in range(nv):
+                        a.evex(0xB8, 16 + 2 * i + half, half, x, mm=2, pp=1, W=W)
+                    continue
+                for half in range(nv):                        # vfmadd231p? zmm_acc, zmm_b, [rax + es i]{1toN}
+                    a.evex(0xB8, 16 + 2 * i + half, half, 0, mm=2, pp=1, W=W, mem=(RAX, da + es * i), bcst=True)
+        two = not strided and os.environ.get("APSI_X64_ZUNROLL", "1") == "1"
+        if two:                                               # two k a turn (packed B): half the loop's own work
+            odd = self.newlab()
+            a.alu("test", RCX, RCX)
+            a.jcc(CC["le"], done)
+            a.raw_rr([0xD1], 5, RCX)                          # shr rcx, 1 (CF: kc was odd)
+            a.jcc(CC["b"], odd)
+            a.align16()
+            a.label(top)
+            step(0, 0)
+            step(8 * es, 128)
+            a.alu_imm("add", RAX, 16 * es)
+            a.alu_imm("add", RDX, 256)
+            a.alu_imm("sub", RCX, 1)
+            a.jcc(CC["ne"], top)
+            a.jmp(done)
+            a.label(odd)                                      # the odd step first, then the pairs (if any)
+            step(0, 0)
+            a.alu_imm("add", RAX, 8 * es)
             a.alu_imm("add", RDX, 128)
-        a.alu_imm("sub", RCX, 1)
-        a.jcc(CC["ne"], top)
+            a.alu("test", RCX, RCX)
+            a.jcc(CC["ne"], top)
+        else:
+            a.alu("test", RCX, RCX)
+            a.jcc(CC["le"], done)
+            a.align16()
+            a.label(top)
+            step(0, 0)
+            a.alu_imm("add", RAX, 8 * es)
+            if strided:
+                a.alu_m("add", RDX, RBP, t + 224)
+            else:
+                a.alu_imm("add", RDX, 128)
+            a.alu_imm("sub", RCX, 1)
+            a.jcc(CC["ne"], top)
         a.label(done)
         if direct:
             self.int_into(RAX, ldc)
             a.store(RBP, t + 232, RAX)
             self.int_into(RCX, add)
+            vl = 8 if dbl else 16
+            if masked:                                        # add | columns << 8 | rows << 16
+                a.store(RBP, t + 64, RCX)
+                a.mov_rr(RDX, RCX)
+                a.raw_rr([0xC1], 5, RDX)                      # shr rdx, 8
+                a.b.append(8)
+                a.alu_imm("and", RDX, 0xFF)
+                if nv == 2:
+                    a.alu_imm("sub", RDX, vl)                 # (the columns of the second vector)
+                a.mov_rr(RCX, RDX)
+                a.mov_imm(RAX, 1)
+                a.raw_rr([0xD3], 4, RAX)                      # shl rax, cl
+                a.alu_imm("sub", RAX, 1)
+                a.b.extend(b"\xC5\xF8\x92\xC8")           # kmovw k1, eax
+                a.load(RCX, RBP, t + 64)
+                a.raw_rr([0xC1], 5, RCX)                      # shr rcx, 16: the rows
+                a.b.append(16)
+                a.alu_imm("and", RCX, 0xFF)
+                a.store(RBP, t + 72, RCX)
+                a.load(RCX, RBP, t + 64)
+                a.alu_imm("and", RCX, 1)
             self.int_into(RAX, pc)
             plain, out = self.newlab(), self.newlab()
             a.alu("test", RCX, RCX)
             a.jcc(CC["e"], plain)
-            for i in range(8):                                # C += the sums
-                if i:
-                    a.alu_m("add", RAX, RBP, t + 232)
-                for half in (0, 1):
-                    r = 16 + 2 * i + half
-                    a.evex(0x58, r, r, 0, mm=1, pp=pp, W=W, mem=(RAX, 64 * half))   # vaddp? zmm_r, zmm_r, [..]
-                    a.evex(0x11, r, 0, 0, mm=1, pp=pp, W=W, mem=(RAX, 64 * half))
+
+            def rows(addup):
+                for i in range(8):
+                    if i:
+                        if masked:                            # (rows past mr: not written)
+                            a.load(RDX, RBP, t + 72)
+                            a.alu_imm("cmp", RDX, i)
+                            a.jcc(CC["le"], out)
+                        a.alu_m("add", RAX, RBP, t + 232)
+                    for half in range(nv):
+                        r = 16 + 2 * i + half
+                        k = 1 if masked and half == nv - 1 else 0
+                        if addup:                             # vaddp? zmm_r{k}, zmm_r, [..]: C += the sums
+                            a.evex(0x58, r, r, 0, mm=1, pp=pp, W=W, mem=(RAX, 64 * half), k=k)
+                        a.evex(0x11, r, 0, 0, mm=1, pp=pp, W=W, mem=(RAX, 64 * half), k=k)
+            rows(True)
             a.jmp(out)
             a.label(plain)
-            for i in range(8):                                # C = the sums
-                if i:
-                    a.alu_m("add", RAX, RBP, t + 232)
-                for half in (0, 1):
-                    a.evex(0x11, 16 + 2 * i + half, 0, 0, mm=1, pp=pp, W=W, mem=(RAX, 64 * half))
+            rows(False)
             a.label(out)
         else:
             self.int_into(RAX, c0)
             self.int_into(RDX, c1)
             for i in range(8):
                 a.evex(0x11, 16 + 2 * i, 0, 0, mm=1, pp=pp, W=W, mem=(RAX, 64 * i))
-                a.evex(0x11, 17 + 2 * i, 0, 0, mm=1, pp=pp, W=W, mem=(RDX, 64 * i))
+                if nv == 2:
+                    a.evex(0x11, 17 + 2 * i, 0, 0, mm=1, pp=pp, W=W, mem=(RDX, 64 * i))
         a.vzeroupper()
+        if zbc:
+            for k in range(2, 6):
+                a.raw_rm([0x0F, 0x10], k, RBP, t + 16 * (k - 2), w=False)
 
     def gemm_kernel(self, ins, name, args, strided=False, direct=False):
         """the matrix product's micro-kernel (apsi_gemm.c's kern_*): 6 rows x 2 vectors of accumulators in ymm0-11,
         the two vectors of B in ymm12-13, A's element broadcast in ymm14; kc steps; then the accumulators to c0[] and
         c1[]. Each step is one fused multiply-add where the processor has FMA3 (else a multiply and an add)."""
-        if name.endswith((".zd", ".zf")):
+        if name.endswith((".zd", ".zf", ".zd1", ".zf1", ".zdm1", ".zfm1", ".zdm2", ".zfm2")):
             return self.gemm_kernel_z(ins, name, args, strided, direct)
         a = self.a
         dbl = name.endswith(".d")

@@ -299,7 +299,9 @@ def _compile_many(jobs, quick=False):
             raise AnxUnsupported(f"{os.path.basename(jobs[0][0])}: {type(e).__name__}: {e}")
     env = dict(os.environ, PYTHONPATH=os.path.dirname(ANX) + os.pathsep + os.environ.get("PYTHONPATH", ""))
     width = max(1, os.cpu_count() or 1)
-    if "APSI_X64_JOBS" not in os.environ:                   # (each file's functions side by side too: the
+    if os.environ.get("APSI_ANX_PROCS", "").isdigit() and int(os.environ["APSI_ANX_PROCS"]) > 0:
+        width = min(width, int(os.environ["APSI_ANX_PROCS"]))   # (at most this many at once: large programs on
+    if "APSI_X64_JOBS" not in os.environ:                        # small memory)                   # (each file's functions side by side too: the
         env["APSI_X64_JOBS"] = str(max(1, width // max(1, min(len(jobs), width))))   # processors shared out)
     errs, full, running, todo = [], [], [], list(jobs)
     while todo or running:
