@@ -100,6 +100,10 @@
   dict's free room without the general dict code, `f(...)` calls a function's code inline, and small dicts come
   from the allocator's pools (no malloc). Binary-tree program: 218 M instructions before these, 165 M after
   (cachegrind, the same program).
+- Objects keep their fields in one order per class: the first object a class makes gives the order, the next
+  ones start with places held for those fields (their dict's index copied, not built), and `o.x = v` finds the
+  place through a small cache of (class, name) -> place, inline. Binary-tree program: 163.7 M instructions before,
+  143.9 M after (cachegrind).
 - ANX keeps the machine code of each function between builds (`~/.apsi/native-cache/fn`; `APSI_X64_FNCACHE=0`
   turns it off): a function is compiled again only when its text, or the text of a function it can inline,
   changed. A converted 40-line program built again after a one-line edit: 1.04 s (8 s before, every function

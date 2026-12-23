@@ -157,6 +157,7 @@ static void mark_obj(AObj *o) {
         case O_CLASS: {
             AClass *c = (AClass *)o;
             mark_obj((AObj *)c->name);
+            for (int i = 0; i < c->ntmpl; i++) mark_obj(c->tmpl[i]);
             for (int i = 0; i < c->nfields; i++) mark_obj((AObj *)c->fields[i]);
             mark_obj((AObj *)c->attrs);
             for (int i = 1; i < c->nbases; i++) mark_obj((AObj *)c->bases[i]);
@@ -419,6 +420,13 @@ void a_dict_set(ADict *d, AV k, AV v) {
     uint64_t h = hash_of(k), slot;
     int64_t i = dict_find(d, k, h, &slot);
     if (i >= 0) { d->e[i].v = v; return; }
+    if (d->len < d->nent && d->nent <= 8)              /* a place held for k (an object's field not yet set) */
+        for (int64_t j = 0; j < d->nent; j++) {
+            ADEnt *e = &d->e[j];
+            if (!e->used && (uint8_t)e->v.tw == A_RESERVED && e->hash == h && a_eq(e->k, k)) {
+                e->v = v; e->used = 1; d->len++; return;
+            }
+        }
     if ((d->nent + 1) * 3 > d->icap * 2 || d->nent + 1 > d->cap) {
         if (d->nent + 1 > d->cap) {
             d->cap *= 2;
@@ -593,6 +601,16 @@ AV a_class(const char *name, AV base, int is_struct, int nfields, const char **f
 static AV new_inst(AClass *c) {
     AInst *s = (AInst *)a_alloc(sizeof(AInst), O_INST);
     s->cls = c; s->attrs = new_dict(O_DICT);
+    if (c->ntmpl > 0) {                                /* places for the fields its objects set, in their order */
+        ADict *d = s->attrs;
+        for (int j = 0; j < c->ntmpl; j++) {
+            ADEnt *e = &d->e[j];
+            AStr *k = (AStr *)c->tmpl[j];
+            e->k.tw = T_OBJ; e->k.o = (AObj *)k; e->v.tw = A_RESERVED; e->hash = k->hash;
+        }
+        memcpy(d->iidx, c->tidx, sizeof d->iidx);       /* (the index as made once for the class) */
+        d->nent = c->ntmpl;
+    }
     if (c->bkind) {                                    /* the dict / list / set inside an object of class C(dict) */
         int sp = a_ntmp; AV o = a_obj(s); A_PUSH(o);
         AV v = c->bkind == O_LIST ? a_list(0, NULL) : a_obj(new_dict(c->bkind));
@@ -3020,6 +3038,22 @@ AV a_call_x(AV f, int n, AV *args, ADict *kw) {
             AV *a2 = (AV *)__builtin_alloca(sizeof(AV) * (size_t)(n + 1));
             a2[0] = self; if (n) memcpy(a2 + 1, args, sizeof(AV) * (size_t)n);
             a_call(init, n + 1, a2, kw);
+            if (!c->ntmpl && !c->bkind) {               /* the first object made: the fields it has, in order */
+                ADict *d = ((AInst *)self.o)->attrs;
+                int ok = d->nent <= 4 && d->len == d->nent && d->nent > 0;
+                for (int64_t j = 0; ok && j < d->nent; j++)
+                    ok = a_is(d->e[j].k, O_STR) && ((AStr *)d->e[j].k.o)->hash && d->e[j].hash == ((AStr *)d->e[j].k.o)->hash;
+                if (ok && d->icap == 8) {
+                    for (int i = 0; i < 8; i++) c->tidx[i] = -1;
+                    for (int64_t j = 0; j < d->nent; j++) {
+                        c->tmpl[j] = d->e[j].k.o;
+                        uint64_t h = d->e[j].hash, perturb = h, p = DPROBE_FIRST(h, 7u);
+                        while (c->tidx[p] != -1) DPROBE_NEXT(p, perturb, 7u);
+                        c->tidx[p] = (int32_t)j;
+                    }
+                    c->ntmpl = (int)d->nent;
+                } else c->ntmpl = -1;
+            }
             return self;
         }
         int is_exc = 0;
@@ -5055,7 +5089,11 @@ static inline int inst_put(ADict *d, AV key, AV v) {
     AStr *ks = (AStr *)key.o;
     ADEnt *e = d->e, *end = d->e + d->nent;
     uint64_t h = ks->hash;
-    for (ADEnt *q = e; q < end; q++) if (q->k.o == key.o && q->used) { q->v = v; return 1; }   /* (the same text) */
+    for (ADEnt *q = e; q < end; q++)
+        if (q->k.o == key.o && q->k.t == T_OBJ) {                    /* (the same text) */
+            if (q->used) { q->v = v; return 1; }
+            if ((uint8_t)q->v.tw == A_RESERVED) { q->v = v; q->used = 1; d->len++; return 1; }
+        }
     for (ADEnt *q = e; q < end; q++)
         if (q->hash == h && q->used && q->k.t == T_OBJ && q->k.o->kind == O_STR && ((AStr *)q->k.o)->len == ks->len &&
                 !memcmp(((AStr *)q->k.o)->s, ks->s, (size_t)ks->len)) { q->v = v; return 1; }
@@ -5063,14 +5101,27 @@ static inline int inst_put(ADict *d, AV key, AV v) {
     uint64_t mask = (uint64_t)(d->icap - 1), perturb = h, p = DPROBE_FIRST(h, mask);
     while (d->idx[p] != -1) DPROBE_NEXT(p, perturb, mask);   /* (no tombstone reuse: as a_dict_set) */
     int64_t i = d->nent++;
-    d->e[i].k = key; d->e[i].v = v; d->e[i].hash = h; d->e[i].used = 1;
+    ADEnt *ne = &d->e[i];
+    ne->k = key; ne->v = v; ne->hash = h; ne->used = 1;
     d->idx[p] = (int32_t)i; d->len++;
     return 1;
 }
-void a_setattrk(AV o, AV key, AV v) {
+ASetIC a_set_ic[1024];
+static void set_ic_note(AInst *s, AV key) {        /* where key now is in s: the next o.key = v of this class */
+    ADict *d = s->attrs;
+    if (key.t != T_OBJ || d->nent > 8) return;
+    for (int64_t j = 0; j < d->nent; j++)
+        if (d->e[j].k.t == T_OBJ && d->e[j].k.o == key.o) {
+            ASetIC *ic = &a_set_ic[(((uintptr_t)s->cls >> 4) ^ ((uintptr_t)key.o >> 4)) & 1023];
+            ic->c = s->cls; ic->k = key.o; ic->i = j; return;
+        }
+}
+void a_setattrk_x(AV o, AV key, AV v) {
     if (o.t == T_OBJ && o.o->kind == O_INST) {
         AClass *c = ((AInst *)o.o)->cls;
-        if (c->has_descr < 0 && c->has_setattr < 0 && inst_put(((AInst *)o.o)->attrs, key, v)) return;
+        if (c->has_descr < 0 && c->has_setattr < 0 && inst_put(((AInst *)o.o)->attrs, key, v)) {
+            set_ic_note((AInst *)o.o, key); return;
+        }
     }
     if (a_is(o, O_INST) && a_is(key, O_STR) && class_has_descr(((AInst *)o.o)->cls)) {
         AV pd = class_lookup(((AInst *)o.o)->cls, STR(key)->s);

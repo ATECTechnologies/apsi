@@ -56,7 +56,8 @@ typedef struct AFunc {
     int nreq;                             /* positional parameters without a default (-1: unknown) */
 } AFunc;
 typedef struct AClass { AObj h; AStr *name; struct AClass *base; ADict *attrs; int nfields; AStr **fields; int is_struct; int has_setattr; int has_descr;
-                       struct AClass **mro; struct AClass **bases; int nbases; int bkind; int dkind; uint64_t c_epoch; AV c_new, c_init; } AClass;   /* dkind: descriptor kind + 1 (0: not known yet) */   /* bkind: O_DICT / O_LIST / O_SET for class C(dict) */   /* mro: Python's C3 order, this class first, NULL at the end */
+                       struct AClass **mro; struct AClass **bases; int nbases; int bkind; int dkind; uint64_t c_epoch; AV c_new, c_init;
+                       int ntmpl; AObj *tmpl[4]; int32_t tidx[8]; } AClass;   /* tmpl: the fields its objects get, in order (learnt from the first) */   /* dkind: descriptor kind + 1 (0: not known yet) */   /* bkind: O_DICT / O_LIST / O_SET for class C(dict) */   /* mro: Python's C3 order, this class first, NULL at the end */
 /* each class of c's method resolution order, c first (one base: c, its base, ...; several: C3, as Python) */
 #define A_EACH_CLASS(x, c) for (AClass **x##_p = (c) ? ((AClass *)(c))->mro : NULL, *x = x##_p ? *x##_p : NULL; x; x = *++x##_p)
 typedef struct AInst { AObj h; AClass *cls; ADict *attrs; } AInst;
@@ -251,7 +252,25 @@ static inline AV a_callattr(AV o, AV key, int n, AV *args, ADict *kw) {
     }
     return a_callattr_any(o, key, n, args, kw);
 }
-A_CC void a_setattrk(AV o, AV key, AV v);
+A_CC void a_setattrk_x(AV o, AV key, AV v);
+typedef struct { void *c, *k; int64_t i; } ASetIC;
+extern ASetIC a_set_ic[1024];
+#define A_RESERVED 254                    /* the tag of a field an object's dict holds a place for, not yet set */
+static inline void a_setattrk(AV o, AV key, AV v) {   /* o.key = v: the place this class keeps key in, inline */
+    if (o.t == T_OBJ && o.o->kind == O_INST && key.t == T_OBJ) {
+        AInst *s = (AInst *)o.o;
+        ASetIC *ic = &a_set_ic[(((uintptr_t)s->cls >> 4) ^ ((uintptr_t)key.o >> 4)) & 1023];
+        ADict *d = s->attrs;
+        if (ic->c == (void *)s->cls && ic->k == (void *)key.o && ic->i < d->nent) {
+            ADEnt *e = &d->e[ic->i];
+            if (e->k.t == T_OBJ && e->k.o == key.o) {
+                if (e->used) { e->v = v; return; }
+                if ((uint8_t)e->v.tw == A_RESERVED) { e->v = v; e->used = 1; d->len++; return; }
+            }
+        }
+    }
+    a_setattrk_x(o, key, v);
+}
 A_CC AV a_call_spread(AV f, AV args, AV kw);      /* f(*args, **kw): a tuple/list and a dict (or None) */
 A_CC AV a_inplace_any(int op, AV a, AV b);        /* a op= b: lists and dicts change in place */
 A_CC AV a_range_val(AV start, AV end, int inclusive);
