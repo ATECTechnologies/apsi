@@ -94,6 +94,9 @@
   memory. A recursive function's frame went from 4,336 to 1,968 bytes; 10% fewer L1 data-cache misses on that
   program (measured with cachegrind). A function's values start as None with 16-byte stores (`memset` of a small
   constant size is inlined), not a loop: 10% fewer instructions on the binary-tree program (244 M to 218 M).
+- ANX compiles faster: jump threading keeps its maps up to date instead of making them again after every change,
+  and makes the users map only once a thread is possible. apsi_rt.c: 51.4 s before, 43-47 s after (one machine,
+  one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### Fixed
 - An exception class of your own made from a built-in one (`class Plain(ValueError)`) has the built-in

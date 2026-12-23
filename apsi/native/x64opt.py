@@ -1258,6 +1258,8 @@ def jump_thread(f):
     changed = False
     preds = None                                          # (made only when a block has the shape: most have not)
     users = None
+    stale = False
+    bidx = {id(q): k for k, q in enumerate(f.blocks)}
     for b in list(f.blocks):
         ins = b.instructions
         if len(ins) < 3 or ins[-1].opname != "br" or len(ins[-1].operands) != 3:
@@ -1273,11 +1275,7 @@ def jump_thread(f):
             continue                                      # (no predecessor gives a known value: nothing to thread)
         if preds is None:
             preds = preds_map(f)
-        if users is None:
-            users = users_map(f)
-        if len(users.get(id(cmp), [])) != 1:
-            continue
-        phi_users = [u for p in phis for u in users.get(id(p), []) if u is not cmp]
+        phi_users = None                                  # (the users map: only once a thread is possible)
         for pr in list(preds[id(b)]):
             if pr is b:
                 continue
@@ -1300,6 +1298,12 @@ def jump_thread(f):
             tgt = br.operands[1] if res else br.operands[2]
             if tgt is b or pr in preds[id(tgt)]:
                 continue                              # (the target's phis would get two values from pr)
+            if phi_users is None:
+                if users is None or stale:
+                    users, stale = users_map(f), False
+                if len(users.get(id(cmp), [])) != 1:
+                    break                             # (the comparison is used elsewhere too: it stays)
+                phi_users = [u for p in phis for u in users.get(id(p), []) if u is not cmp]
             # the phis must not be needed anywhere the new edge leads without passing through b
             seen, work = {id(b)}, [tgt]
             while work:
@@ -1323,9 +1327,12 @@ def jump_thread(f):
                     q.incomings.append((vals.get(id(vv), vv), pr))
             for p in phis:
                 p.incomings = [(val, blk) for val, blk in p.incomings if blk is not pr]
-            preds = preds_map(f)
-            users = users_map(f)
-            phi_users = [u for p in phis for u in users.get(id(p), []) if u is not cmp]
+            # the maps kept up to date by hand (made again for every thread they made this pass quadratic):
+            # pr now leads to tgt instead of b; the users of b's cmp and phis are the same (tgt's phis took
+            # values, not b's phis), so `users` stays right for this block and is made again for the next one
+            preds[id(b)] = [q for q in preds[id(b)] if q is not pr]
+            preds[id(tgt)] = sorted(preds[id(tgt)] + [pr], key=lambda q: bidx[id(q)])   # (block order: as made)
+            stale = True
             changed = True
     return changed
 

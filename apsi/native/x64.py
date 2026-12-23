@@ -1409,7 +1409,8 @@ class FnGen:
         if self.slot_share:
             ends = {}                                  # size -> [(hi of the last holder, group)]
             ng = 0
-            for k in sorted(allv, key=lambda k: (lo[k], k)):     # (one in a register may be stored too)
+            order_of = {k: j for j, k in enumerate(allv)}
+            for k in sorted(allv, key=lambda k: (lo[k], order_of[k])):     # (one in a register may be stored too)
                 sz = _slot(allv[k].type)
                 pool = ends.setdefault(sz, [])
                 for j, (h, g) in enumerate(pool):
