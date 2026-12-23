@@ -24,6 +24,7 @@ PURE = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "icmp", 
         "fptoui", "extractvalue", "insertvalue", "getelementptr", "phi", "freeze", "fneg", "sdiv", "srem", "udiv",
         "urem"}
 TRAPS = {"sdiv", "srem", "udiv", "urem"}
+_MAYBE_DEAD = PURE | {"load", "alloca", "call"}              # (a call only when it is a pure intrinsic)
 PURE_CALLS = {"sadd", "ssub", "smul", "uadd", "usub", "umul", "sqrt", "fabs", "floor", "ceil", "trunc", "round",
               "rint", "nearbyint", "minnum", "maxnum", "copysign", "fma", "exp", "log", "sin", "cos", "pow",
               "exp2", "log2", "log10"}
@@ -1233,9 +1234,11 @@ def simplify(f):
         work = []
         for b in f.blocks:
             for i in b.instructions:
-                if not (is_pure(i) or i.opname in ("load", "alloca")) or _tn(i.type) == "VoidType":
-                    live.add(id(i))
-                    work.append(i)
+                op = i.opname
+                if op in _MAYBE_DEAD and (op != "call" or is_pure(i)) and _tn(i.type) != "VoidType":
+                    continue                              # (pure, a load or an alloca: live only if used)
+                live.add(id(i))
+                work.append(i)
         while work:
             i = work.pop()
             for v in operands_of(i):
@@ -1251,9 +1254,10 @@ def simplify(f):
         if merge_blocks(f):
             changed = True
             structural = True
-        for b in f.blocks:
-            for i in b.instructions:
-                i.parent = b
+        if structural or rounds == 1:                     # (instructions moved to other blocks only then)
+            for b in f.blocks:
+                for i in b.instructions:
+                    i.parent = b
         if phi_sccs(f):
             changed = True
             structural = True
