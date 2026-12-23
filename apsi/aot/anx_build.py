@@ -66,7 +66,7 @@ def _tool_hash():
     def same_as_host(k, v):                               # (APSI_ANX_TARGET=linux on Linux is no cross build)
         return (k == "APSI_ANX_TARGET" and v == HOST) or (k == "APSI_ANX_ARCH" and v == _HOST_ARCH)
     h = hashlib.sha256("".join(f"{k}={v};" for k, v in sorted(os.environ.items())
-                               if ((k.startswith("APSI_X64_") and k != "APSI_X64_FNCACHE") or k in ("APSI_PORTABLE", "APSI_ANX_TARGET", "APSI_ANX_ARCH"))
+                               if ((k.startswith("APSI_X64_") and k not in ("APSI_X64_FNCACHE", "APSI_X64_JOBS", "APSI_X64_SPAWN")) or k in ("APSI_PORTABLE", "APSI_ANX_TARGET", "APSI_ANX_ARCH"))
                                and not same_as_host(k, v)).encode()
                        + (b"avx" if _avx() else b""))          # (the code generator's knobs, the processor)
     for d in (os.path.join(ANX, "anxc"), os.path.join(ANX, "native"), os.path.join(ANX, "anxld")):
@@ -153,8 +153,9 @@ def compile_c_file(path, out, defines=None, quick=False):
             fh.write(obj)
         os.replace(tmp, out)
         return out
-    m = compile_file(path, target=Target(TARGET) if TARGET != "linux" else None,
-                     include_dirs=[RT, os.path.dirname(os.path.abspath(path))], defines=d)
+    tgt = Target(TARGET) if TARGET != "linux" else None
+    inc = [RT, os.path.dirname(os.path.abspath(path))]
+    m = compile_file(path, target=tgt, include_dirs=inc, defines=d)
     exported = {f.name: f.name for f in m.functions if f.blocks and f.linkage not in ("internal", "private")}
     old = os.environ.get("APSI_X64_PICK")
     old_big = os.environ.get("APSI_X64_BIG")
@@ -166,7 +167,7 @@ def compile_c_file(path, out, defines=None, quick=False):
             os.environ["APSI_X64_BIG"] = "20000"
     try:
         obj = x64.compile_module(m, exported, fmt="coff" if WINDOWS else "elf", fma=x64.has_fma(), avx=_avx(),
-                                 c_code=True)
+                                 c_code=True, src={"path": path, "target": tgt, "include_dirs": inc, "defines": d})
     finally:
         if quick:
             if old is None:
@@ -298,6 +299,8 @@ def _compile_many(jobs, quick=False):
             raise AnxUnsupported(f"{os.path.basename(jobs[0][0])}: {type(e).__name__}: {e}")
     env = dict(os.environ, PYTHONPATH=os.path.dirname(ANX) + os.pathsep + os.environ.get("PYTHONPATH", ""))
     width = max(1, os.cpu_count() or 1)
+    if "APSI_X64_JOBS" not in os.environ:                   # (each file's functions side by side too: the
+        env["APSI_X64_JOBS"] = str(max(1, width // max(1, min(len(jobs), width))))   # processors shared out)
     errs, full, running, todo = [], [], [], list(jobs)
     while todo or running:
         while todo and len(running) < width:

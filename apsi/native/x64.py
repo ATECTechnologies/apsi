@@ -4501,7 +4501,7 @@ def _src_hash():
                     h.update(fh.read())
             except OSError:
                 h.update(n.encode())
-        h.update("".join(f"{k}={v};" for k, v in sorted(os.environ.items()) if k.startswith("APSI_X64_") and k != "APSI_X64_FNCACHE").encode())
+        h.update("".join(f"{k}={v};" for k, v in sorted(os.environ.items()) if k.startswith("APSI_X64_") and k not in ("APSI_X64_FNCACHE", "APSI_X64_JOBS", "APSI_X64_SPAWN")).encode())
         _SRC_HASH = h.hexdigest()
     return _SRC_HASH
 
@@ -4622,22 +4622,17 @@ class _FnCache:
                                             "relocs": list(a.relocs), "cfix": list(getattr(a, "cfix", []))})
 
 
-_JOBS = None
-
-
-def _jobs():
-    """worker processes for one module's functions: every processor (APSI_X64_JOBS), none inside a worker"""
-    global _JOBS
-    if _JOBS is None:
-        import multiprocessing as mp
-        try:
-            n = int(os.environ.get("APSI_X64_JOBS") or 0) or (os.cpu_count() or 1)
-        except ValueError:
-            n = 1
-        if mp.current_process().daemon or "fork" not in mp.get_all_start_methods():
-            n = 1                                             # (a worker itself, or no fork: Windows in one process)
-        _JOBS = max(1, min(n, 32))
-    return _JOBS
+def _jobs(can_spawn=False):
+    """worker processes for one module's functions: every processor (APSI_X64_JOBS), none inside a worker; without
+    fork (Windows) only when the module can be made again from its C file"""
+    import multiprocessing as mp
+    try:
+        n = int(os.environ.get("APSI_X64_JOBS") or 0) or (os.cpu_count() or 1)
+    except ValueError:
+        n = 1
+    if mp.current_process().daemon or ("fork" not in mp.get_all_start_methods() and not can_spawn):
+        n = 1
+    return max(1, min(n, 32))
 
 
 _W = None                                                     # the forked workers' view of the module
@@ -4664,27 +4659,24 @@ def _compile_one(k):
     fg.gen()
     if sub.pending is not None:
         sub.flush()
-    return (bytes(sub.b), sub.labels, sub.fix, sub.relocs, getattr(sub, "cfix", []),
-            {"calls": sorted(calls), "addr": sorted(addr)})
+    id2n = _W_NAMES                                           # labels by function name: a spawned worker's
+                                                              # functions are other objects than the parent's
+    def canon(lab):
+        if lab.startswith("F"):
+            j = lab.find("_")
+            if j > 1 and lab[1:j].isdigit() and int(lab[1:j]) in id2n:
+                return "\x01" + id2n[int(lab[1:j])] + "\x02" + lab[j + 1:]
+        return lab
+    return (bytes(sub.b), {canon(k): v for k, v in sub.labels.items()}, [(q, canon(l)) for q, l in sub.fix],
+            sub.relocs, getattr(sub, "cfix", []), {"calls": sorted(calls), "addr": sorted(addr)})
 
 
-def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=False):
-    """bytes of an object file with the module's functions; `exported`: {function name: symbol} of the global
-    symbols (the module's other functions are local). The functions are compiled side by side in worker
-    processes (one per processor), in waves: the exported ones, then what they still call after inlining."""
-    global _W
-    win = fmt == "coff"
-    data_globals = [g for g in module.global_values if _tn(g) == "GlobalVariable" and not (
-        g.name in ("apsi_err", "apsi_native_stack_floor") and g.initializer is None and
-        getattr(g, "_anx_data", None) is None)]
-    asm = Asm()
+def _prep(module, win, opt):
+    """what every function's compilation shares: the module's functions, their labels, the inlinable bodies and the
+    calling convention of each (fixed before any is compiled, so each compiles on its own): the C one for
+    exported, variadic and address-taken functions and for internal ones that pass only numbers"""
     fns = [f for f in module.functions if f.blocks]
     labels = {id(f): f"F{id(f)}_@start" for f in fns}
-    asm.names = {f"F{id(f)}_@start": f.name for f in fns}
-    by_name = {f.name: f for f in fns}
-    starts = {}
-    import os as _os
-    opt = _os.environ.get("APSI_X64_OPT", "1") != "0"
     bodies = {}
     if opt:
         from .x64opt import convert, simplify
@@ -4706,9 +4698,9 @@ def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=Fal
                         self.fs.pop(k)
                 return dict.__contains__(self, k)
         bodies = _Bodies(fns)
-    # the calling convention of each function, fixed before any is compiled (so they compile independently): the C
-    # one for exported, variadic and address-taken functions (taken anywhere in the module: a superset of what
-    # is left after inlining) and for internal ones that pass only numbers (in registers both ways)
+    data_globals = [g for g in module.global_values if _tn(g) == "GlobalVariable" and not (
+        g.name in ("apsi_err", "apsi_native_stack_floor") and g.initializer is None and
+        getattr(g, "_anx_data", None) is None)]
     addr_taken = set()
     for gv in data_globals:                                   # functions whose address is in data: called from C
         for _, tgt, _ in getattr(gv, "_anx_relocs", []):
@@ -4726,8 +4718,38 @@ def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=Fal
     cconv = set(addr_taken)
     for f in fns:
         if getattr(getattr(f, "function_type", None), "var_arg", False) or f.linkage not in ("internal", "private") \
-                or (f.linkage in ("internal", "private") and _regs_only(f, win)):
+                or _regs_only(f, win):
             cconv.add(id(f))
+    return fns, labels, bodies, data_globals, addr_taken, cconv
+
+
+_W_NAMES = {}
+
+
+def _winit(src, win, avx, fma, c_code, opt):
+    """a spawned worker (no fork: Windows): the module made again from its C, then as in the parent"""
+    global _W, _W_NAMES
+    from ..anxc import compile_file
+    m = compile_file(src["path"], target=src.get("target"), include_dirs=src.get("include_dirs", ()),
+                     defines=src.get("defines"))
+    fns, labels, bodies, _, _, cconv = _prep(m, win, opt)
+    _W = (m, fns, bodies, win, labels, avx, cconv, c_code, opt, fma)
+    _W_NAMES = {id(f): f.name for f in fns}
+
+
+def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=False, src=None):
+    """bytes of an object file with the module's functions; `exported`: {function name: symbol} of the global
+    symbols (the module's other functions are local). The functions are compiled side by side in worker
+    processes (one per processor), in waves: the exported ones, then what they still call after inlining."""
+    global _W, _W_NAMES
+    win = fmt == "coff"
+    asm = Asm()
+    import os as _os
+    opt = _os.environ.get("APSI_X64_OPT", "1") != "0"
+    fns, labels, bodies, data_globals, addr_taken, cconv = _prep(module, win, opt)
+    asm.names = {f"F{id(f)}_@start": f.name for f in fns}
+    by_name = {f.name: f for f in fns}
+    starts = {}
     order = [f for f in fns if f.linkage not in ("internal", "private")] if opt else list(fns)
     for f in fns:
         if id(f) in addr_taken and f not in order and opt:
@@ -4736,7 +4758,15 @@ def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=Fal
     idx = {id(f): k for k, f in enumerate(fns)}
     code = {}                                                 # id(f) -> (bytes, labels, fix, relocs, cfix)
     _W = (module, fns, bodies, win, labels, avx, cconv, c_code, opt, fma)
-    jobs = _jobs()
+    _W_NAMES = {id(f): f.name for f in fns}
+    name2id = {f.name: id(f) for f in fns}
+
+    def uncanon(lab):
+        if lab.startswith("\x01"):
+            n, _, rest = lab[1:].partition("\x02")
+            return f"F{name2id[n]}_{rest}"
+        return lab
+    jobs = _jobs(src is not None)
     pool = None
     seen = {id(f) for f in order}
     wave = list(order)
@@ -4758,14 +4788,20 @@ def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=Fal
                 if jobs > 1 and len(todo) > 1 and pool is None and sum(
                         sum(len(b.instructions) for b in f.blocks) for f in todo) > 400:
                     import multiprocessing as mp
-                    pool = mp.get_context("fork").Pool(jobs)
+                    if "fork" in mp.get_all_start_methods() and os.environ.get("APSI_X64_SPAWN") != "1":
+                        pool = mp.get_context("fork").Pool(jobs)
+                    else:                                     # (each worker makes the module again from its C)
+                        pool = mp.get_context("spawn").Pool(jobs, initializer=_winit,
+                                                            initargs=(src, win, avx, fma, c_code, opt))
                 big_first = sorted(todo, key=lambda f: -sum(len(b.instructions) for b in f.blocks))
                 ks = [idx[id(f)] for f in big_first]
                 res = pool.map(_compile_one, ks, chunksize=1) if pool is not None and len(ks) > 1 else \
                     [_compile_one(k) for k in ks]
                 for f, r in zip(big_first, res):
                     a = Asm()
-                    a.b, a.labels, a.fix, a.relocs = bytearray(r[0]), dict(r[1]), list(r[2]), list(r[3])
+                    a.b, a.relocs = bytearray(r[0]), list(r[3])
+                    a.labels = {uncanon(k): v for k, v in r[1].items()}
+                    a.fix = [(q, uncanon(l)) for q, l in r[2]]
                     if r[4]:
                         a.cfix = list(r[4])
                     code[id(f)] = a
