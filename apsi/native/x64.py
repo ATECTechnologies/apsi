@@ -4448,6 +4448,180 @@ _BIG = int(__import__("os").environ.get("APSI_X64_BIG", "4000"))    # instructio
 _BIG_APSI = int(__import__("os").environ.get("APSI_X64_BIG_APSI", "12000"))
 
 
+def _optimized(module, f, bodies, win, labels, avx, cconv_guess, c_code, opt):
+    """f through the passes (a converted copy; f itself is not changed)"""
+    import os as _os
+    from .x64opt import convert, optimize
+    rt = _returns_twice(f)                                    # setjmp: a second return sees memory as it is then
+    big = sum(len(b.instructions) for b in f.blocks) > (
+        int(_os.environ.get("APSI_X64_BIG", _BIG)) if c_code else _BIG_APSI)
+    g = optimize(convert(f), bodies, quick=big) if opt and not rt else f   # inlining, mem2reg, folding, GVN, LICM
+    va = getattr(getattr(f, "function_type", None), "var_arg", False)
+    if opt and not rt and not big and not va and _os.environ.get("APSI_X64_PICK", "1") != "0":
+        g = _pick(module, f, g, bodies, win, labels, avx, cconv_guess)
+    if rt:
+        g._anx_returns_twice = True
+    if va:
+        g._anx_variadic = True
+    if opt and not rt:
+        from .x64opt import strip_ptr_casts
+        strip_ptr_casts(g)
+    return g
+
+
+def _merge_asm(asm, sub):
+    """one function's code (assembled on its own) appended to the module's"""
+    o = len(asm.b)
+    asm.b.extend(sub.b)
+    for k, v in sub.labels.items():
+        asm.labels[k] = v + o
+    asm.fix.extend((p + o, lab) for p, lab in sub.fix)
+    asm.relocs.extend((p + o, sym, kind) for p, sym, kind in sub.relocs)
+    cf = getattr(sub, "cfix", None)
+    if cf:
+        asm.cfix = getattr(asm, "cfix", [])
+        asm.cfix.extend((p + o, bits) for p, bits in cf)
+
+
+_FNCACHE_DIR = os.environ.get("APSI_X64_FNCACHE", os.path.join(os.path.expanduser("~"), ".apsi", "native-cache",
+                                                                "fn")) if os.environ.get("APSI_X64_FNCACHE", "1") != "0" else ""
+_SRC_HASH = None
+
+
+def _src_hash():
+    """the code generator's own sources and knobs: a change to them makes every cached function again"""
+    global _SRC_HASH
+    if _SRC_HASH is None:
+        import hashlib
+        h = hashlib.sha256()
+        d = os.path.dirname(os.path.abspath(__file__))
+        for n in ("x64.py", "x64opt.py"):
+            try:
+                with open(os.path.join(d, n), "rb") as fh:
+                    h.update(fh.read())
+            except OSError:
+                h.update(n.encode())
+        h.update("".join(f"{k}={v};" for k, v in sorted(os.environ.items()) if k.startswith("APSI_X64_")).encode())
+        _SRC_HASH = h.hexdigest()
+    return _SRC_HASH
+
+
+class _FnCache:
+    """machine code of single functions kept between builds (C code: a program built again after an edit makes
+    only the functions whose text, or the text of a function they may inline, changed). The key is the function's
+    IR text with that of every module function it calls, directly or not; the code is stored with the module's
+    function labels by name, so it fits a module whose functions are other objects"""
+
+    def __init__(self, fns, flags):
+        import hashlib
+        self.h = hashlib
+        self.fns = fns
+        self.base = _src_hash() + repr(flags)
+        self.text, self.key1 = {}, {}
+        self.id2name = {id(f): f.name for f in fns}
+        self.name2id = {f.name: id(f) for f in fns}
+        os.makedirs(_FNCACHE_DIR, exist_ok=True)
+
+    def _text(self, f):
+        t = self.text.get(id(f))
+        if t is None:
+            t = self.text[id(f)] = str(f)
+        return t
+
+    def _key1(self, f):
+        k = self.key1.get(id(f))
+        if k is not None:
+            return k
+        seen, work, parts = {id(f)}, [f], []
+        while work:                                           # every module function reachable through calls
+            x = work.pop()
+            parts.append(self._text(x))
+            for b in x.blocks:
+                for i in b.instructions:
+                    for o in ([v for v, _ in i.incomings] if i.opname == "phi" else i.operands):
+                        if _tn(o) == "Function" and getattr(o, "blocks", None) and id(o) not in seen:
+                            seen.add(id(o))
+                            work.append(o)
+        h = self.h.sha256(self.base.encode())
+        h.update(parts[0].encode())
+        for t in sorted(parts[1:]):
+            h.update(t.encode())
+        k = self.key1[id(f)] = h.hexdigest()[:32]
+        return k
+
+    def _path(self, k, ext):
+        return os.path.join(_FNCACHE_DIR, k[:2], k + ext)
+
+    def _read(self, path):
+        import pickle
+        try:
+            with open(path, "rb") as fh:
+                return pickle.load(fh)
+        except Exception:                                     # noqa: BLE001 - missing or unreadable: made again
+            return None
+
+    def _write(self, path, obj):
+        import pickle
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "wb") as fh:
+                pickle.dump(obj, fh, protocol=4)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def meta(self, f):
+        return self._read(self._path(self._key1(f), ".m"))
+
+    def save_meta(self, f, m):
+        self._write(self._path(self._key1(f), ".m"), m)
+
+    def sig(self, f, own_c, m, by_name, cconv):
+        names = sorted(set((m or {}).get("calls", [])) | set((m or {}).get("addr", [])))
+        flags = ",".join(f"{n}:{int(id(by_name[n]) in cconv)}" for n in names if n in by_name)
+        return self.h.sha256(f"{self._key1(f)}|{int(own_c)}|{flags}".encode()).hexdigest()[:32]
+
+    def _canon(self, lab):                                    # F<id>_rest -> \x01<name>\x02rest
+        if lab.startswith("F"):
+            j = lab.find("_")
+            if j > 1 and lab[1:j].isdigit():
+                n = self.id2name.get(int(lab[1:j]))
+                if n is not None:
+                    return "\x01" + n + "\x02" + lab[j + 1:]
+        return lab
+
+    def _uncanon(self, lab):
+        if lab.startswith("\x01"):
+            n, _, rest = lab[1:].partition("\x02")
+            k = self.name2id.get(n)
+            return None if k is None else f"F{k}_{rest}"
+        return lab
+
+    def load_code(self, f, sig):
+        d = self._read(self._path(sig, ".c"))
+        if d is None:
+            return None
+        a = Asm()
+        a.b = bytearray(d["b"])
+        try:
+            a.labels = {self._uncanon(k): v for k, v in d["labels"].items()}
+            a.fix = [(p, self._uncanon(l)) for p, l in d["fix"]]
+        except Exception:                                     # noqa: BLE001
+            return None
+        if None in a.labels or any(l is None for _, l in a.fix):
+            return None
+        a.relocs = list(d["relocs"])
+        if d["cfix"]:
+            a.cfix = list(d["cfix"])
+        return a
+
+    def save_code(self, f, sig, a):
+        self._write(self._path(sig, ".c"), {"b": bytes(a.b), "labels": {self._canon(k): v for k, v in a.labels.items()},
+                                            "fix": [(p, self._canon(l)) for p, l in a.fix],
+                                            "relocs": list(a.relocs), "cfix": list(getattr(a, "cfix", []))})
+
+
 def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=False):
     """bytes of an object file with the module's functions; `exported`: {function name: symbol} of the global
     symbols (the module's other functions are local)."""
@@ -4494,29 +4668,45 @@ def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=Fal
                     order.append(tgt)
     k = 0
     cconv_guess = {id(f) for f in fns if f.linkage in ("internal", "private") and _regs_only(f, win)}
+    by_name = {f.name: f for f in fns}
+    fc = _FnCache(fns, (fmt, avx, fma, c_code)) if (opt and c_code and _FNCACHE_DIR) else None
+    meta_of = {}                                              # id(f) -> what a cached build of f calls
     while k < len(order):
         f = order[k]
         k += 1
+        m = fc.meta(f) if fc is not None else None
+        if m is not None:                                     # compiled before: what it calls comes from the cache
+            meta_of[id(f)] = m
+            done[id(f)] = None
+            for n in m["calls"] + m["addr"]:
+                c = by_name.get(n)
+                if c is None:
+                    continue
+                if n in m["addr"]:
+                    addr_taken.add(id(c))
+                if id(c) not in done and c not in order:
+                    order.append(c)
+            continue
         if _TRACE:
             import time as _t
             _t0 = _t.time()
             print(f"x64: {f.name} ({sum(len(b.instructions) for b in f.blocks)} instructions)", file=_TRACE_TO,
                   flush=True)
-        rt = _returns_twice(f)                                  # setjmp: a second return sees memory as it is then
-        big = sum(len(b.instructions) for b in f.blocks) > (
-            int(_os.environ.get("APSI_X64_BIG", _BIG)) if c_code else _BIG_APSI)
-        g = optimize(convert(f), bodies, quick=big) if opt and not rt else f   # inlining, mem2reg, folding, GVN, LICM
-        va = getattr(getattr(f, "function_type", None), "var_arg", False)
-        if opt and not rt and not big and not va and _os.environ.get("APSI_X64_PICK", "1") != "0":
-            g = _pick(module, f, g, bodies, win, labels, avx, cconv_guess)
-        if rt:
-            g._anx_returns_twice = True
-        if va:
-            g._anx_variadic = True
-        if opt and not rt:
-            from .x64opt import strip_ptr_casts
-            strip_ptr_casts(g)
+        g = _optimized(module, f, bodies, win, labels, avx, cconv_guess, c_code, opt)
         done[id(f)] = g
+        if fc is not None:
+            calls, addr = set(), set()
+            for b in g.blocks:
+                for i in b.instructions:
+                    c = getattr(i, "callee", None) if i.opname == "call" else None
+                    if c is not None and getattr(c, "blocks", None):
+                        calls.add(c.name)
+                    for o in ([v for v, _ in i.incomings] if i.opname == "phi" else i.operands):
+                        if _tn(o) == "Function" and getattr(o, "blocks", None):
+                            addr.add(o.name)
+            m = {"calls": sorted(calls), "addr": sorted(addr)}
+            meta_of[id(f)] = m
+            fc.save_meta(f, m)
         if True:
             for b in g.blocks:
                 for i in b.instructions:
@@ -4536,12 +4726,26 @@ def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=Fal
             cconv.add(id(f))                            # numbers in, a number out: registers both ways
     for f in order:
         starts[f.name] = len(asm.b)
-        g = done[id(f)]
-        if id(f) in cconv:
-            g.linkage = "external"
-        fg = FnGen(module, g, asm, win, labels, lab=f"F{id(f)}_", avx=avx, cconv=cconv, fma=fma)
-        fg.c_code = c_code
-        fg.gen()
+        sub = None
+        if fc is not None:                                    # the machine code itself, when nothing it depends
+            sig = fc.sig(f, id(f) in cconv, meta_of.get(id(f)), by_name, cconv)   # on changed
+            sub = fc.load_code(f, sig)
+        if sub is None:
+            g = done[id(f)]
+            if g is None:                                     # (only its calls were cached: optimized now)
+                g = _optimized(module, f, bodies, win, labels, avx, cconv_guess, c_code, opt)
+            if id(f) in cconv:
+                g.linkage = "external"
+            sub = Asm()
+            sub.names = asm.names
+            fg = FnGen(module, g, sub, win, labels, lab=f"F{id(f)}_", avx=avx, cconv=cconv, fma=fma)
+            fg.c_code = c_code
+            fg.gen()
+            if sub.pending is not None:
+                sub.flush()
+            if fc is not None:
+                fc.save_code(f, sig, sub)
+        _merge_asm(asm, sub)
         while len(asm.b) % 16:
             asm.b.append(0xCC)
     asm.finish()

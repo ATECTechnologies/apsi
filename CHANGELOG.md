@@ -100,6 +100,11 @@
   dict's free room without the general dict code, `f(...)` calls a function's code inline, and small dicts come
   from the allocator's pools (no malloc). Binary-tree program: 218 M instructions before these, 165 M after
   (cachegrind, the same program).
+- ANX keeps the machine code of each function between builds (`~/.apsi/native-cache/fn`; `APSI_X64_FNCACHE=0`
+  turns it off): a function is compiled again only when its text, or the text of a function it can inline,
+  changed. A converted 40-line program built again after a one-line edit: 1.04 s (8 s before, every function
+  made again); a new program whose runtime header functions were made before: 4.2 s. Six built test programs
+  run again: 5.1 s instead of 173 s (the first run made the runtime too).
 - ANX compiles faster: jump threading keeps its maps up to date instead of making them again after every change,
   and makes the users map only once a thread is possible. apsi_rt.c: 51.4 s before, 43-47 s after (one machine,
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
