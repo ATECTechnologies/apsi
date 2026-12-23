@@ -130,6 +130,14 @@
   is always kept (the code-size estimate cannot see unpredictable branches). benchmarks/heavy/heavy.c built by
   ANX against gcc -O2 on the same machine: levenshtein 920 ms to 445-510 ms (gcc 496-625), k-means 162 ms to
   84-117 ms (gcc 74-102).
+- AVX-512 matrix products. Where the processor has AVX-512 and the system saves its registers (checked at run
+  time; `APSI_AVX512=0` turns it off), ANX's runtime multiplies with an 8-row x 2-vector kernel in zmm16-31 with
+  A's elements broadcast from memory into the fused multiply-adds. One core, best of 5 runs, same machine (Xeon
+  with AVX-512), GFLOP/s, AVX-512 / the AVX2 kernel / numpy 2.5 with OpenBLAS on one thread:
+  float64 n=128 56 / 42 / 42, n=256 58 / 47 / 44, n=512 56 / 42 / 45;
+  float32 n=128 93 / 72 / 82, n=256 128 / 95 / 90, n=512 138 / 95 / 89; float32 n=100 63 / 63 / 73 (still behind).
+  ANX's x64 back end gained an EVEX encoder (registers 0-31, broadcast operands). tests/test_gemm.py now also runs
+  its 591 cases with apsi_gemm.c built by ANX, with and without AVX-512.
 - Fixed: three ANX x64 miscompilations found through `use pinn` (native programs and `apsi run`). A compare used
   only by a select dropped the store of a call result it read (`y = c.p; y is none` gave false; `pinn.mlp` lost
   its weights). Loads and stores at a constant offset from a pointer, away from where the address was made, read a

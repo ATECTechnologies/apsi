@@ -253,6 +253,15 @@ class Gen:
                 continue
             self.const_init(kid, f[1], data, off + f[2], relocs)
 
+    def _gemm_kind(self, e):
+        """the element size of an ANX matrix builtin: 8 double, 4 float; 40 / 36: the same with 512-bit vectors"""
+        try:
+            v = int(self.const_value(e))
+        except Exception:                                     # noqa: BLE001 - not a constant: as before
+            es = self.expr(e)
+            v = es.constant if isinstance(es, ir.Constant) else 4
+        return {8: "d", 4: "f", 40: "zd", 36: "zf"}.get(v, "f")
+
     def const_value(self, e):
         from .parse import Parser
         if not hasattr(self, "_ev"):
@@ -1556,8 +1565,7 @@ class Gen:
             sz = self.int_cast(self.expr(a[0]), I64, False)
             return self.b.alloca(I8, sz)
         if name == "__builtin_anx_gemmd":                        # (ANX x64 with AVX: B in place, C written directly)
-            es = self.expr(a[0])
-            kind = "d" if isinstance(es, ir.Constant) and es.constant == 8 else "f"
+            kind = self._gemm_kind(a[0])
             f = intr(f"llvm.anx.gemmd.{kind}", VOID, [I64, P8, P8, I64, P8, I64, I64])
             self.b.call(f, [self.int_cast(self.expr(a[1]), I64, True), self.b.bitcast(self.expr(a[2]), P8),
                             self.b.bitcast(self.expr(a[3]), P8), self.int_cast(self.expr(a[4]), I64, True),
@@ -1565,8 +1573,7 @@ class Gen:
                             self.int_cast(self.expr(a[7]), I64, True)])
             return ir.Constant(I32, 0)
         if name == "__builtin_anx_gemms":                        # (ANX x64 with AVX: the GEMM kernel reading B
-            es = self.expr(a[0])                                 # straight from the matrix, ldb bytes a row)
-            kind = "d" if isinstance(es, ir.Constant) and es.constant == 8 else "f"
+            kind = self._gemm_kind(a[0])                         # straight from the matrix, ldb bytes a row)
             f = intr(f"llvm.anx.gemms.{kind}", VOID, [I64, P8, P8, I64, P8, P8])
             self.b.call(f, [self.int_cast(self.expr(a[1]), I64, True), self.b.bitcast(self.expr(a[2]), P8),
                             self.b.bitcast(self.expr(a[3]), P8), self.int_cast(self.expr(a[4]), I64, True),
@@ -1574,8 +1581,7 @@ class Gen:
             return ir.Constant(I32, 0)
         if name in ("__builtin_anx_gemmk", "__builtin_anx_vdot", "__builtin_anx_axpy"):   # (ANX x64 with AVX:
                                                                                          # GEMM kernel, dot, axpy)
-            es = self.expr(a[0])
-            kind = "d" if isinstance(es, ir.Constant) and es.constant == 8 else "f"
+            kind = self._gemm_kind(a[0])
             f = intr(f"llvm.anx.{name[14:]}.{kind}", VOID, [I64, P8, P8, P8, P8])
             self.b.call(f, [self.int_cast(self.expr(a[1]), I64, True)] +
                         [self.b.bitcast(self.expr(x), P8) for x in a[2:6]])

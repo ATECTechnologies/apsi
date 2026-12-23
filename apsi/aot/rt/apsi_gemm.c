@@ -161,10 +161,19 @@ void a_parallel(PoolFn fn, void *ctx, int64_t ntasks) {
 #define __builtin_anx_gemms(...) ((void)0)
 #define __builtin_anx_gemmd(...) ((void)0)
 #endif
+/* the code of the element type for ANX's kernels: 8 double, 4 float; 40 / 36 the same in 512-bit registers */
+#define GKS(T) ((int)sizeof(T) + VB - 32)
 typedef double vd_t __attribute__((vector_size(VB), aligned(8)));
 typedef float vf_t __attribute__((vector_size(VB), aligned(4)));
 
 typedef struct { int ta, tb; int64_t M, N, K, lda, ldb, ldc; const void *A, *B; void *C; int add; } GemmP;
+/* AVX-512 (ANX on a processor with it, and the system saving its registers): the same products with 8 rows x 2
+   512-bit vectors of sums (zmm16-31) per micro-kernel step, twice the work of a step of the AVX2 kernel;
+   APSI_AVX512=0: never */
+static int z_try_d(const GemmP *g, int parallel);
+static int z_try_f(const GemmP *g, int parallel);
+static inline int z_try_zd(const GemmP *g, int parallel) { (void)g; (void)parallel; return 0; }
+static inline int z_try_zf(const GemmP *g, int parallel) { (void)g; (void)parallel; return 0; }
 
 #define GEMM_T(T, S, VT)                                                                                          \
 enum { VL_##S = VB / (int)sizeof(T), NR_##S = 2 * VL_##S };                                                       \
@@ -172,7 +181,7 @@ static inline T at_a_##S(const GemmP *g, int64_t i, int64_t k) { const T *A = (c
 static inline T at_b_##S(const GemmP *g, int64_t k, int64_t j) { const T *B = (const T *)g->B; return g->tb ? B[j * g->ldb + k] : B[k * g->ldb + j]; } \
 static inline void kern_##S(int64_t kc, const T *a, const T *b, T *c, int64_t ldc, int mr, int nr, int add) {    \
     VT c0[MR], c1[MR];                                                                                            \
-    if (ANX_KERNEL) __builtin_anx_gemmk((int)sizeof(T), kc, a, b, c0, c1);  /* ANX: its own machine code for this */ \
+    if (ANX_KERNEL) __builtin_anx_gemmk(GKS(T), kc, a, b, c0, c1);  /* ANX: its own machine code for this */ \
     else {                                                                                                        \
     for (int i = 0; i < MR; i++) { c0[i] = (VT){0}; c1[i] = (VT){0}; }                                            \
     for (int64_t p = 0; p < kc; p++) {                                                                            \
@@ -195,11 +204,11 @@ static inline void kern_##S(int64_t kc, const T *a, const T *b, T *c, int64_t ld
    products skip packing B */                                                                                     \
 static inline void kerns_##S(int64_t kc, const T *a, const T *b, int64_t ldb, T *c, int64_t ldc, int mr, int add) { \
     if (ANX_KERNEL && mr == MR) {                     /* a whole tile: the sums go straight to C */               \
-        __builtin_anx_gemmd((int)sizeof(T), kc, a, b, ldb * (int64_t)sizeof(T), c, ldc * (int64_t)sizeof(T), add); \
+        __builtin_anx_gemmd(GKS(T), kc, a, b, ldb * (int64_t)sizeof(T), c, ldc * (int64_t)sizeof(T), add); \
         return;                                                                                                   \
     }                                                                                                             \
     VT c0[MR], c1[MR];                                                                                            \
-    if (ANX_KERNEL) __builtin_anx_gemms((int)sizeof(T), kc, a, b, ldb * (int64_t)sizeof(T), c0, c1);               \
+    if (ANX_KERNEL) __builtin_anx_gemms(GKS(T), kc, a, b, ldb * (int64_t)sizeof(T), c0, c1);               \
     else {                                                                                                        \
     for (int i = 0; i < MR; i++) { c0[i] = (VT){0}; c1[i] = (VT){0}; }                                            \
     for (int64_t p = 0; p < kc; p++) {                                                                            \
@@ -307,7 +316,7 @@ static void rows_task_##S(void *p, int64_t t) {                                 
             VT av[512 / VL_##S]; int64_t nv = w / VL_##S;                                                         \
             for (int64_t q = 0; q < nv; q++) av[q] = (VT){0};                                                    \
             const T *bk = (const T *)g->B + j0; int64_t k = 0;                                                    \
-            if (ANX_KERNEL && (nv & 1) == 0) {         /* ANX: its own loop, y and b streamed, x in a register */ \
+            if (ANX_KERNEL && VB == 32 && (nv & 1) == 0) {         /* ANX: its own loop, y and b streamed, x in a register */ \
                 for (; k < g->K; k++, bk += g->ldb) {                                                             \
                     T x = at_a_##S(g, 0, k);                                                                      \
                     __builtin_anx_axpy((int)sizeof(T), nv / 2, (T *)av, bk, &x, &x);                              \
@@ -349,7 +358,7 @@ static void rows_task_##S(void *p, int64_t t) {                                 
             const T *a = (const T *)g->A + i * g->lda;                                                            \
             for (int64_t j = 0; j < g->N; j++) {                                                                  \
                 const T *b = r->bt + j * g->K; VT v0 = (VT){0}, v1 = (VT){0}; int64_t k = 0;                      \
-                if (ANX_KERNEL) { int64_t it = g->K / (2 * VL_##S); __builtin_anx_vdot((int)sizeof(T), it, a, b, &v0, &v1); k = it * 2 * VL_##S; } \
+                if (ANX_KERNEL && VB == 32) { int64_t it = g->K / (2 * VL_##S); __builtin_anx_vdot((int)sizeof(T), it, a, b, &v0, &v1); k = it * 2 * VL_##S; } \
                 else for (; k + 2 * VL_##S <= g->K; k += 2 * VL_##S) {                                            \
                     VT x0, x1, y0, y1; memcpy(&x0, a + k, VB); memcpy(&x1, a + k + VL_##S, VB);                   \
                     memcpy(&y0, b + k, VB); memcpy(&y1, b + k + VL_##S, VB); v0 += x0 * y0; v1 += x1 * y1;        \
@@ -364,7 +373,7 @@ static void rows_task_##S(void *p, int64_t t) {                                 
             T v = 0; int64_t k = 0;                                                                               \
             if (!g->ta && (g->tb || g->ldb == 1)) {                                                               \
                 const T *a = (const T *)g->A + i * g->lda, *b = (const T *)g->B; VT v0 = (VT){0}, v1 = (VT){0};  \
-                if (ANX_KERNEL) { int64_t it = g->K / (2 * VL_##S); __builtin_anx_vdot((int)sizeof(T), it, a, b, &v0, &v1); k = it * 2 * VL_##S; } \
+                if (ANX_KERNEL && VB == 32) { int64_t it = g->K / (2 * VL_##S); __builtin_anx_vdot((int)sizeof(T), it, a, b, &v0, &v1); k = it * 2 * VL_##S; } \
                 else for (; k + 2 * VL_##S <= g->K; k += 2 * VL_##S) {                                            \
                     VT x0, x1, y0, y1; memcpy(&x0, a + k, VB); memcpy(&x1, a + k + VL_##S, VB);                   \
                     memcpy(&y0, b + k, VB); memcpy(&y1, b + k + VL_##S, VB); v0 += x0 * y0; v1 += x1 * y1;        \
@@ -452,6 +461,7 @@ static void run_##S(const GemmP *g, int parallel) {                             
         if (th > 1 && tasks > 1) a_parallel(rows_task_##S, &r, tasks); else for (int64_t t = 0; t < tasks; t++) rows_task_##S(&r, t); \
         return;                                                                                                   \
     }                                                                                                             \
+    if (VB == 32 && z_try_##S(g, th > 1)) return;                                                                 \
     if (!g->tb && g->N >= NR_##S && g->M >= MR && work <= DIRECT_WORK) { direct_##S(g, th); return; }  /* small, medium: \
                                                                                                   no packing of B */ \
     packed_##S(g, th > 1);                                                                                        \
@@ -484,6 +494,40 @@ void a_gemm_batch_##S(int64_t n, const int *ta, const int *tb, const int64_t *M,
 }
 GEMM_T(double, d, vd_t)
 GEMM_T(float, f, vf_t)
+#if ANX_KERNEL
+#undef VB
+#undef MR
+#define VB 64
+#define MR 8
+typedef double vdz_t __attribute__((vector_size(64), aligned(8)));
+typedef float vfz_t __attribute__((vector_size(64), aligned(4)));
+GEMM_T(double, zd, vdz_t)
+GEMM_T(float, zf, vfz_t)
+#undef VB
+#undef MR
+#define VB 32
+#define MR 6
+static int gemm_z = -1;
+static int has_z(void) {
+    if (gemm_z < 0) {
+        uint32_t r1[4] = {0}, r7[4] = {0};
+        __builtin_anx_cpuid(1, 0, r1); __builtin_anx_cpuid(7, 0, r7);
+        const char *e = getenv("APSI_AVX512");
+        int ok = ((r7[1] >> 16) & 1) && ((r1[2] >> 27) & 1) && !(e && e[0] == '0');   /* AVX512F, OSXSAVE */
+        if (ok) ok = (__builtin_anx_xgetbv(0) & 0xE6) == 0xE6;    /* the system saves the ymm, zmm and k registers */
+        gemm_z = ok;
+    }
+    return gemm_z;
+}
+/* worth it once the product fills a few 8 x 2-vector tiles; the shapes the AVX2 paths keep (one row, one column,
+   a thin K) never come here */
+#define Z_OK(g, nr) (!(g)->ta && (g)->M >= 8 && (g)->N >= (nr) && (g)->K >= 16 && has_z())
+static int z_try_d(const GemmP *g, int parallel) { if (!Z_OK(g, NR_zd)) return 0; run_zd(g, parallel); return 1; }
+static int z_try_f(const GemmP *g, int parallel) { if (!Z_OK(g, NR_zf)) return 0; run_zf(g, parallel); return 1; }
+#else
+static int z_try_d(const GemmP *g, int parallel) { (void)g; (void)parallel; return 0; }
+static int z_try_f(const GemmP *g, int parallel) { (void)g; (void)parallel; return 0; }
+#endif
 
 /* ================================================================== for @native functions (aot/llvm_native.py)
    The typed machine code of an @native function reports errors in apsi_err and hands loop nests it recognised as

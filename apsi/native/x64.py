@@ -442,6 +442,27 @@ class Asm:
         if imm is not None:
             self.b.append(imm & 255)
 
+    def evex(self, op, reg, vvvv, rm, mm=1, pp=0, W=0, mem=None, bcst=False, L=2):
+        """an EVEX-encoded (AVX-512) instruction on registers 0-31: reg in modrm.reg, vvvv the second source, rm a
+        register or mem=(base, disp) (disp32, so no scaled disp8); bcst: one element of memory to every lane"""
+        R, R2, V2 = (reg >> 3) & 1, (reg >> 4) & 1, (vvvv >> 4) & 1
+        if mem is None:
+            B, X = (rm >> 3) & 1, (rm >> 4) & 1
+        else:
+            B, X = (mem[0] >> 3) & 1, 0
+        self.b.append(0x62)
+        self.b.append(((R ^ 1) << 7) | ((X ^ 1) << 6) | ((B ^ 1) << 5) | ((R2 ^ 1) << 4) | mm)
+        self.b.append((W << 7) | (((~vvvv) & 15) << 3) | 4 | pp)
+        self.b.append((L << 5) | (int(bcst) << 4) | ((V2 ^ 1) << 3))
+        self.b.append(op)
+        if mem is None:
+            self.b.append(0xC0 | ((reg & 7) << 3) | (rm & 7))
+        else:
+            self.b.append(0x80 | ((reg & 7) << 3) | (mem[0] & 7))
+            if (mem[0] & 7) == 4:
+                self.b.append(0x24)
+            self.b.extend(struct.pack("<i", mem[1]))
+
     def vscalar(self, op, dst, a, b=None, mem=None):  # vaddsd dst, a, b / [mem] (3 operands: no copy first)
         code = {"add": 0x58, "mul": 0x59, "sub": 0x5C, "div": 0x5E}[op]
         self.vex(code, dst, a, b if b is not None else 0, L=0, pp=3, mem=mem)
@@ -4191,10 +4212,84 @@ class FnGen:
                 a.raw_rr([0x0F, self._VICODE[(op, kind)]], 0, 1, w=False, pre=(0x66,))
             a.raw_rm([0x0F, 0x11], 0, RAX, off, w=False)                     # movups [rax + off], xmm0
 
+    def gemm_kernel_z(self, ins, name, args, strided=False, direct=False):
+        """the AVX-512 micro-kernel (apsi_gemm.c's kern_zd / kern_zf ...): 8 rows x 2 512-bit vectors of sums in
+        zmm16-31, B's two vectors in zmm0-1, each element of A broadcast from memory into its fused multiply-add;
+        kc steps. zmm16-31 are no register of the function's (nothing saved around)."""
+        a = self.a
+        dbl = name.endswith("d")
+        if direct:
+            kc, pa, pb, ldb, pc, ldc, add = args
+        elif strided:
+            kc, pa, pb, ldb, c0, c1 = args
+        else:
+            kc, pa, pb, c0, c1 = args
+        t = self.slots[("tmp", id(ins))]
+        W, pp = (1, 1) if dbl else (0, 0)
+        es = 8 if dbl else 4
+        if strided:
+            self.int_into(RAX, ldb)
+            a.store(RBP, t + 224, RAX)
+        self.int_into(RCX, kc)
+        self.int_into(RAX, pa)
+        self.int_into(RDX, pb)
+        for k in range(16, 32):
+            a.evex(0xEF, k, k, k, mm=1, pp=1)                 # vpxord zmm_k, zmm_k, zmm_k
+        a.alu("test", RCX, RCX)
+        done, top = self.newlab(), self.newlab()
+        a.jcc(CC["le"], done)
+        a.align16()
+        a.label(top)
+        a.evex(0x10, 0, 0, 0, mm=1, pp=pp, W=W, mem=(RDX, 0))       # vmovup? zmm0, [rdx]
+        a.evex(0x10, 1, 0, 0, mm=1, pp=pp, W=W, mem=(RDX, 64))      # vmovup? zmm1, [rdx + 64]
+        for i in range(8):
+            for half in (0, 1):                               # vfmadd231p? zmm_acc, zmm_b, [rax + es i]{1toN}
+                a.evex(0xB8, 16 + 2 * i + half, half, 0, mm=2, pp=1, W=W, mem=(RAX, es * i), bcst=True)
+        a.alu_imm("add", RAX, 8 * es)
+        if strided:
+            a.alu_m("add", RDX, RBP, t + 224)
+        else:
+            a.alu_imm("add", RDX, 128)
+        a.alu_imm("sub", RCX, 1)
+        a.jcc(CC["ne"], top)
+        a.label(done)
+        if direct:
+            self.int_into(RAX, ldc)
+            a.store(RBP, t + 232, RAX)
+            self.int_into(RCX, add)
+            self.int_into(RAX, pc)
+            plain, out = self.newlab(), self.newlab()
+            a.alu("test", RCX, RCX)
+            a.jcc(CC["e"], plain)
+            for i in range(8):                                # C += the sums
+                if i:
+                    a.alu_m("add", RAX, RBP, t + 232)
+                for half in (0, 1):
+                    r = 16 + 2 * i + half
+                    a.evex(0x58, r, r, 0, mm=1, pp=pp, W=W, mem=(RAX, 64 * half))   # vaddp? zmm_r, zmm_r, [..]
+                    a.evex(0x11, r, 0, 0, mm=1, pp=pp, W=W, mem=(RAX, 64 * half))
+            a.jmp(out)
+            a.label(plain)
+            for i in range(8):                                # C = the sums
+                if i:
+                    a.alu_m("add", RAX, RBP, t + 232)
+                for half in (0, 1):
+                    a.evex(0x11, 16 + 2 * i + half, 0, 0, mm=1, pp=pp, W=W, mem=(RAX, 64 * half))
+            a.label(out)
+        else:
+            self.int_into(RAX, c0)
+            self.int_into(RDX, c1)
+            for i in range(8):
+                a.evex(0x11, 16 + 2 * i, 0, 0, mm=1, pp=pp, W=W, mem=(RAX, 64 * i))
+                a.evex(0x11, 17 + 2 * i, 0, 0, mm=1, pp=pp, W=W, mem=(RDX, 64 * i))
+        a.vzeroupper()
+
     def gemm_kernel(self, ins, name, args, strided=False, direct=False):
         """the matrix product's micro-kernel (apsi_gemm.c's kern_*): 6 rows x 2 vectors of accumulators in ymm0-11,
         the two vectors of B in ymm12-13, A's element broadcast in ymm14; kc steps; then the accumulators to c0[] and
         c1[]. Each step is one fused multiply-add where the processor has FMA3 (else a multiply and an add)."""
+        if name.endswith((".zd", ".zf")):
+            return self.gemm_kernel_z(ins, name, args, strided, direct)
         a = self.a
         dbl = name.endswith(".d")
         if direct:                                            # (and the 6 x 2 vectors written to C itself: rows
@@ -4413,8 +4508,6 @@ class FnGen:
         self.int_into(RAX, v1)
         a.vex(0x11, 1, 0, 0, L=1, pp=pp, mem=(RAX, 0))
         a.vzeroupper()
-        for k in (2, 3):
-            a.raw_rm([0x0F, 0x10], k, RBP, t + 16 * (k - 2), w=False)
 
     def axpy_kernel(self, ins, name, args):
         """apsi_gemm.c's row update: y[0 .. 2 * VL * it) += x * b[...], two vectors a step, y and the vectors of b
@@ -4451,8 +4544,6 @@ class FnGen:
         a.jcc(CC["ne"], top)
         a.label(done)
         a.vzeroupper()
-        for k in (2, 3):
-            a.raw_rm([0x0F, 0x10], k, RBP, t + 16 * (k - 2), w=False)
 
     def intrinsic(self, ins, name, args):
         a = self.a
