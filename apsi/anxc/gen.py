@@ -1590,6 +1590,16 @@ class Gen:
             self.b.call(f, [self.b.bitcast(self.expr(a[0]), P8), self.b.bitcast(self.expr(a[1]), P8),
                             self.int_cast(self.expr(a[2]), I64, True)])
             return ir.Constant(I32, 0)
+        if name == "__builtin_anx_frame_slots":                 # an Apsi function's value slots: only this
+            p = self.expr(a[0])                                 # function writes them; others (the GC through
+            for _ in range(8):                                  # the frame) only read them, so loads of them
+                if getattr(p, "opname", None) in ("bitcast", "getelementptr"):   # may be reused across calls
+                    p = p.operands[0]
+                else:
+                    break
+            if getattr(p, "opname", None) == "alloca":
+                p._anx_frame = True
+            return ir.Constant(I32, 0)
         if name == "__builtin_anx_pause":                       # (ANX x64: the spin-wait hint)
             self.b.call(intr("llvm.anx.pause", VOID, []), [])
             return ir.Constant(I32, 0)

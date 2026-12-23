@@ -122,6 +122,9 @@
   addresses folded into every load and store that uses them (the base kept, not each address). ML-KEM NTT and
   inverse: 12.4 us before, 6.2 us after (gcc -O2: 4.5 us); X25519 76 us (gcc 82 us); ML-KEM-512 key pair in a built
   program 118 us to 44 us.
+- ANX x64: an address `p + i * size` is one `lea` into its own register, and a store keeps its pointer where it
+  is (no copy to rdx). Value slots of Apsi functions are marked for ANX (`A_FRAME_SLOTS`): a load of one is reused
+  across calls that are not given a pointer into it. Binary-tree program: 110.2 M to 104.7 M instructions.
 - Objects are made in one allocation with the dict of their fields inside them (the GC marks the dict through
   its object). Binary-tree program: 136.0 M instructions to 110.2 M, 0.346 s against CPython's 0.274 s (it was
   1.07 s at the start of this version's work).

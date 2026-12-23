@@ -120,6 +120,11 @@ typedef struct AIter { AObj h; int kind; AV src; int64_t pos, end, step; AV aux;
 /* ------------------------------------------------------------------ values */
 #define A_NONE ((AV){.tw = T_NONE, .i = 0})
 /* copy a value field by field: a whole-struct copy right after the fields were written stalls on store forwarding */
+#ifdef __ANXC__                          /* an Apsi function's value slots: only it writes them (ANX keeps loads) */
+#define A_FRAME_SLOTS(s) __builtin_anx_frame_slots(s)
+#else
+#define A_FRAME_SLOTS(s) ((void)0)
+#endif
 #define A_CP(d, s) do { AV a_cp_ = (s); (d).tw = a_cp_.tw; (d).i = a_cp_.i; } while (0)
 static inline AV a_int(int64_t i) { AV v; v.tw = T_INT; v.i = i; return v; }
 static inline AV a_float(double f) { AV v; v.tw = T_FLOAT; v.f = f; return v; }

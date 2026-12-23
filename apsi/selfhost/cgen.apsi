@@ -1683,7 +1683,7 @@ fn function_body(cname, scope, name, params, body, expr_body):
     let nslots = f["nlocal"] + f["tmax"]
     let head = [f"static A_CC AV {cname}(AFunc *self, int n, AV *args, ADict *kw) {{",
                 f"    AV S[{nslots}]; enum {{ T = {f['nlocal']} }};",
-                "    memset(S, 0, sizeof S);",
+                "    memset(S, 0, sizeof S); A_FRAME_SLOTS(S);",
                 "    if (self) S[0] = a_obj(self);",
                 f"    AFrame fr = {{a_frame, {nslots}, S, {cstr(name)}, 0, {f['mod']}}}; a_frame = &fr; A_STACK_CHECK(&fr);",
                 "    (void)n; (void)args; (void)kw;"]

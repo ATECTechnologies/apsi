@@ -158,6 +158,8 @@ def convert(fn):
                 kw["source_etype"] = ins.source_etype if hasattr(ins, "source_etype") else ins.pointer.type.pointee
             if op == "alloca":
                 kw["allocated_type"] = ins.allocated_type
+                if getattr(ins, "_anx_frame", False):
+                    kw["_anx_frame"] = True
                 kw["align"] = getattr(ins, "align", None) or 0       # (C's aligned(16): Windows' jmp_buf)
             if op in ("extractvalue", "insertvalue"):
                 kw["idx"] = list(ins.indices)
@@ -1762,6 +1764,35 @@ def load_gvn(f):
         children[id(idom[id(b)])].append(b)
     users = users_map(f)
     changed = False
+    # an Apsi function's value slots (__builtin_anx_frame_slots): calls do not write them, except where a pointer
+    # into them is given to the call or kept in memory (an argument array): from the lowest such byte on
+    frames = {id(i): i for b in f.blocks for i in b.instructions if i.opname == "alloca" and getattr(i, "_anx_frame", False)}
+    esc = {}
+    if frames:
+        for b in f.blocks:
+            for i in b.instructions:
+                ops = [v for v, _ in i.incomings] if i.opname == "phi" else i.operands
+                for j, v in enumerate(ops):
+                    if not isinstance(v, Instr) or i.opname in ("load", "getelementptr", "bitcast"):
+                        continue
+                    if i.opname == "store" and j == 1:
+                        continue                                  # (a store into the slots)
+                    bo = _byte_offset(v)
+                    if bo is None or id(bo[0]) not in frames:
+                        continue
+                    if i.opname == "store" and j == 0 and bo[1] == 0 and not bo[2]:
+                        continue                                  # (the slots made known to the GC: it reads them)
+                    if i.opname == "call":
+                        continue                                  # (a call given a pointer into the slots writes
+                                                                  # them only while it runs: handled at the call)
+                    lo = bo[1] if not bo[2] else 0
+                    esc[id(bo[0])] = min(esc.get(id(bo[0]), 1 << 60), lo)
+
+    def kept(k):                                                  # a remembered load that a call cannot change
+        bo = _byte_offset(_ptr_of[k[0]])
+        if bo is None or id(bo[0]) not in frames or bo[2]:
+            return False
+        return bo[1] + 16 <= esc.get(id(bo[0]), 1 << 60)
     stack = [(f.blocks[0], {})]
     while stack:
         b, avail = stack.pop()
@@ -1785,7 +1816,22 @@ def load_gvn(f):
                     avail[(id(p), str(v.type))] = v
                 _ptr_of[id(p)] = p
             elif _clobbers_all(i) or op == "load atomic":
-                avail = {}
+                if frames and op == "call" and not getattr(f, "_anx_returns_twice", False):
+                    hit = {}                                      # slots given to the call: from that byte on
+                    for v in i.operands:
+                        bo = _byte_offset(v) if isinstance(v, Instr) else None
+                        if bo is not None and id(bo[0]) in frames:
+                            o = bo[1] if not bo[2] else 0
+                            hit[id(bo[0])] = min(hit.get(id(bo[0]), 1 << 60), o)
+
+                    def survives(k):
+                        if not kept(k):
+                            return False
+                        bo = _byte_offset(_ptr_of[k[0]])
+                        return bo[1] + 16 <= hit.get(id(bo[0]), 1 << 60)
+                    avail = {k: x for k, x in avail.items() if survives(k)}
+                else:
+                    avail = {}
             if op == "load":
                 _ptr_of[id(i.operands[0])] = i.operands[0]
         for c in children[id(b)]:
@@ -1795,6 +1841,7 @@ def load_gvn(f):
 
 
 _ptr_of = {}
+_NO_KEEP = {"memset", "memcpy", "memmove"}
 
 
 def _bounds(v, at, idom, preds):

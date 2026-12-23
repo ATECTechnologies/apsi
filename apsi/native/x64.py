@@ -3055,8 +3055,9 @@ class FnGen:
                 base, disp = self.ptr_base(ptr, scalar=True)
                 a.store(base, disp, RAX, s)
             return
-        base, disp = self.ptr_base(ptr)
-        if atomic:
+        base, disp = self.ptr_base(ptr, rax_ok=not atomic and (_scalar_int(t) or _is_fp(t)) and not _is_i128(t))
+        if atomic:                                            # (a scalar is stored from its register or rcx / an
+                                                              # xmm: a pointer in rax stays where it is)
             if not (_scalar_int(t) and s == 8):
                 raise Unsupported("atomic store size")
             self.int_into(RCX, val)
@@ -3143,6 +3144,27 @@ class FnGen:
     def op_getelementptr(self, ins, bb):
         a = self.a
         t = ins.source_etype if hasattr(ins, "source_etype") else ins.pointer.type.pointee
+        idxs = list(ins.indices)
+        if len(idxs) == 1:                                    # p + i * size (one index): one lea into the result's
+            step = size_align(t)[0]                           # own register, the operands where they are
+            idx = idxs[0]
+            wp = self.where(ins.pointer, "i") if (hasattr(ins.pointer, "opname") or
+                                                  _tn(ins.pointer) == "Argument") else None
+            if wp is not None and wp[0] == "reg":
+                d = self.dest(ins, "i")
+                c = self.const_of(idx)
+                if c is not None:
+                    w_ = idx.type.width
+                    c = c - (1 << w_) if c >> (w_ - 1) & 1 else c
+                    off = c * step
+                    if -(1 << 31) <= off < (1 << 31):
+                        a.lea(d, wp[1], off)
+                        return self.put_int(ins, r=d)
+                elif step in (1, 2, 4, 8) and _is_int(idx.type) and idx.type.width == 64:
+                    wi = self.where(idx, "i")
+                    if wi is not None and wi[0] == "reg" and wi[1] != 4:   # (rsp is no index)
+                        a.lea(d, (wp[1], wi[1], step), 0)
+                        return self.put_int(ins, r=d)
         self.int_into(RAX, ins.pointer)
         cur = None
         for k, idx in enumerate(ins.indices):
