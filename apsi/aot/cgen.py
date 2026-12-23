@@ -1490,8 +1490,25 @@ class CGen:
     def assign_many(self, targets, value):
         if isinstance(value, A.TupleLit) and len(value.items) == len(targets) and \
                 not any(isinstance(x, A.Spread) for x in value.items):
-            temps = []
-            for x in value.items:
+            temps, rest = [], value.items
+            if all(isinstance(tg, A.Attr) for tg in targets):
+                # `self.a, self.b = a, b`: values that are locals or constants are not changed by setting
+                # attributes, so they are set straight from where they are (no copies first)
+                vs = []
+                for x in value.items:
+                    vs.append(self.expr(x))
+                    if not self._simple(vs[-1]):
+                        break
+                if len(vs) == len(value.items) and self._simple(vs[-1]):
+                    for tg, v in zip(targets, vs):
+                        self.assign_target(tg, v)
+                    return
+                for v in vs:
+                    t = self.tmp()
+                    self.emit(f"{t} = {v};")
+                    temps.append(t)
+                rest = value.items[len(vs):]
+            for x in rest:
                 v = self.expr(x)
                 t = self.tmp()
                 self.emit(f"{t} = {v};")
@@ -1570,9 +1587,14 @@ class CGen:
             return self.hold(v)
         return self.hold(f"{m.group(1)}_at({m.group(2)}, {pos})")
 
+    @staticmethod
+    def _simple(v):
+        """a slot, a constant: kept where it is (hold makes no copy of it)"""
+        return re.fullmatch(r"S\[(T\+)?\d+\]|K\[\d+\]|a_int\(-?\d+\)|A_NONE|a_bool\([01]\)", v) is not None
+
     def hold(self, v):
         """Keep a value in a temporary slot (values are only safe in slots across calls)."""
-        if re.fullmatch(r"S\[(T\+)?\d+\]|K\[\d+\]|a_int\(-?\d+\)|A_NONE|a_bool\([01]\)", v):
+        if self._simple(v):
             return v
         t = self.tmp()
         self.emit(f"{t} = {v};")

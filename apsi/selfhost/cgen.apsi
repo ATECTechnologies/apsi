@@ -1898,7 +1898,31 @@ fn has_spread(items):
 fn assign_many(targets, value):
     if K(value, "TupleLit") and len(F(value, 0)) == len(targets) and not has_spread(F(value, 0)):
         var temps = []
-        for x in F(value, 0):
+        var rest = F(value, 0)
+        var all_attr = true
+        for tg in targets:
+            if not K(tg, "Attr"):
+                all_attr = false
+        if all_attr:
+            # `self.a, self.b = a, b`: values that are locals or constants are not changed by setting
+            # attributes, so they are set straight from where they are (no copies first)
+            var vs = []
+            for x in F(value, 0):
+                vs.append(expr(x))
+                if not simple_value(vs[len(vs) - 1]):
+                    break
+            if len(vs) == len(F(value, 0)) and simple_value(vs[len(vs) - 1]):
+                var j = 0
+                for tg in targets:
+                    assign_target(tg, vs[j])
+                    j += 1
+                return
+            for v in vs:
+                let t = tmp()
+                emit(f"{t} = {v};")
+                temps.append(t)
+            rest = F(value, 0)[len(vs):]
+        for x in rest:
             let v = expr(x)
             let t = tmp()
             emit(f"{t} = {v};")

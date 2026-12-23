@@ -108,6 +108,8 @@
   stay in registers; `c ? x : y` of structs read right after (every global name read) loads in each branch
   instead of through a pointer, so the struct locals behind it live in registers; a C call's struct result goes
   from rax / rdx straight to where its fields are read. Binary-tree program: 143.9 M instructions, now 137.1 M.
+- `self.a, self.b = a, b` with locals or constants on the right sets the attributes straight from them (no
+  copies first: setting an attribute cannot change a local). 137.1 M to 136.0 M on the binary-tree program.
 - ANX keeps the machine code of each function between builds (`~/.apsi/native-cache/fn`; `APSI_X64_FNCACHE=0`
   turns it off): a function is compiled again only when its text, or the text of a function it can inline,
   changed. A converted 40-line program built again after a one-line edit: 1.04 s (8 s before, every function
