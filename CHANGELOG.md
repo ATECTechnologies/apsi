@@ -130,6 +130,12 @@
   is always kept (the code-size estimate cannot see unpredictable branches). benchmarks/heavy/heavy.c built by
   ANX against gcc -O2 on the same machine: levenshtein 920 ms to 445-510 ms (gcc 496-625), k-means 162 ms to
   84-117 ms (gcc 74-102).
+- Fixed: three ANX x64 miscompilations found through `use pinn` (native programs and `apsi run`). A compare used
+  only by a select dropped the store of a call result it read (`y = c.p; y is none` gave false; `pinn.mlp` lost
+  its weights). Loads and stores at a constant offset from a pointer, away from where the address was made, read a
+  base whose store to its slot had been left out (a crash in automatic differentiation). A select of values made
+  at their use could overwrite its own condition. The per-function machine-code cache key now also covers whether
+  the globals and functions a function uses are the module's own. New check: tests/native_aot/none_checks.apsi.
 - Matrix products whose column count is not a multiple of the kernel's width (100, 104, 130 ...): the last narrow
   columns of B are packed once for all row blocks, not once per block of 6 rows. One core, same machine:
   float32 100x100 25 to 49 GFLOP/s, 104 22 to 49, 130 29 to 52; float64 100 21 to 30 (the multiples of the width

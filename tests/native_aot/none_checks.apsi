@@ -1,0 +1,15 @@
+# `x is none` right after a call (a compare whose only use is a select): ANX once dropped the call result's store
+var x = none
+print(x is none, x is not none)
+class C:
+    var p = none
+    var q = 3
+let c = C()
+print(c.p is none, c.p, c.p is not none)
+let y = c.p
+print(y is none)
+var n = C()
+n.q = [1, 2]
+print(n.p is none, n.q)
+n.p = {"layers": 2}
+print(n.p is none, n.p["layers"])

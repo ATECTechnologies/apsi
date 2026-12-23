@@ -830,11 +830,11 @@ class FnGen:
             self.a.round_f32(x)
         self.hold(ins, x, "x")
 
-    def cached(self, v, kind):
+    def cached(self, v, kind, peek=False):
         last = getattr(self, "last", None)
         if last and last[0] == len(self.a.b) and last[1] == id(v) and last[3] == kind and \
                 last[4] == getattr(self.a, "nlabels", 0):
-            if self.uses.get(id(v), 0) == 1 and self.a.pending is not None and self.a.pending[0] == self.slot(v):
+            if not peek and self.uses.get(id(v), 0) == 1 and self.a.pending is not None and self.a.pending[0] == self.slot(v):
                 self.a.pending = None                     # its only use: no store
             return last[2]
         return None
@@ -1118,7 +1118,21 @@ class FnGen:
                             self.addfold.add(id(var))
                             disp, var = d2, var.operands[0]
                 last = max([kk for _, b, kk in us if b is bb] or [k])
+                if any(b is not bb or kk <= k for _, b, kk in us):
+                    # a load or store away from the getelementptr reads its base there: only a base that is a
+                    # value of its own (a register or a slot), not one made again at each use from other values,
+                    # whose own ranges end where the uses near them end
+                    p = g.pointer
+                    own = _tn(p) in ("Argument", "GlobalVariable") or (
+                        getattr(p, "opname", None) in ("phi", "load", "call", "select", "inttoptr", "alloca",
+                                                       "extractvalue") and
+                        id(p) not in self.addr and id(p) not in self.agep and id(p) not in self.k)
+                    if not own:
+                        continue
                 self.agep[id(g)] = (g.pointer, var, scale, disp, last)
+                for v in (g.pointer, var):                    # (each load / store reads them: none is a value's
+                    if v is not None:                         # one use, whose store to its slot may be left out)
+                        self.uses[id(v)] = self.uses.get(id(v), 0) + len(us)
 
     def rip_global(self, v):
         """a static (internal) datum of this object, addressed from rip: (symbol, 0)"""
@@ -2162,8 +2176,9 @@ class FnGen:
             return self.cast(ins)
         raise Unsupported(f"instruction {op}")
 
-    def where(self, v, kind):
-        """("imm", c) | ("reg", r) | ("mem", rbp offset) | None (needs loading) for an operand"""
+    def where(self, v, kind, peek=False):
+        """("imm", c) | ("reg", r) | ("mem", rbp offset) | None (needs loading) for an operand; peek: only asked
+        (a value just made and used once keeps its store to its slot, as code may come before its use)"""
         if kind == "i":
             c = self.imm32(v)
             if c is not None:
@@ -2174,7 +2189,7 @@ class FnGen:
             return None
         if id(v) in self.k:
             return None
-        c = self.cached(v, kind)
+        c = self.cached(v, kind, peek)
         if c is not None:
             return ("reg", c)
         if id(v) in self.inreg:
@@ -2855,9 +2870,31 @@ class FnGen:
     def op_select(self, ins, bb):
         a = self.a
         cond, x, y = ins.operands
+        if id(x) in self.k or id(y) in self.k:
+            # a value computed here (a load through a pointer, an address) may use rax, rcx and rdx itself: the
+            # condition first, then each value on its own path, so nothing is overwritten
+            if _scalar_int(ins.type) or _is_fp(ins.type):
+                l1, l2 = self.newlab(), self.newlab()
+                self.int_into(RAX, cond)
+                a.alu("test", RAX, RAX)
+                a.jcc(CC["e"], l1)
+                if _scalar_int(ins.type):
+                    self.int_into(RAX, x)
+                else:
+                    self.dbl_into(0, x)
+                self.last = None
+                a.jmp(l2)
+                a.label(l1)
+                if _scalar_int(ins.type):
+                    self.int_into(RAX, y)
+                else:
+                    self.dbl_into(0, y)
+                a.label(l2)
+                self.last = None
+                return self.put_int(ins, clean=True) if _scalar_int(ins.type) else self.put_dbl(ins)
         if _scalar_int(ins.type) and id(cond) in self.selfuse:
             D = self.dest(ins, "i")
-            locs = [self.where(v, "i") for v in cond.operands]
+            locs = [self.where(v, "i", peek=True) for v in cond.operands]
             if D in (RAX, RCX, RDX) or any(w is not None and w[0] == "reg" and w[1] == D for w in locs):
                 D = None
             if D is not None:
@@ -2874,9 +2911,9 @@ class FnGen:
             a.cmov(CC["e"], RAX, RCX)
             return self.put_int(ins, clean=True)
         if _scalar_int(ins.type):
+            self.int_into(RDX, cond)                      # (first: a compare made here may use rax / rcx)
             self.int_into(RCX, y)
             self.int_into(RAX, x)
-            self.int_into(RDX, cond)
             a.alu("test", RDX, RDX)
             a.cmov(CC["e"], RAX, RCX)
             return self.put_int(ins, clean=True)
@@ -2891,11 +2928,11 @@ class FnGen:
             self.last = None
             return self.put_dbl(ins)
         if _is_dbl(ins.type):                         # no branch (the condition is often unpredictable): the
-            self.dbl_into(0, y)                           # two doubles' bits chosen by cmov
+            self.int_into(RDX, cond)                      # two doubles' bits chosen by cmov (the condition
+            self.dbl_into(0, y)                           # first: an fcmp made here uses rax / rcx itself)
             self.dbl_into(1, x)
             a._rr([0x0F, 0x7E], 0, RCX, w=True, pre=(0x66,))   # movq rcx, xmm0 (y)
             a._rr([0x0F, 0x7E], 1, RAX, w=True, pre=(0x66,))   # movq rax, xmm1 (x)
-            self.int_into(RDX, cond)
             a.alu("test", RDX, RDX)
             a.cmov(CC["e"], RAX, RCX)
             a._rr([0x0F, 0x6E], 0, RAX, w=True, pre=(0x66,))   # movq xmm0, rax
@@ -4722,19 +4759,31 @@ class _FnCache:
         k = self.key1.get(id(f))
         if k is not None:
             return k
-        seen, work, parts = {id(f)}, [f], []
+        seen, work, parts, ctx = {id(f)}, [f], [], set()
         while work:                                           # every module function reachable through calls
             x = work.pop()
             parts.append(self._text(x))
+            ctx.add(f"{x.name}:{x.linkage}")
             for b in x.blocks:
                 for i in b.instructions:
                     for o in ([v for v, _ in i.incomings] if i.opname == "phi" else i.operands):
-                        if _tn(o) == "Function" and getattr(o, "blocks", None) and id(o) not in seen:
+                        tn = _tn(o)
+                        if tn == "Function" and getattr(o, "blocks", None) and id(o) not in seen:
                             seen.add(id(o))
                             work.append(o)
+                        elif tn in ("Function", "GlobalVariable") and id(o) not in seen:
+                            # what the code depends on outside the text: whether a function or a global is this
+                            # module's own (called / addressed directly) or another's, and a constant's contents
+                            seen.add(id(o))
+                            ini = getattr(o, "initializer", None)
+                            ctx.add(f"{o.name}:{tn}:{getattr(o, 'linkage', '')}:{bool(getattr(o, 'blocks', None))}:"
+                                    f"{ini is not None}:{getattr(o, 'global_constant', False)}:"
+                                    f"{str(ini) if ini is not None and getattr(o, 'global_constant', False) else ''}")
         h = self.h.sha256(self.base.encode())
         h.update(parts[0].encode())
         for t in sorted(parts[1:]):
+            h.update(t.encode())
+        for t in sorted(ctx):
             h.update(t.encode())
         k = self.key1[id(f)] = h.hexdigest()[:32]
         return k
