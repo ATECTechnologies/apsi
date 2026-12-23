@@ -419,6 +419,25 @@ static AV ewise(int op, AV av, AV bv) {
     if (dt == DT_I64 && (op == E_FLOORDIV || op == E_MOD)) {
         for (int64_t i = 0; i < b->n; i++) if (t_get(b, i) == 0) a_error("ZeroDivisionError", "integer division by zero in a tensor");
     }
+    /* x ** 1 and x ** 2 of a float tensor (the backward pass of x ** 2 makes x ** 1): x and x * x, what pow
+       gives (exactly rounded) */
+    if (op == E_POW && b->n == 1 && b->nd <= a->nd && a->dt == dt && (dt == DT_F64 || dt == DT_F32) && t_get(b, 0) == 1.0) {
+        memcpy(o->p, a->p, (size_t)o->n * (size_t)dt_size[dt]);
+        return a_obj(o);
+    }
+    if (op == E_POW && b->n == 1 && b->nd <= a->nd && a->dt == dt && (dt == DT_F64 || dt == DT_F32) && t_get(b, 0) == 2.0) {
+        int64_t n = o->n;
+        if (dt == DT_F64) { const double *x = (const double *)a->p; double *r = (double *)o->p;
+            for (int64_t i = 0; i < n; i++) r[i] = x[i] * x[i]; }
+        else { const float *x = (const float *)a->p; float *r = (float *)o->p;
+#if defined(__ANXC__) && defined(__AVX__)
+            __builtin_anx_vbin(1 + 4, n, x, x, r);
+#else
+            for (int64_t i = 0; i < n; i++) r[i] = x[i] * x[i];
+#endif
+        }
+        return a_obj(o);
+    }
     /* the fast paths: same shapes, or a scalar on one side, in float64 / float32 */
     if (dt == DT_F64 && a->dt == DT_F64 && b->dt == DT_F64 && (same_shape(a, b) || (a->n == 1 && a->nd <= b->nd) || (b->n == 1 && b->nd <= a->nd))) {
         double *x = (double *)a->p, *y = (double *)b->p, *r = (double *)o->p;
@@ -486,7 +505,16 @@ static AV ewise(int op, AV av, AV bv) {
             default: for (int64_t i = 0; i < n; i++) r[i] = (float)eop(op, x[i], y);
             }
         }
-        else { double x = t_get(a, 0); float *y = (float *)b->p; for (int64_t i = 0; i < n; i++) r[i] = (float)eop(op, x, y[i]); }
+        else {
+            double x = t_get(a, 0); float *y = (float *)b->p; float xf = (float)x;
+            if (op < E_DIV && VB4(1, 2, n, &xf, y, r)) return a_obj(o);   /* (x / y: in double, as below) */
+            switch (op) {
+            case E_ADD: for (int64_t i = 0; i < n; i++) r[i] = xf + y[i]; break;
+            case E_SUB: for (int64_t i = 0; i < n; i++) r[i] = xf - y[i]; break;
+            case E_MUL: for (int64_t i = 0; i < n; i++) r[i] = xf * y[i]; break;
+            default: for (int64_t i = 0; i < n; i++) r[i] = (float)eop(op, x, y[i]);
+            }
+        }
         return a_obj(o);
     }
     if (dt == DT_BOOL && op >= E_LT && op <= E_NE && (a->dt == DT_F32 || a->dt == DT_F64) && (b->dt == DT_F32 || b->dt == DT_F64)
@@ -586,10 +614,10 @@ static inline double vldexp(double x, double k) {      /* x * 2^k for whole k in
     double s; memcpy(&s, &b, 8); return x * s;
 }
 static inline double vexp(double x) {
-    double xc = x > 709.0 ? 709.0 : (x < -708.0 ? -708.0 : x);
+    double xc = x > 709.78 ? 709.78 : (x < -708.0 ? -708.0 : x);
     double k = __builtin_rint(xc * 1.4426950408889634);
     double r = (xc - k * 0.6931471803691238) - k * 1.9082149292705877e-10;
-    double y = vldexp(vexpm1_r(r) + 1.0, k);
+    double y = vldexp(vexpm1_r(r) + 1.0, k - 1.0) * 2.0;     /* (k up to 1024) */
     y = x > 709.78 ? __builtin_inf() : y;
     y = x < -745.2 ? 0.0 : y;
     return x != x ? x : y;
@@ -624,6 +652,20 @@ static void vec_unary(int op, const double *x, double *r, int64_t n) {
     }
 }
 
+#if defined(__ANXC__) && defined(__AVX__)
+static int avx2_state = -1;
+static int has_avx2(void) {                            /* AVX2 and the system saving the ymm registers */
+    if (avx2_state < 0) {
+        uint32_t r1[4] = {0}, r7[4] = {0};
+        __builtin_anx_cpuid(1, 0, r1); __builtin_anx_cpuid(7, 0, r7);
+        const char *e = getenv("APSI_AVX2");
+        int ok = ((r7[1] >> 5) & 1) && ((r1[2] >> 27) & 1) && !(e && e[0] == '0');
+        if (ok) ok = (__builtin_anx_xgetbv(0) & 6) == 6;
+        avx2_state = ok;
+    }
+    return avx2_state;
+}
+#endif
 static AV unary(int op, AV v) {
     if (on_dev(v)) return d_unary(op, v);
     ATensor *a = TT(v);
@@ -631,6 +673,14 @@ static AV unary(int op, AV v) {
     if (op == U_NOT || op == U_ISNAN || op == U_ISFINITE) dt = DT_BOOL;
     else if (dt == DT_BOOL || (dt == DT_I64 && !(op == U_NEG || op == U_ABS || op == U_RELU || op == U_SIGN || op == U_SQUARE || op == U_FLOOR || op == U_CEIL || op == U_ROUND))) dt = DT_F64;
     ATensor *o = t_like(a, dt);
+#if defined(__ANXC__) && defined(__AVX__)
+    if (a->dt == DT_F64 && dt == DT_F64 && (op == U_EXP || op == U_TANH || op == U_SIGMOID) && has_avx2()) {
+        if (op == U_EXP) __builtin_anx_vun(0, a->n, a->p, o->p);              /* ANX's 4-lane kernels (the code: */
+        else if (op == U_TANH) __builtin_anx_vun(2, a->n, a->p, o->p);        /* a constant) */
+        else __builtin_anx_vun(4, a->n, a->p, o->p);
+        return a_obj(o);
+    }
+#endif
     if (a->dt == DT_F64 && dt == DT_F64) vec_unary(op, (const double *)a->p, (double *)o->p, a->n);
     else if (a->dt == DT_F32 && dt == DT_F32) {
         float *x = (float *)a->p, *r = (float *)o->p; int64_t n = a->n;
@@ -639,6 +689,12 @@ static AV unary(int op, AV v) {
         case U_NEG: for (int64_t i = 0; i < n; i++) r[i] = -x[i]; break;
         case U_SQRT: for (int64_t i = 0; i < n; i++) r[i] = sqrtf(x[i]); break;
         case U_RELU: for (int64_t i = 0; i < n; i++) r[i] = x[i] > 0.0f ? x[i] : 0.0f; break;
+#if defined(__ANXC__) && defined(__AVX__)
+        case U_EXP: if (has_avx2()) { __builtin_anx_vun(1, n, x, r); break; } goto slow;      /* ANX's 8-lane kernels */
+        case U_TANH: if (has_avx2()) { __builtin_anx_vun(3, n, x, r); break; } goto slow;
+        case U_SIGMOID: if (has_avx2()) { __builtin_anx_vun(5, n, x, r); break; } goto slow;
+        slow:
+#endif
         default: for (int64_t i = 0; i < n; i++) r[i] = (float)uop(op, x[i]);
         }
     }

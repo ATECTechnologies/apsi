@@ -1599,6 +1599,12 @@ class Gen:
             self.b.call(f, [self.int_cast(self.expr(a[1]), I64, True)] +
                         [self.b.bitcast(self.expr(x), P8) for x in a[2:5]])
             return ir.Constant(I32, 0)
+        if name == "__builtin_anx_vun":                          # (ANX x64 with AVX2: r[i] = f(x[i]) over n
+            code = int(self.const_value(a[0]))                   # float32s, 8 a step; code 1 + 2 f: exp tanh sigmoid)
+            f = intr(f"llvm.anx.vun.{code}", VOID, [I64, P8, P8])
+            self.b.call(f, [self.int_cast(self.expr(a[1]), I64, True)] +
+                        [self.b.bitcast(self.expr(x), P8) for x in a[2:4]])
+            return ir.Constant(I32, 0)
         if name == "__builtin_anx_cpuid":                        # (ANX x64 only: cpuid into four words)
             f = intr("llvm.anx.cpuid", VOID, [I32, I32, P8])
             self.b.call(f, [self.int_cast(self.expr(a[0]), I32, False), self.int_cast(self.expr(a[1]), I32, False),

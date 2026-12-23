@@ -55,6 +55,15 @@
   metaclass, is found when it is compiled: `apsi run` then runs it on the Python host, as before.
 
 ### Faster (measured on a 2-core Xeon at 2.3 GHz, Linux; best of several runs, the machine is noisy)
+- **exp, tanh and sigmoid of tensors in ANX's own vector kernels** (float32 8 lanes, float64 4 lanes, AVX2,
+  chosen at run time): float32 as Cephes' expf / tanhf (tanh within 1.1e-7 relative on the test points), float64
+  the same steps as the runtime's vexp / vtanh (within 1e-14 of the scalar functions). Also x ** 1 and x ** 2 of
+  float tensors without pow, and float32 `number - tensor` (and + *) in the 256-bit kernels. A two-layer tanh
+  network trained 60 steps (512 x 64 -> 128 -> 8, same loss): float32 3.60-4.52 -> 1.00-1.06 ms a step, float64
+  5.27-6.45 -> 1.73-1.75 (alternating runs on the 2-core test machine; numpy right after: 0.78 and 1.38);
+  under callgrind float32 1,545M -> 453M instructions.
+- exp of a float64 tensor just under the top (709 < x <= 709.78) was clamped to exp(709); now right (both the
+  ANX kernel and the C loop).
 - **Tensors on Windows**: buffers of collected tensors are kept for reuse at every size (free lists by size,
   up to 512 MB). Before, a buffer under 4 KB went back to malloc, and with at most 64 of them kept, Windows' heap
   gave freed memory back to the system, so each new tensor cost page faults. Measured on a Ryzen 5 5500

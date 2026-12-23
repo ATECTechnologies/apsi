@@ -1,0 +1,8 @@
+exp true
+tanh true
+sigmoid true
+tanh 1M true
+exp 1M true
+sigmoid 1M true
+[nan] [inf]
+[0.213552, 0.929349] [2., 1.] [1.5, 2.]

@@ -1,0 +1,28 @@
+# float64 exp / tanh / sigmoid of tensors (ANX's 4-lane kernels in native programs) against the scalar functions
+let xs = [0.0, 1e-8, -1e-5, 0.1, -0.3, 0.6, 0.62, 0.63, -0.7, 1.0, 2.5, -4.0, 8.9, 9.5, 20.0, -50.0, 80.0, 88.5, -87.0, -100.0, 700.0, 709.5, 710.0, -720.0, -800.0, 1e30, -1e30]
+fn sig(x) = 1.0 / (1.0 + exp(-x))
+fn worst(name, a, f):
+    var w = 0.0
+    for i in 0..len(xs):
+        let u = float(a[i])
+        let v = f(xs[i])
+        if isfinite(v) and abs(v) > 1e-300:
+            w = max(w, abs(u - v) / abs(v))
+        elif u != v and not (abs(v) <= 1e-300 and abs(u) <= 1e-300):
+            print(name, "differs at", xs[i], u, v)
+    print(name, w < 1e-14)
+let t = tensor(xs)
+worst("exp", exp(t), fn(x) => exp(x))
+worst("tanh", tanh(t), fn(x) => tanh(x))
+worst("sigmoid", sigmoid(t), sig)
+let big = randn(20003, seed=5) * 6.0
+let e = exp(big)
+let th = tanh(big)
+var we = 0.0
+var wt = 0.0
+for i in 0..20003:
+    let x = float(big[i])
+    we = max(we, abs(float(e[i]) - exp(x)) / exp(x))
+    wt = max(wt, abs(float(th[i]) - tanh(x)))
+print("exp 20k", we < 1e-14, "tanh 20k", wt < 1e-15)
+print(exp(tensor([float("nan"), 1000.0])), tanh(tensor([float("nan"), -0.5])))

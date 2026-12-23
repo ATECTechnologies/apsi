@@ -18,6 +18,7 @@ scalar and pointer arguments; the module's own functions call each other with rd
 (laid out one after the other, 8-byte aligned) and rsi = the address where the result goes.
 """
 import os
+import math
 import struct
 
 INT_REGS_SYSV = [7, 6, 2, 1, 8, 9]          # rdi rsi rdx rcx r8 r9
@@ -672,7 +673,7 @@ def _is_vsqrt(v):
 # ANX's vector operations: they use rax, rcx, rdx and xmm0-1 (the kernels save what else they use)
 _VEC_INTR = ("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.", "llvm.anx.vzero.", "llvm.anx.vsqrt.", "llvm.anx.gemmk.", "llvm.anx.gemms.",
              "llvm.anx.gemmd.",
-             "llvm.anx.vmuladd.", "llvm.anx.vdot.", "llvm.anx.axpy.", "llvm.anx.vbin.")
+             "llvm.anx.vmuladd.", "llvm.anx.vdot.", "llvm.anx.axpy.", "llvm.anx.vbin.", "llvm.anx.vun.")
 
 # condition codes
 CC = {"o": 0, "no": 1, "b": 2, "ae": 3, "e": 4, "ne": 5, "be": 6, "a": 7, "s": 8, "ns": 9, "p": 10, "np": 11,
@@ -1815,6 +1816,8 @@ class FnGen:
                                                                                          "llvm.anx.axpy.",
                                                                                          "llvm.anx.vbin.")):
                     self.slots[("tmp", id(ins))] = self.alloc(16 * 22, 16)
+                if ins.opname == "call" and getattr(ins.callee, "name", "").startswith("llvm.anx.vun."):
+                    self.slots[("tmp", id(ins))] = self.alloc(1280, 16)
                 if ins.opname == "alloca":
                     if ins.operands:                          # a run-time size (C's VLAs, alloca()): below rsp
                         continue
@@ -4957,6 +4960,313 @@ class FnGen:
         a.load(8, RBP, t)
         del sp
 
+    _VUN_K = {"one": 1.0, "hi": 88.7228, "lo": -103.98, "log2e": 1.4426950408889634, "c1": 0.693359375,
+              "c2": -2.12194440e-4, "p0": 1.9875691500e-4, "p1": 1.3981999507e-3, "p2": 8.3334519073e-3,
+              "p3": 4.1665795894e-2, "p4": 1.6666665459e-1, "p5": 5.0000001201e-1, "inf_at": 88.72284,
+              "zero_at": -103.98, "two": 2.0, "nine": 9.0, "small": 0.625, "t0": -5.70498872745e-3,
+              "t1": 2.06390887954e-2, "t2": -5.37397155531e-2, "t3": 1.33314422036e-1, "t4": -3.33332819422e-1}
+
+    _VUN_D = dict([("one", 1.0), ("two", 2.0), ("neg2", -2.0), ("log2e", 1.4426950408889634),
+                   ("l1", 0.6931471803691238), ("l2", 1.9082149292705877e-10)] +
+                  [("c%d" % i, 1.0 / math.factorial(i)) for i in range(14, 2, -1)] +
+                  [("half", 0.5), ("hi", 709.0), ("hi_exp", 709.78), ("lo60", -60.0), ("lo708", -708.0), ("inf_at", 709.78),
+                   ("zero_at", -745.2), ("twenty", 20.0), ("inf", float("inf"))])
+
+    def vun_kernel_d(self, ins, fn, n, x, r):
+        """vun_kernel's float64 forms, 4 lanes a step: the same steps as apsi_tensor.c's vexp / vexpm1 / vtanh
+        (range reduction by ln 2 in two parts, expm1 of the rest by Taylor to r^14, 2^k into the exponent)"""
+        a = self.a
+        t = self.slots[("tmp", id(ins))]
+        SAVE, R8S, CB = t, t + 224, t + 256
+        names = list(self._VUN_D) + ["absm", "sign", "bias", "bias1"]
+        C = {k: CB + 32 * i for i, k in enumerate(names)}
+        MB = CB + 32 * len(names)
+        for k in range(2, 16):
+            a.raw_rm([0x0F, 0x11], k, RBP, SAVE + 16 * (k - 2), w=False)
+        a.store(RBP, R8S, 8)
+        bits = {k: struct.unpack("<Q", struct.pack("<d", v))[0] for k, v in self._VUN_D.items()}
+        bits.update(absm=0x7FFFFFFFFFFFFFFF, sign=0x8000000000000000, bias=1023, bias1=1022)
+        for k in names:
+            a.mov_imm(RAX, bits[k])
+            a.store(RBP, C[k], RAX)
+            a.vex(0x19, 1, 0, 0, L=1, mmmmm=2, pp=1, mem=(RBP, C[k]))   # vbroadcastsd ymm1, [c]
+            a.vex(0x11, 1, 0, 0, L=1, pp=1, mem=(RBP, C[k]))
+        self.int_into(RCX, n)
+        a.store(RBP, t + 248, RCX)
+        self.int_into(RAX, x)
+        a.store(RBP, t + 240, RAX)
+        self.int_into(RDX, r)
+        a.load(RAX, RBP, t + 240)
+        a.load(RCX, RBP, t + 248)
+
+        def V(op, d, s1, s2=0, mem=None, pp=1, mm=1, imm=None, L=1):
+            a.vex(op, d, s1, s2, L=L, pp=pp, mmmmm=mm, mem=mem, imm=imm)
+
+        def K(k):
+            return (RBP, C[k])
+
+        def ld(d, k):
+            V(0x10, d, 0, mem=K(k))
+
+        def core(d, w, bias):                                 # ymm_d = xc -> e = expm1(r), ymm_w = k, ymm_w+3 = 2^k
+            # (bias "bias1": 2^(k - 1), for k up to 1024)
+            V(0x59, w, d, mem=K("log2e"))                     # k = rint(xc log2 e)
+            V(0x09, w, 0, w, mm=3, imm=0)                     # vroundpd
+            V(0x59, w + 1, w, mem=K("l1"))                    # r = (xc - k l1) - k l2
+            V(0x5C, d, d, w + 1)
+            V(0x59, w + 1, w, mem=K("l2"))
+            V(0x5C, d, d, w + 1)
+            V(0x59, w + 2, d, d)                              # r r
+            ld(w + 1, "c14")
+            for i in range(13, 2, -1):
+                V(0x59, w + 1, w + 1, d)
+                V(0x58, w + 1, w + 1, mem=K("c%d" % i))
+            V(0x59, w + 1, w + 1, d)
+            V(0x58, w + 1, w + 1, mem=K("half"))
+            V(0x59, w + 1, w + 2, w + 1)                      # e = r + r r p
+            V(0x58, d, d, w + 1)
+            V(0xE6, w + 3, 0, w, pp=3)                        # 2^k: vcvtpd2dq xmm, ymm; vpmovsxdq; + 1023; << 52
+            V(0x25, w + 3, 0, w + 3, mm=2)
+            V(0xD4, w + 3, w + 3, mem=K(bias))
+            V(0x73, 6, w + 3, w + 3, imm=52)
+
+        def vexp(d, w):                                       # exp(ymm_d); ymm_w .. w+3 and ymm_m scratch
+            m = w + 4
+            V(0x28, m, 0, d)                                  # (x kept)
+            ld(w, "hi_exp")                                   # xc = min(709.78, max(-708, x)) (NaN stays)
+            V(0x5D, d, w, d)
+            ld(w, "lo708")
+            V(0x5F, d, w, d)
+            core(d, w, "bias1")
+            V(0x58, d, d, mem=K("one"))                       # (e + 1) 2^(k - 1) 2
+            V(0x59, d, d, w + 3)
+            V(0x59, d, d, mem=K("two"))
+            V(0xC2, w, m, mem=K("inf_at"), imm=0x1E)          # x > 709.78: inf
+            ld(w + 1, "inf")
+            V(0x4B, d, d, w + 1, mm=3, imm=w << 4)            # vblendvpd
+            V(0xC2, w, m, mem=K("zero_at"), imm=0x11)         # x < -745.2: 0
+            V(0x55, d, w, d)
+            V(0xC2, w, m, m, imm=3)                           # NaN: x
+            V(0x4B, d, d, m, mm=3, imm=w << 4)
+
+        def vexpm1(d, w):                                     # expm1(ymm_d), as vexpm1 (x is finite here)
+            ld(w, "hi")
+            V(0x5D, d, w, d)
+            ld(w, "lo60")
+            V(0x5F, d, w, d)
+            core(d, w, "bias")
+            V(0x28, w + 1, 0, d)                              # k == 0: e; else (e + 1) 2^k - 1
+            V(0x58, w + 1, w + 1, mem=K("one"))
+            V(0x59, w + 1, w + 1, w + 3)
+            V(0x5C, w + 1, w + 1, mem=K("one"))
+            V(0x57, w + 2, w + 2, w + 2)
+            V(0xC2, w, w, w + 2, imm=4)                       # k != 0 (NEQ_UQ)
+            V(0x4B, d, d, w + 1, mm=3, imm=w << 4)
+
+        def body():                                           # ymm0 = f(ymm0)
+            if fn == 0:
+                vexp(0, 4)
+            elif fn == 2:
+                V(0x57, 1, 1, 1)
+                V(0x5C, 0, 1, 0)
+                vexp(0, 4)
+                V(0x58, 0, 0, mem=K("one"))
+                ld(1, "one")
+                V(0x5E, 0, 1, 0)
+            else:                                             # t = -e / (e + 2), e = expm1(-2 min(|x|, 20))
+                V(0x28, 1, 0, 0)
+                V(0x54, 0, 0, mem=K("absm"))
+                ld(2, "twenty")
+                V(0x5D, 0, 2, 0)                              # (min(20, |x|): NaN stays)
+                V(0x59, 0, 0, mem=K("neg2"))
+                vexpm1(0, 4)
+                V(0x58, 2, 0, mem=K("two"))
+                V(0x57, 0, 0, mem=K("sign"))                  # -e
+                V(0x5E, 0, 0, 2)
+                V(0x54, 3, 1, mem=K("sign"))                  # x < 0: -t (x's sign bit flips t's)
+                V(0x57, 0, 0, 3)
+        top, tail, done = self.newlab(), self.newlab(), self.newlab()
+        a.alu_imm("cmp", RCX, 4)
+        a.jcc(CC["l"], tail)
+        a.align16()
+        a.label(top)
+        V(0x10, 0, 0, mem=(RAX, 0))
+        body()
+        V(0x11, 0, 0, mem=(RDX, 0))
+        a.alu_imm("add", RAX, 32)
+        a.alu_imm("add", RDX, 32)
+        a.alu_imm("sub", RCX, 4)
+        a.alu_imm("cmp", RCX, 4)
+        a.jcc(CC["ge"], top)
+        a.label(tail)
+        a.alu("test", RCX, RCX)
+        a.jcc(CC["le"], done)
+        a.mov_rr(8, RCX)
+        for j in range(4):
+            a.mov_imm(RCX, 0)
+            a.alu_imm("cmp", 8, j)
+            a.raw_rr([0x0F, 0x9F], 0, RCX, w=False)           # setg cl
+            a.raw_rr([0xF7], 3, RCX)                          # neg rcx
+            a.store(RBP, MB + 8 * j, RCX)
+        a.mov_rr(RCX, 8)
+        V(0x10, 9, 0, mem=(RBP, MB))
+        V(0x2D, 0, 9, mem=(RAX, 0), mm=2)                     # vmaskmovpd ymm0, ymm9, [x]
+        body()
+        V(0x2F, 0, 9, mem=(RDX, 0), mm=2)                     # vmaskmovpd [r], ymm9, ymm0
+        a.label(done)
+        a.vzeroupper()
+        a.load(8, RBP, R8S)
+        for k in range(2, 16):
+            a.raw_rm([0x0F, 0x10], k, RBP, SAVE + 16 * (k - 2), w=False)
+
+    def vun_kernel(self, ins, name, args):
+        """r[i] = f(x[i]), i < n, float32, 8 lanes a step (apsi_tensor.c's unary loops): code = 1 + 2 f, f 0 exp,
+        1 tanh, 2 sigmoid (code 2 f: float64, vun_kernel_d). exp as Cephes' expf (range reduction by ln 2, a degree-6 polynomial, 2^k into the
+        exponent in two halves; above 88.72 inf, below -103.98 0, NaN kept); tanh: an odd polynomial below |x| 0.625, else
+        1 - 2 / (exp(2|x|) + 1) with x's sign; sigmoid 1 / (1 + exp(-x)). The last n % 8 through a mask."""
+        a = self.a
+        code = int(name.rsplit(".", 1)[1])
+        fn = code >> 1
+        n, x, r = args
+        if not code & 1:
+            return self.vun_kernel_d(ins, fn, n, x, r)
+        t = self.slots[("tmp", id(ins))]
+        SAVE, MASK, CB = t, t + 224, t + 256                  # xmm2-15 kept; the tail's mask; the constants
+        names = list(self._VUN_K) + ["absm", "sign", "bias"]
+        C = {k: CB + 32 * i for i, k in enumerate(names)}
+        MB = CB + 32 * len(names)                             # (1088: the slot is 1280 bytes)
+        for k in range(2, 16):
+            a.raw_rm([0x0F, 0x11], k, RBP, SAVE + 16 * (k - 2), w=False)
+        a.store(RBP, MASK, 8)                                 # (r8 kept: in the mask's place until the end)
+        bits = {k: struct.unpack("<I", struct.pack("<f", v))[0] for k, v in self._VUN_K.items()}
+        bits.update(absm=0x7FFFFFFF, sign=0x80000000, bias=127)
+        for k in names:                                       # each constant in all 8 lanes
+            a.mov_imm(RAX, bits[k])
+            a.store(RBP, C[k], RAX, 4)
+            a.vex(0x18, 1, 0, 0, L=1, mmmmm=2, pp=1, mem=(RBP, C[k]))   # vbroadcastss ymm1, [c]
+            a.vex(0x11, 1, 0, 0, L=1, pp=0, mem=(RBP, C[k]))           # vmovups [c], ymm1
+        self.int_into(RCX, n)
+        a.store(RBP, t + 248, RCX)
+        self.int_into(RAX, x)
+        a.store(RBP, t + 240, RAX)
+        self.int_into(RDX, r)
+        a.load(RAX, RBP, t + 240)
+        a.load(RCX, RBP, t + 248)
+
+        def V(op, d, s1, s2=0, mem=None, pp=0, mm=1, imm=None):
+            a.vex(op, d, s1, s2, L=1, pp=pp, mmmmm=mm, mem=mem, imm=imm)
+
+        def K(k):
+            return (RBP, C[k])
+
+        def vexp(d, w):                                       # ymm_d = exp(ymm_d); ymm_w .. w+3 scratch
+            V(0x28, w + 3, 0, d, pp=0)                        # vmovaps: the argument, for inf / 0 / NaN
+            V(0x5D, d, d, mem=K("hi"))                        # min, max: k stays in [-150, 128]
+            V(0x5F, d, d, mem=K("lo"))
+            V(0x59, w, d, mem=K("log2e"))                     # k = round(x log2 e)
+            V(0x08, w, 0, w, pp=1, mm=3, imm=0)
+            V(0x59, w + 1, w, mem=K("c1"))                    # x -= k c1; x -= k c2
+            V(0x5C, d, d, w + 1)
+            V(0x59, w + 1, w, mem=K("c2"))
+            V(0x5C, d, d, w + 1)
+            V(0x59, w + 2, d, d)                              # z = x x
+            V(0x59, w + 1, d, mem=K("p0"))                    # the polynomial
+            for c in ("p1", "p2", "p3", "p4"):
+                V(0x58, w + 1, w + 1, mem=K(c))
+                V(0x59, w + 1, w + 1, d)
+            V(0x58, w + 1, w + 1, mem=K("p5"))
+            V(0x59, w + 1, w + 1, w + 2)                      # y = p z + x + 1
+            V(0x58, w + 1, w + 1, d)
+            V(0x58, w + 1, w + 1, mem=K("one"))
+            V(0x5B, w, 0, w, pp=1)                            # 2^k as 2^(k >> 1) 2^(k - (k >> 1)): (.. + 127) << 23
+            V(0x72, 4, w + 2, w, pp=1, imm=1)                 # vpsrad ymm_w2, ymm_w, 1 (z no longer needed)
+            V(0xFA, w, w, w + 2, pp=1)                        # vpsubd
+            V(0xFE, w, w, mem=K("bias"), pp=1)
+            V(0x72, 6, w, w, pp=1, imm=23)                    # vpslld ymm_w, ymm_w, 23
+            V(0xFE, w + 2, w + 2, mem=K("bias"), pp=1)
+            V(0x72, 6, w + 2, w + 2, pp=1, imm=23)
+            V(0x59, d, w + 1, w)
+            V(0x59, d, d, w + 2)                              # (so results below 2^-126 come out subnormal)
+            V(0xC2, w, w + 3, mem=K("inf_at"), imm=0x1E)      # x > 88.72: inf (the constant's mask, all ones
+            V(0x5F, w + 1, d, mem=K("inf_at"))                # ... ) : max(y, 88.72) then over the top
+            V(0x59, w + 1, w + 1, mem=K("inf_at"))
+            V(0x59, w + 1, w + 1, mem=K("inf_at"))
+            V(0x4A, d, d, w + 1, pp=1, mm=3, imm=w << 4)      # vblendvps
+            V(0xC2, w, w + 3, mem=K("zero_at"), imm=0x11)     # x < -103.98: 0
+            V(0x55, d, w, d)                                  # vandnps: ~mask & y
+            V(0xC2, w, w + 3, w + 3, imm=3)                   # NaN: x itself
+            V(0x4A, d, d, w + 3, pp=1, mm=3, imm=w << 4)
+
+        def body():                                           # ymm0 = f(ymm0)
+            if fn == 0:
+                vexp(0, 4)
+            elif fn == 2:
+                V(0x57, 1, 1, 1)                              # -x
+                V(0x5C, 0, 1, 0)
+                vexp(0, 4)
+                V(0x58, 0, 0, mem=K("one"))
+                V(0x10, 1, 0, mem=K("one"))
+                V(0x5E, 0, 1, 0)
+            else:
+                V(0x28, 1, 0, 0)                              # ymm1 = x
+                V(0x54, 2, 1, mem=K("absm"))                  # ymm2 = |x|
+                V(0x59, 3, 1, 1)                              # small: x + x z (t0 z^4 + .. + t4), z = x x
+                V(0x59, 0, 3, mem=K("t0"))
+                for c in ("t1", "t2", "t3"):
+                    V(0x58, 0, 0, mem=K(c))
+                    V(0x59, 0, 0, 3)
+                V(0x58, 0, 0, mem=K("t4"))
+                V(0x59, 0, 0, 3)
+                V(0x59, 0, 0, 1)
+                V(0x58, 0, 0, 1)
+                V(0x28, 8, 0, 0)                              # ymm8 = the small result
+                V(0x10, 0, 0, mem=K("nine"))                  # big: e = exp(2 min(9, |x|))
+                V(0x5D, 0, 0, 2)
+                V(0x59, 0, 0, mem=K("two"))
+                vexp(0, 4)
+                V(0x58, 0, 0, mem=K("one"))                   # 1 - 2 / (e + 1), x's sign
+                V(0x10, 3, 0, mem=K("two"))
+                V(0x5E, 0, 3, 0)
+                V(0x10, 3, 0, mem=K("one"))
+                V(0x5C, 0, 3, 0)
+                V(0x54, 3, 1, mem=K("sign"))
+                V(0x56, 0, 0, 3)
+                V(0xC2, 3, 2, mem=K("small"), imm=0x11)       # |x| < 0.625: the polynomial
+                V(0x4A, 0, 0, 8, pp=1, mm=3, imm=3 << 4)
+        top, tail, done = self.newlab(), self.newlab(), self.newlab()
+        a.alu_imm("cmp", RCX, 8)
+        a.jcc(CC["l"], tail)
+        a.align16()
+        a.label(top)
+        V(0x10, 0, 0, mem=(RAX, 0))
+        body()
+        V(0x11, 0, 0, mem=(RDX, 0))
+        a.alu_imm("add", RAX, 32)
+        a.alu_imm("add", RDX, 32)
+        a.alu_imm("sub", RCX, 8)
+        a.alu_imm("cmp", RCX, 8)
+        a.jcc(CC["ge"], top)
+        a.label(tail)                                         # the last n % 8: masked (once a call)
+        a.alu("test", RCX, RCX)
+        a.jcc(CC["le"], done)
+        a.mov_rr(8, RCX)                                      # the mask: lanes j < rcx
+        for j in range(8):
+            a.mov_imm(RCX, 0)
+            a.alu_imm("cmp", 8, j)
+            a.raw_rr([0x0F, 0x9F], 0, RCX, w=False)           # setg cl
+            a.raw_rr([0xF7], 3, RCX)                          # neg rcx
+            a.store(RBP, MB + 4 * j, RCX, 4)
+        a.mov_rr(RCX, 8)
+        V(0x10, 9, 0, mem=(RBP, MB))                     # ymm9 = the mask
+        V(0x2C, 0, 9, mem=(RAX, 0), pp=1, mm=2)               # vmaskmovps ymm0, ymm9, [x]
+        body()
+        V(0x2E, 0, 9, mem=(RDX, 0), pp=1, mm=2)               # vmaskmovps [r], ymm9, ymm0
+        a.label(done)
+        a.vzeroupper()
+        a.load(8, RBP, MASK)
+        for k in range(2, 16):
+            a.raw_rm([0x0F, 0x10], k, RBP, SAVE + 16 * (k - 2), w=False)
+
     def intrinsic(self, ins, name, args):
         a = self.a
         base = name.split(".")[1]
@@ -4988,6 +5298,8 @@ class FnGen:
             return self.axpy_kernel(ins, name, args)
         if base == "anx" and name.startswith("llvm.anx.vbin."):
             return self.vbin_kernel(ins, name, args)
+        if base == "anx" and name.startswith("llvm.anx.vun."):
+            return self.vun_kernel(ins, name, args)
         if base == "anx" and name.startswith(("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.", "llvm.anx.vsqrt.",
                                                "llvm.anx.vzero.", "llvm.anx.vmuladd.")):
             return self.vector_mem(name, args)

@@ -1,0 +1,24 @@
+# float32 exp / tanh / sigmoid (ANX's 8-lane kernels in native programs): accuracy against float64
+let xs = [0.0, 1e-8, -1e-5, 0.1, -0.3, 0.6, 0.62, 0.63, -0.7, 1.0, 2.5, -4.0, 8.9, 9.5, 20.0, -50.0, 80.0, 88.5, -87.0, -100.0, 1e30, -1e30, 1.0, 2.0, 3.0]
+let t = tensor(xs).astype("float32")
+let d = tensor(xs)
+fn rel(a, b):
+    var worst = 0.0
+    for i in 0..len(xs):
+        let u = float(a[i])
+        let v = float(b[i])
+        if isfinite(v) and abs(v) > 1e-37:
+            worst = max(worst, abs(u - v) / abs(v))
+        elif not isfinite(v) and u != v:
+            worst = 1.0
+    return worst
+print("exp", rel(exp(t), exp(d).astype("float32")) < 1e-6)
+print("tanh", rel(tanh(t), tanh(d).astype("float32")) < 3e-7)
+print("sigmoid", float(max(abs(sigmoid(t).astype("float64") - sigmoid(d)))) < 1e-7)
+let big = randn(1000003, seed=5).astype("float32") * 6.0
+print("tanh 1M", float(max(abs(tanh(big).astype("float64") - tanh(big.astype("float64"))))) < 2e-7)
+let ed = exp(big.astype("float64"))
+print("exp 1M", float(max(abs(exp(big).astype("float64") - ed) / ed)) < 1e-6)
+print("sigmoid 1M", float(max(abs(sigmoid(big).astype("float64") - sigmoid(big.astype("float64"))))) < 2e-7)
+print(exp(tensor([float("nan")]).astype("float32")), exp(tensor([100.0]).astype("float32")))
+print(tanh(tensor([0.5, -2.0]).astype("float32")) ** 2.0, 3.0 - tensor([1.0, 2.0]).astype("float32"), tensor([1.5, 2.0]).astype("float32") ** 1.0)
