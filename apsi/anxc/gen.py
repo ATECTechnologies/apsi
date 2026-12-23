@@ -258,11 +258,14 @@ class Gen:
         (140 / 136: one 512-bit vector of columns)"""
         try:
             v = int(self.const_value(e))
-        except Exception:                                     # noqa: BLE001 - not a constant: as before
+        except Exception:                                     # noqa: BLE001 - not a constant
             es = self.expr(e)
-            v = es.constant if isinstance(es, ir.Constant) else 4
+            if not isinstance(es, ir.Constant):
+                raise CError("__builtin_anx_gemm*: the element code must be a constant (a ? b : c is not one)")
+            v = es.constant
         return {8: "d", 4: "f", 40: "zd", 36: "zf", 140: "zd1", 136: "zf1", 340: "zdm1", 336: "zfm1",
-                440: "zdm2", 436: "zfm2"}.get(v, "f")
+                440: "zdm2", 436: "zfm2", 540: "zda", 536: "zfa", 640: "zdam1", 636: "zfam1", 740: "zdam2",
+                736: "zfam2"}.get(v, "f")
 
     def const_value(self, e):
         from .parse import Parser

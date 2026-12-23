@@ -40,6 +40,8 @@ def build_ld(out, env):
     copy_tree(os.path.join(APSI, "anxld"), src)
     run("convert", src, "-o", conv, "--force")
     shutil.copy(os.path.join(APSI, "anxld", "apsi_ld.apsi"), conv)
+    if os.environ.get("NATIVE_ANX_CONVERT_ONLY"):
+        return None
     run("build", "--native", os.path.join(conv, "apsi_ld.apsi"), "-o", os.path.join(out, "build", "ld"),
         "--allow-python=all", "--allow-all", env=env)
     return os.path.join(out, "build", "ld", "apsi_ld")
@@ -61,6 +63,8 @@ def build_cc(out, env):
     run("convert", src, "-o", conv, "--force")
     copy_tree(os.path.join(APSI, "anxc", "include"), os.path.join(conv, "anxc", "include"))
     shutil.copy(os.path.join(APSI, "anxc", "native_main", "anx_cc.apsi"), conv)
+    if os.environ.get("NATIVE_ANX_CONVERT_ONLY"):                    # (for apsi_native: the sources only)
+        return None
     run("build", "--native", os.path.join(conv, "anx_cc.apsi"), "-o", os.path.join(out, "build", "cc"),
         "--allow-python=all", "--allow-all", env=env)
     return os.path.join(out, "build", "cc", "anx_cc")

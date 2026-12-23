@@ -442,21 +442,26 @@ class Asm:
         if imm is not None:
             self.b.append(imm & 255)
 
-    def evex(self, op, reg, vvvv, rm, mm=1, pp=0, W=0, mem=None, bcst=False, L=2, k=0):
+    def evex(self, op, reg, vvvv, rm, mm=1, pp=0, W=0, mem=None, bcst=False, L=2, k=0, zero=False):
         """an EVEX-encoded (AVX-512) instruction on registers 0-31: reg in modrm.reg, vvvv the second source, rm a
         register or mem=(base, disp) (disp32, so no scaled disp8); bcst: one element of memory to every lane"""
         R, R2, V2 = (reg >> 3) & 1, (reg >> 4) & 1, (vvvv >> 4) & 1
         if mem is None:
             B, X = (rm >> 3) & 1, (rm >> 4) & 1
-        else:
-            B, X = (mem[0] >> 3) & 1, 0
+        else:                                                 # (base, disp) or (base, index, log2 scale, disp)
+            B, X = (mem[0] >> 3) & 1, ((mem[1] >> 3) & 1 if len(mem) == 4 else 0)
         self.b.append(0x62)
         self.b.append(((R ^ 1) << 7) | ((X ^ 1) << 6) | ((B ^ 1) << 5) | ((R2 ^ 1) << 4) | mm)
         self.b.append((W << 7) | (((~vvvv) & 15) << 3) | 4 | pp)
-        self.b.append((L << 5) | (int(bcst) << 4) | ((V2 ^ 1) << 3) | (k & 7))   # (k: an opmask, merging)
+        self.b.append((int(zero) << 7) | (L << 5) | (int(bcst) << 4) | ((V2 ^ 1) << 3) | (k & 7))   # (k: an opmask;
+        # zero: masked-off lanes zeroed, else kept)
         self.b.append(op)
         if mem is None:
             self.b.append(0xC0 | ((reg & 7) << 3) | (rm & 7))
+        elif len(mem) == 4:
+            self.b.append(0x80 | ((reg & 7) << 3) | 4)
+            self.b.append((mem[2] << 6) | ((mem[1] & 7) << 3) | (mem[0] & 7))
+            self.b.extend(struct.pack("<i", mem[3]))
         else:
             self.b.append(0x80 | ((reg & 7) << 3) | (mem[0] & 7))
             if (mem[0] & 7) == 4:
@@ -4255,6 +4260,7 @@ class FnGen:
         dbl = kind[1] == "d"                                  # zfm1 zfm2 (C written in place: the last vector of
         masked = "m" in kind                                  # columns masked, mr of the 8 rows: a tile's edge)
         nv = 1 if kind.endswith("1") else 2
+        ain = "a" in kind[2:]                                 # …a…: A read in place (row-major, lda from add >> 24)
         if direct:
             kc, pa, pb, ldb, pc, ldc, add = args
         elif strided:
@@ -4271,22 +4277,59 @@ class FnGen:
         if strided:
             self.int_into(RAX, ldb)
             a.store(RBP, t + 224, RAX)
+        vl = 8 if dbl else 16
+        if ain or masked:                                     # (everything read before r8-r10 become the rows')
+            self.int_into(RCX, add)
+            a.store(RBP, t + 64, RCX)
+        if masked:                                            # k1: the last vector's columns (add bits 8-15),
+            a.mov_rr(RDX, RCX)                                # for B's loads and C's
+            a.raw_rr([0xC1], 5, RDX)                          # shr rdx, 8
+            a.b.append(8)
+            a.alu_imm("and", RDX, 0xFF)
+            if nv == 2:
+                a.alu_imm("sub", RDX, vl)                     # (the columns of the second vector)
+            a.mov_rr(RCX, RDX)
+            a.mov_imm(RAX, 1)
+            a.raw_rr([0xD3], 4, RAX)                          # shl rax, cl
+            a.alu_imm("sub", RAX, 1)
+            a.b.extend(b"\xC5\xF8\x92\xC8")           # kmovw k1, eax
         self.int_into(RCX, kc)
         self.int_into(RAX, pa)
         self.int_into(RDX, pb)
+        if ain:                                               # r8 = lda bytes, r9 = 3 lda, r10 = A + 3 lda: the 8
+            for j, r in enumerate((8, 9, 10)):                # rows at [rax] [rax+r8] [rax+2r8] [rax+r9] [rax+4r8]
+                a.store(RBP, t + 80 + 8 * j, r)               # [r10+2r8] [r10+r9] [r10+4r8]
+            a.load(8, RBP, t + 64)
+            a.raw_rr([0xC1], 5, 8)                            # shr r8, 24
+            a.b.append(24)
+            a.raw_rr([0xC1], 4, 8)                            # shl r8, log2(es)
+            a.b.append(3 if dbl else 2)
+            a.mov_rr(9, 8)
+            a.alu("add", 9, 8)
+            a.alu("add", 9, 8)
+            a.mov_rr(10, RAX)
+            a.alu("add", 10, 9)
+        rowsib = [(RAX, None, 0), (RAX, 8, 0), (RAX, 8, 1), (RAX, 9, 0), (RAX, 8, 2), (10, 8, 1), (10, 9, 0), (10, 8, 2)]
         for k in range(16, 32):
             if nv == 2 or k % 2 == 0:
                 a.evex(0xEF, k, k, k, mm=1, pp=1)             # vpxord zmm_k, zmm_k, zmm_k
         done, top = self.newlab(), self.newlab()
 
         def step(da, db):                                     # one k: B's row, then the 8 rows' FMAs
-            a.evex(0x10, 0, 0, 0, mm=1, pp=pp, W=W, mem=(RDX, db))       # vmovup? zmm0, [rdx + db]
+            # vmovup? zmm0, [rdx + db]; zmm1, [rdx + db + 64]: the last one masked (k1, zeroing) in an edge tile, so
+            # B can be read in place to its last column
+            a.evex(0x10, 0, 0, 0, mm=1, pp=pp, W=W, mem=(RDX, db), k=1 if masked and nv == 1 else 0, zero=masked and nv == 1)
             if nv == 2:
-                a.evex(0x10, 1, 0, 0, mm=1, pp=pp, W=W, mem=(RDX, db + 64))  # vmovup? zmm1, [rdx + db + 64]
+                a.evex(0x10, 1, 0, 0, mm=1, pp=pp, W=W, mem=(RDX, db + 64), k=1 if masked else 0, zero=masked)
             for i in range(8):
                 if zbc:                                       # A's element once into zmm2-5, then two FMAs
                     x = 2 + (i & 3)                           # (18 loads a step otherwise: past 2 a cycle)
-                    a.evex(0x19 if dbl else 0x18, x, 0, 0, mm=2, pp=1, W=W, mem=(RAX, da + es * i))
+                    if ain:
+                        bs, ix, sc = rowsib[i]
+                        m = (bs, da) if ix is None else (bs, ix, sc, da)
+                    else:
+                        m = (RAX, da + es * i)
+                    a.evex(0x19 if dbl else 0x18, x, 0, 0, mm=2, pp=1, W=W, mem=m)
                     for half in range(nv):
                         a.evex(0xB8, 16 + 2 * i + half, half, x, mm=2, pp=1, W=W)
                     continue
@@ -4320,7 +4363,9 @@ class FnGen:
             a.align16()
             a.label(top)
             step(0, 0)
-            a.alu_imm("add", RAX, 8 * es)
+            a.alu_imm("add", RAX, es if ain else 8 * es)
+            if ain:
+                a.alu_imm("add", 10, es)
             if strided:
                 a.alu_m("add", RDX, RBP, t + 224)
             else:
@@ -4328,25 +4373,16 @@ class FnGen:
             a.alu_imm("sub", RCX, 1)
             a.jcc(CC["ne"], top)
         a.label(done)
+        if ain:
+            for j, r in enumerate((8, 9, 10)):
+                a.load(r, RBP, t + 80 + 8 * j)
         if direct:
             self.int_into(RAX, ldc)
             a.store(RBP, t + 232, RAX)
             self.int_into(RCX, add)
-            vl = 8 if dbl else 16
-            if masked:                                        # add | columns << 8 | rows << 16
-                a.store(RBP, t + 64, RCX)
-                a.mov_rr(RDX, RCX)
-                a.raw_rr([0xC1], 5, RDX)                      # shr rdx, 8
-                a.b.append(8)
-                a.alu_imm("and", RDX, 0xFF)
-                if nv == 2:
-                    a.alu_imm("sub", RDX, vl)                 # (the columns of the second vector)
-                a.mov_rr(RCX, RDX)
-                a.mov_imm(RAX, 1)
-                a.raw_rr([0xD3], 4, RAX)                      # shl rax, cl
-                a.alu_imm("sub", RAX, 1)
-                a.b.extend(b"\xC5\xF8\x92\xC8")           # kmovw k1, eax
-                a.load(RCX, RBP, t + 64)
+            if ain and not masked:
+                a.alu_imm("and", RCX, 1)                      # (the rest of add: lda)
+            if masked:                                        # add | columns << 8 | rows << 16 (k1 made above)
                 a.raw_rr([0xC1], 5, RCX)                      # shr rcx, 16: the rows
                 a.b.append(16)
                 a.alu_imm("and", RCX, 0xFF)
@@ -4393,7 +4429,7 @@ class FnGen:
         """the matrix product's micro-kernel (apsi_gemm.c's kern_*): 6 rows x 2 vectors of accumulators in ymm0-11,
         the two vectors of B in ymm12-13, A's element broadcast in ymm14; kc steps; then the accumulators to c0[] and
         c1[]. Each step is one fused multiply-add where the processor has FMA3 (else a multiply and an add)."""
-        if name.endswith((".zd", ".zf", ".zd1", ".zf1", ".zdm1", ".zfm1", ".zdm2", ".zfm2")):
+        if name.rsplit(".", 1)[1][:2] in ("zd", "zf"):
             return self.gemm_kernel_z(ins, name, args, strided, direct)
         a = self.a
         dbl = name.endswith(".d")
@@ -4937,7 +4973,9 @@ class _FnCache:
 
     def __init__(self, fns, flags):
         import hashlib
+        import pickle                                         # (both, or no cache: a program with no Python)
         self.h = hashlib
+        self.pk = pickle
         self.fns = fns
         self.base = _src_hash() + repr(flags)
         self.text, self.key1 = {}, {}
@@ -5060,7 +5098,10 @@ class _FnCache:
 def _jobs(can_spawn=False):
     """worker processes for one module's functions: every processor (APSI_X64_JOBS), none inside a worker; without
     fork (Windows) only when the module can be made again from its C file"""
-    import multiprocessing as mp
+    try:
+        import multiprocessing as mp
+    except Exception:                                         # noqa: BLE001 - a program with no Python (apsi_native):
+        return 1                                              # one process
     try:
         n = int(os.environ.get("APSI_X64_JOBS") or 0) or (os.cpu_count() or 1)
     except ValueError:
@@ -5191,7 +5232,10 @@ def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=Fal
     for f in fns:
         if id(f) in addr_taken and f not in order and opt:
             order.append(f)
-    fc = _FnCache(fns, (fmt, avx, fma, c_code)) if (opt and c_code and _FNCACHE_DIR) else None
+    try:
+        fc = _FnCache(fns, (fmt, avx, fma, c_code)) if (opt and c_code and _FNCACHE_DIR) else None
+    except Exception:                                         # noqa: BLE001 - (a program with no Python, as
+        fc = None                                             # apsi_native: no hashlib there) no cache
     idx = {id(f): k for k, f in enumerate(fns)}
     code = {}                                                 # id(f) -> (bytes, labels, fix, relocs, cfix)
     _W = (module, fns, bodies, win, labels, avx, cconv, c_code, opt, fma)

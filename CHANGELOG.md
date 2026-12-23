@@ -130,6 +130,17 @@
   is always kept (the code-size estimate cannot see unpredictable branches). benchmarks/heavy/heavy.c built by
   ANX against gcc -O2 on the same machine: levenshtein 920 ms to 445-510 ms (gcc 496-625), k-means 162 ms to
   84-117 ms (gcc 74-102).
+- AVX-512 matrix products, third round: small and odd sizes. Up to M*N*K = 2e7 (about 270^3) A's rows and B are
+  read in place (no packing: for small products packing A cost more than the multiply-adds); the kernel gets 8 row
+  addresses from lda (rax, r8 = lda, r9 = 3 lda, r10 = A + 3 lda), and an edge tile masks B's last vector (k1,
+  zeroing loads: no read past the last column) as well as C's; the AVX-512 path takes every product from 8 x 8.
+  Measured with a C program calling a_gemm_ex_f / _d on one core of the same VM, GFLOP/s (numpy 2.5.3 / OpenBLAS on
+  one thread in brackets, from the sweep below): float32 n=8 28.6 (2.5), 16 82-93 (16.1), 31 63-74 (38.9),
+  33 58-64 (48.4), 48 156-164 (74.5), 64 173-185 (85.1), 65 103-110 (78.7), 100 121-131 (96.7), 127 135-139
+  (91.7), 129 121-133 (97.4), 256 160-177 (113.9); float64 n=16 69 (11.7), 31 52-54 (22.3), 33 45 (25.9), 48 87-93
+  (37.2), 100 65-75 (45.3), 256 78-82 (50.8). Through `a @ b` in an Apsi program the smallest ones pay the call
+  (n=16: 26 GFLOP/s). anxc refuses a `__builtin_anx_gemm*` whose element code is not a constant (a ? b : c chose
+  the AVX2 kernel without a word).
 - AVX-512 matrix kernel, second round: A's element broadcast once into a register for both FMAs of its row
   (18 loads per step before: past two a cycle), two k steps per turn, a one-vector form for a narrow last panel,
   and every tile written into C by the kernel itself, edges included (the last vector masked with k1, only the
