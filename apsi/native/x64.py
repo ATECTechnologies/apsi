@@ -4501,7 +4501,7 @@ def _src_hash():
                     h.update(fh.read())
             except OSError:
                 h.update(n.encode())
-        h.update("".join(f"{k}={v};" for k, v in sorted(os.environ.items()) if k.startswith("APSI_X64_")).encode())
+        h.update("".join(f"{k}={v};" for k, v in sorted(os.environ.items()) if k.startswith("APSI_X64_") and k != "APSI_X64_FNCACHE").encode())
         _SRC_HASH = h.hexdigest()
     return _SRC_HASH
 
@@ -4622,9 +4622,57 @@ class _FnCache:
                                             "relocs": list(a.relocs), "cfix": list(getattr(a, "cfix", []))})
 
 
+_JOBS = None
+
+
+def _jobs():
+    """worker processes for one module's functions: every processor (APSI_X64_JOBS), none inside a worker"""
+    global _JOBS
+    if _JOBS is None:
+        import multiprocessing as mp
+        try:
+            n = int(os.environ.get("APSI_X64_JOBS") or 0) or (os.cpu_count() or 1)
+        except ValueError:
+            n = 1
+        if mp.current_process().daemon or "fork" not in mp.get_all_start_methods():
+            n = 1                                             # (a worker itself, or no fork: Windows in one process)
+        _JOBS = max(1, min(n, 32))
+    return _JOBS
+
+
+_W = None                                                     # the forked workers' view of the module
+
+
+def _compile_one(k):
+    """one function: the passes and its machine code, assembled on its own (in a worker or here)"""
+    module, f, bodies, win, labels, avx, cconv, c_code, opt, fma = _W[0], _W[1][k], *_W[2:]
+    g = _optimized(module, f, bodies, win, labels, avx, cconv, c_code, opt)
+    calls, addr = set(), set()
+    for b in g.blocks:
+        for i in b.instructions:
+            c = getattr(i, "callee", None) if i.opname == "call" else None
+            if c is not None and getattr(c, "blocks", None):
+                calls.add(c.name)
+            for o in ([v for v, _ in i.incomings] if i.opname == "phi" else i.operands):
+                if _tn(o) == "Function" and getattr(o, "blocks", None):
+                    addr.add(o.name)
+    if id(f) in cconv:
+        g.linkage = "external"
+    sub = Asm()
+    fg = FnGen(module, g, sub, win, labels, lab=f"F{id(f)}_", avx=avx, cconv=cconv, fma=fma)
+    fg.c_code = c_code
+    fg.gen()
+    if sub.pending is not None:
+        sub.flush()
+    return (bytes(sub.b), sub.labels, sub.fix, sub.relocs, getattr(sub, "cfix", []),
+            {"calls": sorted(calls), "addr": sorted(addr)})
+
+
 def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=False):
     """bytes of an object file with the module's functions; `exported`: {function name: symbol} of the global
-    symbols (the module's other functions are local)."""
+    symbols (the module's other functions are local). The functions are compiled side by side in worker
+    processes (one per processor), in waves: the exported ones, then what they still call after inlining."""
+    global _W
     win = fmt == "coff"
     data_globals = [g for g in module.global_values if _tn(g) == "GlobalVariable" and not (
         g.name in ("apsi_err", "apsi_native_stack_floor") and g.initializer is None and
@@ -4633,12 +4681,14 @@ def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=Fal
     fns = [f for f in module.functions if f.blocks]
     labels = {id(f): f"F{id(f)}_@start" for f in fns}
     asm.names = {f"F{id(f)}_@start": f.name for f in fns}
+    by_name = {f.name: f for f in fns}
     starts = {}
     import os as _os
     opt = _os.environ.get("APSI_X64_OPT", "1") != "0"
     bodies = {}
     if opt:
-        from .x64opt import convert, optimize, simplify
+        from .x64opt import convert, simplify
+
         class _Bodies(dict):                           # the module's own functions, converted when inlined
             def __init__(self, fs):
                 super().__init__()
@@ -4656,95 +4706,91 @@ def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=Fal
                         self.fs.pop(k)
                 return dict.__contains__(self, k)
         bodies = _Bodies(fns)
-    # only what the exported functions still call after inlining is compiled
-    order = [f for f in fns if f.linkage not in ("internal", "private")] if opt else list(fns)
-    done = {}
+    # the calling convention of each function, fixed before any is compiled (so they compile independently): the C
+    # one for exported, variadic and address-taken functions (taken anywhere in the module: a superset of what
+    # is left after inlining) and for internal ones that pass only numbers (in registers both ways)
     addr_taken = set()
     for gv in data_globals:                                   # functions whose address is in data: called from C
         for _, tgt, _ in getattr(gv, "_anx_relocs", []):
             if _tn(tgt) == "Function" and getattr(tgt, "blocks", None):
                 addr_taken.add(id(tgt))
-                if tgt not in order:
-                    order.append(tgt)
-    k = 0
-    cconv_guess = {id(f) for f in fns if f.linkage in ("internal", "private") and _regs_only(f, win)}
-    by_name = {f.name: f for f in fns}
+    for f in fns:                                             # (a called function counts too, as it always did:
+        for b in f.blocks:                                    # the C convention between the module's functions)
+            for i in b.instructions:
+                ops = [v for v, _ in i.incomings] if i.opname == "phi" else list(i.operands)
+                if i.opname == "call" and getattr(i, "callee", None) is not None:
+                    ops.append(i.callee)
+                for o in ops:
+                    if _tn(o) == "Function" and getattr(o, "blocks", None):
+                        addr_taken.add(id(o))
+    cconv = set(addr_taken)
+    for f in fns:
+        if getattr(getattr(f, "function_type", None), "var_arg", False) or f.linkage not in ("internal", "private") \
+                or (f.linkage in ("internal", "private") and _regs_only(f, win)):
+            cconv.add(id(f))
+    order = [f for f in fns if f.linkage not in ("internal", "private")] if opt else list(fns)
+    for f in fns:
+        if id(f) in addr_taken and f not in order and opt:
+            order.append(f)
     fc = _FnCache(fns, (fmt, avx, fma, c_code)) if (opt and c_code and _FNCACHE_DIR) else None
-    meta_of = {}                                              # id(f) -> what a cached build of f calls
-    while k < len(order):
-        f = order[k]
-        k += 1
-        m = fc.meta(f) if fc is not None else None
-        if m is not None:                                     # compiled before: what it calls comes from the cache
-            meta_of[id(f)] = m
-            done[id(f)] = None
-            for n in m["calls"] + m["addr"]:
-                c = by_name.get(n)
-                if c is None:
-                    continue
-                if n in m["addr"]:
-                    addr_taken.add(id(c))
-                if id(c) not in done and c not in order:
-                    order.append(c)
-            continue
-        if _TRACE:
-            import time as _t
-            _t0 = _t.time()
-            print(f"x64: {f.name} ({sum(len(b.instructions) for b in f.blocks)} instructions)", file=_TRACE_TO,
-                  flush=True)
-        g = _optimized(module, f, bodies, win, labels, avx, cconv_guess, c_code, opt)
-        done[id(f)] = g
-        if fc is not None:
-            calls, addr = set(), set()
-            for b in g.blocks:
-                for i in b.instructions:
-                    c = getattr(i, "callee", None) if i.opname == "call" else None
-                    if c is not None and getattr(c, "blocks", None):
-                        calls.add(c.name)
-                    for o in ([v for v, _ in i.incomings] if i.opname == "phi" else i.operands):
-                        if _tn(o) == "Function" and getattr(o, "blocks", None):
-                            addr.add(o.name)
-            m = {"calls": sorted(calls), "addr": sorted(addr)}
-            meta_of[id(f)] = m
-            fc.save_meta(f, m)
-        if True:
-            for b in g.blocks:
-                for i in b.instructions:
-                    c = getattr(i, "callee", None) if i.opname == "call" else None
-                    if c is not None and getattr(c, "blocks", None) and id(c) not in done and c not in order:
+    idx = {id(f): k for k, f in enumerate(fns)}
+    code = {}                                                 # id(f) -> (bytes, labels, fix, relocs, cfix)
+    _W = (module, fns, bodies, win, labels, avx, cconv, c_code, opt, fma)
+    jobs = _jobs()
+    pool = None
+    seen = {id(f) for f in order}
+    wave = list(order)
+    try:
+        while wave:
+            todo, metas = [], {}
+            for f in wave:
+                hit = None
+                if fc is not None:
+                    m = fc.meta(f)
+                    if m is not None:
+                        hit = fc.load_code(f, fc.sig(f, id(f) in cconv, m, by_name, cconv))
+                        if hit is not None:
+                            code[id(f)] = hit
+                            metas[id(f)] = m
+                if hit is None:
+                    todo.append(f)
+            if todo:
+                if jobs > 1 and len(todo) > 1 and pool is None and sum(
+                        sum(len(b.instructions) for b in f.blocks) for f in todo) > 400:
+                    import multiprocessing as mp
+                    pool = mp.get_context("fork").Pool(jobs)
+                big_first = sorted(todo, key=lambda f: -sum(len(b.instructions) for b in f.blocks))
+                ks = [idx[id(f)] for f in big_first]
+                res = pool.map(_compile_one, ks, chunksize=1) if pool is not None and len(ks) > 1 else \
+                    [_compile_one(k) for k in ks]
+                for f, r in zip(big_first, res):
+                    a = Asm()
+                    a.b, a.labels, a.fix, a.relocs = bytearray(r[0]), dict(r[1]), list(r[2]), list(r[3])
+                    if r[4]:
+                        a.cfix = list(r[4])
+                    code[id(f)] = a
+                    metas[id(f)] = r[5]
+                    if fc is not None:
+                        fc.save_meta(f, r[5])
+                        fc.save_code(f, fc.sig(f, id(f) in cconv, r[5], by_name, cconv), a)
+            nxt = []
+            for f in wave:                                    # what they call after inlining: the next wave
+                for nme in metas[id(f)]["calls"] + metas[id(f)]["addr"]:
+                    c = by_name.get(nme)
+                    if c is not None and id(c) not in seen:
+                        seen.add(id(c))
                         order.append(c)
-                    for o in ([v for v, _ in i.incomings] if i.opname == "phi" else i.operands):   # a function
-                        # passed by address (parallel chunks, a pointer chosen by `?:`)
-                        if _tn(o) == "Function" and getattr(o, "blocks", None):
-                            addr_taken.add(id(o))                 # (called from C: the C convention)
-                            if id(o) not in done and o not in order:
-                                order.append(o)
-    cconv = set(addr_taken) | {id(f) for f in order if getattr(getattr(f, "function_type", None), "var_arg", False)
-                               or f.linkage not in ("internal", "private")}   # (exported: the C convention)
-    for f in order:
-        if f.linkage in ("internal", "private") and _regs_only(f, win):
-            cconv.add(id(f))                            # numbers in, a number out: registers both ways
+                        nxt.append(c)
+            wave = nxt
+    finally:
+        if pool is not None:
+            pool.close()
+            pool.join()
+        _W = None
     for f in order:
         starts[f.name] = len(asm.b)
-        sub = None
-        if fc is not None:                                    # the machine code itself, when nothing it depends
-            sig = fc.sig(f, id(f) in cconv, meta_of.get(id(f)), by_name, cconv)   # on changed
-            sub = fc.load_code(f, sig)
-        if sub is None:
-            g = done[id(f)]
-            if g is None:                                     # (only its calls were cached: optimized now)
-                g = _optimized(module, f, bodies, win, labels, avx, cconv_guess, c_code, opt)
-            if id(f) in cconv:
-                g.linkage = "external"
-            sub = Asm()
-            sub.names = asm.names
-            fg = FnGen(module, g, sub, win, labels, lab=f"F{id(f)}_", avx=avx, cconv=cconv, fma=fma)
-            fg.c_code = c_code
-            fg.gen()
-            if sub.pending is not None:
-                sub.flush()
-            if fc is not None:
-                fc.save_code(f, sig, sub)
+        sub = code[id(f)]
+        sub.names = asm.names
         _merge_asm(asm, sub)
         while len(asm.b) % 16:
             asm.b.append(0xCC)

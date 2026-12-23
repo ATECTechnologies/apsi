@@ -66,7 +66,7 @@ def _tool_hash():
     def same_as_host(k, v):                               # (APSI_ANX_TARGET=linux on Linux is no cross build)
         return (k == "APSI_ANX_TARGET" and v == HOST) or (k == "APSI_ANX_ARCH" and v == _HOST_ARCH)
     h = hashlib.sha256("".join(f"{k}={v};" for k, v in sorted(os.environ.items())
-                               if (k.startswith("APSI_X64_") or k in ("APSI_PORTABLE", "APSI_ANX_TARGET", "APSI_ANX_ARCH"))
+                               if ((k.startswith("APSI_X64_") and k != "APSI_X64_FNCACHE") or k in ("APSI_PORTABLE", "APSI_ANX_TARGET", "APSI_ANX_ARCH"))
                                and not same_as_host(k, v)).encode()
                        + (b"avx" if _avx() else b""))          # (the code generator's knobs, the processor)
     for d in (os.path.join(ANX, "anxc"), os.path.join(ANX, "native"), os.path.join(ANX, "anxld")):

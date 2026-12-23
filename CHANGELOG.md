@@ -105,6 +105,10 @@
   changed. A converted 40-line program built again after a one-line edit: 1.04 s (8 s before, every function
   made again); a new program whose runtime header functions were made before: 4.2 s. Six built test programs
   run again: 5.1 s instead of 173 s (the first run made the runtime too).
+- ANX compiles a module's functions side by side, one worker process per processor (`APSI_X64_JOBS`; in waves:
+  the exported functions, then what they still call after inlining). The calling convention of each function is
+  fixed before any is compiled, so each compiles on its own. A converted 40-line program with an empty function
+  cache: 2.65 s before, 1.9 s after on this 2-processor machine (more processors: more of them at once).
 - ANX compiles faster: jump threading keeps its maps up to date instead of making them again after every change,
   and makes the users map only once a thread is possible. apsi_rt.c: 51.4 s before, 43-47 s after (one machine,
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
