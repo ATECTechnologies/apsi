@@ -391,11 +391,10 @@ static void rows_task_##S(void *p, int64_t t) {                                 
 /* small and medium products (B not transposed, at least one NR-wide column block): A packed once per row block    \
    (cheap: M x K), B read where it lies by the micro-kernel, the last narrow columns through a small packed panel;  \
    the row blocks split over the cores when it pays */                                                            \
-typedef struct { const GemmP *g; int64_t nfull; } Dir_##S;                                                        \
+typedef struct { const GemmP *g; int64_t nfull; const T *Btail; } Dir_##S;                                       \
 static void direct_task_##S(void *p, int64_t ib) {                                                                \
     Dir_##S *d = (Dir_##S *)p; const GemmP *g = d->g;                                                            \
     static _Thread_local T Ap[MR * KC] __attribute__((aligned(64)));                                              \
-    static _Thread_local T Bt[KC * NR_##S] __attribute__((aligned(64)));                                          \
     const T *B = (const T *)g->B; T *C = (T *)g->C;                                                              \
     int64_t i0 = ib * MR, mr = g->M - i0 < MR ? g->M - i0 : MR;                                                   \
     for (int64_t pc = 0; pc < g->K; pc += KC) {                                                                   \
@@ -404,17 +403,25 @@ static void direct_task_##S(void *p, int64_t ib) {                              
         int64_t j = 0;                                                                                            \
         for (; j < d->nfull; j += NR_##S)                                                                         \
             kerns_##S(kc, Ap, B + pc * g->ldb + j, g->ldb, C + i0 * g->ldc + j, g->ldc, (int)mr, add);            \
-        if (j < g->N) {                                                                                           \
-            pack_b_##S(g, pc, kc, j, g->N - j, 0, Bt);                                                            \
-            kern_##S(kc, Ap, Bt, C + i0 * g->ldc + j, g->ldc, (int)mr, (int)(g->N - j), add);                    \
-        }                                                                                                         \
+        if (j < g->N)                         /* the last narrow columns: packed once for all row blocks */       \
+            kern_##S(kc, Ap, d->Btail + pc * NR_##S, C + i0 * g->ldc + j, g->ldc, (int)mr, (int)(g->N - j), add); \
     }                                                                                                             \
 }                                                                                                                 \
 static void direct_##S(const GemmP *g, int th) {                                                                  \
-    Dir_##S d = {g, g->N / NR_##S * NR_##S};                                                                      \
+    Dir_##S d = {g, g->N / NR_##S * NR_##S, NULL};                                                                \
+    T *bt = NULL;                                                                                                 \
+    if (d.nfull < g->N) {                     /* (packed per row block it cost more than the product for N = 100) */ \
+        bt = (T *)ALLOC64(sizeof(T) * (size_t)(g->K * NR_##S));                                                   \
+        for (int64_t pc = 0; pc < g->K; pc += KC) {                                                               \
+            int64_t kc = g->K - pc < KC ? g->K - pc : KC;                                                         \
+            pack_b_##S(g, pc, kc, d.nfull, g->N - d.nfull, 0, bt + pc * NR_##S);                                  \
+        }                                                                                                         \
+        d.Btail = bt;                                                                                             \
+    }                                                                                                             \
     int64_t blocks = (g->M + MR - 1) / MR;                                                                        \
     if (th > 1 && blocks > 1) a_parallel(direct_task_##S, &d, blocks);                                            \
     else for (int64_t b = 0; b < blocks; b++) direct_task_##S(&d, b);                                            \
+    if (bt) FREE64(bt);                                                                                           \
 }                                                                                                                 \
 static void run_##S(const GemmP *g, int parallel) {                                                               \
     if (g->M <= 0 || g->N <= 0) return;                                                                           \
