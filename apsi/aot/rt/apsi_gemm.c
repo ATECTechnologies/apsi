@@ -429,25 +429,31 @@ static void direct_task_##S(void *p, int64_t ib) {                              
     int64_t i0 = ib * MR, mr = g->M - i0 < MR ? g->M - i0 : MR;                                                   \
     for (int64_t pc = 0; pc < g->K; pc += KC) {                                                                   \
         int64_t kc = g->K - pc < KC ? g->K - pc : KC; int add = g->add || pc > 0;                                 \
-        if (ANX_KERNEL && VB == 64 && mr == MR && !g->ta) {   /* AVX-512: A's rows read in place, no packing  \
-            (for small products packing A cost more than the multiply-adds) */                                    \
-            const T *Ar = (const T *)g->A + i0 * g->lda + pc;                                                     \
-            int64_t es = (int64_t)sizeof(T), la = g->lda << 24, j = 0;                                           \
-            for (; j < d->nfull; j += NR_##S)                                                                     \
-                __builtin_anx_gemmd(GKS(T) + 500, kc, Ar, B + pc * g->ldb + j, g->ldb * es,                       \
-                                    C + i0 * g->ldc + j, g->ldc * es, add | la);                                  \
+        if (ANX_KERNEL && VB == 64 && g->M >= MR && !g->ta) {   /* AVX-512: A's rows read in place, no packing \
+            (for small products packing A cost more than the multiply-adds); a last block of fewer rows is the    \
+            matrix's last 8 rows, the ones the block before did skipped (bits 24-31) */                           \
+            int64_t skip = MR - mr, r0 = i0 - skip;                                                               \
+            const T *Ar = (const T *)g->A + r0 * g->lda + pc;                                                     \
+            int64_t es = (int64_t)sizeof(T), la = (g->lda << 32) | (skip << 24), j = 0;                          \
+            for (; j < d->nfull; j += NR_##S) {                                                                   \
+                if (!skip) __builtin_anx_gemmd(GKS(T) + 500, kc, Ar, B + pc * g->ldb + j, g->ldb * es,            \
+                                               C + r0 * g->ldc + j, g->ldc * es, add | la);                       \
+                else __builtin_anx_gemmd(GKS(T) + 700, kc, Ar, B + pc * g->ldb + j, g->ldb * es,                  \
+                                         C + r0 * g->ldc + j, g->ldc * es,                                        \
+                                         add | ((int64_t)NR_##S << 8) | ((int64_t)MR << 16) | la);               \
+            }                                                                                                     \
             if (j < g->N) {                                                                                       \
                 int64_t nr = g->N - j, how = add | (nr << 8) | ((int64_t)MR << 16) | la;                         \
                 if (!d->Btail && nr <= VL_##S)        /* (the kernel's kind: a constant, so two calls) */         \
                     __builtin_anx_gemmd(GKS(T) + 600, kc, Ar, B + pc * g->ldb + j, g->ldb * es,                   \
-                                        C + i0 * g->ldc + j, g->ldc * es, how);                                   \
+                                        C + r0 * g->ldc + j, g->ldc * es, how);                                   \
                 else if (!d->Btail)                                                                               \
                     __builtin_anx_gemmd(GKS(T) + 700, kc, Ar, B + pc * g->ldb + j, g->ldb * es,                   \
-                                        C + i0 * g->ldc + j, g->ldc * es, how);                                   \
+                                        C + r0 * g->ldc + j, g->ldc * es, how);                                   \
                 else if (nr <= VL_##S) __builtin_anx_gemmd(GKS(T) + 600, kc, Ar, d->Btail + pc * NR_##S, NR_##S * es, \
-                                                    C + i0 * g->ldc + j, g->ldc * es, how);                       \
+                                                    C + r0 * g->ldc + j, g->ldc * es, how);                       \
                 else __builtin_anx_gemmd(GKS(T) + 700, kc, Ar, d->Btail + pc * NR_##S, NR_##S * es,               \
-                                         C + i0 * g->ldc + j, g->ldc * es, how);                                  \
+                                         C + r0 * g->ldc + j, g->ldc * es, how);                                  \
             }                                                                                                     \
             continue;                                                                                             \
         }                                                                                                         \
@@ -488,7 +494,7 @@ static void run_##S(const GemmP *g, int parallel) {                             
     if (g->M <= 0 || g->N <= 0) return;                                                                           \
     if (g->K <= 0) { if (!g->add) for (int64_t i = 0; i < g->M; i++) memset((T *)g->C + i * g->ldc, 0, sizeof(T) * (size_t)g->N); return; } \
     if (VB == 32 && z_try_##S(g, parallel)) return;          /* AVX-512: from 8 x 8 up (tiny ones included) */  \
-    if (VB == 64 && !g->tb && g->M >= MR && (double)g->M * g->N * g->K <= Z_DIRECT_WORK) {                       \
+    if (VB == 64 && !g->tb && (double)g->M * g->N * g->K <= Z_DIRECT_WORK) {                                     \
         direct_##S(g, parallel && (double)g->M * g->N * g->K > 1.5e6 ? a_threads() : 1); return; }              \
     if (!g->ta && !g->tb && g->M <= 16 && g->N <= 16 && g->K <= 16 && g->M * g->N * g->K <= 1024) {   /* tiny: straight from A and B, no set-up */ \
         const T *A = (const T *)g->A, *B = (const T *)g->B; T *C = (T *)g->C; int64_t N = g->N;                  \
@@ -575,7 +581,9 @@ static int has_z(void) {
 }
 /* worth it once the product fills a few 8 x 2-vector tiles; the shapes the AVX2 paths keep (one row, one column,
    a thin K) never come here */
-#define Z_OK(g) (!(g)->ta && (g)->M >= 8 && (g)->N >= 8 && has_z())
+/* from 8 x 8 up, and small ones (2 x 2 ...) too: one masked tile beats the scalar loops */
+#define Z_OK(g) (!(g)->ta && (((g)->M >= 8 && (g)->N >= 8) || ((g)->M >= 2 && (g)->N >= 2 &&                     \
+                 (double)(g)->M * (g)->N * (g)->K <= 65536.0 && (g)->M * (g)->N * (g)->K >= 32)) && has_z())
 static int z_try_d(const GemmP *g, int parallel) { if (!Z_OK(g)) return 0; run_zd(g, parallel); return 1; }
 static int z_try_f(const GemmP *g, int parallel) { if (!Z_OK(g)) return 0; run_zf(g, parallel); return 1; }
 #else

@@ -748,6 +748,14 @@ int a_idiom_gemm(int mode, AV av, AV bv, AV cv, AV Mv, AV Nv, AV Kv) {
 static AV matmul(AV av, AV bv) {
     if (on_dev(av) || on_dev(bv)) return d_matmul(av, bv);
     ATensor *a = TT(av), *b = TT(bv);
+    if (a->nd == 2 && b->nd == 2 && a->dt == b->dt && (a->dt == DT_F64 || a->dt == DT_F32) &&
+        a->sh[1] == b->sh[0]) {                     /* two matrices of one type: straight to the product */
+        int64_t M = a->sh[0], K = a->sh[1], N = b->sh[1], osh[2] = {M, N};
+        ATensor *o = t_new(a->dt, 2, osh);
+        if (a->dt == DT_F64) a_gemm_d((const double *)a->p, (const double *)b->p, (double *)o->p, M, N, K, 1, 0);
+        else a_gemm_f((const float *)a->p, (const float *)b->p, (float *)o->p, M, N, K, 1, 0);
+        return a_obj(o);
+    }
     if (a->nd == 0 || b->nd == 0) a_error("ValueError", "matmul needs tensors with at least 1 dimension; use * for scalars");
     int dt = (a->dt == DT_F32 && b->dt == DT_F32) ? DT_F32 : DT_F64;
     int a1 = a->nd == 1, b1 = b->nd == 1;

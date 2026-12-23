@@ -4300,8 +4300,8 @@ class FnGen:
             for j, r in enumerate((8, 9, 10)):                # rows at [rax] [rax+r8] [rax+2r8] [rax+r9] [rax+4r8]
                 a.store(RBP, t + 80 + 8 * j, r)               # [r10+2r8] [r10+r9] [r10+4r8]
             a.load(8, RBP, t + 64)
-            a.raw_rr([0xC1], 5, 8)                            # shr r8, 24
-            a.b.append(24)
+            a.raw_rr([0xC1], 5, 8)                            # shr r8, 32 (bits 24-31: rows skipped)
+            a.b.append(32)
             a.raw_rr([0xC1], 4, 8)                            # shl r8, log2(es)
             a.b.append(3 if dbl else 2)
             a.mov_rr(9, 8)
@@ -4385,6 +4385,12 @@ class FnGen:
             if masked:                                        # add | columns << 8 | rows << 16 (k1 made above)
                 a.raw_rr([0xC1], 5, RCX)                      # shr rcx, 16: the rows
                 a.b.append(16)
+                if ain:
+                    a.mov_rr(RDX, RCX)
+                    a.raw_rr([0xC1], 5, RDX)                  # shr rdx, 8: the rows skipped (bits 24-31)
+                    a.b.append(8)
+                    a.alu_imm("and", RDX, 0xFF)
+                    a.store(RBP, t + 104, RDX)
                 a.alu_imm("and", RCX, 0xFF)
                 a.store(RBP, t + 72, RCX)
                 a.load(RCX, RBP, t + 64)
@@ -4402,12 +4408,20 @@ class FnGen:
                             a.alu_imm("cmp", RDX, i)
                             a.jcc(CC["le"], out)
                         a.alu_m("add", RAX, RBP, t + 232)
+                    nxt = None
+                    if masked and ain and i < 7:              # (the first rows of a block moved up to the
+                        nxt = self.newlab()                   # matrix's last 8: done by the block before)
+                        a.load(RDX, RBP, t + 104)
+                        a.alu_imm("cmp", RDX, i)
+                        a.jcc(CC["g"], nxt)
                     for half in range(nv):
                         r = 16 + 2 * i + half
                         k = 1 if masked and half == nv - 1 else 0
                         if addup:                             # vaddp? zmm_r{k}, zmm_r, [..]: C += the sums
                             a.evex(0x58, r, r, 0, mm=1, pp=pp, W=W, mem=(RAX, 64 * half), k=k)
                         a.evex(0x11, r, 0, 0, mm=1, pp=pp, W=W, mem=(RAX, 64 * half), k=k)
+                    if nxt is not None:
+                        a.label(nxt)
             rows(True)
             a.jmp(out)
             a.label(plain)

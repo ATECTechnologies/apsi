@@ -130,6 +130,15 @@
   is always kept (the code-size estimate cannot see unpredictable branches). benchmarks/heavy/heavy.c built by
   ANX against gcc -O2 on the same machine: levenshtein 920 ms to 445-510 ms (gcc 496-625), k-means 162 ms to
   84-117 ms (gcc 74-102).
+- Matrix products of every size, fourth round: a last block of fewer than 8 rows is the matrix's last 8 rows with
+  the ones the block before did skipped (A stays in place for every block), products from 2 x 2 up go through the
+  AVX-512 tile when they are small, and `a @ b` of two matrices of one type goes straight to the product. `a @ b`
+  in an Apsi program, one core, GFLOP/s, numpy 2.5.3 / OpenBLAS on one thread in brackets (same VM, same run):
+  float32 n=2 0.1 (0.0), 4 0.6 (0.3), 6 1.7 (1.0), 8 5.1 (2.4), 12 14.7 (7.6), 16 30.4 (15.9), 20 39.5 (22.8),
+  22 48.4 (24.8), 24 60.8 (32.7), 31 92.9 (37.7), 33 64.8 (44.7), 48 128 (69.5), 64 151 (80.5), 100 141 (89.3),
+  128 148 (98.3), 256 146 (109), 512 140 (108), 1024 161 (107); float64 n=8 6.3 (2.6), 16 29.5 (12.2), 22 38.5
+  (20.0), 31 58.2 (24.2), 48 76.7 (39.2), 100 69.4 (48.6), 256 74.1 (53.1), 1024 66.6 (55.1). Not measured on a
+  processor without AVX-512 (there the AVX2 kernels as before).
 - AVX-512 matrix products, third round: small and odd sizes. Up to M*N*K = 2e7 (about 270^3) A's rows and B are
   read in place (no packing: for small products packing A cost more than the multiply-adds); the kernel gets 8 row
   addresses from lda (rax, r8 = lda, r9 = 3 lda, r10 = A + 3 lda), and an edge tile masks B's last vector (k1,
