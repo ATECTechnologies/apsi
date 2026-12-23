@@ -151,22 +151,20 @@ fn use_fused(on):
     # pinn.use_fused(false): layer by layer as before (to compare, or for grad of grad through the network)
     _FUSED[0] = bool(on)
 
-fn _fused_ok(net, hessian):
-    return _FUSED[0] and not hessian and net.fourier is none and net.device == "cpu" and __backend() == "native" and \
-        net.act in _FUSED_ACTS
+fn _fused_ok(net):
+    return _FUSED[0] and net.device == "cpu" and __backend() == "native" and net.act in _FUSED_ACTS
+
+fn _fused_params(params):
+    var pl = []
+    for ly in params.layers:
+        pl.append(ly.w)
+        pl.append(ly.b)
+    return pl
 
 fn taylor(net, params, x, hessian=false):
     # u [N, m], du [N, d, m], d2u [N, d, m] (and hess [N, d, d, m] with hessian=true) of the network at x [N, d]
     let N = shape(x)[0]
     let d = shape(x)[1]
-    if _fused_ok(net, hessian):
-        # values, first and second derivatives of every layer in a few matrix products (apsi_tensor.c)
-        var pl = []
-        for ly in params.layers:
-            pl.append(ly.w)
-            pl.append(ly.b)
-        let y = __taylor_mlp(_pts(net, x), pl, net.act)
-        return record(u=y[0], du=permute(y[1:1 + d], 1, 0, 2), d2u=permute(y[1 + d:1 + 2 * d], 1, 0, 2))
     let dirs = _directions(d, hessian)
     let D = len(dirs)
     var h = _pts(net, x)
@@ -181,18 +179,28 @@ fn taylor(net, params, x, hessian=false):
         dh = concat([s[1], c[1]], axis=-1)
         d2h = concat([s[2], c[2]], axis=-1)
     let L = len(params.layers)
-    for i in range(L):
-        let ly = params.layers[i]
-        let r = _lin_stack(h, dh, d2h, ly.w, ly.b)
-        if i < L - 1:
-            let a = _act_stack(net.act, r[0], r[1], r[2])
-            h = a[0]
-            dh = a[1]
-            d2h = a[2]
-        else:
-            h = r[0]
-            dh = r[1]
-            d2h = r[2]
+    if _fused_ok(net):
+        # every layer's values, first and second derivatives in a few matrix products (apsi_tensor.c), and the
+        # gradient back through them the same way
+        let w = shape(h)[1]
+        let inp = h if net.fourier is none and not hessian else concat([reshape(h, 1, N, w), dh, d2h], axis=0)
+        let y = __taylor_mlp(inp, _fused_params(params), net.act)
+        h = y[0]
+        dh = y[1:1 + D]
+        d2h = y[1 + D:1 + 2 * D]
+    else:
+        for i in range(L):
+            let ly = params.layers[i]
+            let r = _lin_stack(h, dh, d2h, ly.w, ly.b)
+            if i < L - 1:
+                let a = _act_stack(net.act, r[0], r[1], r[2])
+                h = a[0]
+                dh = a[1]
+                d2h = a[2]
+            else:
+                h = r[0]
+                dh = r[1]
+                d2h = r[2]
     let du = permute(dh[0:d], 1, 0, 2)
     let d2u = permute(d2h[0:d], 1, 0, 2)
     if not hessian:

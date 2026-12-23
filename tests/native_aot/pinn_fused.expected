@@ -1,6 +1,7 @@
-tanh true true (9, 2, 3) (2, 7)
-sin true true (9, 2, 3) (2, 7)
-sigmoid true true (9, 2, 3) (2, 7)
-softplus true true (9, 2, 3) (2, 7)
-silu true true (9, 2, 3) (2, 7)
-linear true true (9, 2, 3) (2, 7)
+tanh [true, true] [true, true]
+sin [true, true] [true, true]
+sigmoid [true, true] [true, true]
+softplus [true, true] [true, true]
+silu [true, true] [true, true]
+linear [true, true] [true, true]
+fourier [true, true] [true, true]

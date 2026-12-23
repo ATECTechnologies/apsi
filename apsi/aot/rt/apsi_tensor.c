@@ -2314,10 +2314,14 @@ BI(tb_taylor_mlp) {
     if (L > 64) a_error("ValueError", "__taylor_mlp: at most 64 layers");
     AV xv = taylor_f64(a[0], "x"); A_PUSH(xv);
     ATensor *X = TT(xv);
-    if (X->nd != 2) a_error("ValueError", "__taylor_mlp: x must be [N, d]");
-    int64_t N = X->sh[0], d = X->sh[1], S = 1 + 2 * d, Ns = S * N;
+    /* x [N, d]: the derivatives along each of its d axes; or a stack [1 + 2D, N, w] made already (the values, their
+       derivatives along D directions, the second ones), as Fourier features or pair directions give */
+    if (X->nd != 2 && !(X->nd == 3 && X->sh[0] % 2 == 1)) a_error("ValueError", "__taylor_mlp: x must be [N, d] or a stack [1 + 2D, N, w]");
+    int stacked = X->nd == 3;
+    int64_t N = stacked ? X->sh[1] : X->sh[0], w0 = stacked ? X->sh[2] : X->sh[1];
+    int64_t d = stacked ? (X->sh[0] - 1) / 2 : w0, S = 1 + 2 * d, Ns = S * N;
     int64_t size[65];
-    size[0] = d; int f32 = 0; int64_t total = 0;
+    size[0] = w0; int f32 = 0; int64_t total = 0;
     for (int64_t l = 0; l < L; l++) {                  /* the shapes, and the room for what backward needs */
         AV w = deepval(pl->v[2 * l]), b = deepval(pl->v[2 * l + 1]);
         if (!is_t(w) || TT(w)->nd != 2 || TT(w)->sh[0] != size[l])
@@ -2332,9 +2336,12 @@ BI(tb_taylor_mlp) {
     int64_t tsh[1] = {total}; ATensor *keep = t_new(DT_F64, 1, tsh); AV kv = a_obj(keep); A_PUSH(kv);
     double *at = (double *)keep->p;
     double *Sl = at + size[0] * size[1];                                     /* S_0: x, the unit directions, 0 */
-    for (int64_t q = 0; q < N * d; q++) Sl[q] = ((const double *)X->p)[q];
-    for (int64_t k = 0; k < d; k++) for (int64_t q = 0; q < N; q++) for (int64_t j = 0; j < d; j++) {
-        Sl[((1 + k) * N + q) * d + j] = j == k; Sl[((1 + d + k) * N + q) * d + j] = 0; }
+    if (stacked) memcpy(Sl, X->p, sizeof(double) * (size_t)(Ns * w0));
+    else {
+        for (int64_t q = 0; q < N * d; q++) Sl[q] = ((const double *)X->p)[q];
+        for (int64_t k = 0; k < d; k++) for (int64_t q = 0; q < N; q++) for (int64_t j = 0; j < d; j++) {
+            Sl[((1 + k) * N + q) * d + j] = j == k; Sl[((1 + d + k) * N + q) * d + j] = 0; }
+    }
     double *Z = NULL;
     for (int64_t l = 0; l < L; l++) {
         int64_t H = size[l], O = size[l + 1];
@@ -2384,7 +2391,7 @@ static void taylor_backward(ANode *nd, AV g) {
     AList *pl = (AList *)nd->a.o, *cx = (AList *)nd->x.o;
     double *buf = (double *)TT(cx->v[0])->p; int64_t N = cx->v[2].i, d = cx->v[3].i;
     int64_t L = pl->len / 2, S = 1 + 2 * d, Ns = S * N, size[65], off[65];
-    size[0] = d; off[0] = 0;
+    size[0] = TT(deepval(pl->v[0]))->sh[0]; off[0] = 0;
     for (int64_t l = 0; l < L; l++) {
         size[l + 1] = TT(deepval(pl->v[2 * l]))->sh[1];
         off[l + 1] = off[l] + size[l] * size[l + 1] + Ns * size[l] + Ns * size[l + 1] + (l + 1 < L ? 3 * N * size[l + 1] : 0);
