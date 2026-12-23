@@ -1,0 +1,12 @@
+let X = randn(5, 4, seed=1)
+var W1 = randn(4, 3, seed=3)
+var W2 = randn(3, 2, seed=4)
+fn loss(w1, w2):
+    return sum((tanh(X @ w1) @ w2) ** 2)
+let g = grad(loss, [0, 1])(W1, W2)
+print(shape(g[0]), shape(g[1]), round(float(sum(g[0])), 6), round(float(sum(g[1])), 6))
+let g1 = grad(loss, 1)(W1, W2)
+print(shape(g1), round(float(sum(g1)), 6))
+let vg = value_and_grad(loss, wrt=(1, 0))(W1, W2)
+print(round(float(vg[0]), 6), shape(vg[1][0]), shape(vg[1][1]))
+print(grad(fn(x, y) => x * y * y, 1)(2.0, 3.0))

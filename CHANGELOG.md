@@ -55,6 +55,20 @@
   metaclass, is found when it is compiled: `apsi run` then runs it on the Python host, as before.
 
 ### Faster (measured on a 2-core Xeon at 2.3 GHz, Linux; best of several runs, the machine is noisy)
+- **Tensors on Windows**: buffers of collected tensors are kept for reuse at every size (free lists by size,
+  up to 512 MB). Before, a buffer under 4 KB went back to malloc, and with at most 64 of them kept, Windows' heap
+  gave freed memory back to the system, so each new tensor cost page faults. Measured on a Ryzen 5 5500
+  (Windows 11, `a @ b`, one thread, two alternating runs each): f64 16x16 8.2 -> 18.5-18.9 GFLOP/s, f64 48x48
+  19.3-19.5 -> 45.9-50.6, f32 22x22 15.5-18.5 -> 33.2-35.2, f32 100x100 53-65 -> 86.6-95.1. numpy (OpenBLAS,
+  one thread) on the same machine: 4.8, 31.6, 10.5 and 84.5.
+- gemm (ANX's AVX2 kernel): a block of skipped rows whose columns are all there uses plain loads and stores, not
+  vmaskmov (slow on AMD); double products from about 160^3 are packed (B read in place down rows 2 KB apart
+  thrashed L1 at n = 256: 29.5-31.2 -> 51.5-52.4 GFLOP/s on the Ryzen); packed kernels take two k steps a turn
+  (no gain measured; the machine was busy).
+- `a @ b` of two host matrices goes to the product before anything else (8x8 f64 under callgrind, all of this
+  entry's changes together: 2,463 -> 2,187 instructions a product).
+- ANX x64: an alloca's address is no longer stored to a slot that nothing reads (object tree benchmark under
+  callgrind: 2,068.8M -> 2,032.1M instructions).
 - Own runtime's dict: an Int key is its own hash and the index is probed as CPython's (the start from the low
   bits, five more hash bits mixed in at each step), with 4-byte index slots: keys 0..n sit side by side instead
   of one cache miss each. 1M Int keys: insert 0.233 -> 0.096 s, look up 0.238 -> 0.056 s (CPython 0.148 /
@@ -227,6 +241,9 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### Fixed
+- Native `grad(f, wrt)` and `value_and_grad(f, wrt)` ignored `wrt` and always differentiated the first
+  argument (`grad(loss, [0, 1])(w1, w2)` gave the gradient for w1, indexed by row). `wrt` is now an index or a
+  list or tuple of them, as on the Python host.
 - An exception class of your own made from a built-in one (`class Plain(ValueError)`) has the built-in
   kind in machine code too (`e.kind` is `ValueError`, as with the Python host).
 - `@native` functions returning a constant pair (a function whose result is a struct constant) stopped ANX with

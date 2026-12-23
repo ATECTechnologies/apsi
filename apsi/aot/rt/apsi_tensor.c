@@ -52,23 +52,26 @@ static void d_fill(ATensor *o, float v); static ATensor *d_new(int dt, int nd, c
 
 /* ------------------------------------------------------------------ making tensors */
 void a_gpu_free(void *p);
-/* buffers of collected tensors are kept for the next tensors of the same size: no fresh pages, warm caches */
-#define POOL_N 64
-static struct { void *p; size_t bytes; } pool[POOL_N];
-static int pool_count = 0; static size_t pool_bytes = 0;
+/* buffers of collected tensors are kept for the next tensors of the same size: no fresh pages, warm caches. Many
+   are kept (a loop makes thousands of temporaries between collections): on Windows a freed heap block is given back to
+   the system, and each new one then costs a page fault per 4 KB. Free lists by size, kept in the buffers themselves. */
+#define POOL_B 512
+#define POOL_MAX ((size_t)512 << 20)
+typedef struct PoolBuf { struct PoolBuf *next; size_t bytes; } PoolBuf;
+static PoolBuf *pool[POOL_B];
+static size_t pool_bytes = 0;
+static unsigned pool_hash(size_t bytes) { uint64_t h = (uint64_t)bytes * 0x9E3779B97F4A7C15ull; return (unsigned)(h >> 55) & (POOL_B - 1); }
 static void *pool_get(size_t bytes) {
-    for (int i = pool_count - 1; i >= 0; i--) if (pool[i].bytes == bytes) {
-        void *p = pool[i].p; pool_bytes -= bytes; pool[i] = pool[--pool_count]; return p;
-    }
+    if (bytes < 16) return NULL;
+    PoolBuf **q = &pool[pool_hash(bytes)];
+    for (PoolBuf *b = *q; b; q = &b->next, b = b->next)
+        if (b->bytes == bytes) { *q = b->next; pool_bytes -= bytes; return b; }
     return NULL;
 }
 static void pool_put(void *p, size_t bytes) {
-    if (bytes < 4096 || bytes > ((size_t)1 << 31)) { free(p); return; }
-    while (pool_count == POOL_N || pool_bytes + bytes > ((size_t)1 << 31)) {
-        if (!pool_count) { free(p); return; }
-        free(pool[0].p); pool_bytes -= pool[0].bytes; pool[0] = pool[--pool_count];
-    }
-    pool[pool_count].p = p; pool[pool_count++].bytes = bytes; pool_bytes += bytes;
+    if (bytes < 16 || pool_bytes + bytes > POOL_MAX) { free(p); return; }
+    PoolBuf *b = (PoolBuf *)p; unsigned h = pool_hash(bytes);
+    b->bytes = bytes; b->next = pool[h]; pool[h] = b; pool_bytes += bytes;
 }
 void a_unmap(void *p, size_t bytes);
 static void tfree(AObj *o) {
@@ -762,17 +765,23 @@ int a_idiom_gemm(int mode, AV av, AV bv, AV cv, AV Mv, AV Nv, AV Kv) {
     else a_gemm_ex_f(0, 0, M, N, K, (const float *)a->p, a->sh[1], (const float *)b->p, b->sh[1], (float *)c->p, c->sh[1], mode != 1, 1);
     return 1;
 }
+/* two matrices of one float type on the host: straight to the product (a small function, so that a small product
+   pays for no more than this) */
+static int matmul2(AV av, AV bv, AV *r) {
+    ATensor *a = TT(av), *b = TT(bv);
+    if (a->dev || b->dev || a->nd != 2 || b->nd != 2 || a->dt != b->dt || (a->dt != DT_F64 && a->dt != DT_F32) ||
+        a->sh[1] != b->sh[0]) return 0;
+    int64_t M = a->sh[0], K = a->sh[1], N = b->sh[1], osh[2] = {M, N};
+    ATensor *o = t_new(a->dt, 2, osh);
+    if (a->dt == DT_F64) a_gemm_d((const double *)a->p, (const double *)b->p, (double *)o->p, M, N, K, 1, 0);
+    else a_gemm_f((const float *)a->p, (const float *)b->p, (float *)o->p, M, N, K, 1, 0);
+    *r = a_obj(o);
+    return 1;
+}
 static AV matmul(AV av, AV bv) {
     if (on_dev(av) || on_dev(bv)) return d_matmul(av, bv);
     ATensor *a = TT(av), *b = TT(bv);
-    if (a->nd == 2 && b->nd == 2 && a->dt == b->dt && (a->dt == DT_F64 || a->dt == DT_F32) &&
-        a->sh[1] == b->sh[0]) {                     /* two matrices of one type: straight to the product */
-        int64_t M = a->sh[0], K = a->sh[1], N = b->sh[1], osh[2] = {M, N};
-        ATensor *o = t_new(a->dt, 2, osh);
-        if (a->dt == DT_F64) a_gemm_d((const double *)a->p, (const double *)b->p, (double *)o->p, M, N, K, 1, 0);
-        else a_gemm_f((const float *)a->p, (const float *)b->p, (float *)o->p, M, N, K, 1, 0);
-        return a_obj(o);
-    }
+    { AV r; if (matmul2(av, bv, &r)) return r; }
     if (a->nd == 0 || b->nd == 0) a_error("ValueError", "matmul needs tensors with at least 1 dimension; use * for scalars");
     int dt = (a->dt == DT_F32 && b->dt == DT_F32) ? DT_F32 : DT_F64;
     int a1 = a->nd == 1, b1 = b->nd == 1;
@@ -1919,6 +1928,7 @@ AV a_tensor_where(AV c, AV a, AV b) {
 }
 /* a_binop sends here every operation with a tensor or a node on either side */
 AV a_tensor_binop(int op, AV a, AV b) {
+    if (op == OP_MATMUL && is_t(a) && is_t(b)) { AV r; if (matmul2(a, b, &r)) return r; }
     if (is_n(a) || is_n(b)) {
         int L = lvl_of(a) > lvl_of(b) ? lvl_of(a) : lvl_of(b);
         if (lvl_of(a) != lvl_of(b) && is_n(a) && is_n(b)) {
@@ -2611,32 +2621,64 @@ static AV grads_tree(AV v) {                         /* the same structure, with
     }
     return v;
 }
-static AV run_grad(AV f, int n, AV *a, ADict *kw, int with_value) {
+static int64_t wrt_index(AV w, int n) {
+    if (!(w.t == T_INT)) a_error("TypeError", "grad: wrt must be an argument index or a tuple of indices");
+    int64_t i = w.i < 0 ? w.i + n : w.i;
+    if (i < 0 || i >= n) a_error("RuntimeError", "grad: wrt=%lld names an argument that was not given", (long long)w.i);
+    return i;
+}
+/* f's gradient at a[0..n): with respect to argument 0, or to the arguments wrt names (an index, or a list or tuple of
+   them: then a tuple of gradients) */
+static AV run_grad(AV f, AV wrt, int n, AV *a, ADict *kw, int with_value) {
     if (!n) a_error("TypeError", "grad(f)(x) needs an argument");
     int sp = a_ntmp;
+    int many = a_is(wrt, O_LIST) || a_is(wrt, O_TUPLE);
+    int64_t nw = many ? ((AList *)wrt.o)->len : 1, idx[64];
+    if (nw > 64) a_error("ValueError", "grad: at most 64 arguments in wrt");
+    for (int64_t j = 0; j < nw; j++) idx[j] = wrt.t == T_NONE ? 0 : wrt_index(many ? ((AList *)wrt.o)->v[j] : wrt, n);
     AV leaves = a_list(0, NULL); A_PUSH(leaves);
     AV args = a_list(n, a); A_PUSH(args);
     int my_level = ++grad_level;
-    AV x = wrap_tree(a[0], (AList *)leaves.o);
+    for (int64_t j = 0; j < nw; j++) {
+        int dup = 0; for (int64_t k = 0; k < j; k++) dup |= idx[k] == idx[j];
+        if (!dup) ((AList *)args.o)->v[idx[j]] = wrap_tree(((AList *)args.o)->v[idx[j]], (AList *)leaves.o);
+    }
     for (int64_t i = 0; i < ((AList *)leaves.o)->len; i++) ND(((AList *)leaves.o)->v[i])->lvl = my_level;
-    ((AList *)args.o)->v[0] = x;
     AV out = a_call(f, n, ((AList *)args.o)->v, kw); A_PUSH(out);
     AV value = val_of(out);
     if (is_n(out)) {
         if (is_t(deepval(value)) && TT(deepval(value))->n != 1) a_error("ValueError", "grad needs a function with one number as its result");
         backward(out);
     }
-    AV g = grads_tree(x); A_PUSH(g);
+    AV g;
+    if (!many) g = grads_tree(((AList *)args.o)->v[idx[0]]);
+    else {
+        AV gl = a_list(0, NULL); A_PUSH(gl);
+        for (int64_t j = 0; j < nw; j++) a_list_append((AList *)gl.o, grads_tree(((AList *)args.o)->v[idx[j]]));
+        g = a_tuple(nw, ((AList *)gl.o)->v);
+    }
+    A_PUSH(g);
     grad_level = my_level - 1;                       /* an exception leaves it higher: levels only need to grow inward */
     a_ntmp = sp;
     if (!with_value) return g;
     AV pair[2] = {is_t(value) && TT(value)->n == 1 ? t_scalar(TT(value), 0) : value, g};
     return a_tuple(2, pair);
 }
-static A_CC AV grad_apply(int n, AV *a, ADict *kw, AV self) { return run_grad(self, n, a, kw, 0); }
-static A_CC AV vgrad_apply(int n, AV *a, ADict *kw, AV self) { return run_grad(self, n, a, kw, 1); }
-BI(tb_grad) { UNUSED; return a_builtin("grad", grad_apply, a[0]); }
-BI(tb_value_and_grad) { UNUSED; return a_builtin("value_and_grad", vgrad_apply, a[0]); }
+static A_CC AV grad_apply(int n, AV *a, ADict *kw, AV self) { return run_grad(self, A_NONE, n, a, kw, 0); }
+static A_CC AV vgrad_apply(int n, AV *a, ADict *kw, AV self) { return run_grad(self, A_NONE, n, a, kw, 1); }
+static A_CC AV gradw_apply(int n, AV *a, ADict *kw, AV self) { AList *p = (AList *)self.o; return run_grad(p->v[0], p->v[1], n, a, kw, 0); }
+static A_CC AV vgradw_apply(int n, AV *a, ADict *kw, AV self) { AList *p = (AList *)self.o; return run_grad(p->v[0], p->v[1], n, a, kw, 1); }
+static AV make_grad(int n, AV *a, ADict *kw, int with_value) {
+    if (!n) a_error("TypeError", with_value ? "value_and_grad(f) needs a function" : "grad(f) needs a function");
+    AV w = n > 1 ? a[1] : kwget(kw, "wrt");
+    if (w.t == T_NONE || ((w.t == T_INT) && w.i == 0))
+        return a_builtin(with_value ? "value_and_grad" : "grad", with_value ? vgrad_apply : grad_apply, a[0]);
+    AV pair[2] = {a[0], w}; AV t = a_tuple(2, pair); A_PUSH(t);
+    AV r = a_builtin(with_value ? "value_and_grad" : "grad", with_value ? vgradw_apply : gradw_apply, t);
+    a_ntmp--; return r;
+}
+BI(tb_grad) { UNUSED; return make_grad(n, a, kw, 0); }
+BI(tb_value_and_grad) { UNUSED; return make_grad(n, a, kw, 1); }
 BI(tb_stop_gradient) { UNUSED; return val_of(a[0]); }
 
 

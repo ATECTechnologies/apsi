@@ -146,7 +146,10 @@ void a_parallel(PoolFn fn, void *ctx, int64_t ntasks) {
 #ifndef DIRECT_WORK
 #define DIRECT_WORK 4.5e6        /* M * N * K up to about 165^3: B read in place (packing it would cost more) */
 #ifndef A2_DIRECT_WORK
-#define A2_DIRECT_WORK 2e7       /* the same with ANX's AVX2 kernels */
+#define A2_DIRECT_WORK 2e7       /* the same with ANX's AVX2 kernels, float */
+#endif
+#ifndef A2_DIRECT_WORK_D
+#define A2_DIRECT_WORK_D 4e6     /* ... double: B's 8-column panel read down rows 2 KB apart (n = 256) thrashes L1 */
 #endif
 #ifndef Z_DIRECT_WORK
 #define Z_DIRECT_WORK 2e7        /* the same with AVX-512, A read in place too: up to about 270^3 */
@@ -498,7 +501,7 @@ static void run_##S(const GemmP *g, int parallel) {                             
     if (g->K <= 0) { if (!g->add) for (int64_t i = 0; i < g->M; i++) memset((T *)g->C + i * g->ldc, 0, sizeof(T) * (size_t)g->N); return; } \
     if (VB == 32 && z_try_##S(g, parallel)) return;          /* AVX-512: from 8 x 8 up (tiny ones included) */  \
     if (ANX_KERNEL && !g->tb && g->M >= 2 && g->N >= 2 && g->M * g->N * g->K >= 32 &&                            \
-        (double)g->M * g->N * g->K <= (VB == 64 ? Z_DIRECT_WORK : A2_DIRECT_WORK)) {                              \
+        (double)g->M * g->N * g->K <= (VB == 64 ? Z_DIRECT_WORK : sizeof(T) == 8 ? A2_DIRECT_WORK_D : A2_DIRECT_WORK)) {                              \
         direct_##S(g, parallel && (double)g->M * g->N * g->K > 1.5e6 ? a_threads() : 1); return; }              \
     if (!g->ta && !g->tb && g->M <= 16 && g->N <= 16 && g->K <= 16 && g->M * g->N * g->K <= 1024) {   /* tiny: straight from A and B, no set-up */ \
         const T *A = (const T *)g->A, *B = (const T *)g->B; T *C = (T *)g->C; int64_t N = g->N;                  \
