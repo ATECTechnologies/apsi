@@ -563,6 +563,10 @@ class Asm:
         self.e(0xC3)
 
 
+_SHARE = os.environ.get("APSI_X64_SHARE_SLOTS", "1") == "1"      # values whose ranges do not overlap: one slot
+_SHARE_MAX = int(os.environ.get("APSI_X64_SHARE_MAX", "6000"))    # (instructions: liveness of every value costs)
+
+
 def _with_flush(cls):
     """every instruction an Asm method writes first writes a store that was held back (FnGen.put_int: a result
     that the next instruction may take from its register, so the store is not needed when that was its only use)"""
@@ -644,7 +648,13 @@ class FnGen:
     def slot(self, v):
         k = id(v)
         if k not in self.slots:
-            self.slots[k] = self.alloc(_slot(v.type))
+            g = getattr(self, "slot_group", {}).get(k)
+            if g is None:
+                self.slots[k] = self.alloc(_slot(v.type))
+            else:
+                if g not in self.group_off:
+                    self.group_off[g] = self.alloc(_slot(v.type))
+                self.slots[k] = self.group_off[g]
         return self.slots[k]
 
     # ------------------------------------------------------------------- values into registers
@@ -827,6 +837,13 @@ class FnGen:
                     self.copy_value_to(e, base, disp + off, size_align(et)[0])
                 return
             if c is None:                                     # zeroinitializer
+                if size <= 32 and base != RCX:
+                    o = 0
+                    while o < size:
+                        n = 8 if size - o >= 8 else 4 if size - o >= 4 else 2 if size - o >= 2 else 1
+                        self.a.store_imm(base, disp + o, 0, n)
+                        o += n
+                    return
                 self.a.alu("xor", RCX, RCX)
                 o = 0
                 while o < size:
@@ -838,6 +855,13 @@ class FnGen:
                 return
             raise Unsupported(f"constant {v}")
         if _scalar_int(t):
+            c = self.const_of(v)
+            if isinstance(c, int) and size in (1, 2, 4, 8):
+                cv = c & ((1 << (8 * size)) - 1)
+                cv = cv - (1 << (8 * size)) if cv >> (8 * size - 1) else cv
+                if size < 8 or -(1 << 31) <= cv < (1 << 31):
+                    self.a.store_imm(base, disp, cv, size)     # (the constant in the instruction: no register)
+                    return
             self.int_into(RCX, v)
             self.a.store(base, disp, RCX, size)
             return
@@ -1153,6 +1177,19 @@ class FnGen:
             if (_scalar_int(arg.type) or _is_fp(arg.type)) and id(arg) not in self.k:
                 cand[id(arg)] = arg
                 pos[id(arg)] = 0
+        # every value with a stack slot of its own: liveness for all of them, so values whose ranges do not
+        # overlap share a slot (a smaller frame: less stack per call, for deep recursion fewer cache misses)
+        allv = dict(cand)
+        self.slot_share = _SHARE and n <= _SHARE_MAX and not getattr(self.fn, "_anx_returns_twice", False)
+        if self.slot_share:
+            skip = set(self.k) | set(self.addr) | set(self.fused) | set(self.agep) | set(self.addfold) | \
+                set(self.lazy) | set(self.early)
+            for bb in blocks:
+                for ins in bb.instructions:
+                    if id(ins) in skip or id(ins) in allv or ins.opname == "alloca" or ins.type is None or \
+                            _tn(ins.type) == "VoidType" or str(ins.type) == "void":
+                        continue
+                    allv[id(ins)] = ins
         succ = {}
         for bb in blocks:
             term = bb.instructions[-1] if bb.instructions else None
@@ -1168,7 +1205,7 @@ class FnGen:
             for ins in bb.instructions:
                 if ins.opname == "phi":
                     for v, blk in ins.incomings:
-                        if id(v) in cand:
+                        if id(v) in allv:
                             phi_out[id(blk)].add(id(v))
                             use_at.setdefault(id(v), []).append(end[id(blk)])
                     defined.add(id(ins))
@@ -1181,11 +1218,11 @@ class FnGen:
                 if id(ins) in self.addfold:                 # (folded into such an address)
                     at = end[id(bb)]
                 for v in ins.operands:
-                    if id(v) in cand:
+                    if id(v) in allv:
                         use_at.setdefault(id(v), []).append(at)
                         if id(v) not in defined:
                             gen[id(bb)].add(id(v))
-                        if ins.opname == "call" and not self._pure_intrinsic(ins):
+                        if ins.opname == "call" and id(v) in cand and not self._pure_intrinsic(ins):
                             bad.add(id(v))
                 defined.add(id(ins))
         live_in = {id(bb): set() for bb in blocks}
@@ -1203,8 +1240,8 @@ class FnGen:
                 if out != live_out[k] or inn != live_in[k]:
                     live_out[k], live_in[k] = out, inn
                     changed = True
-        lo = {k: pos[k] for k in cand}
-        hi = {k: max(use_at.get(k, [pos[k]])) for k in cand}
+        lo = {k: pos[k] for k in allv}
+        hi = {k: max(use_at.get(k, [pos[k]])) for k in allv}
         for bb in blocks:
             for k in live_in[id(bb)]:
                 lo[k] = min(lo[k], start[id(bb)])
@@ -1215,7 +1252,7 @@ class FnGen:
                 lo[k] = min(lo[k], pos[id(c)])
         for bb in blocks:                              # a phi is written at the end of each predecessor
             for ins in bb.instructions:
-                if ins.opname == "phi" and id(ins) in cand:
+                if ins.opname == "phi" and id(ins) in allv:
                     for _, pb in ins.incomings:
                         if id(pb) in end:
                             lo[id(ins)] = min(lo[id(ins)], end[id(pb)])
@@ -1366,6 +1403,25 @@ class FnGen:
                     active.append(k)
         self.poolable = set(self.inreg)
         self.iv_lo, self.iv_hi, self.iv_pos = lo, hi, pos
+        # shared slots: by start of range, a value takes a slot of its size whose last holder's range has ended
+        # (strictly before this one starts: an instruction may read its operands after it begins its result)
+        self.slot_group = {}
+        if self.slot_share:
+            ends = {}                                  # size -> [(hi of the last holder, group)]
+            ng = 0
+            for k in sorted(allv, key=lambda k: (lo[k], k)):     # (one in a register may be stored too)
+                sz = _slot(allv[k].type)
+                pool = ends.setdefault(sz, [])
+                for j, (h, g) in enumerate(pool):
+                    if h < lo[k]:
+                        pool[j] = (hi[k], g)
+                        self.slot_group[k] = g
+                        break
+                else:
+                    self.slot_group[k] = ng
+                    pool.append((hi[k], ng))
+                    ng += 1
+            self.group_off = {}
 
     def _phi_dead_after(self, p, k, pos, blocks, live_in, live_out, use_at, start, end):
         """phi p holds no needed value anywhere k is alive (k: defined at pos[k], read only at p's back edge)"""
@@ -1517,11 +1573,14 @@ class FnGen:
     def gen(self):
         a, fn = self.a, self.fn
         # slots for arguments and every value first (frame size known before the prologue is patched)
-        for arg in fn.args:
-            self.slot(arg)
+        # (when values may share slots, after the plans below: the sharing comes from their live ranges)
+        early_slots = not (_SHARE and sum(len(b.instructions) for b in fn.blocks) <= _SHARE_MAX)
+        if early_slots:
+            for arg in fn.args:
+                self.slot(arg)
         for bb in fn.blocks:
             for ins in bb.instructions:
-                if _tn(ins.type) != "VoidType" and ins.opname not in ("store", "br", "ret"):
+                if early_slots and _tn(ins.type) != "VoidType" and ins.opname not in ("store", "br", "ret"):
                     self.slot(ins)
                 if ins.opname == "icmp" and _is_i128(ins.operands[0].type):
                     self.slots[("tmp", id(ins))] = self.alloc(16, 16)
@@ -1549,6 +1608,13 @@ class FnGen:
         self.plan_overflow()
         self.plan_lazy()
         self.plan_pool()
+        if not early_slots:
+            for arg in fn.args:
+                self.slot(arg)
+            for bb in fn.blocks:
+                for ins in bb.instructions:
+                    if _tn(ins.type) != "VoidType" and ins.opname not in ("store", "br", "ret"):
+                        self.slot(ins)
         self.plan_vector()
         self.retp = self.alloc(8)
         self.va_save = self.alloc(176, 16) if getattr(fn, "_anx_variadic", False) and not self.win else None
@@ -2599,7 +2665,7 @@ class FnGen:
         self.a.lea(RAX, RBP, self.slots[("mem", id(ins))])
         self.a.store(RBP, self.slot(ins), RAX)
 
-    def ptr_base(self, p, scalar=False):
+    def ptr_base(self, p, scalar=False, rax_ok=False):
         """(base, displacement) of the memory p points to; base is a register, or (base, index, scale) for an
         address-folded getelementptr (only for scalar loads and stores: scalar=True)"""
         ka = self.known_addr(p)
@@ -2616,8 +2682,9 @@ class FnGen:
                 return RDX, 0
             return (b, i, scale), disp
         w = self.where(p, "i") if (hasattr(p, "opname") or _tn(p) == "Argument") else None
-        if w is not None and w[0] == "reg" and w[1] not in (RAX, RCX):
-            return w[1], 0                                    # (rax / rcx: the value's scratch registers)
+        if w is not None and w[0] == "reg" and (w[1] not in (RAX, RCX) or (rax_ok and w[1] == RAX)):
+            return w[1], 0                                    # (rax / rcx: the value's scratch registers; a scalar
+                                                              # load reads rax before it writes its result)
         self.int_into(RDX, p)
         return RDX, 0
 
@@ -2642,7 +2709,8 @@ class FnGen:
             self.hold(ins, x, "x")
             return
         t = ins.type
-        base, disp = self.ptr_base(ins.operands[0], scalar=_scalar_int(t) or _is_fp(t))
+        sc = _scalar_int(t) or _is_fp(t)
+        base, disp = self.ptr_base(ins.operands[0], scalar=sc, rax_ok=sc)
         s, _ = size_align(t)
         if _scalar_int(t):
             d = self.dest(ins, "i")
@@ -3431,6 +3499,8 @@ class FnGen:
         args = list(ins.args)
         if name.startswith("llvm."):
             return self.intrinsic(ins, name, args)
+        if name == "memset" and len(args) == 3 and self.zero_fill(ins, args):
+            return
         if id(f) in self.internal and id(f) in self.cconv:   # one of the module's functions, numbers only:
             return self.c_call(name, args, ins, label=self.internal[id(f)])   # arguments in registers
         if id(f) in self.internal:                            # one of the module's functions: our convention
@@ -3450,6 +3520,30 @@ class FnGen:
                 self.put_int(ins)
             return
         self.c_call(name, args, ins)
+
+    def zero_fill(self, ins, args):
+        """memset(p, 0, n) of a small constant n (a function's frame of values, a struct): 16-byte stores of a
+        zeroed xmm0, no call (a call costs more than the stores; xmm0 is scratch)"""
+        c, n = self.const_of(args[1]), self.const_of(args[2])
+        if c is None or c & 0xFF or not isinstance(n, int) or not 0 < n <= 512:
+            return False
+        a = self.a
+        base, disp = self.ptr_base(args[0])
+        o = 0
+        if n >= 16:
+            a.raw_rr([0x0F, 0x57], 0, 0, w=False)            # xorps xmm0, xmm0
+            while n - o >= 16:
+                a.raw_rm([0x0F, 0x11], 0, base, disp + o, w=False)   # movups [base + disp + o], xmm0
+                o += 16
+        while o < n:
+            k = 8 if n - o >= 8 else 4 if n - o >= 4 else 2 if n - o >= 2 else 1
+            a.store_imm(base, disp + o, 0, k)
+            o += k
+        self.last = None
+        if self.uses.get(id(ins), 0) and _tn(ins.type) != "VoidType":
+            self.int_into(RAX, args[0])                       # (memset's result: the pointer)
+            self.put_int(ins)
+        return True
 
     def c_call(self, name, args, ins, label=None, target=None):
         """a C function: arguments in registers by the platform's convention (target: a pointer to call)"""

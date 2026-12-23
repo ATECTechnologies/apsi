@@ -87,7 +87,17 @@
   register allocation and GVN without quadratic steps (one 10,000-line unit: 11.1 -> 8.6 s).
 - The build cache prunes itself: the 4 newest runtimes and at most 2 GB of program parts (it had grown to 5.9 GB).
 
+- Objects: `C(...)` finds `__new__` / `__init__` once per class (looked up again only after a class changes),
+  `o.field` holding another object is read inline, and `x is None` / `x is not y` is one comparison (no call). A
+  converted binary-tree program (40 trees of depth 14) went from 1.07 s to 0.53 s (CPython 0.27 s, same machine).
+- ANX x64: values whose live ranges do not overlap share one stack slot, and constants are stored straight into
+  memory. A recursive function's frame went from 4,336 to 1,968 bytes; 10% fewer L1 data-cache misses on that
+  program (measured with cachegrind). A function's values start as None with 16-byte stores (`memset` of a small
+  constant size is inlined), not a loop: 10% fewer instructions on the binary-tree program (244 M to 218 M).
+
 ### Fixed
+- An exception class of your own made from a built-in one (`class Plain(ValueError)`) has the built-in
+  kind in machine code too (`e.kind` is `ValueError`, as with the Python host).
 - `for` / `while` ... `else`: the else part was dropped in machine code.
 - The self-hosted compiler writes the same C as the reference again (top-level loops as functions): 394 of 394.
 - Sets compare as subsets (`<`, `<=`, `>`, `>=`) in the own runtime, as in Python.

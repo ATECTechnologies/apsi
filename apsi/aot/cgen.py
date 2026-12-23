@@ -1322,7 +1322,7 @@ class CGen:
         nslots = fn.nlocal + fn.tmax
         head = [f"static A_CC AV {cname}(AFunc *self, int n, AV *args, ADict *kw) {{",
                 f"    AV S[{nslots}]; enum {{ T = {fn.nlocal} }};",
-                f"    for (int i = 0; i < {nslots}; i++) S[i] = A_NONE;",
+                "    memset(S, 0, sizeof S);",
                 "    if (self) S[0] = a_obj(self);",
                 f"    AFrame fr = {{a_frame, {nslots}, S, {cstr(name)}, 0, {fn.mod}}}; a_frame = &fr; A_STACK_CHECK(&fr);",
                 "    (void)n; (void)args; (void)kw;"]

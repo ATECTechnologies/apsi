@@ -413,7 +413,9 @@ static int64_t dict_find(ADict *d, AV k, uint64_t h, uint64_t *slot) {
     }
 }
 static inline uint64_t hash_of(AV k);
+uint64_t a_cls_epoch = 1;                  /* moves on whenever a class's attributes change: the classes' cached __new__ / __init__ */
 void a_dict_set(ADict *d, AV k, AV v) {
+    if (d->is_cls) a_cls_epoch++;
     uint64_t h = hash_of(k), slot;
     int64_t i = dict_find(d, k, h, &slot);
     if (i >= 0) { d->e[i].v = v; return; }
@@ -453,6 +455,7 @@ int a_dict_get(ADict *d, AV k, AV *out) {
     return 1;
 }
 int a_dict_del(ADict *d, AV k) {
+    if (d->is_cls) a_cls_epoch++;
     uint64_t slot;
     int64_t i = dict_find(d, k, a_hash(k), &slot);
     if (i < 0) return 0;
@@ -582,7 +585,7 @@ AV a_class(const char *name, AV base, int is_struct, int nfields, const char **f
         for (int i = 0; i < c->nbases && k < 400; i++) k += snprintf(b + k, sizeof b - (size_t)k, "%s%s", i ? ", " : "", c->bases[i]->name->s);
         a_error("TypeError", "Cannot create a consistent method resolution order (MRO) for bases %s", b);
     }
-    c->attrs = new_dict(O_DICT); c->is_struct = is_struct; c->nfields = nfields;
+    c->attrs = new_dict(O_DICT); c->attrs->is_cls = 1; c->is_struct = is_struct; c->nfields = nfields;
     c->fields = nfields ? (AStr **)xmalloc(sizeof(AStr *) * (size_t)nfields) : NULL;
     for (int i = 0; i < nfields; i++) c->fields[i] = STR(a_str(fields[i]));
     return a_obj(c);
@@ -617,7 +620,7 @@ static AStr *exc_kind(AClass *c) {            /* the nearest built-in kind; Exce
     A_EACH_CLASS(x, c)
         for (int i = 0; i < A_NEXC; i++) if ((AObj *)x == a_exc_classes[i].o) {
             if (i == 0 || i == 1 || i == 31) return ((AClass *)a_exc_classes[12].o)->name;
-            return c->name;
+            return x->name;                   /* class Plain(ValueError): its kind is ValueError (as the Python host) */
         }
     return ((AClass *)a_exc_classes[12].o)->name;
 }
@@ -1951,7 +1954,7 @@ AV a_cmp_slow(int op, AV a, AV b) {
     return a_bool(a_compare(op, a, b));
 }
 static int a_dict_has(ADict *d, AV k);
-int a_compare(int op, AV a, AV b) {
+int a_compare_x(int op, AV a, AV b) {
     if ((op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE) && (a_is(a, O_DEC) || a_is(b, O_DEC))) return a_truthy(a_dec_binop(op, a, b));
     if ((op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE) && (a_is(a, O_BIG) || a_is(b, O_BIG))) return a_truthy(a_big_binop(op, a, b));
     { AV r; if (op != OP_EQ && op != OP_NE && inst_cmp(op, a, b, &r)) return a_truthy(r); }
@@ -2581,8 +2584,12 @@ static A_CC AV b_unbound(int n, AV *a, ADict *kw, AV self) {       /* str.lower,
 }
 static int descr_kind(AV v) {
     if (!a_is(v, O_INST)) return 0;
-    const char *n = ((AInst *)v.o)->cls->name->s;
-    return !strcmp(n, "property") ? 1 : !strcmp(n, "classmethod") ? 2 : !strcmp(n, "staticmethod") ? 3 : 0;
+    AClass *c = ((AInst *)v.o)->cls;
+    if (!c->dkind) {                     /* (once per class: this runs on every read of an attribute holding an object) */
+        const char *n = c->name->s;
+        c->dkind = 1 + (!strcmp(n, "property") ? 1 : !strcmp(n, "classmethod") ? 2 : !strcmp(n, "staticmethod") ? 3 : 0);
+    }
+    return c->dkind - 1;
 }
 static AV descr_field(AV d, const char *f) { AV v; if (a_dict_get(((AInst *)d.o)->attrs, a_intern(f), &v)) return v; return A_NONE; }
 static int class_has_descr(AClass *c) {                        /* any property / classmethod / staticmethod (cached) */
@@ -2992,7 +2999,11 @@ AV a_call(AV f, int n, AV *args, ADict *kw) {
     case O_CLASS: {
         AClass *c = (AClass *)f.o;
         AV self;
-        AV nw = (AObj *)c == a_object_cls.o ? (AV){.tw = 255} : class_lookup(c, "__new__");
+        if (c->c_epoch != a_cls_epoch) {
+            c->c_new = (AObj *)c == a_object_cls.o ? (AV){.tw = 255} : class_lookup(c, "__new__");
+            c->c_init = class_lookup(c, "__init__"); c->c_epoch = a_cls_epoch;
+        }
+        AV nw = c->c_new;
         if (nw.t != 255 && !(a_is(nw, O_BUILTIN) && ((ABuiltin *)nw.o)->fn == b_object_new)) {
             /* as Python: C(...) is C.__new__(C, ...), and __init__ runs only when that gives a C */
             AV *a2 = (AV *)__builtin_alloca(sizeof(AV) * (size_t)(n + 1));
@@ -3004,7 +3015,7 @@ AV a_call(AV f, int n, AV *args, ADict *kw) {
             return self;
         }
         self = new_inst(c);
-        AV init = class_lookup(c, "__init__");
+        AV init = c->c_init;
         if (init.t != 255) {
             AV *a2 = (AV *)__builtin_alloca(sizeof(AV) * (size_t)(n + 1));
             a2[0] = self; if (n) memcpy(a2 + 1, args, sizeof(AV) * (size_t)n);
@@ -5191,14 +5202,15 @@ A_CC AV a_getitem_at_slow(AV o, AV i, int pos) { AT_BEGIN(pos) AV r = a_getitem(
 A_CC AV a_getitem2_at(AV o, AV i, AV j, int pos) { AT_BEGIN(pos) AV r = a_getitem2(o, i, j); AT_END return r; }
 /* an instance's own field by name: each place remembers where in the instance's dict it found the name last time
    (instances of one struct put their fields in the same order), checked before it is used */
-static int32_t at_ic[4096];
+int32_t a_at_ic[4096];
+#define at_ic a_at_ic
 static inline int ic_key_is(ADEnt *e, AV key) {
     AV k = e->k;
     if (k.t == key.t && k.i == key.i) return 1;
     return k.t == T_OBJ && key.t == T_OBJ && k.o->kind == O_STR && key.o->kind == O_STR && STR(k)->len == STR(key)->len &&
            !memcmp(STR(k)->s, STR(key)->s, (size_t)STR(key)->len);
 }
-A_CC AV a_attrk_at(AV o, AV key, int pos) {                   /* a_attrk; the place only for the general path */
+A_CC AV a_attrk_at_x(AV o, AV key, int pos) {                   /* a_attrk; the place only for the general path */
     if (a_is(o, O_INST)) {
         AInst *s = (AInst *)o.o; AV v;
         ADict *d = s->attrs; int32_t *ic = &at_ic[(unsigned)pos & 4095];

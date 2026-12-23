@@ -45,7 +45,7 @@ typedef struct AStr { AObj h; int64_t len; int64_t nchars; uint64_t hash; int as
 typedef struct AList { AObj h; int64_t len, cap; AV *v; } AList;           /* list and tuple */
 typedef struct ABArr { AObj h; AV data; int64_t cap; } ABArr;              /* bytearray: an O_BYTES of cap bytes, len in use */
 typedef struct ADEnt { AV k, v; uint64_t hash; int used; } ADEnt;
-typedef struct ADict { AObj h; int64_t len, nent, cap; ADEnt *e; int32_t *idx; int64_t icap; ADEnt ie[4]; int32_t iidx[8]; } ADict;   /* idx: 4-byte slots (up to 2^31 entries) */  /* dict, set: small ones inline */
+typedef struct ADict { AObj h; int64_t len, nent, cap; ADEnt *e; int32_t *idx; int64_t icap; ADEnt ie[4]; int32_t iidx[8]; int32_t is_cls; } ADict;   /* idx: 4-byte slots (up to 2^31 entries) */  /* dict, set: small ones inline */
 typedef struct ACell { AObj h; AV v; } ACell;
 struct AFunc;
 typedef AV (A_CC *AFnCode)(struct AFunc *self, int n, AV *args, ADict *kw);
@@ -56,7 +56,7 @@ typedef struct AFunc {
     int nreq;                             /* positional parameters without a default (-1: unknown) */
 } AFunc;
 typedef struct AClass { AObj h; AStr *name; struct AClass *base; ADict *attrs; int nfields; AStr **fields; int is_struct; int has_setattr; int has_descr;
-                       struct AClass **mro; struct AClass **bases; int nbases; int bkind; } AClass;   /* bkind: O_DICT / O_LIST / O_SET for class C(dict) */   /* mro: Python's C3 order, this class first, NULL at the end */
+                       struct AClass **mro; struct AClass **bases; int nbases; int bkind; int dkind; uint64_t c_epoch; AV c_new, c_init; } AClass;   /* dkind: descriptor kind + 1 (0: not known yet) */   /* bkind: O_DICT / O_LIST / O_SET for class C(dict) */   /* mro: Python's C3 order, this class first, NULL at the end */
 /* each class of c's method resolution order, c first (one base: c, its base, ...; several: C3, as Python) */
 #define A_EACH_CLASS(x, c) for (AClass **x##_p = (c) ? ((AClass *)(c))->mro : NULL, *x = x##_p ? *x##_p : NULL; x; x = *++x##_p)
 typedef struct AInst { AObj h; AClass *cls; ADict *attrs; } AInst;
@@ -192,7 +192,7 @@ A_CC void a_list_append(AList *l, AV v);
 A_CC int a_truthy(AV v);
 A_CC AV a_binop(int op, AV a, AV b);
 A_CC AV a_unop(int op, AV a);
-A_CC int a_compare(int op, AV a, AV b);
+A_CC int a_compare_x(int op, AV a, AV b);
 A_CC int a_eq(AV a, AV b);
 A_CC uint64_t a_hash(AV v);
 A_CC int a_contains(AV container, AV item);
@@ -303,6 +303,11 @@ extern AV (*a_tensor_random)(int kind, int n, AV *shape, AV lo, AV hi);         
 enum { OP_ADD = 1, OP_SUB, OP_MUL, OP_DIV, OP_FLOORDIV, OP_MOD, OP_POW, OP_MATMUL, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_SHR,
        OP_NEG, OP_POS, OP_NOT, OP_INV,
        OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_IN, OP_NOTIN, OP_IS, OP_ISNOT };
+static inline int a_compare(int op, AV a, AV b) {     /* x is y / x is not y: no call (builtins compare by what they wrap) */
+    if ((op == OP_IS || op == OP_ISNOT) && !(a_is(a, O_BUILTIN) && a_is(b, O_BUILTIN)))
+        return (a.t == b.t && (a.t == T_NONE || a.i == b.i)) == (op == OP_IS);
+    return a_compare_x(op, a, b);
+}
 
 /* ------------------------------------------------------------------ fast paths the compiler inlines */
 static inline AV a_add(AV a, AV b) { int64_t r; if (a.t == T_INT && b.t == T_INT && !__builtin_add_overflow(a.i, b.i, &r)) return a_int(r); if (a.t == T_FLOAT && b.t == T_FLOAT) return a_float(a.f + b.f); return a_binop(OP_ADD, a, b); }
@@ -361,7 +366,18 @@ static inline AV a_binop_at(int op, AV a, AV b, int pos) {      /* x / y of two 
 A_CC AV a_cmp_at(int op, AV a, AV b, int pos);
 A_CC AV a_getitem_at_slow(AV o, AV i, int pos);
 A_CC AV a_getitem2_at(AV o, AV i, AV j, int pos);
-A_CC AV a_attrk_at(AV o, AV key, int pos);
+A_CC AV a_attrk_at_x(AV o, AV key, int pos);
+extern int32_t a_at_ic[4096];
+static inline AV a_attrk_at(AV o, AV key, int pos) {   /* o.key at one place: the entry the place found last time, inline */
+    if (o.t == T_OBJ && o.o->kind == O_INST) {
+        ADict *d = ((AInst *)o.o)->attrs; int64_t i = a_at_ic[(unsigned)pos & 4095];
+        if (i < d->nent) {
+            ADEnt *e = &d->e[i];
+            if (e->used && e->k.t == key.t && e->k.i == key.i && !(e->v.t == T_OBJ && e->v.o->kind == O_INST && ((AInst *)e->v.o)->cls->dkind != 1)) return e->v;
+        }
+    }
+    return a_attrk_at_x(o, key, pos);
+}
 /* a op= b: two Ints or two Floats here (no call), everything else in a_inplace_any */
 static inline AV a_inplace(int op, AV a, AV b) {
     int64_t r;
