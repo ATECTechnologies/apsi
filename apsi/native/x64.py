@@ -573,7 +573,8 @@ class Asm:
         self.e(0xC3)
 
 
-_RIP = os.environ.get("APSI_X64_RIP", "1") == "1"                # static data addressed from rip
+_RIP = os.environ.get("APSI_X64_RIP", "1") == "1"
+_PRESET = os.environ.get("APSI_X64_PRESET", "1") == "1"         # a struct result's fields straight from rax / rdx                # static data addressed from rip
 _MOVE_COAL = os.environ.get("APSI_X64_MOVE_COAL", "1") == "1"   # a move's result in its source's register
 _MOVES = ("zext", "trunc", "ptrtoint", "inttoptr", "bitcast", "freeze")
 _SHARE = os.environ.get("APSI_X64_SHARE_SLOTS", "1") == "1"      # values whose ranges do not overlap: one slot
@@ -1106,6 +1107,35 @@ class FnGen:
         if r is not None:
             return r
         return self.ripinfo.get(id(p))
+
+    def plan_preset(self):
+        """a call that returns a small struct of two integers whose only uses are reads of its fields right after it
+        (the next instructions): each field goes from rax / rdx to where that read keeps its value"""
+        self.preset, self.preset_of = set(), {}
+        if self.win or not _PRESET:
+            return
+        for bb in self.fn.blocks:
+            ins = bb.instructions
+            for k, c in enumerate(ins):
+                if c.opname != "call" or _tn(c.type) != "LiteralStructType":
+                    continue
+                fn_ = getattr(c, "callee", None)
+                if getattr(fn_, "name", "").startswith("llvm.") or (
+                        id(fn_) in self.internal and id(fn_) not in self.cconv and not getattr(c, "indirect", False)):
+                    continue                                  # (a C call only: rax / rdx)
+                el = list(c.type.elements)
+                if len(el) != 2 or not all(_scalar_int(e) and size_align(e)[0] == 8 for e in el):
+                    continue
+                us = []
+                j = k + 1
+                while j < len(ins) and ins[j].opname == "extractvalue" and ins[j].operands[0] is c and \
+                        len(ins[j].indices) == 1:
+                    us.append(ins[j])
+                    j += 1
+                if not us or self.uses.get(id(c), 0) != len(us) or any(id(u) in self.k for u in us):
+                    continue
+                self.preset_of[id(c)] = [(u.indices[0], u) for u in us]
+                self.preset.update(id(u) for u in us)
 
     def plan_rip(self):
         """constant getelementptrs of static data (K[59], a field of a static struct): their loads and stores
@@ -1714,6 +1744,7 @@ class FnGen:
         self.plan_overflow()
         self.plan_lazy()
         self.plan_rip()
+        self.plan_preset()
         self.plan_pool()
         if not early_slots:
             for arg in fn.args:
@@ -3068,8 +3099,8 @@ class FnGen:
         return off, t
 
     def op_extractvalue(self, ins, bb):
-        if id(ins) in self.early:
-            return                                            # (written at its overflow check)
+        if id(ins) in self.early or id(ins) in self.preset:
+            return                                            # (written at its overflow check / by its call)
         agg = ins.aggregate
         if _tn(agg) == "Constant":
             raise Unsupported("extractvalue of a constant")
@@ -3822,6 +3853,10 @@ class FnGen:
             self.put_int(ins)
         elif _is_i128(t):
             self.i128_put(ins, RAX, RDX)
+        elif _tn(t) == "LiteralStructType" and not self.win and id(ins) in self.preset_of:
+            ri = [RAX, RDX]                                   # the fields read right after: straight from rax / rdx
+            for j, u in self.preset_of[id(ins)]:
+                self.put_int(u, r=ri[j])
         elif _tn(t) == "LiteralStructType" and not self.win:  # two eightbytes: rax / rdx, xmm0 / xmm1
             d = self.slot(ins)
             ri, rx = [RAX, RDX], [0, 1]

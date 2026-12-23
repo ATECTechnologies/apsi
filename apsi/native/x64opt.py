@@ -2728,6 +2728,210 @@ _INLINE_TOTAL = int(os.environ.get("APSI_X64_INLINE_TOTAL", "3000"))   # instruc
 _INLINE_SMALL = int(os.environ.get("APSI_X64_INLINE_SMALL", "48"))      # ... except of functions this small
 
 
+def phi_ptr_loads(f):
+    """`p = phi [&a, ...], [&b, ...]` read only by loads at the start of its block (C's `c ? x : y` of structs, as
+    a_gload's `v unset ? a_gundef(name) : v`): each load becomes a phi of the same load made at the end of each
+    predecessor. The locals behind the pointers are then only loaded and stored, so they live in registers."""
+    from .._vendor.llvmlite_ir import types as T
+    users = users_map(f)
+    changed = False
+    for b in f.blocks:
+        phis = [i for i in b.instructions if i.opname == "phi" and _tn(i.type) == "PointerType"]
+        if not phis:
+            continue
+        # where the first store / call of the block is: loads before it see what the predecessors left
+        first_effect = len(b.instructions)
+        for k, i in enumerate(b.instructions):
+            if i.opname in ("store", "store atomic", "call", "atomicrmw", "cmpxchg", "fence"):
+                first_effect = k
+                break
+        at = {id(i): k for k, i in enumerate(b.instructions)}
+        for p in phis:
+            # the pointers made from p (bitcasts, constant byte offsets) and the loads through them
+            offs, work, loads, ok = {id(p): 0}, [p], [], True
+            while work and ok:
+                q = work.pop()
+                for u in users.get(id(q), []):
+                    if u.parent is not b or at.get(id(u), 10 ** 9) >= first_effect:
+                        ok = False
+                    elif u.opname == "bitcast" and u.operands[0] is q and _tn(u.type) == "PointerType":
+                        offs[id(u)] = offs[id(q)]
+                        work.append(u)
+                    elif u.opname == "getelementptr" and u.operands[0] is q and len(u.operands) == 2 and \
+                            _tn(getattr(u, "source_etype", None)) == "IntType" and u.source_etype.width == 8 and \
+                            const_int(u.operands[1]) is not None:
+                        offs[id(u)] = offs[id(q)] + sx(const_int(u.operands[1]), 64)
+                        work.append(u)
+                    elif u.opname == "load" and u.operands[0] is q and _tn(u.type) in ("IntType", "PointerType",
+                                                                                       "DoubleType", "FloatType"):
+                        loads.append((u, offs[id(q)]))
+                    else:
+                        ok = False
+                    if not ok:
+                        break
+            if not ok or not loads or len({id(blk) for _, blk in p.incomings}) != len(p.incomings):
+                continue
+            preds = [blk for _, blk in p.incomings]
+            if any(not blk.instructions or blk.instructions[-1].opname != "br" for blk in preds):
+                continue
+            i8p = T.PointerType(T.IntType(8))
+            new_phis = []
+            for ld, off in loads:
+                np_ = Instr("phi", [], ld.type, incomings=[])
+                np_.parent = b
+                for v, blk in p.incomings:
+                    term = blk.instructions.pop()
+                    base = v
+                    if off:
+                        c8 = base
+                        if str(base.type) != str(i8p):
+                            c8 = Instr("bitcast", [base], i8p)
+                            c8.parent = blk
+                            blk.instructions.append(c8)
+                        g = Instr("getelementptr", [c8, Constant(T.IntType(64), off)], i8p,
+                                  source_etype=T.IntType(8))
+                        g.parent = blk
+                        blk.instructions.append(g)
+                        base = g
+                    pt = T.PointerType(ld.type)
+                    if str(base.type) != str(pt):
+                        bc = Instr("bitcast", [base], pt)
+                        bc.parent = blk
+                        blk.instructions.append(bc)
+                        base = bc
+                    nl = Instr("load", [base], ld.type)
+                    nl.parent = blk
+                    blk.instructions.append(nl)
+                    blk.instructions.append(term)
+                    np_.incomings.append((nl, blk))
+                new_phis.append(np_)
+                replace_all(f, ld, np_, users)
+            dead = {id(ld) for ld, _ in loads}
+            b.instructions = [i for i in b.instructions if i.opname == "phi"] + new_phis + \
+                [i for i in b.instructions if i.opname != "phi" and id(i) not in dead]
+            at = {id(i): k for k, i in enumerate(b.instructions)}
+            first_effect += len(new_phis) - len(dead)
+            users = users_map(f)
+            changed = True
+    return changed
+
+
+def _small_struct(t):
+    """a literal struct of up to 4 numbers or pointers (C's small structs by value: Apsi's values are two words)"""
+    if _tn(t) != "LiteralStructType":
+        return None
+    el = list(getattr(t, "elements", ()))
+    if not 1 <= len(el) <= 4 or not all(_tn(e) in ("IntType", "PointerType", "DoubleType", "FloatType") for e in el):
+        return None
+    return el
+
+
+def scalarize_phis(f):
+    """phis and selects of small structs whose fields are read (extractvalue) become one phi / select per field: the
+    fields live in registers instead of the struct being copied through the frame at every join. The struct itself
+    stays where it is still needed whole (a return, a call): what is no longer used goes in simplify"""
+    from .._vendor.llvmlite_ir import types as T
+    users = users_map(f)
+    cand = {}
+    for b in f.blocks:
+        for i in b.instructions:
+            if i.opname in ("phi", "select") and _small_struct(i.type) and \
+                    any(u.opname == "extractvalue" and len(u.idx) == 1 for u in users.get(id(i), [])):
+                cand[id(i)] = i
+    if not cand:
+        return False
+    parts = {}
+    after = {}                                            # id(instr) -> instructions to put right after it
+    at_top = {}                                           # id(block) -> phis to put at its start
+    entry_first = []
+    fill = []
+
+    def zero(t):
+        n = _tn(t)
+        return Constant(t, 0.0) if n in ("DoubleType", "FloatType") else Constant(t, None if n == "PointerType" else 0)
+
+    def P(v):
+        k = id(v)
+        if k in parts:
+            return parts[k]
+        el = _small_struct(v.type)
+        if isinstance(v, Constant):
+            c = v.constant
+            if isinstance(c, (list, tuple)) and len(c) == len(el):
+                r = [e if hasattr(e, "type") else Constant(el[j], e) for j, e in enumerate(c)]
+            elif c is None:
+                r = [zero(t) for t in el]
+            else:
+                r = [Constant(t, UNDEF) for t in el]
+            parts[k] = r
+            return r
+        if isinstance(v, Instr) and v.opname == "insertvalue" and len(v.idx) == 1 and _small_struct(v.type):
+            r = list(P(v.operands[0]))
+            r[v.idx[0]] = v.operands[1]
+            parts[k] = r
+            return r
+        if k in cand and v.opname == "phi":
+            r = [Instr("phi", [], t, incomings=[]) for t in el]
+            for x in r:
+                x.parent = v.parent
+            at_top.setdefault(id(v.parent), []).extend(r)
+            parts[k] = r
+            fill.append((v, r))
+            return r
+        if k in cand and v.opname == "select":
+            a, b2 = P(v.operands[1]), P(v.operands[2])
+            r = [Instr("select", [v.operands[0], a[j], b2[j]], t) for j, t in enumerate(el)]
+            for x in r:
+                x.parent = v.parent
+            after.setdefault(id(v), []).extend(r)
+            parts[k] = r
+            return r
+        r = [Instr("extractvalue", [v], t, idx=[j]) for j, t in enumerate(el)]   # (the fields of anything else)
+        if isinstance(v, Instr):
+            for x in r:
+                x.parent = v.parent
+            if v.opname == "phi":
+                at_top.setdefault(id(v.parent), []).extend(r)   # (after every phi of the block: see below)
+            else:
+                after.setdefault(id(v), []).extend(r)
+        else:                                                 # an argument
+            for x in r:
+                x.parent = f.blocks[0]
+            entry_first.extend(r)
+        parts[k] = r
+        return r
+    for v in list(cand.values()):
+        P(v)
+    while fill:                                               # (incomings: they may name other candidates)
+        v, r = fill.pop()
+        for val, blk in v.incomings:
+            pv = P(val)
+            for j, x in enumerate(r):
+                x.incomings.append((pv[j], blk))
+    for v in cand.values():                                   # the fields read: the new values
+        for u in users.get(id(v), []):
+            if u.opname == "extractvalue" and len(u.idx) == 1 and u.operands[0] is v:
+                replace_all(f, u, parts[id(v)][u.idx[0]], users)
+    for b in f.blocks:
+        out, top = [], at_top.get(id(b), [])
+        phis = [x for x in top if x.opname == "phi"]
+        exts = [x for x in top if x.opname != "phi"]
+        ins = b.instructions
+        k = 0
+        while k < len(ins) and ins[k].opname == "phi":
+            out.append(ins[k])
+            k += 1
+        out.extend(phis)
+        out.extend(exts)
+        if b is f.blocks[0]:
+            out.extend(entry_first)
+        for i in ins[k:]:
+            out.append(i)
+            out.extend(after.get(id(i), ()))
+        b.instructions = out
+    return True
+
+
 def optimize(f, bodies=None, skip_extra=None, quick=False):
     """the passes, in order; returns f (changed in place). quick: a large function (C code): the passes that pay
     on every function (mem2reg, folding, one value numbering) and no inlining into it"""
@@ -2762,10 +2966,14 @@ def optimize(f, bodies=None, skip_extra=None, quick=False):
     f.optional_done = set()                           # the optional passes that changed something
     vectors_to_memory(f)
     simplify(f)
+    if "phi_ptr_loads" not in skip and phi_ptr_loads(f):
+        simplify(f)
     if "split_slots" not in skip:
         split_slots(f)
     mem2reg(f)
     simplify(f)
+    if "scalarize_phis" not in skip and scalarize_phis(f):
+        simplify(f)
     if "split_logic" not in skip and split_logic(f):
         simplify(f)
     if "known_conditions" not in skip and known_conditions(f):

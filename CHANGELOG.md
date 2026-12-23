@@ -104,6 +104,10 @@
   ones start with places held for those fields (their dict's index copied, not built), and `o.x = v` finds the
   place through a small cache of (class, name) -> place, inline. Binary-tree program: 163.7 M instructions before,
   143.9 M after (cachegrind).
+- ANX x64: phis and selects of small structs (an Apsi value is two words) become one per field, so the fields
+  stay in registers; `c ? x : y` of structs read right after (every global name read) loads in each branch
+  instead of through a pointer, so the struct locals behind it live in registers; a C call's struct result goes
+  from rax / rdx straight to where its fields are read. Binary-tree program: 143.9 M instructions, now 137.1 M.
 - ANX keeps the machine code of each function between builds (`~/.apsi/native-cache/fn`; `APSI_X64_FNCACHE=0`
   turns it off): a function is compiled again only when its text, or the text of a function it can inline,
   changed. A converted 40-line program built again after a one-line edit: 1.04 s (8 s before, every function
