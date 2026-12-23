@@ -128,6 +128,10 @@
 ### Fixed
 - An exception class of your own made from a built-in one (`class Plain(ValueError)`) has the built-in
   kind in machine code too (`e.kind` is `ValueError`, as with the Python host).
+- `@native` functions returning a constant pair (a function whose result is a struct constant) stopped ANX with
+  an assertion, so the whole function quietly ran as ordinary code: matmul 512 in `@native` loops took 41-50 ms
+  in a built program. Now it is machine code again: 8.4 ms (the Python host's LLVM build: 11.2 ms, same machine).
+  `APSI_ANX_TRACE=2` prints the whole report when ANX leaves a function to the ordinary body.
 - `[-0.0, 0.0]` printed `[-0.0, -0.0]` in machine code: ANX's value numbering took -0.0 and 0.0 for the same
   constant. Now they stay apart (`sorted([-0.0, 0.0, -0.0])` keeps its order, as Python).
 - `for` / `while` ... `else`: the else part was dropped in machine code.

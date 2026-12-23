@@ -3627,12 +3627,12 @@ class FnGen:
                     self.i128_into(RAX, RDX, v)
                 elif _tn(t) == "LiteralStructType" and not self.win and len(t.elements) <= 2:
                     if _tn(v) == "Constant":                    # (zeroinitializer / undef / literal parts)
-                        from .._vendor import llvmlite_ir as ir
+                        K_ = type(v)                            # (the constant class of the IR at hand)
                         c = v.constant if isinstance(v.constant, (list, tuple)) else [None] * len(t.elements)
                         ri, rx = [RAX, RDX], [0, 1]
                         for et, ec in zip(t.elements, c):
-                            ev = ec if ec is not None and _tn(ec) == "Constant" else ir.Constant(et, 0) \
-                                if not _is_fp(et) else ir.Constant(et, 0.0)
+                            ev = ec if ec is not None and _tn(ec) == "Constant" else K_(et, 0) \
+                                if not _is_fp(et) else K_(et, 0.0)
                             if _is_fp(et):
                                 x = rx.pop(0)
                                 self.dbl_into(x, ev)

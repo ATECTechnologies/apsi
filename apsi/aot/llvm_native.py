@@ -532,6 +532,9 @@ def _compile_function(fd, cache_dir, auto=False, table=None, guess=None, par=Non
         if os.environ.get("APSI_ANX_TRACE"):          # (which functions ANX left to the C compiler, and why)
             import sys
             print(f"ANX: {fd.name} stays C: {WHY[fd.name]}", file=sys.stderr)
+            if os.environ.get("APSI_ANX_TRACE") == "2":
+                import traceback
+                traceback.print_exc()
         return None
 
 
