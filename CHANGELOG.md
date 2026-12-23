@@ -94,6 +94,12 @@
   memory. A recursive function's frame went from 4,336 to 1,968 bytes; 10% fewer L1 data-cache misses on that
   program (measured with cachegrind). A function's values start as None with 16-byte stores (`memset` of a small
   constant size is inlined), not a loop: 10% fewer instructions on the binary-tree program (244 M to 218 M).
+- ANX x64 code: a move between integer widths or pointers takes its source's register when the source dies
+  there; 32-bit comparisons read the registers as they are; zero extension is one `movzx` / `mov r32`, not two
+  shifts; a value stored to memory goes straight from its register. Objects: a field set goes into the small
+  dict's free room without the general dict code, `f(...)` calls a function's code inline, and small dicts come
+  from the allocator's pools (no malloc). Binary-tree program: 218 M instructions before these, 165 M after
+  (cachegrind, the same program).
 - ANX compiles faster: jump threading keeps its maps up to date instead of making them again after every change,
   and makes the users map only once a thread is possible. apsi_rt.c: 51.4 s before, 43-47 s after (one machine,
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).

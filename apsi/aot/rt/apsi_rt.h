@@ -217,7 +217,7 @@ A_CC void a_setitem2(AV o, AV i, AV j, AV v);
 A_CC void a_delitem(AV o, AV i);
 A_CC AV a_getattr(AV o, const char *name); A_CC AV a_inst_base(AV o);
 A_CC void a_setattr(AV o, const char *name, AV v); A_CC void a_delattr(AV o, const char *name);
-A_CC AV a_call(AV f, int n, AV *args, ADict *kw);
+A_CC AV a_call_x(AV f, int n, AV *args, ADict *kw);
 A_CC AV a_iter(AV o);
 A_CC int a_next(AV it, AV *out);
 A_CC int64_t a_len(AV o);
@@ -423,6 +423,10 @@ static inline AV a_getitem_at(AV o, AV i, int pos) {      /* a list or tuple rea
     return a_getitem_at_slow(o, i, pos);
 }
 static inline int a_test(AV v) { if (v.t == T_BOOL || v.t == T_INT) return v.i != 0; return a_truthy(v); }
+static inline AV a_call(AV f, int n, AV *args, ADict *kw) {   /* f(...): a function's code called directly */
+    if (f.t == T_OBJ && f.o->kind == O_FUNC) { AFunc *fn = (AFunc *)f.o; return fn->code(fn, n, args, kw); }
+    return a_call_x(f, n, args, kw);
+}
 static inline AV a_gload(AV v, const char *name) { return (uint8_t)v.tw == 255 ? a_gundef(name) : v; }
 AV a_lundef(const char *name);
 static inline AV a_lload(AV v, const char *name) { return (uint8_t)v.tw == 255 ? a_lundef(name) : v; }   /* a deleted local */

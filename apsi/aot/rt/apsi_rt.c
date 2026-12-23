@@ -50,7 +50,7 @@ static void *xrealloc(void *p, size_t n) {
 
 /* small objects come from free lists by size class (16 bytes apart, up to 256): most objects are small and short-lived,
    and taking one back from a list costs far less than malloc + free each time */
-#define POOL_CLASSES 16
+#define POOL_CLASSES 24          /* up to 384 bytes: a small dict (320) too */
 #define POOL_KEEP 65536                         /* at most this many spare objects per class are kept */
 static AObj *pool_free[POOL_CLASSES + 1]; static int pool_n[POOL_CLASSES + 1];
 /* an empty class gets a block of 64 KB cut into objects of its size: one malloc for hundreds of objects. They go back
@@ -2973,7 +2973,7 @@ AV a_super_attr(AV self, AV cls, const char *name) {
     if (!strcmp(name, "__new__")) return v;          /* a static method: the class is passed by the caller */
     return a_is(v, O_FUNC) ? a_bound(self, v) : v;
 }
-AV a_call(AV f, int n, AV *args, ADict *kw) {
+AV a_call_x(AV f, int n, AV *args, ADict *kw) {
     if (f.t != T_OBJ) a_error("TypeError", "'%s' object is not callable", tname(f));
     switch (f.o->kind) {
     case O_FUNC: { AFunc *fn = (AFunc *)f.o; return fn->code(fn, n, args, kw); }
@@ -5048,7 +5048,30 @@ AV a_callattr_any(AV o, AV key, int n, AV *args, ADict *kw) {
     }
     return a_call(a_attrk(o, key), n, args, kw);
 }
+/* an instance's field set: its few fields looked along (a key is the same interned text), a new one added straight
+   into the free room of the small dict (no rehash, no general search) */
+static inline int inst_put(ADict *d, AV key, AV v) {
+    if (d->nent > 8 || key.t != T_OBJ || key.o->kind != O_STR) return 0;
+    AStr *ks = (AStr *)key.o;
+    ADEnt *e = d->e, *end = d->e + d->nent;
+    uint64_t h = ks->hash;
+    for (ADEnt *q = e; q < end; q++) if (q->k.o == key.o && q->used) { q->v = v; return 1; }   /* (the same text) */
+    for (ADEnt *q = e; q < end; q++)
+        if (q->hash == h && q->used && q->k.t == T_OBJ && q->k.o->kind == O_STR && ((AStr *)q->k.o)->len == ks->len &&
+                !memcmp(((AStr *)q->k.o)->s, ks->s, (size_t)ks->len)) { q->v = v; return 1; }
+    if (!ks->hash || d->nent + 1 > d->cap || (d->nent + 1) * 3 > d->icap * 2) return 0;
+    uint64_t mask = (uint64_t)(d->icap - 1), perturb = h, p = DPROBE_FIRST(h, mask);
+    while (d->idx[p] != -1) DPROBE_NEXT(p, perturb, mask);   /* (no tombstone reuse: as a_dict_set) */
+    int64_t i = d->nent++;
+    d->e[i].k = key; d->e[i].v = v; d->e[i].hash = h; d->e[i].used = 1;
+    d->idx[p] = (int32_t)i; d->len++;
+    return 1;
+}
 void a_setattrk(AV o, AV key, AV v) {
+    if (o.t == T_OBJ && o.o->kind == O_INST) {
+        AClass *c = ((AInst *)o.o)->cls;
+        if (c->has_descr < 0 && c->has_setattr < 0 && inst_put(((AInst *)o.o)->attrs, key, v)) return;
+    }
     if (a_is(o, O_INST) && a_is(key, O_STR) && class_has_descr(((AInst *)o.o)->cls)) {
         AV pd = class_lookup(((AInst *)o.o)->cls, STR(key)->s);
         if (descr_kind(pd) == 1) { AV st = descr_field(pd, "fset"); if (st.t == T_NONE) a_error("AttributeError", "property '%s' has no setter", STR(key)->s); AV args[2] = {o, v}; a_call(st, 2, args, NULL); return; }

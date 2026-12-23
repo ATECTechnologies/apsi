@@ -563,6 +563,8 @@ class Asm:
         self.e(0xC3)
 
 
+_MOVE_COAL = os.environ.get("APSI_X64_MOVE_COAL", "1") == "1"   # a move's result in its source's register
+_MOVES = ("zext", "trunc", "ptrtoint", "inttoptr", "bitcast", "freeze")
 _SHARE = os.environ.get("APSI_X64_SHARE_SLOTS", "1") == "1"      # values whose ranges do not overlap: one slot
 _SHARE_MAX = int(os.environ.get("APSI_X64_SHARE_MAX", "6000"))    # (instructions: liveness of every value costs)
 
@@ -808,6 +810,18 @@ class FnGen:
     def mask(self, r, w):
         if w >= 64:
             return
+        if w == 32:
+            self.a.raw_rr([0x8B], r, r, w=False)              # mov r32, r32: the top half cleared
+            return
+        if w in (8, 16):                                      # movzx r32, r8 / r16 (REX for sil / dil: a byte
+            if w == 8 and r in (4, 5, 6, 7):                  # register, not ah ... bh)
+                if self.a.pending is not None:
+                    self.a.flush()
+                self.a.b.extend([0x40 | (4 if r & 8 else 0) | (1 if r & 8 else 0), 0x0F, 0xB6,
+                                 0xC0 | ((r & 7) << 3) | (r & 7)])
+                return
+            self.a.raw_rr([0x0F, 0xB6 if w == 8 else 0xB7], r, r, w=False)
+            return
         self.a.shift_imm("shl", r, 64 - w)
         self.a.shift_imm("shr", r, 64 - w)
 
@@ -862,6 +876,10 @@ class FnGen:
                 if size < 8 or -(1 << 31) <= cv < (1 << 31):
                     self.a.store_imm(base, disp, cv, size)     # (the constant in the instruction: no register)
                     return
+            w = self.where(v, "i") if (hasattr(v, "opname") or _tn(v) == "Argument") else None
+            if w is not None and w[0] == "reg":
+                self.a.store(base, disp, w[1], size)              # (straight from the value's register)
+                return
             self.int_into(RCX, v)
             self.a.store(base, disp, RCX, size)
             return
@@ -1377,6 +1395,21 @@ class FnGen:
                 cls_of[k] = cls_of[id(ps[0])]
                 shared[k] = id(ps[0])
                 continue
+            # a move (zext, trunc, a cast between integers and pointers) of a value whose range ends here takes
+            # that value's register: the move disappears (src and result never live at once)
+            ck0 = cand[k]
+            if _MOVE_COAL and not dbl and getattr(ck0, "opname", None) in _MOVES and ck0.operands:
+                sk = id(ck0.operands[0])
+                need_c = k in across or k in bad
+                if sk in self.inreg and sk in active and hi.get(sk) == lo[k] and sk not in shared and \
+                        sk not in shared.values() and cls_of.get(sk) in ("i", "c") and \
+                        (cls_of[sk] == "c" or not need_c) and self.inreg[sk][1] == "i" and \
+                        not (ck0.opname in ("bitcast", "freeze") and not _scalar_int(ck0.operands[0].type)):
+                    self.inreg[k] = self.inreg[sk]
+                    cls_of[k] = cls_of[sk]
+                    active.remove(sk)
+                    active.append(k)
+                    continue
             # live across a call, or a call's argument: a callee-saved register (rbx r12-r15)
             kind = "c" if (k in across or k in bad) else ("x" if dbl else "i")
             ck = cand[k]
@@ -2492,6 +2525,30 @@ class FnGen:
             else:
                 self.int_into(RCX, rhs)
                 a.alu("cmp", L, RCX)
+            return
+        if w == 32:                                           # a 32-bit compare reads only the low halves: the
+            wl = self.where(lhs, "i")                         # registers as they are (no copy, no sign extension)
+            if wl is not None and wl[0] == "reg":
+                L = wl[1]
+            else:
+                self.int_into(RAX, lhs)
+                L = RAX
+            wr = self.where(rhs, "i")
+            if wr is not None and wr[0] == "reg" and wr[1] == L and lhs is not rhs:
+                wr = None
+            if wr is not None and wr[0] == "imm":
+                if wr[1] == 0:
+                    a._rr([0x85], L, L, w=False)              # test r32, r32
+                else:
+                    a._rr([0x81], 7, L, w=False)              # cmp r32, imm32
+                    a.b.extend(struct.pack("<I", wr[1] & 0xFFFFFFFF))
+            elif wr is not None and wr[0] == "reg":
+                a._rr([0x39], wr[1], L, w=False)              # cmp r32, r32
+            elif wr is not None and wr[0] == "mem":
+                a._rm([0x3B], L, RBP, wr[1], w=False)         # cmp r32, [mem]
+            else:
+                self.int_into(RCX, rhs)
+                a._rr([0x39], RCX, L, w=False)
             return
         self.int_into(RAX, lhs)
         if op.startswith("s") and w < 64:
