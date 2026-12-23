@@ -110,6 +110,11 @@
   from rax / rdx straight to where its fields are read. Binary-tree program: 143.9 M instructions, now 137.1 M.
 - `self.a, self.b = a, b` with locals or constants on the right sets the attributes straight from them (no
   copies first: setting an attribute cannot change a local). 137.1 M to 136.0 M on the binary-tree program.
+- `use pqc`: X25519 (the classical half of `seal`) in 10 limbs of 25.5 bits with an addition chain for the
+  inverse, instead of 16 limbs of 16 bits and 254 multiplies: 13x fewer instructions per X25519. A built program:
+  `pqc.seal` of 1 KB 3,022 us to 729 us, `pqc.open` 1,822 us to 632 us. Checked against the old code on 3,000
+  random keys and points (low-order and non-canonical points among them) and RFC 7748's vector; tests/test_pqc.py
+  passes.
 - ANX x64 divides unsigned numbers by a constant with a multiply by its magic number (as it did for signed ones),
   not `div` (tens of cycles): writing a number's digits, hash buckets. f-strings of a few parts write the digits
   of an int straight into the new string. 200,000 `f"item-{i}"` and a join: 17 ms to 14 ms (best of 5).

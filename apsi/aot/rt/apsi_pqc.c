@@ -781,77 +781,141 @@ int apsi_ascon_decrypt(const uint8_t k[16], const uint8_t n[16], const uint8_t *
 }
 
 /* ------------------------------------------------------------------------------------------------ X25519 (RFC 7748)
-   The classical half of the hybrid key exchange: field arithmetic in 16 limbs of 16 bits, a constant-time
-   Montgomery ladder (conditional swaps by masks, no secret branch). */
-typedef int64_t gf25[16];
-static void car25519(gf25 o) {
-    for (int i = 0; i < 16; i++) {
-        o[i] += (int64_t)1 << 16;
-        int64_t c = o[i] >> 16;
-        o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15);
-        o[i] -= c * ((int64_t)1 << 16);
+   The classical half of the hybrid key exchange. */
+typedef int64_t fe[10];
+static const int fe_bits[10] = {26, 25, 26, 25, 26, 25, 26, 25, 26, 25};
+static void fe_carry(fe h, int64_t h0, int64_t h1, int64_t h2, int64_t h3, int64_t h4, int64_t h5, int64_t h6,
+                     int64_t h7, int64_t h8, int64_t h9) {
+    int64_t c;
+    c = (h0 + ((int64_t)1 << 25)) >> 26; h1 += c; h0 -= c * ((int64_t)1 << 26);
+    c = (h4 + ((int64_t)1 << 25)) >> 26; h5 += c; h4 -= c * ((int64_t)1 << 26);
+    c = (h1 + ((int64_t)1 << 24)) >> 25; h2 += c; h1 -= c * ((int64_t)1 << 25);
+    c = (h5 + ((int64_t)1 << 24)) >> 25; h6 += c; h5 -= c * ((int64_t)1 << 25);
+    c = (h2 + ((int64_t)1 << 25)) >> 26; h3 += c; h2 -= c * ((int64_t)1 << 26);
+    c = (h6 + ((int64_t)1 << 25)) >> 26; h7 += c; h6 -= c * ((int64_t)1 << 26);
+    c = (h3 + ((int64_t)1 << 24)) >> 25; h4 += c; h3 -= c * ((int64_t)1 << 25);
+    c = (h7 + ((int64_t)1 << 24)) >> 25; h8 += c; h7 -= c * ((int64_t)1 << 25);
+    c = (h4 + ((int64_t)1 << 25)) >> 26; h5 += c; h4 -= c * ((int64_t)1 << 26);
+    c = (h8 + ((int64_t)1 << 25)) >> 26; h9 += c; h8 -= c * ((int64_t)1 << 26);
+    c = (h9 + ((int64_t)1 << 24)) >> 25; h0 += c * 19; h9 -= c * ((int64_t)1 << 25);
+    c = (h0 + ((int64_t)1 << 25)) >> 26; h1 += c; h0 -= c * ((int64_t)1 << 26);
+    h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3; h[4] = h4; h[5] = h5; h[6] = h6; h[7] = h7; h[8] = h8; h[9] = h9;
+}
+static void fe_mul(fe h, const fe f, const fe g) {
+    int64_t f0 = f[0], f1 = f[1], f2 = f[2], f3 = f[3], f4 = f[4], f5 = f[5], f6 = f[6], f7 = f[7], f8 = f[8], f9 = f[9];
+    int64_t g0 = g[0], g1 = g[1], g2 = g[2], g3 = g[3], g4 = g[4], g5 = g[5], g6 = g[6], g7 = g[7], g8 = g[8], g9 = g[9];
+    int64_t h0 = f0 * g0 + f1 * (g9 * 38) + f2 * (g8 * 19) + f3 * (g7 * 38) + f4 * (g6 * 19) + f5 * (g5 * 38) + f6 * (g4 * 19) + f7 * (g3 * 38) + f8 * (g2 * 19) + f9 * (g1 * 38);
+    int64_t h1 = f0 * g1 + f1 * g0 + f2 * (g9 * 19) + f3 * (g8 * 19) + f4 * (g7 * 19) + f5 * (g6 * 19) + f6 * (g5 * 19) + f7 * (g4 * 19) + f8 * (g3 * 19) + f9 * (g2 * 19);
+    int64_t h2 = f0 * g2 + f1 * (g1 * 2) + f2 * g0 + f3 * (g9 * 38) + f4 * (g8 * 19) + f5 * (g7 * 38) + f6 * (g6 * 19) + f7 * (g5 * 38) + f8 * (g4 * 19) + f9 * (g3 * 38);
+    int64_t h3 = f0 * g3 + f1 * g2 + f2 * g1 + f3 * g0 + f4 * (g9 * 19) + f5 * (g8 * 19) + f6 * (g7 * 19) + f7 * (g6 * 19) + f8 * (g5 * 19) + f9 * (g4 * 19);
+    int64_t h4 = f0 * g4 + f1 * (g3 * 2) + f2 * g2 + f3 * (g1 * 2) + f4 * g0 + f5 * (g9 * 38) + f6 * (g8 * 19) + f7 * (g7 * 38) + f8 * (g6 * 19) + f9 * (g5 * 38);
+    int64_t h5 = f0 * g5 + f1 * g4 + f2 * g3 + f3 * g2 + f4 * g1 + f5 * g0 + f6 * (g9 * 19) + f7 * (g8 * 19) + f8 * (g7 * 19) + f9 * (g6 * 19);
+    int64_t h6 = f0 * g6 + f1 * (g5 * 2) + f2 * g4 + f3 * (g3 * 2) + f4 * g2 + f5 * (g1 * 2) + f6 * g0 + f7 * (g9 * 38) + f8 * (g8 * 19) + f9 * (g7 * 38);
+    int64_t h7 = f0 * g7 + f1 * g6 + f2 * g5 + f3 * g4 + f4 * g3 + f5 * g2 + f6 * g1 + f7 * g0 + f8 * (g9 * 19) + f9 * (g8 * 19);
+    int64_t h8 = f0 * g8 + f1 * (g7 * 2) + f2 * g6 + f3 * (g5 * 2) + f4 * g4 + f5 * (g3 * 2) + f6 * g2 + f7 * (g1 * 2) + f8 * g0 + f9 * (g9 * 38);
+    int64_t h9 = f0 * g9 + f1 * g8 + f2 * g7 + f3 * g6 + f4 * g5 + f5 * g4 + f6 * g3 + f7 * g2 + f8 * g1 + f9 * g0;
+    fe_carry(h, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9);
+}
+static void fe_sq(fe h, const fe f) {
+    int64_t f0 = f[0], f1 = f[1], f2 = f[2], f3 = f[3], f4 = f[4], f5 = f[5], f6 = f[6], f7 = f[7], f8 = f[8], f9 = f[9];
+    int64_t h0 = f0 * f0 + f1 * (f9 * 76) + f2 * (f8 * 38) + f3 * (f7 * 76) + f4 * (f6 * 38) + f5 * (f5 * 38);
+    int64_t h1 = f0 * (f1 * 2) + f2 * (f9 * 38) + f3 * (f8 * 38) + f4 * (f7 * 38) + f5 * (f6 * 38);
+    int64_t h2 = f0 * (f2 * 2) + f1 * (f1 * 2) + f3 * (f9 * 76) + f4 * (f8 * 38) + f5 * (f7 * 76) + f6 * (f6 * 19);
+    int64_t h3 = f0 * (f3 * 2) + f1 * (f2 * 2) + f4 * (f9 * 38) + f5 * (f8 * 38) + f6 * (f7 * 38);
+    int64_t h4 = f0 * (f4 * 2) + f1 * (f3 * 4) + f2 * f2 + f5 * (f9 * 76) + f6 * (f8 * 38) + f7 * (f7 * 38);
+    int64_t h5 = f0 * (f5 * 2) + f1 * (f4 * 2) + f2 * (f3 * 2) + f6 * (f9 * 38) + f7 * (f8 * 38);
+    int64_t h6 = f0 * (f6 * 2) + f1 * (f5 * 4) + f2 * (f4 * 2) + f3 * (f3 * 2) + f7 * (f9 * 76) + f8 * (f8 * 19);
+    int64_t h7 = f0 * (f7 * 2) + f1 * (f6 * 2) + f2 * (f5 * 2) + f3 * (f4 * 2) + f8 * (f9 * 38);
+    int64_t h8 = f0 * (f8 * 2) + f1 * (f7 * 4) + f2 * (f6 * 2) + f3 * (f5 * 4) + f4 * f4 + f9 * (f9 * 38);
+    int64_t h9 = f0 * (f9 * 2) + f1 * (f8 * 2) + f2 * (f7 * 2) + f3 * (f6 * 2) + f4 * (f5 * 2);
+    fe_carry(h, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9);
+}
+static void fe_add(fe h, const fe f, const fe g) { for (int i = 0; i < 10; i++) h[i] = f[i] + g[i]; }
+static void fe_sub(fe h, const fe f, const fe g) { for (int i = 0; i < 10; i++) h[i] = f[i] - g[i]; }
+static void fe_mul121665(fe h, const fe f) {
+    fe_carry(h, f[0] * 121665, f[1] * 121665, f[2] * 121665, f[3] * 121665, f[4] * 121665, f[5] * 121665,
+             f[6] * 121665, f[7] * 121665, f[8] * 121665, f[9] * 121665);
+}
+static void fe_cswap(fe f, fe g, int b) {                  /* by a mask: no branch on the secret bit */
+    int64_t m = -(int64_t)b;
+    for (int i = 0; i < 10; i++) { int64_t t = m & (f[i] ^ g[i]); f[i] ^= t; g[i] ^= t; }
+}
+static void fe_frombytes(fe h, const uint8_t s[32]) {      /* the low 255 bits, limb by limb */
+    int pos = 0;
+    for (int i = 0; i < 10; i++) {
+        int64_t v = 0;
+        for (int b = 0; b < fe_bits[i]; b++) { int k = pos + b; v |= (int64_t)((s[k >> 3] >> (k & 7)) & 1) << b; }
+        h[i] = v; pos += fe_bits[i];
     }
 }
-static void sel25519(gf25 p, gf25 q, int b) {
-    int64_t c = ~(int64_t)(b - 1);
-    for (int i = 0; i < 16; i++) { int64_t t = c & (p[i] ^ q[i]); p[i] ^= t; q[i] ^= t; }
-}
-static void pack25519(uint8_t *o, const gf25 n) {
-    gf25 m, t;
-    for (int i = 0; i < 16; i++) t[i] = n[i];
-    car25519(t); car25519(t); car25519(t);
-    for (int j = 0; j < 2; j++) {
-        m[0] = t[0] - 0xffed;
-        for (int i = 1; i < 15; i++) { m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1); m[i - 1] &= 0xffff; }
-        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
-        int b = (int)((m[15] >> 16) & 1);
-        m[14] &= 0xffff;
-        sel25519(t, m, 1 - b);
+static void fe_tobytes(uint8_t s[32], const fe f) {        /* fully reduced, little-endian */
+    int64_t h[10];
+    for (int i = 0; i < 10; i++) h[i] = f[i];
+    for (int r = 0; r < 3; r++)
+        for (int i = 0; i < 10; i++) {
+            int64_t c = h[i] >> fe_bits[i];
+            h[i] -= c * ((int64_t)1 << fe_bits[i]);
+            if (i < 9) h[i + 1] += c; else h[0] += 19 * c;
+        }
+    uint8_t t[32] = {0}, u[32];
+    int pos = 0;
+    for (int i = 0; i < 10; i++) {
+        for (int b = 0; b < fe_bits[i]; b++) { int k = pos + b; t[k >> 3] |= (uint8_t)(((h[i] >> b) & 1) << (k & 7)); }
+        pos += fe_bits[i];
     }
-    for (int i = 0; i < 16; i++) { o[2 * i] = (uint8_t)(t[i] & 0xff); o[2 * i + 1] = (uint8_t)(t[i] >> 8); }
+    /* t < 2^255: minus p once when t >= p (masks, no branch) */
+    static const uint8_t p[32] = {0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                  0xff, 0xff, 0xff, 0x7f};
+    int borrow = 0;
+    for (int i = 0; i < 32; i++) { int d = t[i] - p[i] - borrow; u[i] = (uint8_t)d; borrow = (d >> 8) & 1; }
+    uint8_t keep = (uint8_t)(-borrow);                    /* borrow: t < p, keep t */
+    for (int i = 0; i < 32; i++) s[i] = (uint8_t)((t[i] & keep) | (u[i] & (uint8_t)~keep));
 }
-static void unpack25519(gf25 o, const uint8_t *n) {
-    for (int i = 0; i < 16; i++) o[i] = n[2 * i] + ((int64_t)n[2 * i + 1] << 8);
-    o[15] &= 0x7fff;
-}
-static void fA(gf25 o, const gf25 a, const gf25 b) { for (int i = 0; i < 16; i++) o[i] = a[i] + b[i]; }
-static void fZ(gf25 o, const gf25 a, const gf25 b) { for (int i = 0; i < 16; i++) o[i] = a[i] - b[i]; }
-static void fM(gf25 o, const gf25 a, const gf25 b) {
-    int64_t t[31] = {0};
-    for (int i = 0; i < 16; i++) for (int j = 0; j < 16; j++) t[i + j] += a[i] * b[j];
-    for (int i = 0; i < 15; i++) t[i] += 38 * t[i + 16];
-    for (int i = 0; i < 16; i++) o[i] = t[i];
-    car25519(o); car25519(o);
-}
-static void finv(gf25 o, const gf25 i) {
-    gf25 c;
-    for (int a = 0; a < 16; a++) c[a] = i[a];
-    for (int a = 253; a >= 0; a--) { fM(c, c, c); if (a != 2 && a != 4) fM(c, c, i); }
-    for (int a = 0; a < 16; a++) o[a] = c[a];
+static void fe_sqn(fe h, const fe f, int n) { fe_sq(h, f); for (int i = 1; i < n; i++) fe_sq(h, h); }
+static void fe_invert(fe out, const fe z) {                /* z^(p-2), p = 2^255 - 19 */
+    fe t0, t1, t2, t3;
+    fe_sq(t0, z); fe_sqn(t1, t0, 2); fe_mul(t1, z, t1); fe_mul(t0, t0, t1);
+    fe_sq(t2, t0); fe_mul(t1, t1, t2);
+    fe_sqn(t2, t1, 5); fe_mul(t1, t2, t1);
+    fe_sqn(t2, t1, 10); fe_mul(t2, t2, t1);
+    fe_sqn(t3, t2, 20); fe_mul(t2, t3, t2);
+    fe_sqn(t2, t2, 10); fe_mul(t1, t2, t1);
+    fe_sqn(t2, t1, 50); fe_mul(t2, t2, t1);
+    fe_sqn(t3, t2, 100); fe_mul(t2, t3, t2);
+    fe_sqn(t2, t2, 50); fe_mul(t1, t2, t1);
+    fe_sqn(t1, t1, 5); fe_mul(out, t1, t0);
 }
 /* out = scalar * point (32 bytes each, little-endian u-coordinates); 0, or -1 for the all-zero result
-   (a low-order point: refused, as RFC 7748 allows) */
+   (a low-order point: refused, as RFC 7748 allows). Field elements in 10 limbs of 25.5 bits (products fit int64),
+   a constant-time Montgomery ladder (swaps by masks, no secret branch) */
 int apsi_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
-    static const gf25 k121665 = {0xDB41, 1};
     uint8_t z[32];
-    gf25 x, a, b, c, d, e, f;
+    fe x1, x2, z2, x3, z3, a, aa, b, bb, e, c, d, da, cb;
     memcpy(z, scalar, 32);
     z[31] = (uint8_t)((z[31] & 127) | 64); z[0] &= 248;
-    unpack25519(x, point);
-    for (int i = 0; i < 16; i++) { b[i] = x[i]; a[i] = c[i] = d[i] = 0; }
-    a[0] = d[0] = 1;
-    for (int i = 254; i >= 0; i--) {
-        int r = (z[i >> 3] >> (i & 7)) & 1;
-        sel25519(a, b, r); sel25519(c, d, r);
-        fA(e, a, c); fZ(a, a, c); fA(c, b, d); fZ(b, b, d);
-        fM(d, e, e); fM(f, a, a); fM(a, c, a); fM(c, b, e);
-        fA(e, a, c); fZ(a, a, c); fM(b, a, a); fZ(c, d, f);
-        fM(a, c, k121665); fA(a, a, d); fM(c, c, a); fM(a, d, f);
-        fM(d, b, x); fM(b, e, e);
-        sel25519(a, b, r); sel25519(c, d, r);
+    fe_frombytes(x1, point);
+    for (int i = 0; i < 10; i++) { x2[i] = z2[i] = z3[i] = 0; x3[i] = x1[i]; }
+    x2[0] = z3[0] = 1;
+    int swap = 0;
+    for (int t = 254; t >= 0; t--) {
+        int k = (z[t >> 3] >> (t & 7)) & 1;
+        swap ^= k;
+        fe_cswap(x2, x3, swap); fe_cswap(z2, z3, swap);
+        swap = k;
+        fe_add(a, x2, z2); fe_sq(aa, a);
+        fe_sub(b, x2, z2); fe_sq(bb, b);
+        fe_sub(e, aa, bb);
+        fe_add(c, x3, z3); fe_sub(d, x3, z3);
+        fe_mul(da, d, a); fe_mul(cb, c, b);
+        fe_add(x3, da, cb); fe_sq(x3, x3);
+        fe_sub(z3, da, cb); fe_sq(z3, z3); fe_mul(z3, z3, x1);
+        fe_mul(x2, aa, bb);
+        fe_mul121665(z2, e); fe_add(z2, z2, aa); fe_mul(z2, z2, e);
     }
-    finv(c, c); fM(a, a, c);
-    pack25519(out, a);
+    fe_cswap(x2, x3, swap); fe_cswap(z2, z3, swap);
+    fe_invert(z2, z2); fe_mul(x2, x2, z2);
+    fe_tobytes(out, x2);
     memset(z, 0, sizeof z);
     uint8_t acc = 0;
     for (int i = 0; i < 32; i++) acc |= out[i];
