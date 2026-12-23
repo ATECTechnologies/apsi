@@ -462,6 +462,33 @@ static void direct_task_##S(void *p, int64_t ib) {                              
                                          C + r0 * g->ldc + j, g->ldc * es, how);                                  \
             }                                                                                                     \
             continue;                                                                                             \
+        }                                                                                                                  \
+        if (ANX_KERNEL && g->M >= MR && g->ta) {    /* A transposed (backpropagation's A^T @ g): its columns   \
+            read in place as well, k steps lda apart (kinds 800-1000) */                                          \
+            int64_t skip = MR - mr, r0 = i0 - skip;                                                               \
+            const T *Ar = (const T *)g->A + pc * g->lda + r0;                                                     \
+            int64_t es = (int64_t)sizeof(T), la = (g->lda << 32) | (skip << 24), j = 0;                          \
+            for (; j < d->nfull; j += NR_##S) {                                                                   \
+                if (!skip) __builtin_anx_gemmd(GKS(T) + 800, kc, Ar, B + pc * g->ldb + j, g->ldb * es,            \
+                                               C + r0 * g->ldc + j, g->ldc * es, add | la);                       \
+                else __builtin_anx_gemmd(GKS(T) + 1000, kc, Ar, B + pc * g->ldb + j, g->ldb * es,                  \
+                                         C + r0 * g->ldc + j, g->ldc * es,                                        \
+                                         add | ((int64_t)NR_##S << 8) | ((int64_t)MR << 16) | la);               \
+            }                                                                                                     \
+            if (j < g->N) {                                                                                       \
+                int64_t nr = g->N - j, how = add | (nr << 8) | ((int64_t)MR << 16) | la;                         \
+                if (!d->Btail && nr <= VL_##S)        /* (the kernel's kind: a constant, so two calls) */         \
+                    __builtin_anx_gemmd(GKS(T) + 900, kc, Ar, B + pc * g->ldb + j, g->ldb * es,                   \
+                                        C + r0 * g->ldc + j, g->ldc * es, how);                                   \
+                else if (!d->Btail)                                                                               \
+                    __builtin_anx_gemmd(GKS(T) + 1000, kc, Ar, B + pc * g->ldb + j, g->ldb * es,                   \
+                                        C + r0 * g->ldc + j, g->ldc * es, how);                                   \
+                else if (nr <= VL_##S) __builtin_anx_gemmd(GKS(T) + 900, kc, Ar, d->Btail + pc * NR_##S, NR_##S * es, \
+                                                    C + r0 * g->ldc + j, g->ldc * es, how);                       \
+                else __builtin_anx_gemmd(GKS(T) + 1000, kc, Ar, d->Btail + pc * NR_##S, NR_##S * es,               \
+                                         C + r0 * g->ldc + j, g->ldc * es, how);                                  \
+            }                                                                                                     \
+            continue;                                                                                             \
         }                                                                                                         \
         pack_a_##S(g, i0, mr, pc, kc, Ap);                                                                        \
         int64_t j = 0;                                                                                            \

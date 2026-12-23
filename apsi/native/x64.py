@@ -4458,7 +4458,8 @@ class FnGen:
         dbl = kind[0] == "d"
         masked = "m" in kind
         ain = "a" in kind[1:]
-        nv = 1 if kind.endswith("1") else 2
+        tin = "t" in kind[1:]                                 # A transposed, read in place: a k step's 6 elements
+        nv = 1 if kind.endswith("1") else 2                   # side by side, the next k lda bytes on
         if direct:                                            # (and the 6 x 2 vectors written to C itself: rows
             kc, pa, pb, ldb, pc, ldc, add = args              # ldc bytes apart, added to what is there when add)
         elif strided:                                         # (B read in place: its rows ldb bytes apart)
@@ -4477,7 +4478,7 @@ class FnGen:
         if strided:                                           # (the row stride kept in the slot: added from memory)
             self.int_into(RAX, ldb)
             a.store(RBP, t + 224, RAX)
-        if masked or ain:                                     # (read before r8-r10 become the rows' addresses)
+        if masked or ain or tin:                              # (read before r8-r10 become the rows' addresses)
             self.int_into(RCX, add)
             a.store(RBP, HOW, RCX)
         if masked:                                            # the mask: lanes j < the last vector's columns
@@ -4510,6 +4511,13 @@ class FnGen:
         self.int_into(RCX, kc)
         self.int_into(RAX, pa)
         self.int_into(RDX, pb)
+        if tin:                                               # r8 = lda bytes
+            a.store(RBP, RSAVE, 8)
+            a.load(8, RBP, HOW)
+            a.raw_rr([0xC1], 5, 8)                            # shr r8, 32
+            a.b.append(32)
+            a.raw_rr([0xC1], 4, 8)                            # shl r8, log2(es)
+            a.b.append(3 if dbl else 2)
         if ain:                                               # r8 = lda bytes, r9 = 3 lda, r10 = A + 3 lda: rows at
             for j, r in enumerate((8, 9, 10)):                # [rax] [rax+r8] [rax+2r8] [rax+r9] [rax+4r8] [r10+2r8]
                 a.store(RBP, RSAVE + 8 * j, r)
@@ -4534,7 +4542,7 @@ class FnGen:
         for k in range(12):
             if nv == 2 or k % 2 == 0:
                 a.vex(0x57, k, k, k, L=1, pp=0)               # vxorps ymm_k
-        unroll = not ain and os.environ.get("APSI_X64_GUNROLL", "1") != "0"   # (packed A: two k a turn; a B
+        unroll = not ain and not tin and os.environ.get("APSI_X64_GUNROLL", "1") != "0"   # (packed A: two k a turn; a B
         if unroll and strided:                                # ldb bytes apart: r8 = ldb, kept)
             a.store(RBP, RSAVE, 8)
             a.load(8, RBP, t + 224)
@@ -4567,7 +4575,11 @@ class FnGen:
                             a.vex(0x58, jj, jj, 15, L=1, pp=pp)         # vaddp? ymm_j, ymm_j, ymm15
 
             def advance(n):
-                a.alu_imm("add", RAX, n * (es if ain else 6 * es))
+                if tin:
+                    for _ in range(n):
+                        a.alu("add", RAX, 8)
+                else:
+                    a.alu_imm("add", RAX, n * (es if ain else 6 * es))
                 if ain:
                     a.alu_imm("add", 10, n * es)
                 if strided and n == 2 and unroll:
@@ -4627,12 +4639,12 @@ class FnGen:
         if ain:
             for j, r in enumerate((8, 9, 10)):
                 a.load(r, RBP, RSAVE + 8 * j)
-        elif unroll and strided:
+        elif tin or (unroll and strided):
             a.load(8, RBP, RSAVE)
         if direct:
             self.int_into(RAX, ldc)
             a.store(RBP, t + 232, RAX)
-            if masked or ain:
+            if masked or ain or tin:
                 a.load(RCX, RBP, HOW)
                 a.alu_imm("and", RCX, 1)                      # (the rest: columns, rows, lda)
             else:

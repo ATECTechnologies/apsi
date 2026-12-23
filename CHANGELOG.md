@@ -55,6 +55,10 @@
   metaclass, is found when it is compiled: `apsi run` then runs it on the Python host, as before.
 
 ### Faster (measured on a 2-core Xeon at 2.3 GHz, Linux; best of several runs, the machine is noisy)
+- gemm (ANX's AVX2 kernels): A transposed (backpropagation's A^T @ g) read in place like A, its k steps lda
+  apart, instead of packed by scalar code: f32 128x8x512 172.5 -> 16.2 us, 64x128x512 196.4 -> 88.9 us (one core,
+  AVX2 path, the test machine). The tanh network above: float32 0.85-0.98 -> 0.51-0.65 ms a step, float64
+  1.34-1.38 -> 0.97-1.10 (alternating runs).
 - **exp, tanh and sigmoid of tensors in ANX's own vector kernels** (float32 8 lanes, float64 4 lanes, AVX2,
   chosen at run time): float32 as Cephes' expf / tanhf (tanh within 1.1e-7 relative on the test points), float64
   the same steps as the runtime's vexp / vtanh (within 1e-14 of the scalar functions). Also x ** 1 and x ** 2 of

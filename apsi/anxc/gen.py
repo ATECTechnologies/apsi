@@ -267,7 +267,8 @@ class Gen:
                 440: "zdm2", 436: "zfm2", 540: "zda", 536: "zfa", 640: "zdam1", 636: "zfam1", 740: "zdam2",
                 736: "zfam2",
                 308: "dm1", 304: "fm1", 408: "dm2", 404: "fm2", 508: "da", 504: "fa", 608: "dam1", 604: "fam1",
-                708: "dam2", 704: "fam2"}.get(v, "f")
+                708: "dam2", 704: "fam2", 808: "dt", 804: "ft", 908: "dtm1", 904: "ftm1", 1008: "dtm2",
+                1004: "ftm2"}.get(v, "f")
 
     def const_value(self, e):
         from .parse import Parser
