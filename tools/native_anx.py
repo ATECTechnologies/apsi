@@ -136,11 +136,16 @@ def _compile_rt(job):
     from apsi.anxc.ctype import Target
     from apsi.native import x64
     win = target == "windows"
+    # NATIVE_ANX_AVX=1: apsi_gemm.c and apsi_tensor.c for processors with AVX and FMA (ANX's own matrix and
+    # elementwise kernels; the objects then need such a processor)
+    avx = os.environ.get("NATIVE_ANX_AVX") == "1" and os.path.basename(src) in ("apsi_gemm.c", "apsi_tensor.c")
+    d = {"APSI_MS_ABI": 1} if win else {}
+    if avx:
+        d["__AVX__"] = 1
     m = compile_file(src, target=Target("windows") if win else None,
-                     include_dirs=[rt, os.path.dirname(src)],
-                     defines={"APSI_MS_ABI": 1} if win else {})
+                     include_dirs=[rt, os.path.dirname(src)], defines=d)
     ex = {f.name: f.name for f in m.functions if f.blocks and f.linkage not in ("internal", "private")}
-    obj = x64.compile_module(m, ex, fmt="coff" if win else "elf", c_code=True)
+    obj = x64.compile_module(m, ex, fmt="coff" if win else "elf", c_code=True, avx=avx, fma=avx)
     with open(out, "wb") as fh:
         fh.write(obj)
     return out
