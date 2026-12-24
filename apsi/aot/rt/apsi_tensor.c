@@ -400,13 +400,52 @@ static int same_shape(ATensor *a, ATensor *b) {
     for (int i = 0; i < a->nd; i++) if (a->sh[i] != b->sh[i]) return 0;
     return 1;
 }
+/* ANX on x86-64: the vector kernels below, used when the processor has them (checked once): 1 AVX, 2 AVX2 too;
+   the runtime itself is built for any x86-64. APSI_AVX=0: none. */
+#if defined(__ANXC__) && defined(__x86_64__)
+#define ANX_VEC 1
+static int cpu_vec_state = -1;
+static int cpu_vec(void) {
+    if (cpu_vec_state < 0) {
+        uint32_t r1[4] = {0}, r7[4] = {0};
+        __builtin_anx_cpuid(0, 0, r1);
+        int top = (int)r1[0], lv = 0;
+        __builtin_anx_cpuid(1, 0, r1);
+        if (((r1[2] >> 27) & 1) && ((r1[2] >> 28) & 1) && (__builtin_anx_xgetbv(0) & 6) == 6) {   /* OSXSAVE AVX, ymm saved */
+            lv = 1;
+            if (top >= 7) { __builtin_anx_cpuid(7, 0, r7); if ((r7[1] >> 5) & 1) lv = 2; }
+        }
+        const char *e = getenv("APSI_AVX");
+        cpu_vec_state = e && e[0] == '0' ? 0 : lv;
+    }
+    return cpu_vec_state;
+}
+static int has_avx2(void) { return cpu_vec() >= 2; }
+static int sse41_state = -1;
+static int has_sse41(void) {                          /* SSE4.1 (roundps, pmovsxdq): the 128-bit kernels */
+    if (sse41_state < 0) {
+        uint32_t r1[4] = {0};
+        __builtin_anx_cpuid(1, 0, r1);
+        const char *e = getenv("APSI_SSE41");
+        sse41_state = ((r1[2] >> 19) & 1) && !(e && e[0] == '0');
+    }
+    return sse41_state;
+}
+#else
+#define ANX_VEC 0
+#endif
 /* ANX with AVX: the four arithmetic ops over arrays in 256-bit vectors (one kernel per op, type and form:
    code = float32 + 2 op + 8 mode, mode 0 two arrays, 1 y one number, 2 x one number). 1 when done */
-#if defined(__ANXC__) && defined(__AVX__)
-#define VB4(F, M, n, x, y, r) (op == E_ADD ? (__builtin_anx_vbin(F + 8 * M, n, x, y, r), 1) :              \
+#if ANX_VEC
+#define VB4A(F, M, n, x, y, r) (op == E_ADD ? (__builtin_anx_vbin(F + 8 * M, n, x, y, r), 1) :                  \
     op == E_SUB ? (__builtin_anx_vbin(F + 2 + 8 * M, n, x, y, r), 1) :                                        \
     op == E_MUL ? (__builtin_anx_vbin(F + 4 + 8 * M, n, x, y, r), 1) :                                        \
     op == E_DIV ? (__builtin_anx_vbin(F + 6 + 8 * M, n, x, y, r), 1) : 0)
+#define VB4S(F, M, n, x, y, r) (op == E_ADD ? (__builtin_anx_vbin(F + 32 + 8 * M, n, x, y, r), 1) :             \
+    op == E_SUB ? (__builtin_anx_vbin(F + 34 + 8 * M, n, x, y, r), 1) :                                       \
+    op == E_MUL ? (__builtin_anx_vbin(F + 36 + 8 * M, n, x, y, r), 1) :                                       \
+    op == E_DIV ? (__builtin_anx_vbin(F + 38 + 8 * M, n, x, y, r), 1) : 0)   /* (SSE2: every x86-64) */
+#define VB4(F, M, n, x, y, r) (cpu_vec() >= 1 ? VB4A(F, M, n, x, y, r) : VB4S(F, M, n, x, y, r))
 #else
 #define VB4(F, M, n, x, y, r) 0
 #endif
@@ -430,8 +469,8 @@ static AV ewise(int op, AV av, AV bv) {
         if (dt == DT_F64) { const double *x = (const double *)a->p; double *r = (double *)o->p;
             for (int64_t i = 0; i < n; i++) r[i] = x[i] * x[i]; }
         else { const float *x = (const float *)a->p; float *r = (float *)o->p;
-#if defined(__ANXC__) && defined(__AVX__)
-            __builtin_anx_vbin(1 + 4, n, x, x, r);
+#if ANX_VEC
+            if (cpu_vec() >= 1) __builtin_anx_vbin(1 + 4, n, x, x, r); else __builtin_anx_vbin(1 + 4 + 32, n, x, x, r);
 #else
             for (int64_t i = 0; i < n; i++) r[i] = x[i] * x[i];
 #endif
@@ -652,20 +691,6 @@ static void vec_unary(int op, const double *x, double *r, int64_t n) {
     }
 }
 
-#if defined(__ANXC__) && defined(__AVX__)
-static int avx2_state = -1;
-static int has_avx2(void) {                            /* AVX2 and the system saving the ymm registers */
-    if (avx2_state < 0) {
-        uint32_t r1[4] = {0}, r7[4] = {0};
-        __builtin_anx_cpuid(1, 0, r1); __builtin_anx_cpuid(7, 0, r7);
-        const char *e = getenv("APSI_AVX2");
-        int ok = ((r7[1] >> 5) & 1) && ((r1[2] >> 27) & 1) && !(e && e[0] == '0');
-        if (ok) ok = (__builtin_anx_xgetbv(0) & 6) == 6;
-        avx2_state = ok;
-    }
-    return avx2_state;
-}
-#endif
 static AV unary(int op, AV v) {
     if (on_dev(v)) return d_unary(op, v);
     ATensor *a = TT(v);
@@ -673,11 +698,17 @@ static AV unary(int op, AV v) {
     if (op == U_NOT || op == U_ISNAN || op == U_ISFINITE) dt = DT_BOOL;
     else if (dt == DT_BOOL || (dt == DT_I64 && !(op == U_NEG || op == U_ABS || op == U_RELU || op == U_SIGN || op == U_SQUARE || op == U_FLOOR || op == U_CEIL || op == U_ROUND))) dt = DT_F64;
     ATensor *o = t_like(a, dt);
-#if defined(__ANXC__) && defined(__AVX__)
+#if ANX_VEC
     if (a->dt == DT_F64 && dt == DT_F64 && (op == U_EXP || op == U_TANH || op == U_SIGMOID) && has_avx2()) {
         if (op == U_EXP) __builtin_anx_vun(0, a->n, a->p, o->p);              /* ANX's 4-lane kernels (the code: */
         else if (op == U_TANH) __builtin_anx_vun(2, a->n, a->p, o->p);        /* a constant) */
         else __builtin_anx_vun(4, a->n, a->p, o->p);
+        return a_obj(o);
+    }
+    if (a->dt == DT_F64 && dt == DT_F64 && (op == U_EXP || op == U_TANH || op == U_SIGMOID) && has_sse41()) {
+        if (op == U_EXP) __builtin_anx_vun(64, a->n, a->p, o->p);             /* ... 2 lanes in SSE */
+        else if (op == U_TANH) __builtin_anx_vun(66, a->n, a->p, o->p);
+        else __builtin_anx_vun(68, a->n, a->p, o->p);
         return a_obj(o);
     }
 #endif
@@ -689,10 +720,13 @@ static AV unary(int op, AV v) {
         case U_NEG: for (int64_t i = 0; i < n; i++) r[i] = -x[i]; break;
         case U_SQRT: for (int64_t i = 0; i < n; i++) r[i] = sqrtf(x[i]); break;
         case U_RELU: for (int64_t i = 0; i < n; i++) r[i] = x[i] > 0.0f ? x[i] : 0.0f; break;
-#if defined(__ANXC__) && defined(__AVX__)
-        case U_EXP: if (has_avx2()) { __builtin_anx_vun(1, n, x, r); break; } goto slow;      /* ANX's 8-lane kernels */
-        case U_TANH: if (has_avx2()) { __builtin_anx_vun(3, n, x, r); break; } goto slow;
-        case U_SIGMOID: if (has_avx2()) { __builtin_anx_vun(5, n, x, r); break; } goto slow;
+#if ANX_VEC
+        case U_EXP: if (has_avx2()) { __builtin_anx_vun(1, n, x, r); break; }      /* ANX's 8-lane kernels; 4 in SSE */
+                    if (has_sse41()) { __builtin_anx_vun(65, n, x, r); break; } goto slow;
+        case U_TANH: if (has_avx2()) { __builtin_anx_vun(3, n, x, r); break; }
+                     if (has_sse41()) { __builtin_anx_vun(67, n, x, r); break; } goto slow;
+        case U_SIGMOID: if (has_avx2()) { __builtin_anx_vun(5, n, x, r); break; }
+                        if (has_sse41()) { __builtin_anx_vun(69, n, x, r); break; } goto slow;
         slow:
 #endif
         default: for (int64_t i = 0; i < n; i++) r[i] = (float)uop(op, x[i]);

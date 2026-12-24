@@ -30,6 +30,18 @@ PURE_CALLS = {"sadd", "ssub", "smul", "uadd", "usub", "umul", "sqrt", "fabs", "f
               "exp2", "log2", "log10"}
 
 
+
+def _fround(t, r):
+    """r as a value of t: a float's single precision (overflow: inf), a double's unchanged"""
+    if _tn(t) != "FloatType" or r != r:
+        return r
+    import struct as _st
+    try:
+        return _st.unpack("<f", _st.pack("<f", r))[0]
+    except OverflowError:
+        return float("inf") if r > 0 else float("-inf")
+
+
 def _tn(x):
     n = type(x).__name__
     return "PointerType" if n == "_TypedPointerType" else n
@@ -139,6 +151,8 @@ def convert(fn):
                 c = UNDEF
             elif isinstance(c, (list, tuple)):
                 c = [val(e) if hasattr(e, "type") else e for e in c]
+            elif isinstance(c, (int, float)) and not isinstance(c, bool) and _tn(v.type) == "FloatType":
+                c = _fround(v.type, float(c))         # (a float constant: its float value, as the IR's text has it)
             k = Constant(v.type, c)
             return k
         if n in ("GlobalVariable", "Function"):
@@ -852,15 +866,18 @@ def _fold(i):
         ca = a_.constant if isinstance(a_, Constant) and isinstance(a_.constant, float) else None
         import math as _m
         if ca is not None and cb is not None and not (op == "fdiv" and cb == 0.0):
+            ca, cb = _fround(t, ca), _fround(t, cb)
             r = ca + cb if op == "fadd" else ca - cb if op == "fsub" else ca * cb if op == "fmul" else ca / cb
-            return Constant(t, r)                     # (Python's floats are IEEE doubles: the same result)
+            return Constant(t, _fround(t, r))         # (Python's floats are IEEE doubles: the same result; a
+                                                      # float's: the double's exact result rounded once)
         if op == "fmul" and cb == 1.0 or op == "fdiv" and cb == 1.0:
             return a_
         if op == "fmul" and ca == 1.0:
             return b_
         if op == "fdiv" and cb is not None and cb != 0.0 and _m.isfinite(cb) and abs(_m.frexp(cb)[0]) == 0.5:
             r = 1.0 / cb                              # x / 2^k == x * 2^-k exactly (one rounding of the same
-            if r != 0.0 and _m.isfinite(r) and r * cb == 1.0:     # real number), and a multiply is ~4x faster
+            if r != 0.0 and _m.isfinite(r) and r * cb == 1.0 and _fround(t, r) == r:   # real number), and a
+                # multiply is ~4x faster (a float's 2^-k: a normal float too)
                 i.opname = "fmul"
                 i.operands = [a_, Constant(b_.type, r)]
                 return None

@@ -122,10 +122,34 @@ def _is_dbl(t):
     return _tn(t) == "DoubleType"
 
 
+# float32 in single precision (APSI_X64_F32=0: the older way, each float held as its double and rounded after each
+# operation, with a conversion at every load, store and call)
+_F32N = os.environ.get("APSI_X64_F32", "1") != "0"
+
+
 def _is_flt(t):
-    """float: held as a double in xmm registers and value slots (exact), rounded to float precision after each
-    operation, 4 bytes in memory"""
+    """float: held in single precision in the low 4 bytes of xmm registers and value slots (with _F32N; else as a
+    double, rounded to float after each operation), 4 bytes in memory"""
     return _tn(t) == "FloatType"
+
+
+def _f32n(t):
+    """a float held in single precision"""
+    return _F32N and _tn(t) == "FloatType"
+
+
+def _fbits(t, c):
+    """the bits of constant c as t is held in a register: a float's single precision bits (with _F32N), or a
+    double's"""
+    c = 0.0 if c is None or not isinstance(c, (int, float)) else float(c)
+    if _f32n(t):
+        try:
+            return struct.unpack("<I", struct.pack("<f", c))[0]
+        except OverflowError:
+            return 0x7F800000 if c > 0 else 0xFF800000
+    if _tn(t) == "FloatType":
+        c = struct.unpack("<f", struct.pack("<f", c))[0] if abs(c) < 3.5e38 or c != c else c
+    return struct.unpack("<Q", struct.pack("<d", c))[0]
 
 
 def _is_fp(t):
@@ -376,9 +400,9 @@ class Asm:
     def imul_m(self, dst, base, disp):
         self._rm([0x0F, 0xAF], dst, base, disp)
 
-    def sse_m(self, op, dst, base, disp):            # addsd dst, [base + disp] ...
+    def sse_m(self, op, dst, base, disp, single=False):   # addsd dst, [base + disp] ... (addss: single)
         code = {"add": 0x58, "mul": 0x59, "sub": 0x5C, "div": 0x5E}[op]
-        self._rm([0x0F, code], dst, base, disp, w=False, pre=(0xF2,))
+        self._rm([0x0F, code], dst, base, disp, w=False, pre=(0xF3 if single else 0xF2,))
 
     def alu_imm(self, op, dst, v):                  # dst op= simm32
         ext = {"add": 0, "or": 1, "and": 4, "sub": 5, "xor": 6, "cmp": 7}[op]
@@ -469,13 +493,13 @@ class Asm:
                 self.b.append(0x24)
             self.b.extend(struct.pack("<i", mem[1]))
 
-    def vscalar(self, op, dst, a, b=None, mem=None):  # vaddsd dst, a, b / [mem] (3 operands: no copy first)
+    def vscalar(self, op, dst, a, b=None, mem=None, single=False):  # vaddsd dst, a, b / [mem] (vaddss: single)
         code = {"add": 0x58, "mul": 0x59, "sub": 0x5C, "div": 0x5E}[op]
-        self.vex(code, dst, a, b if b is not None else 0, L=0, pp=3, mem=mem)
+        self.vex(code, dst, a, b if b is not None else 0, L=0, pp=2 if single else 3, mem=mem)
 
-    def vscalar_const(self, op, dst, a, bits):       # vaddsd dst, a, [rip + constant]
+    def vscalar_const(self, op, dst, a, bits, single=False):   # vaddsd dst, a, [rip + constant]
         code = {"add": 0x58, "mul": 0x59, "sub": 0x5C, "div": 0x5E}[op]
-        self.b.extend([0xC4, (((dst >> 3) ^ 1) << 7) | 0x60 | 1, (((~a) & 15) << 3) | 3, code,
+        self.b.extend([0xC4, (((dst >> 3) ^ 1) << 7) | 0x60 | 1, (((~a) & 15) << 3) | (2 if single else 3), code,
                        0x05 | ((dst & 7) << 3)])
         self.cfix = getattr(self, "cfix", [])
         self.cfix.append((len(self.b), bits))
@@ -575,14 +599,19 @@ class Asm:
     def movsd_store(self, base, disp, x):
         self._rm([0x0F, 0x11], x, base, disp, w=False, pre=(0xF2,))
 
-    def sse(self, op, dst, src):                    # addsd subsd mulsd divsd sqrtsd
+    def sse(self, op, dst, src, single=False):      # addsd subsd mulsd divsd sqrtsd (..ss: single)
         code = {"add": 0x58, "mul": 0x59, "sub": 0x5C, "div": 0x5E, "sqrt": 0x51, "min": 0x5D, "max": 0x5F}[op]
         if op == "sqrt" and dst != src and os.environ.get("APSI_X64_XZ", "1") == "1":
             self._rr([0x0F, 0x57], dst, dst, w=False, pre=(0x66,))   # (sqrtsd keeps dst's upper half: no wait)
-        self._rr([0x0F, code], dst, src, w=False, pre=(0xF2,))
+        self._rr([0x0F, code], dst, src, w=False, pre=(0xF3 if single else 0xF2,))
 
-    def ucomisd(self, a, b):
-        self._rr([0x0F, 0x2E], a, b, w=False, pre=(0x66,))
+    def ucomisd(self, a, b, single=False):          # (ucomiss: single)
+        self._rr([0x0F, 0x2E], a, b, w=False, pre=() if single else (0x66,))
+
+    def cvtsi2ss(self, x, r):
+        if os.environ.get("APSI_X64_XZ", "1") == "1":
+            self._rr([0x0F, 0x57], x, x, w=False, pre=(0x66,))
+        self._rr([0x0F, 0x2A], x, r, pre=(0xF3,))
 
     def cvtsi2sd(self, x, r):
         if os.environ.get("APSI_X64_XZ", "1") == "1":
@@ -782,13 +811,16 @@ class FnGen:
         """a Float / Double from memory (a float widened)"""
         if _is_flt(t):
             self.a.movss_load(x, base, disp)
-            self.a.from_f32(x)
+            if not _F32N:
+                self.a.from_f32(x)
         else:
             self.a.movsd_load(x, base, disp)
 
     def fmem_store(self, base, disp, x, t):
         """xmm x to memory as t (a float narrowed: x is kept)"""
-        if _is_flt(t):
+        if _is_flt(t) and _F32N:
+            self.a.movss_store(base, disp, x)
+        elif _is_flt(t):
             if x != 0:
                 self.a.movapd(0, x)                           # (xmm0 is scratch; x keeps its value)
             self.a.to_f32(0)
@@ -807,11 +839,7 @@ class FnGen:
 
     def dbl_into(self, x, v):
         if _tn(v) == "Constant":
-            c = v.constant
-            c = 0.0 if c is None or not isinstance(c, (int, float)) else float(c)
-            if _is_flt(v.type):
-                c = struct.unpack("<f", struct.pack("<f", c))[0] if abs(c) < 3.5e38 or c != c else c
-            self.a.const_f64(x, struct.unpack("<Q", struct.pack("<d", c))[0])
+            self.a.const_f64(x, _fbits(v.type, v.constant))
             return
         self._value(v)
         c = self.cached(v, "x")
@@ -853,7 +881,7 @@ class FnGen:
 
     def put_arith(self, ins, x, flt):
         """an arithmetic result; a float's is rounded to float (and kept as that float's double)"""
-        if flt:
+        if flt and not _F32N:
             if self.a.pending is not None:
                 self.a.flush()
             self.a.round_f32(x)
@@ -2061,7 +2089,7 @@ class FnGen:
                         self.fmem_load(0, RBP, off, t)
                         a.movsd_store(RBP, self.slot(arg), 0)
                         continue
-                    if _is_flt(t):
+                    if _is_flt(t) and not _F32N:
                         a.from_f32(k)
                     a.movsd_store(RBP, self.slot(arg), k)
                 else:
@@ -2069,7 +2097,7 @@ class FnGen:
                         self.fmem_load(0, RBP, from_stack(), t)
                         a.movsd_store(RBP, self.slot(arg), 0)
                         continue
-                    if _is_flt(t):
+                    if _is_flt(t) and not _F32N:
                         a.from_f32(nf)
                     a.movsd_store(RBP, self.slot(arg), nf)
                     nf += 1
@@ -2154,8 +2182,8 @@ class FnGen:
         if op in ("fadd", "fsub", "fmul", "fdiv"):
             if not (_is_dbl(ins.type) or _is_flt(ins.type)):
                 raise Unsupported(f"{op} on {ins.type}")
-            flt = _is_flt(ins.type)                           # a float: in double, then rounded (one rounding:
-                                                              # double holds a float op's exact result to round)
+            flt = _is_flt(ins.type)                           # a float: single precision (_F32N), or in double,
+            sg = _f32n(ins.type)                              # then rounded (double holds its exact result)
             x, y = ins.operands
             wx, wy = self.where(x, "x"), self.where(y, "x")
             d = self.dest(ins, "x")
@@ -2171,17 +2199,15 @@ class FnGen:
                     else:
                         self.dbl_into(rx, x)
                 if wy is not None and wy[0] == "reg":
-                    a.vscalar(op[1:], d, rx, wy[1])
+                    a.vscalar(op[1:], d, rx, wy[1], single=sg)
                 elif wy is not None and wy[0] == "mem":
-                    a.vscalar(op[1:], d, rx, mem=(RBP, wy[1]))
+                    a.vscalar(op[1:], d, rx, mem=(RBP, wy[1]), single=sg)
                 elif _tn(y) == "Constant":
-                    cy = y.constant
-                    cy = 0.0 if cy is None or not isinstance(cy, (int, float)) else float(cy)
-                    a.vscalar_const(op[1:], d, rx, struct.unpack("<Q", struct.pack("<d", cy))[0])
+                    a.vscalar_const(op[1:], d, rx, _fbits(ins.type, y.constant), single=sg)
                 else:
                     t = 1 if rx != 1 else 0
                     self.dbl_into(t, y)
-                    a.vscalar(op[1:], d, rx, t)
+                    a.vscalar(op[1:], d, rx, t, single=sg)
                 self.put_arith(ins, d, flt)
                 return
             if op in ("fadd", "fmul") and wy is not None and wy[0] == "reg" and wy[1] == d and \
@@ -2198,13 +2224,13 @@ class FnGen:
             else:
                 self.dbl_into(d, x)
             if wy is not None and wy[0] == "reg":
-                a.sse(op[1:], d, wy[1])
+                a.sse(op[1:], d, wy[1], single=sg)
             elif wy is not None and wy[0] == "mem":
-                a.sse_m(op[1:], d, RBP, wy[1])
+                a.sse_m(op[1:], d, RBP, wy[1], single=sg)
             else:
                 t = 1 if d != 1 else 0
                 self.dbl_into(t, y)
-                a.sse(op[1:], d, t)
+                a.sse(op[1:], d, t, single=sg)
             self.put_arith(ins, d, flt)
             return
         if op in ("zext", "sext", "trunc", "bitcast", "ptrtoint", "inttoptr", "sitofp", "fptosi", "uitofp",
@@ -2484,24 +2510,28 @@ class FnGen:
                 a.alu_imm("and", RDX, 1)
                 a.alu("or", RCX, RDX)                         # (x >> 1) | (x & 1): rounds as x would
                 a.alu("test", RAX, RAX)
-                a.cvtsi2sd(0, RAX)                            # (no flags changed)
-                a.cvtsi2sd(1, RCX)
-                a.sse("add", 1, 1)
+                sg = _f32n(dt)
+                (a.cvtsi2ss if sg else a.cvtsi2sd)(0, RAX)    # (no flags changed)
+                (a.cvtsi2ss if sg else a.cvtsi2sd)(1, RCX)
+                a.sse("add", 1, 1, single=sg)
                 a.e(0x79)                                     # jns: below 2^63, xmm0 is right
                 at = len(a.b)
                 a.b.append(0)
                 a.movapd(0, 1)
                 a.b[at] = len(a.b) - at - 1
-                if _is_flt(dt):
+                if _is_flt(dt) and not sg:
                     a.round_f32(0)
                 return self.put_dbl(ins, 0)
             if op == "uitofp" or _is_flt(dt):
                 self.int_into(RAX, src)
                 if op == "sitofp":
                     self.sext(RAX, st.width)
-                a.cvtsi2sd(0, RAX)
-                if _is_flt(dt):
-                    a.round_f32(0)
+                if _f32n(dt):
+                    a.cvtsi2ss(0, RAX)                        # (one rounding, also from 64 bits)
+                else:
+                    a.cvtsi2sd(0, RAX)
+                    if _is_flt(dt):
+                        a.round_f32(0)
                 return self.put_dbl(ins, 0)
         if op == "sitofp" and _is_dbl(dt):
             w = self.where(src, "i") if st.width == 64 else None
@@ -2516,10 +2546,14 @@ class FnGen:
             return
         if op == "fptosi" and _is_fp(st):
             self.dbl_into(0, src)
+            if _f32n(st):
+                a.from_f32(0)                                 # (exact)
             a.cvttsd2si(RAX, 0)
             return self.put_int(ins)
         if op == "fptoui" and _is_fp(st):                     # 2^63 and above: through x - 2^63
             self.dbl_into(0, src)
+            if _f32n(st):
+                a.from_f32(0)
             a.cvttsd2si(RAX, 0)
             if dt.width == 64:
                 a.const_f64(1, 0x43E0000000000000)
@@ -2535,13 +2569,15 @@ class FnGen:
             return self.put_dbl(ins)
         if op == "bitcast" and _is_flt(st) and _is_int(dt) and dt.width == 32:
             self.dbl_into(0, src)
-            a.to_f32(0)
+            if not _F32N:
+                a.to_f32(0)
             a._rr([0x0F, 0x7E], 0, RAX, w=False, pre=(0x66,))  # movd eax, xmm0
             return self.put_int(ins, clean=True)
         if op == "bitcast" and _is_int(st) and st.width == 32 and _is_flt(dt):
             self.int_into(RAX, src)
             a._rr([0x0F, 0x6E], 0, RAX, w=False, pre=(0x66,))  # movd xmm0, eax
-            a.from_f32(0)
+            if not _F32N:
+                a.from_f32(0)
             return self.put_dbl(ins)
         if op in ("bitcast", "freeze") and _is_dbl(st) and _is_dbl(dt):
             self.dbl_into(0, src)
@@ -2729,7 +2765,8 @@ class FnGen:
             self.helper_ptrs("__anx_i128_conv", [t, t + 16], kind)
             if _is_flt(ins.type):
                 a.movss_load(0, RBP, t)
-                a.from_f32(0)
+                if not _F32N:
+                    a.from_f32(0)
             else:
                 a.movsd_load(0, RBP, t)
             return self.put_dbl(ins, 0)
@@ -2737,6 +2774,8 @@ class FnGen:
             t = self.slots[("tmp", id(ins))]
             self.spill_all()
             self.dbl_into(0, ins.operands[0])
+            if _f32n(ins.operands[0].type):
+                a.from_f32(0)
             a.movsd_store(RBP, t + 16, 0)
             self.helper_ptrs("__anx_i128_conv", [t, t + 16], 4 if op == "fptosi" else 5)
             a.load(RAX, RBP, t, 8)
@@ -2839,7 +2878,7 @@ class FnGen:
             op = {"olt": "ogt", "ole": "oge"}[op]
         self.dbl_into(0, x)
         self.dbl_into(1, y)
-        a.ucomisd(0, 1)
+        a.ucomisd(0, 1, single=_f32n(x.type))
         if op == "ogt":
             a.setcc(CC["a"])
         elif op == "oge":
@@ -2876,11 +2915,12 @@ class FnGen:
             self.dbl_into(0, x)
             rx = 0
         wy = self.where(y, "x")
+        sg = _f32n(x.type)
         if wy is not None and wy[0] == "reg":
-            a.ucomisd(rx, wy[1])
+            a.ucomisd(rx, wy[1], single=sg)
         else:
             self.dbl_into(1, y)
-            a.ucomisd(rx, 1)
+            a.ucomisd(rx, 1, single=sg)
         # now: op is ogt / oge / oeq / one / ord / uno; jump to label when (op holds) == jump_when_true
         if op == "ogt":
             a.jcc(CC["a"] if jump_when_true else CC["be"], label)
@@ -3836,7 +3876,7 @@ class FnGen:
             if self.exported:
                 if _is_fp(t):
                     self.dbl_into(0, v)
-                    if _is_flt(t):
+                    if _is_flt(t) and not _F32N:
                         a.to_f32(0)
                 elif _scalar_int(t):
                     self.int_into(RAX, v)
@@ -3853,7 +3893,7 @@ class FnGen:
                             if _is_fp(et):
                                 x = rx.pop(0)
                                 self.dbl_into(x, ev)
-                                if _is_flt(et):
+                                if _is_flt(et) and not _F32N:
                                     a.to_f32(x)
                             else:
                                 self.int_into(ri.pop(0), ev)
@@ -3878,12 +3918,17 @@ class FnGen:
         a.jmp(self.lab + "@exit")
 
     def op_fpext(self, ins, bb):
-        self.dbl_into(0, ins.operands[0])                     # (a float is held as its double already)
+        self.dbl_into(0, ins.operands[0])                     # (without _F32N a float is its double already)
+        if _f32n(ins.operands[0].type) and _is_dbl(ins.type):
+            self.a.from_f32(0)
         return self.put_dbl(ins)
 
     def op_fptrunc(self, ins, bb):
         self.dbl_into(0, ins.operands[0])
-        self.a.round_f32(0)
+        if _f32n(ins.type):
+            self.a.to_f32(0)
+        else:
+            self.a.round_f32(0)
         return self.put_dbl(ins)
 
     def op_fneg(self, ins, bb):
@@ -3893,7 +3938,7 @@ class FnGen:
         a = self.a
         self.dbl_into(0, ins.operands[0])
         a.movq_r_x(RAX, 0)
-        a.mov_imm(RCX, -(1 << 63))
+        a.mov_imm(RCX, 0x80000000 if _f32n(ins.type) else -(1 << 63))   # (a single's sign: bit 31)
         a.alu("xor", RAX, RCX)
         a.movq_x_r(0, RAX)
         return self.put_dbl(ins)
@@ -4057,7 +4102,7 @@ class FnGen:
         for off, x in stack:
             if _is_fp(x.type):
                 self.dbl_into(0, x)
-                if _is_flt(x.type):
+                if _is_flt(x.type) and not _F32N:
                     a.to_f32(0)
                 a.movsd_store(RSP, off, 0)
             else:
@@ -4068,7 +4113,7 @@ class FnGen:
         for kind, r, x in plan:                               # floats first (dbl_into uses rax)
             if kind == "x":
                 self.dbl_into(r, x)
-                if _is_flt(x.type):
+                if _is_flt(x.type) and not _F32N:
                     a.to_f32(r)                               # (a float argument: single precision)
                 if self.win and getattr(getattr(getattr(ins, "callee", None), "function_type", None), "var_arg",
                                         False):
@@ -4101,7 +4146,7 @@ class FnGen:
                 a.movsd_load(x, RBP, off)
         t = ins.type
         if _is_fp(t):
-            if _is_flt(t):
+            if _is_flt(t) and not _F32N:
                 a.from_f32(0)
             self.put_dbl(ins, 0)
         elif _scalar_int(t):
@@ -4169,7 +4214,8 @@ class FnGen:
             if kind[0] == "f":
                 self.dbl_into(0, x)
                 if kind == "f32":
-                    a.to_f32(0)
+                    if not _f32n(x.type):
+                        a.to_f32(0)
                     a.raw_rr([0x0F, 0xC6], 0, 0, w=False)    # shufps xmm0, xmm0, 0: four copies
                     a.b.append(0)
                 else:
@@ -4444,6 +4490,68 @@ class FnGen:
             for k in range(2, 6):
                 a.raw_rm([0x0F, 0x10], k, RBP, t + 16 * (k - 2), w=False)
 
+    def gemm_kernel_sse(self, ins, name, args, strided):
+        """the micro-kernel for processors without AVX (SSE2, every x86-64): 6 rows x 2 vectors of 16 bytes of sums
+        in xmm0-11, B's two vectors in xmm12-13, A's element in both lanes of xmm14 (movsd + unpcklpd / movss +
+        shufps), xmm15 a product; kc steps of packed A; the sums to c0[] and c1[] (apsi_gemm.c's kern_ / kerns_
+        write them to C)"""
+        a = self.a
+        dbl = name.rsplit(".", 1)[1] == "sd"
+        if strided:
+            kc, pa, pb, ldb, c0, c1 = args
+        else:
+            kc, pa, pb, c0, c1 = args
+        t = self.slots[("tmp", id(ins))]
+        es = 8 if dbl else 4
+        pp = (0x66,) if dbl else ()
+        for k in range(2, 16):                                # (the function's own values in xmm2-15 are kept)
+            a.raw_rm([0x0F, 0x11], k, RBP, t + 16 * (k - 2), w=False)
+        if strided:
+            self.int_into(RAX, ldb)
+            a.store(RBP, t + 224, RAX)
+        self.int_into(RCX, kc)
+        self.int_into(RAX, pa)
+        self.int_into(RDX, pb)
+
+        def rr(op, d, src):                                   # op xmm_d, xmm_src (packed: 66 for double)
+            a.raw_rr([0x0F, op], d, src, w=False, pre=pp)
+        for k in range(12):
+            rr(0x57, k, k)                                    # xorp? xmm_k, xmm_k
+        a.alu("test", RCX, RCX)
+        done, top = self.newlab(), self.newlab()
+        a.jcc(CC["le"], done)
+        a.align16()
+        a.label(top)
+        for h in range(2):
+            a.raw_rm([0x0F, 0x10], 12 + h, RDX, 16 * h, w=False, pre=pp)   # movup? xmm12 / 13, [rdx (+ 16)]
+        for i in range(6):
+            a.raw_rm([0x0F, 0x10], 14, RAX, es * i, w=False, pre=(0xF2,) if dbl else (0xF3,))   # movs? xmm14, [a]
+            if dbl:
+                rr(0x14, 14, 14)                              # unpcklpd xmm14, xmm14
+            else:
+                a.raw_rr([0x0F, 0xC6], 14, 14, w=False)       # shufps xmm14, xmm14, 0
+                a.b.append(0)
+            a.raw_rr([0x0F, 0x28], 15, 14, w=False)           # movaps xmm15, xmm14
+            rr(0x59, 15, 12)                                  # mulp? xmm15, xmm12
+            rr(0x58, 2 * i, 15)                               # addp? acc, xmm15
+            rr(0x59, 14, 13)                                  # mulp? xmm14, xmm13
+            rr(0x58, 2 * i + 1, 14)
+        a.alu_imm("add", RAX, 6 * es)
+        if strided:
+            a.alu_m("add", RDX, RBP, t + 224)
+        else:
+            a.alu_imm("add", RDX, 32)
+        a.alu_imm("sub", RCX, 1)
+        a.jcc(CC["ne"], top)
+        a.label(done)
+        self.int_into(RAX, c0)
+        self.int_into(RDX, c1)
+        for i in range(6):                                    # movup? [c0 + 16 i], xmm; [c1 + 16 i], xmm
+            a.raw_rm([0x0F, 0x11], 2 * i, RAX, 16 * i, w=False, pre=pp)
+            a.raw_rm([0x0F, 0x11], 2 * i + 1, RDX, 16 * i, w=False, pre=pp)
+        for k in range(2, 16):
+            a.raw_rm([0x0F, 0x10], k, RBP, t + 16 * (k - 2), w=False)
+
     def gemm_kernel(self, ins, name, args, strided=False, direct=False):
         """the matrix product's micro-kernel (apsi_gemm.c's kern_*): 6 rows x 2 vectors of accumulators in ymm0-11,
         the two vectors of B in ymm12-13, A's element broadcast in ymm14; kc steps; then the accumulators to c0[] and
@@ -4453,6 +4561,8 @@ class FnGen:
         the rows skipped first); a A read in place (row-major: lda from add >> 32)."""
         if name.rsplit(".", 1)[1][:2] in ("zd", "zf"):
             return self.gemm_kernel_z(ins, name, args, strided, direct)
+        if name.rsplit(".", 1)[1] in ("sd", "sf"):
+            return self.gemm_kernel_sse(ins, name, args, strided)
         a = self.a
         kind = name.rsplit(".", 1)[1]
         dbl = kind[0] == "d"
@@ -4466,7 +4576,7 @@ class FnGen:
             kc, pa, pb, ldb, c0, c1 = args
         else:
             kc, pa, pb, c0, c1 = args
-        fma = os.environ.get("APSI_X64_FMA") != "0" and cpu_fma()   # (as a C compiler's -march=native makes this
+        fma = os.environ.get("APSI_X64_FMA") != "0" and (getattr(self.mod, "anx_fma", False) if getattr(self.mod, "anx_avx", False) else cpu_fma())   # (as a C compiler's -march=native makes this
         # loop: a matrix product's sums are not in the order of three plain loops anyway; APSI_X64_FMA=0: never)
         t = self.slots[("tmp", id(ins))]
         HOW, ROWS, SKIP, RSAVE, MASK, FULL = t + 240, t + 248, t + 256, t + 264, t + 288, t + 320
@@ -4825,7 +4935,7 @@ class FnGen:
         a = self.a
         dbl = name.endswith(".d")
         it, pa, pb, v0, v1 = args
-        fma = os.environ.get("APSI_X64_FMA") != "0" and cpu_fma()
+        fma = os.environ.get("APSI_X64_FMA") != "0" and (getattr(self.mod, "anx_fma", False) if getattr(self.mod, "anx_avx", False) else cpu_fma())
         pp = 1 if dbl else 0
         t = self.slots[("tmp", id(ins))]
         for k in (2, 3):                                      # (the function's own values in xmm2-3 are kept)
@@ -4866,7 +4976,7 @@ class FnGen:
         a = self.a
         dbl = name.endswith(".d")
         it, py, pb, px, _unused = args
-        fma = os.environ.get("APSI_X64_FMA") != "0" and cpu_fma()
+        fma = os.environ.get("APSI_X64_FMA") != "0" and (getattr(self.mod, "anx_fma", False) if getattr(self.mod, "anx_avx", False) else cpu_fma())
         pp = 1 if dbl else 0
         t = self.slots[("tmp", id(ins))]
         for k in (2, 3):                                      # (the function's own values in xmm2-3 are kept)
@@ -4896,13 +5006,93 @@ class FnGen:
         a.label(done)
         a.vzeroupper()
 
+    def vbin_kernel_sse(self, ins, f32, op, mode, args):
+        """vbin_kernel for processors without AVX: SSE2, 16 bytes a step (xmm0-2; xmm2 kept in the slot)"""
+        a = self.a
+        n, x, y, r = args
+        t = self.slots[("tmp", id(ins))]
+        es = 4 if f32 else 8
+        pk = () if f32 else (0x66,)                           # packed: ..ps / ..pd
+        sc = (0xF3,) if f32 else (0xF2,)                      # scalar: ..ss / ..sd
+        opc = (0x58, 0x5C, 0x59, 0x5E)[op]
+        a.store(RBP, t, 8)
+        a.raw_rm([0x0F, 0x11], 2, RBP, t + 32, w=False)       # (xmm2 kept)
+        self.int_into(RCX, n)
+        a.store(RBP, t + 8, RCX)
+        self.int_into(RAX, x)
+        a.store(RBP, t + 16, RAX)
+        self.int_into(RDX, y)
+        a.store(RBP, t + 24, RDX)
+        self.int_into(8, r)
+        a.load(RAX, RBP, t + 16)
+        a.load(RDX, RBP, t + 24)
+        a.load(RCX, RBP, t + 8)
+        if mode:                                              # xmm1 = the number in every lane
+            a.raw_rm([0x0F, 0x10], 1, RDX if mode == 1 else RAX, 0, w=False, pre=sc)
+            if f32:
+                a.raw_rr([0x0F, 0xC6], 1, 1, w=False)         # shufps xmm1, xmm1, 0
+                a.b.append(0)
+            else:
+                a.raw_rr([0x0F, 0x14], 1, 1, w=False, pre=(0x66,))   # unpcklpd xmm1, xmm1
+        top, tail, ttop, done = self.newlab(), self.newlab(), self.newlab(), self.newlab()
+        a.alu_imm("cmp", RCX, 16 // es)
+        a.jcc(CC["l"], tail)
+        a.align16()
+        a.label(top)
+        if mode == 2:                                         # xmm0 = x op [y]
+            a.raw_rm([0x0F, 0x10], 2, RDX, 0, w=False, pre=pk)
+            a.raw_rr([0x0F, 0x28], 0, 1, w=False)             # movaps xmm0, xmm1
+            a.raw_rr([0x0F, opc], 0, 2, w=False, pre=pk)
+        else:
+            a.raw_rm([0x0F, 0x10], 0, RAX, 0, w=False, pre=pk)    # movup? xmm0, [x]
+            if mode == 1:
+                a.raw_rr([0x0F, opc], 0, 1, w=False, pre=pk)
+            else:
+                a.raw_rm([0x0F, 0x10], 2, RDX, 0, w=False, pre=pk)
+                a.raw_rr([0x0F, opc], 0, 2, w=False, pre=pk)
+        a.raw_rm([0x0F, 0x11], 0, 8, 0, w=False, pre=pk)      # movup? [r], xmm0
+        if mode != 2:
+            a.alu_imm("add", RAX, 16)
+        if mode != 1:
+            a.alu_imm("add", RDX, 16)
+        a.alu_imm("add", 8, 16)
+        a.alu_imm("sub", RCX, 16 // es)
+        a.alu_imm("cmp", RCX, 16 // es)
+        a.jcc(CC["ge"], top)
+        a.label(tail)                                         # the rest one at a time
+        a.alu("test", RCX, RCX)
+        a.jcc(CC["le"], done)
+        a.label(ttop)
+        if mode == 2:
+            a.raw_rr([0x0F, 0x28], 0, 1, w=False)
+            a.raw_rm([0x0F, opc], 0, RDX, 0, w=False, pre=sc)
+        else:
+            a.raw_rm([0x0F, 0x10], 0, RAX, 0, w=False, pre=sc)
+            if mode == 1:
+                a.raw_rr([0x0F, opc], 0, 1, w=False, pre=sc)
+            else:
+                a.raw_rm([0x0F, opc], 0, RDX, 0, w=False, pre=sc)
+        a.raw_rm([0x0F, 0x11], 0, 8, 0, w=False, pre=sc)
+        if mode != 2:
+            a.alu_imm("add", RAX, es)
+        if mode != 1:
+            a.alu_imm("add", RDX, es)
+        a.alu_imm("add", 8, es)
+        a.alu_imm("sub", RCX, 1)
+        a.jcc(CC["ne"], ttop)
+        a.label(done)
+        a.raw_rm([0x0F, 0x10], 2, RBP, t + 32, w=False)
+        a.load(8, RBP, t)
+
     def vbin_kernel(self, ins, name, args):
         """r[i] = x[i] op y[i], i < n (apsi_tensor.c's elementwise loops): code = float32 + 2 op (add sub mul div)
         + 8 mode (0 two arrays, 1 y one number, 2 x one number). 32 bytes a step in ymm0 (the number in ymm1), the
         last elements one by one; r8 is kept in the slot"""
         a = self.a
         code = int(name.rsplit(".", 1)[1])
-        f32, op, mode = code & 1, (code >> 1) & 3, code >> 3
+        f32, op, mode = code & 1, (code >> 1) & 3, (code >> 3) & 3
+        if code & 32:                                         # (+ 32: the SSE2 form, any x86-64)
+            return self.vbin_kernel_sse(ins, f32, op, mode, args)
         n, x, y, r = args
         t = self.slots[("tmp", id(ins))]
         pp = 0 if f32 else 1
@@ -4984,7 +5174,138 @@ class FnGen:
                   [("half", 0.5), ("hi", 709.0), ("hi_exp", 709.78), ("lo60", -60.0), ("lo708", -708.0), ("inf_at", 709.78),
                    ("zero_at", -745.2), ("twenty", 20.0), ("inf", float("inf"))])
 
-    def vun_kernel_d(self, ins, fn, n, x, r):
+    def _vemit(self, sse):
+        """V(op, d, s1, s2, mem, pp, mm, imm): a VEX 256-bit instruction d = s1 op s2 / [mem], or with sse its
+        128-bit SSE form (two operands: a copy of s1 first, through xmm15 when d is s2; vblendv as and / andn / or,
+        its mask register taken)"""
+        a = self.a
+        if not sse:
+            def V(op, d, s1, s2=0, mem=None, pp=0, mm=1, imm=None):
+                a.vex(op, d, s1, s2, L=1, pp=pp, mmmmm=mm, mem=mem, imm=imm)
+            return V
+        pre_of = {0: (), 1: (0x66,), 2: (0xF3,), 3: (0xF2,)}
+        esc = {1: [0x0F], 2: [0x0F, 0x38], 3: [0x0F, 0x3A]}
+
+        def ins2(op, d, src, mem, pp, mm, imm):              # op d, src / [mem]
+            if mem is not None:
+                base, disp = mem
+                a.raw_rm(esc[mm] + [op], d, base, disp, w=False, pre=pre_of[pp])
+            else:
+                a.raw_rr(esc[mm] + [op], d, src, w=False, pre=pre_of[pp])
+            if imm is not None:
+                a.b.append(imm)
+
+        def mov(d, src):
+            if d != src:
+                a.raw_rr([0x0F, 0x28], d, src, w=False)       # movaps
+        two = {(0x10, 1), (0x11, 1), (0x28, 1), (0x5B, 1), (0xE6, 1), (0x25, 2), (0x08, 3), (0x09, 3)}
+
+        def V(op, d, s1, s2=0, mem=None, pp=0, mm=1, imm=None):
+            if (op, mm) in two:
+                if op == 0x11:                                # a store: movup? [mem], d
+                    ins2(op, d, 0, mem, pp, mm, imm)
+                else:
+                    ins2(op, d, s2, mem, pp, mm, imm)
+                return
+            if op in (0x72, 0x73) and mm == 1:                # shifts by imm: /d of the destination s1, from s2
+                mov(s1, s2)
+                a.raw_rr([0x0F, op], d, s1, w=False, pre=(0x66,))
+                a.b.append(imm)
+                return
+            if op in (0x4A, 0x4B) and mm == 3:                # d = mask ? s2 : s1
+                m = imm >> 4
+                mov(15, m)
+                a.raw_rr([0x0F, 0x54], 15, s2, w=False)       # andps xmm15, s2
+                a.raw_rr([0x0F, 0x55], m, s1, w=False)        # andnps m, s1
+                a.raw_rr([0x0F, 0x56], m, 15, w=False)        # orps m, xmm15
+                mov(d, m)
+                return
+            if op == 0xC2 and mm == 1:                        # (SSE compares: predicates 0-7; > as not <=,
+                imm = {0x1E: 6, 0x11: 1}.get(imm, imm)        # true for NaN too: the NaN step comes after)
+            if d == s1:
+                ins2(op, d, s2, mem, pp, mm, imm)
+            elif mem is not None or d != s2:
+                mov(d, s1)
+                ins2(op, d, s2, mem, pp, mm, imm)
+            else:
+                mov(15, s1)
+                ins2(op, 15, s2, None, pp, mm, imm)
+                mov(d, 15)
+        return V
+
+    def _vconst(self, off, sse, es):
+        """the constant stored at [rbp + off] (rax: its bits, es bytes) into every lane of the 32 bytes there"""
+        a = self.a
+        if sse:
+            for j in range(1, 16 // es):
+                a.store(RBP, off + es * j, RAX, es)
+            return
+        a.vex(0x18 if es == 4 else 0x19, 1, 0, 0, L=1, mmmmm=2, pp=1, mem=(RBP, off))   # vbroadcasts? ymm1
+        a.vex(0x11, 1, 0, 0, L=1, pp=0 if es == 4 else 1, mem=(RBP, off))
+
+    def _vloop(self, V, body, es, sse, MB):
+        """r[i] = body(x[i]) over rcx elements at rax -> rdx, a vector (ymm0 / xmm0) a step; the last ones: a mask
+        (AVX), or copied through the 16 bytes at MB (SSE); r8 free"""
+        a = self.a
+        step = 16 if sse else 32
+        lanes = step // es
+        top, tail, done = self.newlab(), self.newlab(), self.newlab()
+        a.alu_imm("cmp", RCX, lanes)
+        a.jcc(CC["l"], tail)
+        a.align16()
+        a.label(top)
+        V(0x10, 0, 0, mem=(RAX, 0), pp=0)
+        body()
+        V(0x11, 0, 0, mem=(RDX, 0), pp=0)
+        a.alu_imm("add", RAX, step)
+        a.alu_imm("add", RDX, step)
+        a.alu_imm("sub", RCX, lanes)
+        a.alu_imm("cmp", RCX, lanes)
+        a.jcc(CC["ge"], top)
+        a.label(tail)
+        a.alu("test", RCX, RCX)
+        a.jcc(CC["le"], done)
+        if sse:
+            mv = [0x0F, 0x10], [0x0F, 0x11]
+            pre = (0xF3,) if es == 4 else (0xF2,)
+            a.raw_rr([0x0F, 0x57], 0, 0, w=False)             # xorps xmm0: the unused lanes 0
+            a.raw_rm([0x0F, 0x11], 0, RBP, MB, w=False)
+            for j in range(lanes - 1):                        # x[j], j < rcx, to the buffer
+                skip = self.newlab()
+                a.alu_imm("cmp", RCX, j + 1)
+                a.jcc(CC["l"], skip)
+                a.raw_rm(mv[0], 1, RAX, es * j, w=False, pre=pre)
+                a.raw_rm(mv[1], 1, RBP, MB + es * j, w=False, pre=pre)
+                a.label(skip)
+            a.raw_rm([0x0F, 0x10], 0, RBP, MB, w=False)
+            body()
+            a.raw_rm([0x0F, 0x11], 0, RBP, MB, w=False)
+            for j in range(lanes - 1):
+                skip = self.newlab()
+                a.alu_imm("cmp", RCX, j + 1)
+                a.jcc(CC["l"], skip)
+                a.raw_rm(mv[0], 1, RBP, MB + es * j, w=False, pre=pre)
+                a.raw_rm(mv[1], 1, RDX, es * j, w=False, pre=pre)
+                a.label(skip)
+        else:
+            a.mov_rr(8, RCX)                                  # the mask: lanes j < rcx
+            for j in range(lanes):
+                a.mov_imm(RCX, 0)
+                a.alu_imm("cmp", 8, j)
+                a.raw_rr([0x0F, 0x9F], 0, RCX, w=False)       # setg cl
+                a.raw_rr([0xF7], 3, RCX)                      # neg rcx
+                a.store(RBP, MB + es * j, RCX, es)
+            a.mov_rr(RCX, 8)
+            V(0x10, 9, 0, mem=(RBP, MB))
+            mm_ld, mm_st = (0x2C, 0x2E) if es == 4 else (0x2D, 0x2F)
+            V(mm_ld, 0, 9, mem=(RAX, 0), pp=1, mm=2)          # vmaskmovp? ymm0, ymm9, [x]
+            body()
+            V(mm_st, 0, 9, mem=(RDX, 0), pp=1, mm=2)          # vmaskmovp? [r], ymm9, ymm0
+        a.label(done)
+        if not sse:
+            a.vzeroupper()
+
+    def vun_kernel_d(self, ins, fn, n, x, r, sse=False):
         """vun_kernel's float64 forms, 4 lanes a step: the same steps as apsi_tensor.c's vexp / vexpm1 / vtanh
         (range reduction by ln 2 in two parts, expm1 of the rest by Taylor to r^14, 2^k into the exponent)"""
         a = self.a
@@ -5001,8 +5322,7 @@ class FnGen:
         for k in names:
             a.mov_imm(RAX, bits[k])
             a.store(RBP, C[k], RAX)
-            a.vex(0x19, 1, 0, 0, L=1, mmmmm=2, pp=1, mem=(RBP, C[k]))   # vbroadcastsd ymm1, [c]
-            a.vex(0x11, 1, 0, 0, L=1, pp=1, mem=(RBP, C[k]))
+            self._vconst(C[k], sse, 8)
         self.int_into(RCX, n)
         a.store(RBP, t + 248, RCX)
         self.int_into(RAX, x)
@@ -5011,8 +5331,10 @@ class FnGen:
         a.load(RAX, RBP, t + 240)
         a.load(RCX, RBP, t + 248)
 
-        def V(op, d, s1, s2=0, mem=None, pp=1, mm=1, imm=None, L=1):
-            a.vex(op, d, s1, s2, L=L, pp=pp, mmmmm=mm, mem=mem, imm=imm)
+        V0 = self._vemit(sse)
+
+        def V(op, d, s1, s2=0, mem=None, pp=1, mm=1, imm=None):   # (packed double: 66)
+            V0(op, d, s1, s2, mem=mem, pp=pp, mm=mm, imm=imm)
 
         def K(k):
             return (RBP, C[k])
@@ -5097,36 +5419,7 @@ class FnGen:
                 V(0x5E, 0, 0, 2)
                 V(0x54, 3, 1, mem=K("sign"))                  # x < 0: -t (x's sign bit flips t's)
                 V(0x57, 0, 0, 3)
-        top, tail, done = self.newlab(), self.newlab(), self.newlab()
-        a.alu_imm("cmp", RCX, 4)
-        a.jcc(CC["l"], tail)
-        a.align16()
-        a.label(top)
-        V(0x10, 0, 0, mem=(RAX, 0))
-        body()
-        V(0x11, 0, 0, mem=(RDX, 0))
-        a.alu_imm("add", RAX, 32)
-        a.alu_imm("add", RDX, 32)
-        a.alu_imm("sub", RCX, 4)
-        a.alu_imm("cmp", RCX, 4)
-        a.jcc(CC["ge"], top)
-        a.label(tail)
-        a.alu("test", RCX, RCX)
-        a.jcc(CC["le"], done)
-        a.mov_rr(8, RCX)
-        for j in range(4):
-            a.mov_imm(RCX, 0)
-            a.alu_imm("cmp", 8, j)
-            a.raw_rr([0x0F, 0x9F], 0, RCX, w=False)           # setg cl
-            a.raw_rr([0xF7], 3, RCX)                          # neg rcx
-            a.store(RBP, MB + 8 * j, RCX)
-        a.mov_rr(RCX, 8)
-        V(0x10, 9, 0, mem=(RBP, MB))
-        V(0x2D, 0, 9, mem=(RAX, 0), mm=2)                     # vmaskmovpd ymm0, ymm9, [x]
-        body()
-        V(0x2F, 0, 9, mem=(RDX, 0), mm=2)                     # vmaskmovpd [r], ymm9, ymm0
-        a.label(done)
-        a.vzeroupper()
+        self._vloop(V0, body, 8, sse, MB)
         a.load(8, RBP, R8S)
         for k in range(2, 16):
             a.raw_rm([0x0F, 0x10], k, RBP, SAVE + 16 * (k - 2), w=False)
@@ -5138,10 +5431,10 @@ class FnGen:
         1 - 2 / (exp(2|x|) + 1) with x's sign; sigmoid 1 / (1 + exp(-x)). The last n % 8 through a mask."""
         a = self.a
         code = int(name.rsplit(".", 1)[1])
-        fn = code >> 1
+        fn, sse = (code >> 1) & 3, bool(code & 64)            # (+ 64: the SSE4.1 form, 4 / 2 lanes)
         n, x, r = args
         if not code & 1:
-            return self.vun_kernel_d(ins, fn, n, x, r)
+            return self.vun_kernel_d(ins, fn, n, x, r, sse)
         t = self.slots[("tmp", id(ins))]
         SAVE, MASK, CB = t, t + 224, t + 256                  # xmm2-15 kept; the tail's mask; the constants
         names = list(self._VUN_K) + ["absm", "sign", "bias"]
@@ -5155,8 +5448,7 @@ class FnGen:
         for k in names:                                       # each constant in all 8 lanes
             a.mov_imm(RAX, bits[k])
             a.store(RBP, C[k], RAX, 4)
-            a.vex(0x18, 1, 0, 0, L=1, mmmmm=2, pp=1, mem=(RBP, C[k]))   # vbroadcastss ymm1, [c]
-            a.vex(0x11, 1, 0, 0, L=1, pp=0, mem=(RBP, C[k]))           # vmovups [c], ymm1
+            self._vconst(C[k], sse, 4)
         self.int_into(RCX, n)
         a.store(RBP, t + 248, RCX)
         self.int_into(RAX, x)
@@ -5165,8 +5457,7 @@ class FnGen:
         a.load(RAX, RBP, t + 240)
         a.load(RCX, RBP, t + 248)
 
-        def V(op, d, s1, s2=0, mem=None, pp=0, mm=1, imm=None):
-            a.vex(op, d, s1, s2, L=1, pp=pp, mmmmm=mm, mem=mem, imm=imm)
+        V = self._vemit(sse)
 
         def K(k):
             return (RBP, C[k])
@@ -5245,36 +5536,7 @@ class FnGen:
                 V(0x56, 0, 0, 3)
                 V(0xC2, 3, 2, mem=K("small"), imm=0x11)       # |x| < 0.625: the polynomial
                 V(0x4A, 0, 0, 8, pp=1, mm=3, imm=3 << 4)
-        top, tail, done = self.newlab(), self.newlab(), self.newlab()
-        a.alu_imm("cmp", RCX, 8)
-        a.jcc(CC["l"], tail)
-        a.align16()
-        a.label(top)
-        V(0x10, 0, 0, mem=(RAX, 0))
-        body()
-        V(0x11, 0, 0, mem=(RDX, 0))
-        a.alu_imm("add", RAX, 32)
-        a.alu_imm("add", RDX, 32)
-        a.alu_imm("sub", RCX, 8)
-        a.alu_imm("cmp", RCX, 8)
-        a.jcc(CC["ge"], top)
-        a.label(tail)                                         # the last n % 8: masked (once a call)
-        a.alu("test", RCX, RCX)
-        a.jcc(CC["le"], done)
-        a.mov_rr(8, RCX)                                      # the mask: lanes j < rcx
-        for j in range(8):
-            a.mov_imm(RCX, 0)
-            a.alu_imm("cmp", 8, j)
-            a.raw_rr([0x0F, 0x9F], 0, RCX, w=False)           # setg cl
-            a.raw_rr([0xF7], 3, RCX)                          # neg rcx
-            a.store(RBP, MB + 4 * j, RCX, 4)
-        a.mov_rr(RCX, 8)
-        V(0x10, 9, 0, mem=(RBP, MB))                     # ymm9 = the mask
-        V(0x2C, 0, 9, mem=(RAX, 0), pp=1, mm=2)               # vmaskmovps ymm0, ymm9, [x]
-        body()
-        V(0x2E, 0, 9, mem=(RDX, 0), pp=1, mm=2)               # vmaskmovps [r], ymm9, ymm0
-        a.label(done)
-        a.vzeroupper()
+        self._vloop(V, body, 4, sse, MB)
         a.load(8, RBP, MASK)
         for k in range(2, 16):
             a.raw_rm([0x0F, 0x10], k, RBP, SAVE + 16 * (k - 2), w=False)
@@ -5439,14 +5701,15 @@ class FnGen:
             a.alu("and", RAX, RCX)
             a.movq_x_r(0, RAX)
             return self.put_dbl(ins)
-        if base in ("sqrt", "fabs") and _is_flt(ins.type):     # (exact in double, then rounded)
+        if base in ("sqrt", "fabs") and _is_flt(ins.type):     # (single: sqrtss; else exact in double, rounded)
             self.dbl_into(0, args[0])
             if base == "sqrt":
-                a.sse("sqrt", 0, 0)
-                a.round_f32(0)
+                a.sse("sqrt", 0, 0, single=_F32N)
+                if not _F32N:
+                    a.round_f32(0)
             else:
                 a.movq_r_x(RAX, 0)
-                a.mov_imm(RCX, (1 << 63) - 1)
+                a.mov_imm(RCX, 0x7FFFFFFF if _F32N else (1 << 63) - 1)
                 a.alu("and", RAX, RCX)
                 a.movq_x_r(0, RAX)
             return self.put_dbl(ins)
@@ -5817,6 +6080,8 @@ def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=Fal
     symbols (the module's other functions are local). The functions are compiled side by side in worker
     processes (one per processor), in waves: the exported ones, then what they still call after inlining."""
     global _W, _W_NAMES
+    if getattr(module, "anx_avx", False):                     # #pragma anx avx / avx1: the file is only run where
+        avx, fma = True, getattr(module, "anx_fma", False)    # AVX2 and FMA / AVX are (the runtime checks first)
     win = fmt == "coff"
     asm = Asm()
     import os as _os

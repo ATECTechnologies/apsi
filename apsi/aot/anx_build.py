@@ -15,7 +15,7 @@ import sys
 RT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rt")
 ANX = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUPPORT = os.path.join(ANX, "anxc", "support", "anx_support.c")
-RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c"]
+RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c", "apsi_gemm_avx.c", "apsi_gemm_avx1.c"]
 
 
 class AnxUnsupported(Exception):

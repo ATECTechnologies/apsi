@@ -23,6 +23,7 @@
 #endif
 #endif
 
+#ifndef APSI_GEMM_AVX_COPY
 /* ================================================================== the worker threads */
 typedef void (*PoolFn)(void *ctx, int64_t task);
 static int pool_n = 0;                    /* threads, the calling one included */
@@ -122,6 +123,10 @@ void a_parallel(PoolFn fn, void *ctx, int64_t ntasks) {
     __atomic_store_n(&pool_busy, 0, __ATOMIC_RELEASE);
 }
 
+#else
+typedef void (*PoolFn)(void *ctx, int64_t task);
+void a_parallel(PoolFn fn, void *ctx, int64_t ntasks); int a_threads(void);
+#endif
 #ifdef _WIN32
 #include <malloc.h>
 #define ALLOC64(n) _aligned_malloc((n), 64)
@@ -157,18 +162,57 @@ void a_parallel(PoolFn fn, void *ctx, int64_t ntasks) {
 #endif
 #ifdef __AVX512F__
 #define VB 64
+#elif defined(__ANXC__) && defined(__x86_64__) && !defined(__AVX__)
+#define VB 16                     /* ANX for any x86-64: SSE2's 16-byte vectors */
 #else
 #define VB 32
 #endif
+#define SSE_KERNEL 0
 #if defined(__ANXC__) && defined(__AVX__) && VB == 32 && MR == 6
 #define ANX_KERNEL 1      /* ANX compiles the micro-kernel below to its own register-blocked machine code */
 #else
 #define ANX_KERNEL 0
+#if defined(__ANXC__) && VB == 16 && MR == 6
+#undef SSE_KERNEL
+#define SSE_KERNEL 1      /* ... and an SSE2 one where there is no AVX (the sums through c0 / c1) */
+#else
 #define __builtin_anx_gemmk(...) ((void)0)
+#define __builtin_anx_gemms(...) ((void)0)
+#endif
 #define __builtin_anx_vdot(...) ((void)0)
 #define __builtin_anx_axpy(...) ((void)0)
-#define __builtin_anx_gemms(...) ((void)0)
 #define __builtin_anx_gemmd(...) ((void)0)
+#endif
+#define GKSS(T) ((int)sizeof(T) + 16)     /* ANX's SSE2 kernels: 24 double, 20 float */
+/* One build for every x86-64 processor: the runtime is compiled for x86-64 itself (no AVX), and apsi_gemm_avx.c
+   compiles this file again with ANX's AVX2 / AVX-512 kernels (#pragma anx avx), apsi_gemm_avx1.c with the AVX
+   kernels without FMA (#pragma anx avx1, Sandy / Ivy Bridge); the products go to the best the processor has (and the
+   system saves the ymm registers). APSI_AVX=0: neither, 1: the AVX one. */
+#if defined(__ANXC__) && defined(__x86_64__) && !defined(__AVX__) && !defined(APSI_GEMM_AVX_COPY)
+#define GEMM_DISPATCH 1
+static int gemm_avx_state = -1;
+static int gemm_avx(void) {           /* 2: AVX2 and FMA, 1: AVX, 0: neither (or the system not saving ymm) */
+    if (gemm_avx_state < 0) {
+        uint32_t r1[4] = {0}, r7[4] = {0};
+        __builtin_anx_cpuid(0, 0, r1);
+        int top = (int)r1[0], lv = 0;
+        __builtin_anx_cpuid(1, 0, r1);
+        if (((r1[2] >> 27) & 1) && ((r1[2] >> 28) & 1) && (__builtin_anx_xgetbv(0) & 6) == 6) {   /* OSXSAVE AVX */
+            lv = 1;
+            if (top >= 7) { __builtin_anx_cpuid(7, 0, r7); if (((r7[1] >> 5) & 1) && ((r1[2] >> 12) & 1)) lv = 2; }
+        }
+        const char *e = getenv("APSI_AVX");
+        gemm_avx_state = e && e[0] == '0' ? 0 : e && e[0] == '1' && lv > 1 ? 1 : lv;   /* (APSI_AVX=1: AVX alone) */
+    }
+    return gemm_avx_state;
+}
+#else
+#define GEMM_DISPATCH 0
+#endif
+#ifdef APSI_GEMM_AVX_COPY
+#define GEMM_API static          /* (the copy's own entry points: a_gemm_avx_run_* only) */
+#else
+#define GEMM_API
 #endif
 /* the code of the element type for ANX's kernels: 8 double, 4 float; 40 / 36 the same in 512-bit registers */
 #define GKS(T) ((int)sizeof(T) + VB - 32)
@@ -184,6 +228,14 @@ static int z_try_f(const GemmP *g, int parallel);
 static inline int z_try_zd(const GemmP *g, int parallel) { (void)g; (void)parallel; return 0; }
 static inline int z_try_zf(const GemmP *g, int parallel) { (void)g; (void)parallel; return 0; }
 
+#if GEMM_DISPATCH                 /* the copies' products: AVX2 and FMA (apsi_gemm_avx.c), AVX alone (apsi_gemm_avx1.c) */
+#define GEMM_AVX_DECL(S) void a_gemm_avx_run_##S(const GemmP *g, int parallel); void a_gemm_avx1_run_##S(const GemmP *g, int parallel);
+#define GEMM_AVX_GO(S) { int lv_ = gemm_avx(); if (lv_ == 2) { a_gemm_avx_run_##S(g, parallel); return; }             \
+                         if (lv_ == 1) { a_gemm_avx1_run_##S(g, parallel); return; } }
+#else
+#define GEMM_AVX_DECL(S)
+#define GEMM_AVX_GO(S)
+#endif
 #define GEMM_T(T, S, VT)                                                                                          \
 enum { VL_##S = VB / (int)sizeof(T), NR_##S = 2 * VL_##S };                                                       \
 static inline T at_a_##S(const GemmP *g, int64_t i, int64_t k) { const T *A = (const T *)g->A; return g->ta ? A[k * g->lda + i] : A[i * g->lda + k]; } \
@@ -204,6 +256,7 @@ static inline void kern_##S(int64_t kc, const T *a, const T *b, T *c, int64_t ld
         return;                                                                                                   \
     }                                                                                                             \
     if (ANX_KERNEL) __builtin_anx_gemmk(GKS(T), kc, a, b, c0, c1);  /* ANX: its own machine code for this */ \
+    else if (SSE_KERNEL) __builtin_anx_gemmk(GKSS(T), kc, a, b, c0, c1);                                          \
     else {                                                                                                        \
     for (int i = 0; i < MR; i++) { c0[i] = (VT){0}; c1[i] = (VT){0}; }                                            \
     for (int64_t p = 0; p < kc; p++) {                                                                            \
@@ -236,6 +289,7 @@ static inline void kerns_##S(int64_t kc, const T *a, const T *b, int64_t ldb, T 
     }                                                                                                             \
     VT c0[MR], c1[MR];                                                                                            \
     if (ANX_KERNEL) __builtin_anx_gemms(GKS(T), kc, a, b, ldb * (int64_t)sizeof(T), c0, c1);               \
+    else if (SSE_KERNEL) __builtin_anx_gemms(GKSS(T), kc, a, b, ldb * (int64_t)sizeof(T), c0, c1);               \
     else {                                                                                                        \
     for (int i = 0; i < MR; i++) { c0[i] = (VT){0}; c1[i] = (VT){0}; }                                            \
     for (int64_t p = 0; p < kc; p++) {                                                                            \
@@ -523,8 +577,10 @@ static void direct_##S(const GemmP *g, int th) {                                
     else for (int64_t b = 0; b < blocks; b++) direct_task_##S(&d, b);                                            \
     if (bt) FREE64(bt);                                                                                           \
 }                                                                                                                 \
+GEMM_AVX_DECL(S)                                                                                                  \
 static void run_##S(const GemmP *g, int parallel) {                                                               \
     if (g->M <= 0 || g->N <= 0) return;                                                                           \
+    GEMM_AVX_GO(S)                                                                                                \
     if (g->K <= 0) { if (!g->add) for (int64_t i = 0; i < g->M; i++) memset((T *)g->C + i * g->ldc, 0, sizeof(T) * (size_t)g->N); return; } \
     if (VB == 32 && z_try_##S(g, parallel)) return;          /* AVX-512: from 8 x 8 up (tiny ones included) */  \
     if (ANX_KERNEL && !g->tb && g->M >= 2 && g->N >= 2 && g->M * g->N * g->K >= 32 &&                            \
@@ -561,19 +617,19 @@ static void run_##S(const GemmP *g, int parallel) {                             
     packed_##S(g, th > 1);                                                                                        \
 }                                                                                                                 \
 /* C (ldc) = / += op(A) @ op(B): op = transpose when ta / tb; A is M x K as used (K x M stored when ta) */        \
-void a_gemm_ex_##S(int ta, int tb, int64_t M, int64_t N, int64_t K, const T *A, int64_t lda, const T *B, int64_t ldb, \
+GEMM_API void a_gemm_ex_##S(int ta, int tb, int64_t M, int64_t N, int64_t K, const T *A, int64_t lda, const T *B, int64_t ldb, \
                    T *C, int64_t ldc, int add, int parallel) {                                                    \
     GemmP g = {ta, tb, M, N, K, lda, ldb, ldc, A, B, C, add};                                                     \
     run_##S(&g, parallel);                                                                                        \
 }                                                                                                                 \
 /* C = A (M x K) @ B (K x N), or C += with add; all row-major and contiguous */                                    \
-void a_gemm_##S(const T *A, const T *B, T *C, int64_t M, int64_t N, int64_t K, int parallel, int add) {           \
+GEMM_API void a_gemm_##S(const T *A, const T *B, T *C, int64_t M, int64_t N, int64_t K, int parallel, int add) {  \
     a_gemm_ex_##S(0, 0, M, N, K, A, K, B, N, C, N, add, parallel);                                                \
 }                                                                                                                 \
 /* n products of any sizes at once: the small ones run one per core, the large ones use every core in turn */    \
 typedef struct { const GemmP *ps; } Batch_##S;                                                                    \
 static void batch_task_##S(void *p, int64_t t) { run_##S(&((Batch_##S *)p)->ps[t], 0); }                          \
-void a_gemm_batch_##S(int64_t n, const int *ta, const int *tb, const int64_t *M, const int64_t *N, const int64_t *K, \
+GEMM_API void a_gemm_batch_##S(int64_t n, const int *ta, const int *tb, const int64_t *M, const int64_t *N, const int64_t *K, \
                       const T *const *A, const int64_t *lda, const T *const *B, const int64_t *ldb, T *const *C,  \
                       const int64_t *ldc, int add) {                                                              \
     GemmP *ps = (GemmP *)malloc(sizeof(GemmP) * (size_t)(n > 0 ? n : 1)); int64_t small = 0;                      \
@@ -588,6 +644,13 @@ void a_gemm_batch_##S(int64_t n, const int *ta, const int *tb, const int64_t *M,
 }
 GEMM_T(double, d, vd_t)
 GEMM_T(float, f, vf_t)
+#if defined(APSI_GEMM_AVX_COPY) && APSI_GEMM_AVX_COPY == 1
+void a_gemm_avx_run_d(const GemmP *g, int parallel) { run_d(g, parallel); }
+void a_gemm_avx_run_f(const GemmP *g, int parallel) { run_f(g, parallel); }
+#elif defined(APSI_GEMM_AVX_COPY)
+void a_gemm_avx1_run_d(const GemmP *g, int parallel) { run_d(g, parallel); }
+void a_gemm_avx1_run_f(const GemmP *g, int parallel) { run_f(g, parallel); }
+#endif
 #if ANX_KERNEL
 #undef VB
 #undef MR
@@ -625,6 +688,7 @@ static int z_try_d(const GemmP *g, int parallel) { (void)g; (void)parallel; retu
 static int z_try_f(const GemmP *g, int parallel) { (void)g; (void)parallel; return 0; }
 #endif
 
+#ifndef APSI_GEMM_AVX_COPY
 /* ================================================================== for @native functions (aot/llvm_native.py)
    The typed machine code of an @native function reports errors in apsi_err and hands loop nests it recognised as
    a matrix product to apsi_gemm (as apsi/native/engine.py does under the Python host). A tensor is described by
@@ -694,3 +758,4 @@ void apsi_parallel(void *chunk, void *ctx, int64_t lo, int64_t hi, int64_t n) {
     }
     a_parallel(natpar_task, &q, n);
 }
+#endif

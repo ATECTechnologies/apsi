@@ -61,13 +61,14 @@ class Macro:
 
 class Preprocessor:
     """#include, #define (object and function-like, # and ##, __VA_ARGS__), #undef, #if / #ifdef / #ifndef / #elif /
-    #else / #endif with defined(), #error, #pragma (ignored), #line (ignored). <system> headers come from ANX C's own
+    #else / #endif with defined(), #error, #pragma (ignored but `#pragma anx avx`), #line (ignored). <system> headers come from ANX C's own
     headers (apsi/anxc/include), so no system C headers are read."""
 
     def __init__(self, include_dirs, defines=None):
         self.dirs = list(include_dirs)
         self.macros = {}
         self.once = set()
+        self.flags = set()                                  # #pragma anx avx / avx1: AVX2 + FMA / AVX alone
         for k, v in (defines or {}).items():
             self.macros[k] = Macro(k, tokenize(str(v), "<define>")[:-1])
 
@@ -162,6 +163,8 @@ class Preprocessor:
                     out.extend(self.process(sub, os.path.dirname(p)))
                 elif d == "error":
                     raise CError("#error " + " ".join(x[1] for x in rest), line[0])
+                elif d == "pragma" and len(rest) >= 2 and rest[0][1] == "anx" and rest[1][1] in ("avx", "avx1"):
+                    self.flags.add(rest[1][1])
                 continue                                    # pragma, line, warning: nothing
             if not active:
                 i += 1

@@ -55,6 +55,24 @@
   metaclass, is found when it is compiled: `apsi run` then runs it on the Python host, as before.
 
 ### Faster (measured on a 2-core Xeon at 2.3 GHz, Linux; best of several runs, the machine is noisy)
+- **One build for every x86-64 processor.** The runtime is compiled for x86-64 itself, and its matrix products
+  and elementwise kernels pick at run time what the processor has: AVX-512, AVX2 + FMA (apsi_gemm_avx.c,
+  `#pragma anx avx`), AVX without FMA (apsi_gemm_avx1.c, Sandy / Ivy Bridge), or SSE2 (new SSE2 micro-kernel;
+  Celeron / Atom-class processors without AVX). Before, the runtime used AVX only when built on a processor with
+  it, so a prebuilt or cross-built runtime had none, and one built with AVX did not run without it.
+  `APSI_AVX=0` / `=1` forces SSE2 / AVX alone. The gemm check (591 shapes) passes at each level. Measured on the
+  test machine (one core): SSE2 level f64 512^3 3.7 -> 15.1 GFLOP/s, f32 7.2 -> 31.7; AVX-alone level f32 512^3
+  71.2 (AVX2 + FMA: 99.9). Elementwise + - * / and exp / tanh / sigmoid also have SSE forms (SSE4.1 for the
+  latter): the tanh network trained with AVX off, float32 4.20 -> 2.36 ms a step.
+- **ANX keeps float32 in single precision** (registers and slots), instead of a double rounded after every
+  operation with a conversion at each load, store and call (`APSI_X64_F32=0`: the old way). A float n-body
+  program in C: 131.4M -> 78.8M instructions under callgrind, 0.30-0.39 s -> 0.054-0.094 s (gcc -O2:
+  0.031-0.054 s); output identical to gcc's. Also: int64 -> float in one rounding (cvtsi2ss), and float -x flips
+  bit 31.
+- ANX: float constants folded at compile time were computed in double from the unrounded literal (1.1f taken as
+  1.1), so `x + y + z` of float constants could be 1 ulp off; now each step is rounded to float, as the processor
+  does (tests/test_anx_float32.py: the same bits as gcc for arithmetic, conversions, NaN compares, calls with 11
+  float arguments, float structs, varargs).
 - gemm (ANX's AVX2 kernels): A transposed (backpropagation's A^T @ g) read in place like A, its k steps lda
   apart, instead of packed by scalar code: f32 128x8x512 172.5 -> 16.2 us, 64x128x512 196.4 -> 88.9 us (one core,
   AVX2 path, the test machine). The tanh network above: float32 0.85-0.98 -> 0.51-0.65 ms a step, float64

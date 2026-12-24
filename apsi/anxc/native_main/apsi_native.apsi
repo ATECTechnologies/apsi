@@ -23,7 +23,7 @@ let time = pyimport("time")
 let hashlib = pyimport("hashlib")
 let re = pyimport("re")
 
-let RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c"]
+let RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c", "apsi_gemm_avx.c", "apsi_gemm_avx1.c"]
 
 fn usage():
     print("usage: apsi_native build FILE.apsi [-o OUT] [--target linux|windows] [--permissions all|sandbox|env,net,ffi] [--aot DIR] [--cache DIR] [--keep-c]")

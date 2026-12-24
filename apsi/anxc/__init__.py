@@ -40,4 +40,8 @@ def compile_file(path, target=None, include_dirs=(), defines=None):
     if getattr(p, "implicit", None):                          # undeclared functions (int f()): a missing header
         import sys
         print(f"anxc: {path}: undeclared functions: {' '.join(p.implicit)}", file=sys.stderr)
-    return Gen(tgt).program(objs)
+    m = Gen(tgt).program(objs)
+    if "avx" in pp.flags or "avx1" in pp.flags:               # (ANX x64: AVX code for this module; with FMA but
+        m.anx_avx = True                                      # for avx1)
+        m.anx_fma = "avx" in pp.flags
+    return m

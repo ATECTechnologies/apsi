@@ -105,7 +105,7 @@ def build_native(out, env):
     return os.path.join(out, "build", "native", "apsi_native")
 
 
-RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c"]
+RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c", "apsi_gemm_avx.c", "apsi_gemm_avx1.c"]
 
 
 def _rt_sources(aot):
@@ -136,16 +136,11 @@ def _compile_rt(job):
     from apsi.anxc.ctype import Target
     from apsi.native import x64
     win = target == "windows"
-    # NATIVE_ANX_AVX=1: apsi_gemm.c and apsi_tensor.c for processors with AVX and FMA (ANX's own matrix and
-    # elementwise kernels; the objects then need such a processor)
-    avx = os.environ.get("NATIVE_ANX_AVX") == "1" and os.path.basename(src) in ("apsi_gemm.c", "apsi_tensor.c")
     d = {"APSI_MS_ABI": 1} if win else {}
-    if avx:
-        d["__AVX__"] = 1
     m = compile_file(src, target=Target("windows") if win else None,
                      include_dirs=[rt, os.path.dirname(src)], defines=d)
     ex = {f.name: f.name for f in m.functions if f.blocks and f.linkage not in ("internal", "private")}
-    obj = x64.compile_module(m, ex, fmt="coff" if win else "elf", c_code=True, avx=avx, fma=avx)
+    obj = x64.compile_module(m, ex, fmt="coff" if win else "elf", c_code=True)   # (apsi_gemm_avx.c: AVX2 by its pragma)
     with open(out, "wb") as fh:
         fh.write(obj)
     return out
