@@ -55,6 +55,10 @@
   metaclass, is found when it is compiled: `apsi run` then runs it on the Python host, as before.
 
 ### Faster (measured on a 2-core Xeon at 2.3 GHz, Linux; best of several runs, the machine is noisy)
+- A new object copies its class's ready-made field dict (made once, when the class learns its fields) instead of
+  writing each entry: object tree benchmark under callgrind 2,032.1M -> 1,973.9M instructions (new_inst 335 ->
+  212 a call, plus a 288-byte memcpy). gemm's KC / MC / NC can be set with -D (no change measured on the Ryzen:
+  the machine was busy).
 - **One build for every x86-64 processor.** The runtime is compiled for x86-64 itself, and its matrix products
   and elementwise kernels pick at run time what the processor has: AVX-512, AVX2 + FMA (apsi_gemm_avx.c,
   `#pragma anx avx`), AVX without FMA (apsi_gemm_avx1.c, Sandy / Ivy Bridge), or SSE2 (new SSE2 micro-kernel;

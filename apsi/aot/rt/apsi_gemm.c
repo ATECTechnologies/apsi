@@ -145,9 +145,15 @@ void a_parallel(PoolFn fn, void *ctx, int64_t ntasks); int a_threads(void);
    - any layout: A and B can be transposed or strided (lda / ldb), C strided (ldc), so views and transposes need
      no copy; batches of products of any sizes share the cores as one list of tiles (a_gemm_batch_*) */
 #define MR 6
+#ifndef KC
 #define KC 256
+#endif
+#ifndef MC
 #define MC 96
+#endif
+#ifndef NC
 #define NC 2048
+#endif
 #ifndef DIRECT_WORK
 #define DIRECT_WORK 4.5e6        /* M * N * K up to about 165^3: B read in place (packing it would cost more) */
 #ifndef A2_DIRECT_WORK

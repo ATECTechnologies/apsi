@@ -57,7 +57,7 @@ typedef struct AFunc {
 } AFunc;
 typedef struct AClass { AObj h; AStr *name; struct AClass *base; ADict *attrs; int nfields; AStr **fields; int is_struct; int has_setattr; int has_descr;
                        struct AClass **mro; struct AClass **bases; int nbases; int bkind; int dkind; uint64_t c_epoch; AV c_new, c_init;
-                       int ntmpl; AObj *tmpl[4]; int32_t tidx[8]; } AClass;   /* tmpl: the fields its objects get, in order (learnt from the first) */   /* dkind: descriptor kind + 1 (0: not known yet) */   /* bkind: O_DICT / O_LIST / O_SET for class C(dict) */   /* mro: Python's C3 order, this class first, NULL at the end */
+                       int ntmpl; AObj *tmpl[4]; int32_t tidx[8]; ADict *proto; } AClass;   /* tmpl: the fields its objects get, in order (learnt from the first); proto: their dict as a new object's, copied */   /* dkind: descriptor kind + 1 (0: not known yet) */   /* bkind: O_DICT / O_LIST / O_SET for class C(dict) */   /* mro: Python's C3 order, this class first, NULL at the end */
 /* each class of c's method resolution order, c first (one base: c, its base, ...; several: C3, as Python) */
 #define A_EACH_CLASS(x, c) for (AClass **x##_p = (c) ? ((AClass *)(c))->mro : NULL, *x = x##_p ? *x##_p : NULL; x; x = *++x##_p)
 typedef struct AInst { AObj h; AClass *cls; ADict *attrs; } AInst;

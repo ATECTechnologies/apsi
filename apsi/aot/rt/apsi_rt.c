@@ -205,7 +205,7 @@ static void free_obj(AObj *o) {
         break;
     }
     case O_FUNC: free(((AFunc *)o)->cells); free(((AFunc *)o)->defaults); break;
-    case O_CLASS: free(((AClass *)o)->fields); free(((AClass *)o)->mro); free(((AClass *)o)->bases); break;
+    case O_CLASS: free(((AClass *)o)->fields); free(((AClass *)o)->mro); free(((AClass *)o)->bases); free(((AClass *)o)->proto); break;
     case O_GEN: gen_free((struct AGen *)o); break;
     case O_TENSOR: a_tensor_free(o); break;
     default: break;
@@ -617,6 +617,14 @@ AV a_class(const char *name, AV base, int is_struct, int nfields, const char **f
     return a_obj(c);
 }
 static AV new_inst(AClass *c) {
+    if (c->proto) {                                    /* the dict of a new object of this class, copied whole */
+        AInst *s = (AInst *)a_alloc_z(sizeof(AInst) + sizeof(ADict), O_INST, sizeof(AInst) + sizeof(AObj));
+        ADict *fd = (ADict *)(s + 1);
+        memcpy((char *)fd + sizeof(AObj), (char *)c->proto + sizeof(AObj), sizeof(ADict) - sizeof(AObj));
+        fd->h.kind = O_DICT; fd->e = fd->ie; fd->idx = fd->iidx; fd->owner = (AObj *)s;
+        s->cls = c; s->attrs = fd;
+        return a_obj(s);
+    }
     /* the object and the dict of its fields in one allocation (one pool block): one allocation per object */
     /* (cleared up to the dict's entries: the entries in use are written below or when set, the index here) */
     AInst *s = (AInst *)a_alloc_z(sizeof(AInst) + sizeof(ADict), O_INST, sizeof(AInst) + offsetof(ADict, ie));
@@ -3110,6 +3118,17 @@ AV a_call_x(AV f, int n, AV *args, ADict *kw) {
                         c->tidx[p] = (int32_t)j;
                     }
                     c->ntmpl = (int)d->nent;
+                    ADict *pd = (ADict *)calloc(1, sizeof(ADict));   /* (what new_inst writes, made once) */
+                    if (pd) {
+                        pd->cap = 4; pd->icap = 8;
+                        for (int j = 0; j < c->ntmpl; j++) {
+                            ADEnt *e = &pd->ie[j]; AStr *k = (AStr *)c->tmpl[j];
+                            e->k.tw = T_OBJ; e->k.o = (AObj *)k; e->v.tw = A_RESERVED; e->v.i = 0; e->hash = k->hash; e->used = 0;
+                        }
+                        memcpy(pd->iidx, c->tidx, sizeof pd->iidx);
+                        pd->nent = c->ntmpl;
+                        c->proto = pd;
+                    }
                 } else c->ntmpl = -1;
             }
             return self;
