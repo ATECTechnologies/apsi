@@ -648,6 +648,8 @@ class Asm:
 
 
 _RIP = os.environ.get("APSI_X64_RIP", "1") == "1"
+_RIP_LOCAL = os.environ.get("APSI_X64_RIP_LOCAL", "1") == "1"
+_RIP_CAST = os.environ.get("APSI_X64_RIP_CAST", "1") == "1"
 _PRESET = os.environ.get("APSI_X64_PRESET", "1") == "1"         # a struct result's fields straight from rax / rdx                # static data addressed from rip
 _ARG_POOL = os.environ.get("APSI_X64_ARG_POOL", "1") == "1"   # a call's argument in any register the call leaves be
 _WPOW = float(os.environ.get("APSI_X64_WPOW", "1"))   # spill weight: uses per (range length ** this)
@@ -1193,8 +1195,9 @@ class FnGen:
 
     def rip_global(self, v):
         """a static (internal) datum of this object, addressed from rip: (symbol, 0)"""
-        if _RIP and _tn(v) == "GlobalVariable" and not getattr(v, "_anx_tls", False) and \
-                getattr(v, "linkage", "") in ("internal", "private") and getattr(v, "initializer", None) is not None:
+        if _RIP and _tn(v) == "GlobalVariable" and not getattr(v, "_anx_tls", False) and (
+                (getattr(v, "linkage", "") in ("internal", "private") and getattr(v, "initializer", None) is not None)
+                or (getattr(v, "_anx_local", False) and _RIP_LOCAL)):   # (or declared anx_local: in the program)
             return v.name, 0
         return None
 
@@ -1242,6 +1245,11 @@ class FnGen:
             return
         for bb in self.fn.blocks:
             for g in bb.instructions:
+                if g.opname == "bitcast" and _tn(g.type) == "PointerType" and _RIP_CAST:
+                    b = self.rip_addr(g.operands[0])          # (C's globals are i8 arrays: a cast first)
+                    if b is not None:
+                        self.ripinfo[id(g)] = b
+                    continue
                 if g.opname != "getelementptr" or (id(g) in self.agep and self.agep[id(g)][1] is not None):
                     continue
                 b = self.rip_addr(g.pointer)
@@ -1269,7 +1277,7 @@ class FnGen:
                 t = u.type
             elif u.opname == "store" and u.operands[1] is k and u.operands[0] is not k:
                 t = u.operands[0].type
-            elif u.opname == "getelementptr" and id(u) in self.ripinfo and u.operands[0] is k:
+            elif u.opname in ("getelementptr", "bitcast") and id(u) in self.ripinfo and u.operands[0] is k:
                 return True
             else:
                 return False
@@ -1277,7 +1285,8 @@ class FnGen:
         for bb in reversed(self.fn.blocks):                   # (users first: a getelementptr of one)
             for g in reversed(bb.instructions):
                 k = id(g)
-                if k in self.ripinfo and all(direct(u, g) and (u.opname != "getelementptr" or id(u) in self.ripskip)
+                if k in self.ripinfo and all(direct(u, g) and (u.opname not in ("getelementptr", "bitcast") or
+                                                               id(u) in self.ripskip)
                                              for u in users.get(k, [])):
                     self.ripskip.add(k)
 

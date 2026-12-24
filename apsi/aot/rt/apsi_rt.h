@@ -4,6 +4,11 @@
 #ifndef APSI_RT_H
 #define APSI_RT_H
 #include <stdint.h>
+#ifdef __ANXC__
+#define A_LOCAL __attribute__((anx_local))   /* the runtime's own data, in the same program: ANX reads it from rip */
+#else
+#define A_LOCAL
+#endif
 #include <stddef.h>
 #include <setjmp.h>
 #include <stdio.h>
@@ -111,7 +116,7 @@ typedef struct { int64_t (*fn)(int64_t *); const char *kinds; } ANLoopVar;
 int a_native_loop(int nvar, const ANLoopVar *vars, int n, AV *a, AV *red);
 int a_tensor_f64_view(AV v, int nd, double **p, int64_t *sh);   /* a host float64 tensor of rank nd: its data */
 int a_gpu_kernels_run(const AGk *const *gs, int n, AV *a, AV rangers, AV *out);   /* rangers: (body, ranger 0, ranger 1, ...) */
-extern char *a_stack_lo; A_CC void a_stack_overflow(void); A_CC void a_stack_rearm(char *p);
+extern A_LOCAL char *a_stack_lo; A_CC void a_stack_overflow(void); A_CC void a_stack_rearm(char *p);
 #define A_STACK_CHECK(p) do { if ((char *)(p) < a_stack_lo) a_stack_overflow(); else if (!a_stack_lo) a_stack_rearm((char *)(p)); } while (0)
 extern int a_perm; A_CC void a_need(int bit, const char *what); A_CC AV a_permissions(void);
 A_CC AV a_as_unit(AV v, const int16_t *dim, const char *text, double scale);
@@ -135,10 +140,10 @@ static inline int a_is(AV v, AKind k) { return v.t == T_OBJ && v.o->kind == k; }
 /* ------------------------------------------------------------------ memory */
 typedef struct AFrame { struct AFrame *prev; int n; AV *slots; const char *name; int pos; int mod; } AFrame;   /* pos: line << 12 | column; mod: the file (0: the program) */
 A_CC void a_modules(const char **files, const char **sources, const unsigned char *internal, int n);
-extern AFrame *a_frame;
+extern A_LOCAL AFrame *a_frame;
 extern int a_unpack_from_dict;
 A_CC int a_exc_matches_named(AV exc, AV cls, const char *name, int pos);
-extern size_t a_allocated, a_threshold, a_dev_since, a_dev_limit;
+extern A_LOCAL size_t a_allocated, a_threshold, a_dev_since, a_dev_limit;
 A_CC void a_gc_now(void);
 static inline void a_gc_safe(void) { if (a_allocated > a_threshold || a_dev_since > a_dev_limit) a_gc_now(); }   /* the safe-point check, inline */
 A_CC void a_gc_full(void);                       /* collect now (the card ran out of memory) */                      /* a safe point: collects when enough was allocated */
@@ -151,11 +156,11 @@ typedef struct AHandler { jmp_buf jb; struct AHandler *prev; AFrame *frame; int 
    to machine code without @native then run their ordinary body too */
 extern int apsi_native_off;
 /* the runtime's own temporaries that must live across a call back into compiled code */
-extern AV *a_tmp; extern int a_ntmp, a_tmpcap;
+extern A_LOCAL AV *a_tmp; extern A_LOCAL int a_ntmp, a_tmpcap;
 #define A_PUSH(v) do { AV a_pv_ = (v); if (a_ntmp >= a_tmpcap) a_overflow(); a_tmp[a_ntmp++] = a_pv_; } while (0)
 A_CC void a_overflow(void);
 #define A_TRY(h) ((h).prev = a_handler, (h).frame = a_frame, (h).ntmp = a_ntmp, (h).noff = apsi_native_off, a_handler = &(h), setjmp((h).jb))
-extern AHandler *a_handler;
+extern A_LOCAL AHandler *a_handler;
 extern AV a_exc;                           /* the exception being raised / handled (an instance) */
 _Noreturn void a_raise(AV exc);
 AV a_with_cause(AV e, AV cause);       /* raise e from cause */
@@ -259,7 +264,7 @@ static inline AV a_callattr(AV o, AV key, int n, AV *args, ADict *kw) {
 }
 A_CC void a_setattrk_x(AV o, AV key, AV v);
 typedef struct { void *c, *k; int64_t i; } ASetIC;
-extern ASetIC a_set_ic[1024];
+extern A_LOCAL ASetIC a_set_ic[1024];
 #define A_RESERVED 254                    /* the tag of a field an object's dict holds a place for, not yet set */
 static inline void a_setattrk(AV o, AV key, AV v) {   /* o.key = v: the place this class keeps key in, inline */
     if (o.t == T_OBJ && o.o->kind == O_INST && key.t == T_OBJ) {
@@ -275,6 +280,25 @@ static inline void a_setattrk(AV o, AV key, AV v) {   /* o.key = v: the place th
         }
     }
     a_setattrk_x(o, key, v);
+}
+A_CC void a_setattrk_at_x(AV o, AV key, AV v, int pos);
+extern A_LOCAL int32_t a_at_ic[4096];
+static inline void a_setattrk_at(AV o, AV key, AV v, int pos) {   /* o.key = v at one place: the entry the place set
+    last time (a_at_ic, shared with a_attrk_at), when o's class has no __setattr__ and no descriptors */
+    if (o.t == T_OBJ && o.o->kind == O_INST) {
+        AInst *s = (AInst *)o.o;
+        if (s->cls->has_descr < 0 && s->cls->has_setattr < 0) {
+            ADict *d = s->attrs; int64_t i = a_at_ic[(unsigned)pos & 4095];
+            if (i < d->nent) {
+                ADEnt *e = &d->e[i];
+                if (e->k.t == key.t && e->k.i == key.i) {
+                    if (e->used) { e->v = v; return; }
+                    if ((uint8_t)e->v.tw == A_RESERVED) { e->v = v; e->used = 1; d->len++; return; }
+                }
+            }
+        }
+    }
+    a_setattrk_at_x(o, key, v, pos);
 }
 A_CC AV a_call_spread(AV f, AV args, AV kw);      /* f(*args, **kw): a tuple/list and a dict (or None) */
 A_CC AV a_inplace_any(int op, AV a, AV b);        /* a op= b: lists and dicts change in place */
@@ -391,7 +415,7 @@ A_CC AV a_cmp_at(int op, AV a, AV b, int pos);
 A_CC AV a_getitem_at_slow(AV o, AV i, int pos);
 A_CC AV a_getitem2_at(AV o, AV i, AV j, int pos);
 A_CC AV a_attrk_at_x(AV o, AV key, int pos);
-extern int32_t a_at_ic[4096];
+extern A_LOCAL int32_t a_at_ic[4096];
 static inline AV a_attrk_at(AV o, AV key, int pos) {   /* o.key at one place: the entry the place found last time, inline */
     if (o.t == T_OBJ && o.o->kind == O_INST) {
         ADict *d = ((AInst *)o.o)->attrs; int64_t i = a_at_ic[(unsigned)pos & 4095];

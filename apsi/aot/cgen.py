@@ -1555,7 +1555,11 @@ class CGen:
         elif isinstance(t, A.Attr):
             v = self.hold(val)
             o = self.expr(t.obj)
-            self.emit(f"a_setattrk({o}, {self.k_str(t.name)}, {v});")
+            ln, cl = getattr(t, "line", 0), getattr(t, "ncol", None) or getattr(t, "col", 0)
+            if ln and cl:                                     # (its place: the entry found there last time)
+                self.emit(f"a_setattrk_at({o}, {self.k_str(t.name)}, {v}, {(ln << 12) | min(cl, 4095)});")
+            else:
+                self.emit(f"a_setattrk({o}, {self.k_str(t.name)}, {v});")
         elif isinstance(t, A.Index):
             v = self.hold(val)
             o = self.hold(self.expr(t.obj))

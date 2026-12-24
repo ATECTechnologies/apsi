@@ -55,6 +55,11 @@
   metaclass, is found when it is compiled: `apsi run` then runs it on the Python host, as before.
 
 ### Faster (measured on a 2-core Xeon at 2.3 GHz, Linux; best of several runs, the machine is noisy)
+- **Fewer instructions in object code** (object tree benchmark under callgrind: 1,973.9M -> 1,825.2M): `o.x = v`
+  remembers per place the entry it set last (as reads do), not a table keyed by class and name; ANX no longer
+  zeroes a local struct whose initializer names every member (every function's AFrame); C's globals (i8 arrays,
+  reached through a cast) and the runtime's own data declared `anx_local` (a_frame, a_allocated, K[], ...) are read
+  and written at [rip + symbol] instead of their address being loaded first.
 - A new object copies its class's ready-made field dict (made once, when the class learns its fields) instead of
   writing each entry: object tree benchmark under callgrind 2,032.1M -> 1,973.9M instructions (new_inst 335 ->
   212 a call, plus a 288-byte memcpy). gemm's KC / MC / NC can be set with -D (no change measured on the Ryzen:

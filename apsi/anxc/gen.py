@@ -191,6 +191,7 @@ class Gen:
             g.linkage = "external"
             g.align = max(o.align, 1)
             g._anx_tls = o.tls and not self.tgt.tls_emul
+            g._anx_local = getattr(o, "rip", False)
             self.gvars[o] = g
             return g
         data = bytearray(size)
@@ -226,6 +227,7 @@ class Gen:
         # for ANX's object writer: the bytes and the addresses in them (target global / function, addend)
         g._anx_data = bytes(data)
         g._anx_tls = o.tls and not self.tgt.tls_emul
+        g._anx_local = getattr(o, "rip", False)
         g._anx_relocs = [(off, ptr._anx_target, getattr(ptr, "_anx_add", 0)) for off, ptr in relocs]
         self.gvars[o] = g
         return g
@@ -646,9 +648,21 @@ class Gen:
             self.store_scalar(self.expr(init.expr), o)
             return
         z = init.expr is None or o.ty.kind == "array"
+        if z and self._every_field(init, o.ty):               # (every member given: no zeroing first; the
+            z = False                                         # padding has no value to keep)
         if z:
             self.zero(p, o.ty.size, o.ty.is_vec())
         self.init_mem(init, o.ty, p, zeroed=z)
+
+    @staticmethod
+    def _every_field(init, ty):
+        """init (in braces) gives every member of struct ty a value of its own (no bit-fields, no nested braces)"""
+        if ty.kind != "struct" or init.expr is not None or not isinstance(init.kids, dict) or ty.is_vec():
+            return False
+        names = [f[0] for f in ty.fields]
+        if not names or any(f[4] is not None or not f[0] for f in ty.fields):
+            return False
+        return all(n in init.kids and init.kids[n] is not None and init.kids[n].expr is not None for n in names)
 
     def init_mem(self, init, ty, p, zeroed=False):
         """zeroed: the memory is all zero already (a zero in the initializer is not stored again: a vector's

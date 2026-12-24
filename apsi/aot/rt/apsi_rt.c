@@ -5271,6 +5271,14 @@ void a_setattrk_x(AV o, AV key, AV v) {
     }
     a_setattr(o, STR(key)->s, v);
 }
+void a_setattrk_at_x(AV o, AV key, AV v, int pos) {   /* a_setattrk, then the entry's index noted for the place */
+    a_setattrk_x(o, key, v);
+    if (o.t == T_OBJ && o.o->kind == O_INST) {
+        ADict *d = ((AInst *)o.o)->attrs;
+        for (int64_t i = 0; i < d->nent && i < 64; i++)
+            if (d->e[i].k.t == key.t && d->e[i].k.i == key.i) { a_at_ic[(unsigned)pos & 4095] = (int32_t)i; return; }
+    }
+}
 AV a_call_spread(AV f, AV args, AV kw) {
     int sp = a_ntmp; A_PUSH(args); A_PUSH(kw);
     AV r = a_call(f, (int)LIST(args)->len, LIST(args)->v, kw.t == T_NONE ? NULL : DICT(kw));

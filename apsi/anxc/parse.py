@@ -25,12 +25,13 @@ class N:
 class Obj:
     """a variable or function"""
     __slots__ = ("name", "ty", "local", "static", "extern", "init", "is_def", "body", "params", "locals",
-                 "inline", "noreturn", "returns_twice", "str_data", "used", "align", "va_obj", "tok", "tls")
+                 "inline", "noreturn", "returns_twice", "str_data", "used", "align", "va_obj", "tok", "tls", "rip")
 
     def __init__(self, name, ty, local=False):
         self.name, self.ty, self.local = name, ty, local
         self.static = self.extern = self.inline = self.noreturn = self.returns_twice = False
         self.tls = False
+        self.rip = False
         self.init = None
         self.is_def = False
         self.body = None
@@ -661,6 +662,8 @@ class Parser:
         o.static = o.static or "static" in st
         o.tls = o.tls or "thread" in st
         o.extern = "extern" in st and not o.is_def
+        if "anx_local" in attrs:                              # (defined in the same program: addressed from rip)
+            o.rip = True
         for a in attrs:
             if isinstance(a, tuple) and a[0] == "aligned":
                 o.align = max(o.align, a[1])

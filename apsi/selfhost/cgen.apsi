@@ -1977,7 +1977,12 @@ fn assign_target(t, val):
     elif K(t, "Attr"):
         let v = hold(val)
         let o = expr(F(t, 0))
-        emit(f"a_setattrk({o}, {k_str(F(t, 1))}, {v});")
+        let nc = F(t, 2)
+        let cl = nc if nc != none and nc != 0 else CL(t)
+        if LN(t) != 0 and cl != none and cl != 0:
+            emit(f"a_setattrk_at({o}, {k_str(F(t, 1))}, {v}, {pos_of(LN(t), cl)});")
+        else:
+            emit(f"a_setattrk({o}, {k_str(F(t, 1))}, {v});")
     elif K(t, "Index"):
         let v = hold(val)
         let o = hold(expr(F(t, 0)))
