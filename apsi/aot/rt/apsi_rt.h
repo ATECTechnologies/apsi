@@ -62,7 +62,8 @@ typedef struct AFunc {
 } AFunc;
 typedef struct AClass { AObj h; AStr *name; struct AClass *base; ADict *attrs; int nfields; AStr **fields; int is_struct; int has_setattr; int has_descr;
                        struct AClass **mro; struct AClass **bases; int nbases; int bkind; int dkind; uint64_t c_epoch; AV c_new, c_init;
-                       int ntmpl; AObj *tmpl[4]; int32_t tidx[8]; ADict *proto; } AClass;   /* tmpl: the fields its objects get, in order (learnt from the first); proto: their dict as a new object's, copied */   /* dkind: descriptor kind + 1 (0: not known yet) */   /* bkind: O_DICT / O_LIST / O_SET for class C(dict) */   /* mro: Python's C3 order, this class first, NULL at the end */
+                       int ntmpl; AObj *tmpl[4]; int32_t tidx[8]; ADict *proto;
+                       ADEnt *bp_e; int32_t *bp_idx; int64_t bp_n, bp_cap, bp_icap; } AClass;   /* bp_*: the same for 5 to 32 fields (entries and index copied) */   /* tmpl: the fields its objects get, in order (learnt from the first); proto: their dict as a new object's, copied */   /* dkind: descriptor kind + 1 (0: not known yet) */   /* bkind: O_DICT / O_LIST / O_SET for class C(dict) */   /* mro: Python's C3 order, this class first, NULL at the end */
 /* each class of c's method resolution order, c first (one base: c, its base, ...; several: C3, as Python) */
 #define A_EACH_CLASS(x, c) for (AClass **x##_p = (c) ? ((AClass *)(c))->mro : NULL, *x = x##_p ? *x##_p : NULL; x; x = *++x##_p)
 typedef struct AInst { AObj h; AClass *cls; ADict *attrs; } AInst;
@@ -283,12 +284,15 @@ static inline void a_setattrk(AV o, AV key, AV v) {   /* o.key = v: the place th
 }
 A_CC void a_setattrk_at_x(AV o, AV key, AV v, int pos);
 extern A_LOCAL int32_t a_at_ic[4096];
+/* a place (line << 12 | column) to its slot: line and column both count (the places of one line, or one column
+   on many lines, do not share a slot) */
+#define A_AT_SLOT(pos) ((((unsigned)(pos) >> 12) * 61u + (unsigned)(pos)) & 4095u)
 static inline void a_setattrk_at(AV o, AV key, AV v, int pos) {   /* o.key = v at one place: the entry the place set
     last time (a_at_ic, shared with a_attrk_at), when o's class has no __setattr__ and no descriptors */
     if (o.t == T_OBJ && o.o->kind == O_INST) {
         AInst *s = (AInst *)o.o;
         if (s->cls->has_descr < 0 && s->cls->has_setattr < 0) {
-            ADict *d = s->attrs; int64_t i = a_at_ic[(unsigned)pos & 4095];
+            ADict *d = s->attrs; int64_t i = a_at_ic[A_AT_SLOT(pos)];
             if (i < d->nent) {
                 ADEnt *e = &d->e[i];
                 if (e->k.t == key.t && e->k.i == key.i) {
@@ -418,7 +422,7 @@ A_CC AV a_attrk_at_x(AV o, AV key, int pos);
 extern A_LOCAL int32_t a_at_ic[4096];
 static inline AV a_attrk_at(AV o, AV key, int pos) {   /* o.key at one place: the entry the place found last time, inline */
     if (o.t == T_OBJ && o.o->kind == O_INST) {
-        ADict *d = ((AInst *)o.o)->attrs; int64_t i = a_at_ic[(unsigned)pos & 4095];
+        ADict *d = ((AInst *)o.o)->attrs; int64_t i = a_at_ic[A_AT_SLOT(pos)];
         if (i < d->nent) {
             ADEnt *e = &d->e[i];
             if (e->used && e->k.t == key.t && e->k.i == key.i && !(e->v.t == T_OBJ && e->v.o->kind == O_INST && ((AInst *)e->v.o)->cls->dkind != 1)) return e->v;
@@ -431,7 +435,7 @@ static inline AV a_attrk_at(AV o, AV key, int pos) {   /* o.key at one place: th
 static inline AV a_attrk_atp(const AV *op, const AV *kp, int pos) {
     AV o = *op;
     if (o.t == T_OBJ && o.o->kind == O_INST) {
-        ADict *d = ((AInst *)o.o)->attrs; int64_t i = a_at_ic[(unsigned)pos & 4095];
+        ADict *d = ((AInst *)o.o)->attrs; int64_t i = a_at_ic[A_AT_SLOT(pos)];
         if (i < d->nent) {
             ADEnt *e = &d->e[i];
             if (e->used && e->k.i == kp->i && e->k.t == kp->t &&
@@ -444,7 +448,7 @@ static inline void a_setattrk_atp(const AV *op, const AV *kp, const AV *vp, int 
     if (op->t == T_OBJ && op->o->kind == O_INST) {
         AInst *s = (AInst *)op->o;
         if ((s->cls->has_descr & s->cls->has_setattr) < 0) {   /* (both known false: -1) */
-            ADict *d = s->attrs; int64_t i = a_at_ic[(unsigned)pos & 4095];
+            ADict *d = s->attrs; int64_t i = a_at_ic[A_AT_SLOT(pos)];
             if (i < d->nent) {
                 ADEnt *e = &d->e[i];
                 if (e->k.i == kp->i && e->k.t == kp->t) {

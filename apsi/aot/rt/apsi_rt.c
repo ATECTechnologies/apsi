@@ -163,6 +163,7 @@ static void mark_obj(AObj *o) {
             AClass *c = (AClass *)o;
             mark_obj((AObj *)c->name);
             for (int i = 0; i < c->ntmpl; i++) mark_obj(c->tmpl[i]);
+            for (int64_t i = 0; i < c->bp_n; i++) mark_obj(c->bp_e[i].k.o);
             for (int i = 0; i < c->nfields; i++) mark_obj((AObj *)c->fields[i]);
             mark_obj((AObj *)c->attrs);
             for (int i = 1; i < c->nbases; i++) mark_obj((AObj *)c->bases[i]);
@@ -205,7 +206,7 @@ static void free_obj(AObj *o) {
         break;
     }
     case O_FUNC: free(((AFunc *)o)->cells); free(((AFunc *)o)->defaults); break;
-    case O_CLASS: free(((AClass *)o)->fields); free(((AClass *)o)->mro); free(((AClass *)o)->bases); free(((AClass *)o)->proto); break;
+    case O_CLASS: free(((AClass *)o)->fields); free(((AClass *)o)->mro); free(((AClass *)o)->bases); free(((AClass *)o)->proto); free(((AClass *)o)->bp_e); free(((AClass *)o)->bp_idx); break;
     case O_GEN: gen_free((struct AGen *)o); break;
     case O_TENSOR: a_tensor_free(o); break;
     default: break;
@@ -438,7 +439,7 @@ void a_dict_set(ADict *d, AV k, AV v) {
     uint64_t h = hash_of(k), slot;
     int64_t i = dict_find(d, k, h, &slot);
     if (i >= 0) { d->e[i].v = v; return; }
-    if (d->len < d->nent && d->nent <= 8)              /* a place held for k (an object's field not yet set) */
+    if (d->len < d->nent && d->nent <= 32)             /* a place held for k (an object's field not yet set) */
         for (int64_t j = 0; j < d->nent; j++) {
             ADEnt *e = &d->e[j];
             if (!e->used && (uint8_t)e->v.tw == A_RESERVED && e->hash == h && a_eq(e->k, k)) {
@@ -616,6 +617,7 @@ AV a_class(const char *name, AV base, int is_struct, int nfields, const char **f
     for (int i = 0; i < nfields; i++) c->fields[i] = STR(a_str(fields[i]));
     return a_obj(c);
 }
+static int _BIGPROTO_ON = 1;
 static AV new_inst(AClass *c) {
     if (c->proto) {                                    /* the dict of a new object of this class, copied whole */
         AInst *s = (AInst *)a_alloc_z(sizeof(AInst) + sizeof(ADict), O_INST, sizeof(AInst) + sizeof(AObj));
@@ -633,6 +635,14 @@ static AV new_inst(AClass *c) {
     fd->cap = 4; fd->e = fd->ie; fd->icap = 8; fd->idx = fd->iidx;
     for (int i = 0; i < 8; i++) fd->iidx[i] = -1;
     s->cls = c; s->attrs = fd;
+    if (c->bp_e) {                                     /* 5 to 32 fields: their entries and index, copied whole */
+        ADEnt *e = (ADEnt *)xmalloc(sizeof(ADEnt) * (size_t)c->bp_cap);
+        int32_t *ix = (int32_t *)xmalloc(sizeof(int32_t) * (size_t)c->bp_icap);
+        memcpy(e, c->bp_e, sizeof(ADEnt) * (size_t)c->bp_n);
+        memcpy(ix, c->bp_idx, sizeof(int32_t) * (size_t)c->bp_icap);
+        fd->e = e; fd->idx = ix; fd->cap = c->bp_cap; fd->icap = c->bp_icap; fd->nent = c->bp_n;
+        a_note_alloc(sizeof(ADEnt) * (size_t)c->bp_cap + sizeof(int32_t) * (size_t)c->bp_icap);
+    }
     if (c->ntmpl > 0) {                                /* places for the fields its objects set, in their order */
         ADict *d = s->attrs;
         for (int j = 0; j < c->ntmpl; j++) {
@@ -3143,7 +3153,32 @@ AV a_call_x(AV f, int n, AV *args, ADict *kw) {
                         pd->nent = c->ntmpl;
                         c->proto = pd;
                     }
-                } else c->ntmpl = -1;
+                } else {
+                    c->ntmpl = -1;
+                    /* 5 to 32 fields, all set, string keys: the entries (as places held) and index, made once */
+                    int big = d->nent > 4 && d->nent <= 32 && d->len == d->nent && d->e != d->ie && _BIGPROTO_ON;
+                    for (int64_t j = 0; big && j < d->nent; j++)
+                        big = a_is(d->e[j].k, O_STR) && ((AStr *)d->e[j].k.o)->hash && d->e[j].hash == ((AStr *)d->e[j].k.o)->hash;
+                    if (big) {
+                        int64_t cap = 8; while (cap < d->nent) cap *= 2;
+                        int64_t icap = 8; while (icap < (d->nent + 1) * 3) icap *= 2;
+                        ADEnt *e = (ADEnt *)malloc(sizeof(ADEnt) * (size_t)cap);
+                        int32_t *ix = (int32_t *)malloc(sizeof(int32_t) * (size_t)icap);
+                        if (e && ix) {
+                            for (int64_t j = 0; j < d->nent; j++) {
+                                e[j].k = d->e[j].k; e[j].hash = d->e[j].hash; e[j].used = 0;
+                                e[j].v.tw = A_RESERVED; e[j].v.i = 0;
+                            }
+                            for (int64_t q = 0; q < icap; q++) ix[q] = -1;
+                            for (int64_t j = 0; j < d->nent; j++) {
+                                uint64_t mask = (uint64_t)(icap - 1), perturb = e[j].hash, p = DPROBE_FIRST(perturb, mask);
+                                while (ix[p] >= 0) DPROBE_NEXT(p, perturb, mask);
+                                ix[p] = (int32_t)j;
+                            }
+                            c->bp_e = e; c->bp_idx = ix; c->bp_n = d->nent; c->bp_cap = cap; c->bp_icap = icap;
+                        } else { free(e); free(ix); }
+                    }
+                }
             }
             return self;
         }
@@ -5232,10 +5267,10 @@ AV a_callattr_any(AV o, AV key, int n, AV *args, ADict *kw) {
     }
     return a_call(a_attrk(o, key), n, args, kw);
 }
-/* an instance's field set: its few fields looked along (a key is the same interned text), a new one added straight
-   into the free room of the small dict (no rehash, no general search) */
+/* an instance's field set: its fields (up to 32) looked along (a key is the same interned text), a new one added
+   straight into the free room of the small dict (no rehash, no general search) */
 static inline int inst_put(ADict *d, AV key, AV v) {
-    if (d->nent > 8 || key.t != T_OBJ || key.o->kind != O_STR) return 0;
+    if (d->nent > 32 || key.t != T_OBJ || key.o->kind != O_STR) return 0;
     AStr *ks = (AStr *)key.o;
     ADEnt *e = d->e, *end = d->e + d->nent;
     uint64_t h = ks->hash;
@@ -5259,7 +5294,7 @@ static inline int inst_put(ADict *d, AV key, AV v) {
 ASetIC a_set_ic[1024];
 static void set_ic_note(AInst *s, AV key) {        /* where key now is in s: the next o.key = v of this class */
     ADict *d = s->attrs;
-    if (key.t != T_OBJ || d->nent > 8) return;
+    if (key.t != T_OBJ || d->nent > 32) return;
     for (int64_t j = 0; j < d->nent; j++)
         if (d->e[j].k.t == T_OBJ && d->e[j].k.o == key.o) {
             ASetIC *ic = &a_set_ic[(((uintptr_t)s->cls >> 4) ^ ((uintptr_t)key.o >> 4)) & 1023];
@@ -5290,7 +5325,7 @@ void a_setattrk_at_x(AV o, AV key, AV v, int pos) {   /* a_setattrk, then the en
     if (o.t == T_OBJ && o.o->kind == O_INST) {
         ADict *d = ((AInst *)o.o)->attrs;
         for (int64_t i = 0; i < d->nent && i < 64; i++)
-            if (d->e[i].k.t == key.t && d->e[i].k.i == key.i) { a_at_ic[(unsigned)pos & 4095] = (int32_t)i; return; }
+            if (d->e[i].k.t == key.t && d->e[i].k.i == key.i) { a_at_ic[A_AT_SLOT(pos)] = (int32_t)i; return; }
     }
 }
 AV a_call_spread(AV f, AV args, AV kw) {
@@ -5445,7 +5480,7 @@ static inline int ic_key_is(ADEnt *e, AV key) {
 A_CC AV a_attrk_at_x(AV o, AV key, int pos) {                   /* a_attrk; the place only for the general path */
     if (a_is(o, O_INST)) {
         AInst *s = (AInst *)o.o; AV v;
-        ADict *d = s->attrs; int32_t *ic = &at_ic[(unsigned)pos & 4095];
+        ADict *d = s->attrs; int32_t *ic = &at_ic[A_AT_SLOT(pos)];
         int64_t i = *ic;
         if (i < d->nent && d->e[i].used && ic_key_is(&d->e[i], key)) {
             v = d->e[i].v;
