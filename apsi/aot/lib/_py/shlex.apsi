@@ -1,0 +1,54 @@
+# Python's shlex for converted programs (native): split, quote, join
+fn split(s, comments=false, posix=true):
+    var out = []
+    var cur = ""
+    var q = ""
+    var have = false
+    var i = 0
+    while i < len(s):
+        let ch = s[i]
+        if q == "'":
+            if ch == "'":
+                q = ""
+            else:
+                cur = cur + ch
+        elif q == "\"":
+            if ch == "\"":
+                q = ""
+            elif ch == "\\" and i + 1 < len(s) and s[i + 1] in "\"\\$`":
+                i += 1
+                cur = cur + s[i]
+            else:
+                cur = cur + ch
+        elif ch == "'" or ch == "\"":
+            q = ch
+            have = true
+        elif ch == "\\" and i + 1 < len(s):
+            i += 1
+            cur = cur + s[i]
+        elif ch == "#" and comments and cur == "":
+            break
+        elif ch == " " or ch == "\t" or ch == "\n":
+            if cur != "" or have:
+                out.append(cur)
+            cur = ""
+            have = false
+        else:
+            cur = cur + ch
+        i += 1
+    if q != "":
+        raise ValueError("No closing quotation")
+    if cur != "" or have:
+        out.append(cur)
+    return out
+fn quote(s):
+    if s == "":
+        return "''"
+    var safe = true
+    for ch in s:
+        if not (ch.isalnum() or ch in "@%+=:,./-_"):
+            safe = false
+    if safe:
+        return s
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+fn join(parts) = " ".join([quote(p) for p in parts])

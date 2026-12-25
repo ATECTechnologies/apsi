@@ -1,0 +1,21 @@
+# Python's platform for converted programs (native)
+let _getenv = __builtin("getenv")
+fn system():
+    let o = _native_info()["os"]
+    return "Windows" if o == "windows" else ("Darwin" if o == "macos" else "Linux")
+fn machine():
+    let a = _native_info().get("arch", "x86_64")
+    if system() == "Windows":
+        return "AMD64" if a == "x86_64" else "ARM64"
+    if a == "arm64":
+        return "arm64" if system() == "Darwin" else "aarch64"
+    return a
+fn node() = _getenv("COMPUTERNAME") or _getenv("HOSTNAME") or "localhost"
+fn release() = ""
+fn version() = ""
+fn processor() = machine()
+fn architecture(executable=none) = ("64bit", "WindowsPE" if system() == "Windows" else "ELF")
+fn python_implementation() = "Apsi"
+fn python_version() = "3.12.0"
+fn platform(aliased=false, terse=false) = f"{system()}-{machine()}"
+fn uname() = record(system=system(), node=node(), release=release(), version=version(), machine=machine())

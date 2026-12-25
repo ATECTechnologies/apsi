@@ -1,0 +1,64 @@
+# Python's shutil for converted programs (native): copyfile, copy, copy2, copyfileobj-free subset, copytree,
+let _getenv = __builtin("getenv")
+# rmtree, move, which, disk_usage-free subset, get_terminal_size
+fn _join(a, b) = b if a == "" else (a + b if a.endswith("/") or a.endswith("\\") else a + "/" + b)
+fn _base(p) = p.replace("\\", "/").rstrip("/").split("/")[-1]
+fn copyfile(src, dst, follow_symlinks=true):
+    __fs("writeb", dst, __fs("readb", src))
+    return dst
+fn copy(src, dst, follow_symlinks=true):
+    let d = _join(dst, _base(src)) if __fs("isdir", dst) else dst
+    copyfile(src, d)
+    return d
+fn copy2(src, dst, follow_symlinks=true) = copy(src, dst)
+fn copymode(src, dst, follow_symlinks=true):
+    pass
+fn copystat(src, dst, follow_symlinks=true):
+    pass
+fn copytree(src, dst, symlinks=false, ignore=none, dirs_exist_ok=false, copy_function=none):
+    if __fs("isdir", dst) and not dirs_exist_ok:
+        raise FileExistsError(f"[Errno 17] File exists: '{dst}'")
+    __fs("mkdir", dst)
+    let names = __fs("list", src)
+    let skip = ignore(src, names) if ignore != none else []
+    for n in names:
+        if n in skip:
+            continue
+        let s = _join(src, n)
+        let d = _join(dst, n)
+        if __fs("isdir", s):
+            copytree(s, d, symlinks, ignore, true)
+        else:
+            copyfile(s, d)
+    return dst
+fn rmtree(path, ignore_errors=false, onerror=none, onexc=none):
+    try:
+        for n in __fs("list", path):
+            let p = _join(path, n)
+            if __fs("isdir", p):
+                rmtree(p, ignore_errors)
+            else:
+                __fs("remove", p)
+        __fs("rmdir", path)
+    except Exception as e:
+        if not ignore_errors:
+            raise e
+fn move(src, dst, copy_function=none):
+    let d = _join(dst, _base(src)) if __fs("isdir", dst) else dst
+    __fs("rename", src, d)
+    return d
+fn which(cmd, mode=none, path=none):
+    let win = _native_info()["os"] == "windows"
+    let p = path if path != none else (_getenv("PATH") or "")
+    let exts = (_getenv("PATHEXT") or ".EXE;.BAT;.CMD").split(";") if win else [""]
+    if "/" in cmd or "\\" in cmd:
+        return cmd if __fs("isfile", cmd) else none
+    for d in p.split(";" if win else ":"):
+        if d == "":
+            continue
+        for e in exts:
+            let full = _join(d, cmd + ("" if cmd.lower().endswith(e.lower()) else e))
+            if __fs("isfile", full):
+                return full
+    return none
+fn get_terminal_size(fallback=(80, 24)) = fallback

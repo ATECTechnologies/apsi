@@ -1,0 +1,323 @@
+# Python's argparse for converted programs (native): ArgumentParser with positional and optional arguments,
+# actions store / store_true / store_false / store_const / append / count / version, type, default, choices,
+# required, nargs (N, ?, *, +), dest, metavar, groups, parse_args, parse_known_args, print_help, error, Namespace
+let SUPPRESS = "==SUPPRESS=="
+let REMAINDER = "..."
+
+class Namespace:
+    fn __init__(self, **kw):
+        for k in kw:
+            setattr(self, k, kw[k])
+    fn __contains__(self, k) = hasattr(self, k)
+    fn __repr__(self) = "Namespace(" + ", ".join([f"{k}={getattr(self, k)!r}" for k in sorted(vars(self))]) + ")"
+
+class ArgumentError(Exception):
+    pass
+
+class _Arg:
+    fn __init__(self, names, kw):
+        self.names = names
+        self.positional = not names[0].startswith("-")
+        self.action = kw.get("action", "store")
+        self.nargs = kw.get("nargs", none)
+        self.const = kw.get("const", none)
+        self.type = kw.get("type", none)
+        self.choices = kw.get("choices", none)
+        self.required = kw.get("required", self.positional and self.nargs not in ["?", "*"])
+        self.help = kw.get("help", "")
+        self.metavar = kw.get("metavar", none)
+        self.version = kw.get("version", none)
+        var d = kw.get("dest", none)
+        if d == none:
+            if self.positional:
+                d = names[0]
+            else:
+                var long = [n for n in names if n.startswith("--")]
+                d = (long[0] if len(long) > 0 else names[0]).lstrip("-")
+            d = d.replace("-", "_")
+        self.dest = d
+        var dflt = kw.get("default", none)
+        if "default" not in kw:
+            if self.action == "store_true":
+                dflt = false
+            elif self.action == "store_false":
+                dflt = true
+        self.default = dflt
+
+    fn takes(self):
+        if self.action in ["store_true", "store_false", "store_const", "count", "help", "version", "append_const"]:
+            return 0
+        return 1
+
+class _Group:
+    fn __init__(self, parser):
+        self.parser = parser
+    fn add_argument(self, *names, **kw) = self.parser.add_argument(*names, **kw)
+    fn add_mutually_exclusive_group(self, required=false) = _Group(self.parser)
+    fn add_argument_group(self, *a, **kw) = _Group(self.parser)
+
+class ArgumentParser:
+    fn __init__(self, prog=none, usage=none, description=none, epilog=none, parents=none, formatter_class=none,
+                 prefix_chars="-", fromfile_prefix_chars=none, argument_default=none, conflict_handler="error",
+                 add_help=true, allow_abbrev=true, exit_on_error=true):
+        self.prog = prog if prog != none else "program"
+        self.description = description
+        self.epilog = epilog
+        self.args = []
+        self.defaults = {}
+        self.subparsers = none
+        if add_help:
+            self.add_argument("-h", "--help", action="help", help="show this help message and exit")
+        if parents != none:
+            for p in parents:
+                for a in p.args:
+                    if a.action != "help":
+                        self.args.append(a)
+
+    fn add_argument(self, *names, **kw):
+        let a = _Arg(list(names), kw)
+        self.args.append(a)
+        return a
+    fn add_mutually_exclusive_group(self, required=false) = _Group(self)
+    fn add_argument_group(self, *a, **kw) = _Group(self)
+    fn set_defaults(self, **kw):
+        for k in kw:
+            self.defaults[k] = kw[k]
+    fn get_default(self, dest):
+        for a in self.args:
+            if a.dest == dest:
+                return a.default
+        return self.defaults.get(dest)
+
+    fn format_usage(self):
+        var parts = [f"usage: {self.prog}"]
+        for a in self.args:
+            if a.action == "help":
+                parts.append("[-h]")
+            elif a.positional:
+                parts.append(a.metavar if a.metavar != none else a.dest)
+            else:
+                let m = "" if a.takes() == 0 else " " + (a.metavar if a.metavar != none else a.dest.upper())
+                parts.append(("" if a.required else "[") + a.names[0] + m + ("" if a.required else "]"))
+        return " ".join(parts) + "\n"
+    fn format_help(self):
+        var s = self.format_usage()
+        if self.description != none:
+            s = s + "\n" + self.description + "\n"
+        let pos = [a for a in self.args if a.positional]
+        let opt = [a for a in self.args if not a.positional]
+        if len(pos) > 0:
+            s = s + "\npositional arguments:\n"
+            for a in pos:
+                s = s + f"  {a.dest:<20} {a.help or ''}\n"
+        if len(opt) > 0:
+            s = s + "\noptions:\n"
+            for a in opt:
+                s = s + f"  {', '.join(a.names):<20} {a.help or ''}\n"
+        if self.epilog != none:
+            s = s + "\n" + self.epilog + "\n"
+        return s
+    fn print_usage(self, file=none):
+        print(self.format_usage(), end="")
+    fn print_help(self, file=none):
+        print(self.format_help(), end="")
+    fn error(self, message):
+        write_err(self.format_usage())
+        write_err(f"{self.prog}: error: {message}\n")
+        exit(2)
+    fn exit(self, status=0, message=none):
+        if message != none:
+            write_err(message)
+        exit(status)
+
+    fn _convert(self, a, v):
+        var x = v
+        if a.type != none:
+            try:
+                x = a.type(v)
+            except Exception:
+                self.error(f"argument {a.names[0]}: invalid value: '{v}'")
+        if a.choices != none and not (x in a.choices):
+            self.error(f"argument {a.names[0]}: invalid choice: '{v}' (choose from {', '.join([str(c) for c in a.choices])})")
+        return x
+
+    fn _find(self, tok):
+        for a in self.args:
+            if not a.positional and tok in a.names:
+                return a
+        var hits = [a for a in self.args if not a.positional and len([n for n in a.names if n.startswith("--") and n.startswith(tok) and tok.startswith("--")]) > 0]
+        return hits[0] if len(hits) == 1 else none
+
+    fn parse_known_args(self, args=none, namespace=none):
+        var argv = list(args) if args != none else list(__argv(true)[1:])
+        let ns = namespace if namespace != none else Namespace()
+        for a in self.args:
+            if a.action != "help" and a.action != "version" and not hasattr(ns, a.dest):
+                setattr(ns, a.dest, a.default)
+        for k in self.defaults:
+            if not hasattr(ns, k):
+                setattr(ns, k, self.defaults[k])
+        if self.subparsers != none:
+            for si in range(len(argv)):
+                if argv[si] in self.subparsers.parsers:
+                    let sub = self.subparsers.parsers[argv[si]]
+                    if self.subparsers.dest != none:
+                        setattr(ns, self.subparsers.dest, argv[si])
+                    let rest = sub.parse_known_args(argv[si + 1:], ns)
+                    argv = argv[0:si] + rest[1]
+                    break
+        var extras = []
+        var positionals = []
+        var seen = set()
+        var i = 0
+        var only_pos = false
+        while i < len(argv):
+            var tok = argv[i]
+            if tok == "--" and not only_pos:
+                only_pos = true
+                i += 1
+                continue
+            if not only_pos and tok.startswith("-") and len(tok) > 1 and not _is_number(tok):
+                var val = none
+                if tok.startswith("--") and "=" in tok:
+                    val = tok[tok.find("=") + 1:]
+                    tok = tok[0:tok.find("=")]
+                let a = self._find(tok)
+                if a == none:
+                    if not tok.startswith("--") and len(tok) > 2 and self._find(tok[0:2]) != none:
+                        val = tok[2:]
+                        tok = tok[0:2]
+                    else:
+                        extras.append(argv[i])
+                        i += 1
+                        continue
+                let b = self._find(tok)
+                seen.add(b.dest)
+                if val != none and b.takes() == 0 and not argv[i].startswith("--"):
+                    argv.insert(i + 1, "-" + val)              # -vv, -xvf: the rest are more flags
+                    val = none
+                if b.action == "help":
+                    self.print_help()
+                    exit(0)
+                if b.action == "version":
+                    print(b.version)
+                    exit(0)
+                if b.action == "store_true":
+                    setattr(ns, b.dest, true)
+                elif b.action == "store_false":
+                    setattr(ns, b.dest, false)
+                elif b.action == "store_const":
+                    setattr(ns, b.dest, b.const)
+                elif b.action == "append_const":
+                    let cur = getattr(ns, b.dest)
+                    setattr(ns, b.dest, (list(cur) if cur != none else []) + [b.const])
+                elif b.action == "count":
+                    let cur = getattr(ns, b.dest)
+                    setattr(ns, b.dest, (cur if cur != none else 0) + 1)
+                else:
+                    var vals = []
+                    if val != none:
+                        vals = [val]
+                    elif b.nargs in ["*", "+"] or (isinstance(b.nargs, int) and b.nargs > 1):
+                        var j = i + 1
+                        while j < len(argv) and not (argv[j].startswith("-") and len(argv[j]) > 1 and not _is_number(argv[j])):
+                            if isinstance(b.nargs, int) and len(vals) == b.nargs:
+                                break
+                            vals.append(argv[j])
+                            j += 1
+                        i = j - 1
+                        if b.nargs == "+" and len(vals) == 0:
+                            self.error(f"argument {tok}: expected at least one argument")
+                    elif b.nargs == "?":
+                        if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                            vals = [argv[i + 1]]
+                            i += 1
+                        else:
+                            setattr(ns, b.dest, b.const)
+                            i += 1
+                            continue
+                    else:
+                        if i + 1 >= len(argv):
+                            self.error(f"argument {tok}: expected one argument")
+                        vals = [argv[i + 1]]
+                        i += 1
+                    let conv = [self._convert(b, v) for v in vals]
+                    let one = conv[0] if (b.nargs == none or b.nargs == "?") and len(conv) == 1 else conv
+                    if b.action == "append":
+                        let cur = getattr(ns, b.dest)
+                        setattr(ns, b.dest, (list(cur) if cur != none else []) + [one])
+                    elif b.action == "extend":
+                        let cur = getattr(ns, b.dest)
+                        setattr(ns, b.dest, (list(cur) if cur != none else []) + list(conv))
+                    else:
+                        setattr(ns, b.dest, one)
+                i += 1
+                continue
+            positionals.append(tok)
+            i += 1
+        var k = 0
+        let pos = [a for a in self.args if a.positional]
+        for pi in range(len(pos)):
+            let a = pos[pi]
+            let left_after = len(pos) - pi - 1
+            if a.nargs in ["*", "+", REMAINDER]:
+                let take = max(0, len(positionals) - k - left_after)
+                let vals = [self._convert(a, v) for v in positionals[k:k + take]]
+                if a.nargs == "+" and len(vals) == 0:
+                    self.error(f"the following arguments are required: {a.dest}")
+                setattr(ns, a.dest, vals if len(vals) > 0 or a.default == none else a.default)
+                k += take
+            elif a.nargs == "?":
+                if k < len(positionals) and len(positionals) - k > left_after:
+                    setattr(ns, a.dest, self._convert(a, positionals[k]))
+                    k += 1
+            elif isinstance(a.nargs, int):
+                setattr(ns, a.dest, [self._convert(a, v) for v in positionals[k:k + a.nargs]])
+                k += a.nargs
+            else:
+                if k < len(positionals):
+                    setattr(ns, a.dest, self._convert(a, positionals[k]))
+                    k += 1
+                    seen.add(a.dest)
+        extras = extras + positionals[k:]
+        let missing = [a.names[0] if not a.positional else a.dest for a in self.args if a.required and not a.positional and not (a.dest in seen)]
+        let missing_pos = [a.dest for a in pos if a.required and a.nargs == none and getattr(ns, a.dest) == none]
+        if len(missing) + len(missing_pos) > 0:
+            self.error("the following arguments are required: " + ", ".join(missing_pos + missing))
+        return (ns, extras)
+
+    fn parse_args(self, args=none, namespace=none):
+        let r = self.parse_known_args(args, namespace)
+        if len(r[1]) > 0:
+            self.error("unrecognized arguments: " + " ".join(r[1]))
+        return r[0]
+
+    fn add_subparsers(self, **kw):
+        self.subparsers = _Subparsers(self, kw.get("dest", none))
+        return self.subparsers
+
+class _Subparsers:
+    fn __init__(self, parent, dest):
+        self.parent = parent
+        self.dest = dest
+        self.parsers = {}
+    fn add_parser(self, name, **kw):
+        let p = ArgumentParser(prog=f"{self.parent.prog} {name}", description=kw.get("description", kw.get("help", none)))
+        self.parsers[name] = p
+        return p
+
+fn _is_number(s):
+    try:
+        float(s)
+        return true
+    except Exception:
+        return false
+
+class HelpFormatter:
+    pass
+class RawDescriptionHelpFormatter:
+    pass
+class RawTextHelpFormatter:
+    pass
+class ArgumentDefaultsHelpFormatter:
+    pass

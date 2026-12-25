@@ -325,6 +325,9 @@
     - zstd 26/26 and libwebp 125/125 (both need the assembly above)
     - brotli 12/12
     - mbedtls 105/110: the rest need settings from Godot's own build
+- Converted Python programs built natively now get Apsi's own `subprocess`, `shutil`, `glob`, `fnmatch`, `platform`,
+  `shlex`, `tempfile`, `uuid` and `argparse`, written in Apsi, so they no longer need Python for these modules.
+  Test programs that use every one of them print the same as Python.
 - `apsi convert` of a folder: a module at the top of the folder is found from every subfolder, as when a build runs
   from the top. godot-master's 132 Python files convert and pass the checker.
 - SQLite `$N` parameters are sent as plain `?` in order (Python 3.14 rejects numbered `?N` with a list).

@@ -1,0 +1,82 @@
+# Python's subprocess for converted programs (native): run, call, check_call, check_output, getoutput,
+# getstatusoutput, CompletedProcess, CalledProcessError, DEVNULL / PIPE / STDOUT. The command runs to its end; its
+# standard output and error come back together (as with stderr=STDOUT).
+let PIPE = -1
+let STDOUT = -2
+let DEVNULL = -3
+
+class CalledProcessError(Exception):
+    fn __init__(self, returncode, cmd, output=none, stderr=none):
+        self.returncode = returncode
+        self.cmd = cmd
+        self.output = output
+        self.stdout = output
+        self.stderr = stderr
+    fn __str__(self) = f"Command '{self.cmd}' returned non-zero exit status {self.returncode}."
+
+class CompletedProcess:
+    fn __init__(self, args, returncode, stdout=none, stderr=none):
+        self.args = args
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+    fn check_returncode(self):
+        if self.returncode != 0:
+            raise CalledProcessError(self.returncode, self.args, self.stdout, self.stderr)
+
+fn _argv(args, shell):
+    if isinstance(args, str):
+        if shell:
+            return ["cmd", "/c", args] if _native_info()["os"] == "windows" else ["/bin/sh", "-c", args]
+        return _split(args)
+    return [str(a) for a in args]
+
+fn _split(s):
+    var out = []
+    var cur = ""
+    var q = ""
+    var have = false
+    for ch in s:
+        if q != "":
+            if ch == q:
+                q = ""
+            else:
+                cur = cur + ch
+        elif ch == "'" or ch == "\"":
+            q = ch
+            have = true
+        elif ch == " " or ch == "\t" or ch == "\n":
+            if cur != "" or have:
+                out.append(cur)
+            cur = ""
+            have = false
+        else:
+            cur = cur + ch
+    if cur != "" or have:
+        out.append(cur)
+    return out
+
+fn run(args, stdout=none, stderr=none, capture_output=false, text=false, check=false, shell=false, cwd=none,
+       input=none, encoding=none, errors=none, env=none, timeout=none, universal_newlines=false):
+    let r = __rt_run(_argv(args, shell))
+    let code = r[0]
+    var out = none
+    if capture_output or stdout == PIPE:
+        out = r[1] if (text or encoding != none or universal_newlines) else r[1].encode()
+    elif stdout != DEVNULL:
+        print(r[1], end="")
+    let res = CompletedProcess(args, code, out, none)
+    if check:
+        res.check_returncode()
+    return res
+
+fn call(args, shell=false, **kw) = run(args, shell=shell).returncode
+fn check_call(args, shell=false, **kw):
+    run(args, shell=shell, check=true)
+    return 0
+fn check_output(args, shell=false, text=false, universal_newlines=false, encoding=none, stderr=none, **kw):
+    return run(args, shell=shell, capture_output=true, check=true, text=text or universal_newlines or encoding != none).stdout
+fn getstatusoutput(cmd):
+    let r = __rt_run(_argv(cmd, true))
+    return (r[0], r[1].rstrip("\n"))
+fn getoutput(cmd) = getstatusoutput(cmd)[1]

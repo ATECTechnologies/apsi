@@ -1,0 +1,95 @@
+# Python's glob for converted programs (native): glob (with **, recursive=true), iglob, escape, has_magic
+fn has_magic(s) = "*" in s or "?" in s or "[" in s
+fn _m(name, pat):
+    if not has_magic(pat):
+        return name == pat
+    return _match(name, pat, 0, 0)
+fn _match(name, pat, i, j):
+    while j < len(pat):
+        let c = pat[j]
+        if c == "*":
+            while j < len(pat) and pat[j] == "*":
+                j += 1
+            if j == len(pat):
+                return true
+            for k in range(i, len(name) + 1):
+                if _match(name, pat, k, j):
+                    return true
+            return false
+        if i >= len(name):
+            return false
+        if c == "?" or c == name[i]:
+            i += 1
+            j += 1
+        elif c == "[":
+            let e = pat.find("]", j + 1)
+            if e < 0 or not (name[i] in pat[j + 1:e]):
+                return false
+            i += 1
+            j = e + 1
+        else:
+            return false
+    return i == len(name)
+fn _join(a, b) = b if a == "" else (a + b if a.endswith("/") else a + "/" + b)
+fn _walk(base, out):
+    out.append(base)
+    let d = base if base != "" else "."
+    for n in __fs("list", d):
+        let p = _join(base, n)
+        if __fs("isdir", p):
+            _walk(p, out)
+fn _expand(base, parts, recursive, out):
+    if len(parts) == 0:
+        if base != "":
+            out.append(base)
+        return
+    let part = parts[0]
+    let rest = parts[1:]
+    let d = base if base != "" else "."
+    if part == "**" and recursive:
+        var dirs = []
+        _walk(base, dirs)
+        for x in dirs:
+            if len(rest) == 0:
+                if x != "":
+                    out.append(x)
+                    if __fs("isdir", x if x != "" else "."):
+                        for n in __fs("list", x):
+                            if not __fs("isdir", _join(x, n)):
+                                out.append(_join(x, n))
+            else:
+                _expand(x, rest, recursive, out)
+        return
+    if not has_magic(part):
+        let p = _join(base, part) if base != "" else part
+        if len(rest) == 0:
+            if __fs("isfile", p) or __fs("isdir", p):
+                out.append(p)
+        elif __fs("isdir", p):
+            _expand(p, rest, recursive, out)
+        return
+    if not __fs("isdir", d):
+        return
+    for n in sorted(__fs("list", d)):
+        if n.startswith(".") and not part.startswith("."):
+            continue
+        if _m(n, part):
+            let p = _join(base, n)
+            if len(rest) == 0:
+                out.append(p)
+            elif __fs("isdir", p):
+                _expand(p, rest, recursive, out)
+fn glob(pathname, root_dir=none, recursive=false, include_hidden=false):
+    let p = pathname.replace("\\", "/")
+    var out = []
+    if p.startswith("/"):
+        _expand("/", [x for x in p[1:].split("/") if x != ""], recursive, out)
+        return [x.replace("//", "/") for x in out]
+    _expand("", [x for x in p.split("/") if x != ""], recursive, out)
+    return out
+fn iglob(pathname, root_dir=none, recursive=false, include_hidden=false) = iter(glob(pathname, root_dir, recursive))
+fn escape(pathname):
+    var out = ""
+    for ch in pathname:
+        out = out + (f"[{ch}]" if ch in "*?[" else ch)
+    return out

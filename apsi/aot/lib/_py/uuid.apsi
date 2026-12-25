@@ -1,0 +1,25 @@
+# Python's uuid for converted programs (native): uuid4 and UUID (str, hex)
+class UUID:
+    fn __init__(self, hex=none, int=none):
+        var h = hex.replace("-", "").replace("{", "").replace("}", "").lower() if hex != none else ""
+        if hex == none and int != none:
+            h = ""
+            var v = int
+            for k in range(32):
+                h = "0123456789abcdef"[v % 16] + h
+                v = v // 16
+        self.hex = h
+    fn __str__(self) = f"{self.hex[0:8]}-{self.hex[8:12]}-{self.hex[12:16]}-{self.hex[16:20]}-{self.hex[20:32]}"
+    fn __repr__(self) = f"UUID('{str(self)}')"
+    fn __eq__(self, o) = isinstance(o, UUID) and o.hex == self.hex
+fn uuid4():
+    var h = ""
+    let rb = [(x if isinstance(x, int) else ord(x)) for x in __random_bytes(16)]
+    for k in range(32):
+        var d = (rb[k // 2] >> (4 * (k % 2))) % 16
+        if k == 12:
+            d = 4
+        if k == 16:
+            d = 8 + d % 4
+        h = h + "0123456789abcdef"[d]
+    return UUID(h)
