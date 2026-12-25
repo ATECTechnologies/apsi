@@ -1213,7 +1213,8 @@ BI(lb_ws_close) {     /* __ws_close(id, code, reason) */
 /* a whole request is in c->in: call the program and queue its answer; returns the bytes the request used, 0: wait for more */
 static size_t http_request(Srv *S, Conn *c) {
     char *end = NULL; size_t hlen = 0;
-    for (size_t i = 3; i < c->inl; i++) if (c->in[i] == '\n' && c->in[i - 1] == '\r' && c->in[i - 2] == '\n' && c->in[i - 3] == '\r') { end = c->in + i + 1; break; }
+    for (char *z = c->inl >= 4 ? memchr(c->in, '\n', c->inl) : NULL; z; z = memchr(z + 1, '\n', c->inl - (size_t)(z + 1 - c->in)))
+        if (z - c->in >= 3 && z[-1] == '\r' && z[-2] == '\n' && z[-3] == '\r') { end = z + 1; break; }   /* (line ends only) */
     if (!end) { if (c->inl > 16384) respond_error(c, 431, "headers too large"); return 0; }
     hlen = (size_t)(end - c->in);
     if (hlen > 16384) { respond_error(c, 431, "headers too large"); return 0; }
@@ -1325,7 +1326,15 @@ static size_t http_request(Srv *S, Conn *c) {
     else {
         AList *t = (AList *)res.o; int status = t->v[0].t == T_INT ? (int)t->v[0].i : 500;
         AV body = t->v[2]; if (!a_is(body, O_STR) && !a_is(body, O_BYTES)) body = a_to_str(body); A_PUSH(body);   /* (bytes as they are) */
-        char line[160]; int k = snprintf(line, sizeof line, "HTTP/1.1 %d %s\r\n", status, reason(status)); out_add(c, line, (size_t)k);
+        char line[160]; int k;
+        {   /* "HTTP/1.1 200 OK\r\n" without printf (every response) */
+            const char *rs = reason(status); size_t rl = strlen(rs);
+            memcpy(line, "HTTP/1.1 ", 9); k = 9;
+            if (status >= 100 && status <= 999) { line[k++] = (char)('0' + status / 100); line[k++] = (char)('0' + status / 10 % 10); line[k++] = (char)('0' + status % 10); }
+            else k += snprintf(line + k, 16, "%d", status);
+            line[k++] = ' '; if (rl > 120) rl = 120; memcpy(line + k, rs, rl); k += (int)rl; line[k++] = '\r'; line[k++] = '\n';
+        }
+        out_add(c, line, (size_t)k);
         AV hs = t->v[1];
         if (a_is(hs, O_DICT)) {       /* the response's own headers as a dict, then the server's defaults it lacks */
             ADict *d = (ADict *)hs.o;
@@ -1356,7 +1365,14 @@ static size_t http_request(Srv *S, Conn *c) {
                 AV pr = ((AList *)hs.o)->v[i]; if ((a_is(pr, O_LIST) || a_is(pr, O_TUPLE)) && ((AList *)pr.o)->len == 2 && a_is(((AList *)pr.o)->v[0], O_STR) && !strcmp(STR(((AList *)pr.o)->v[0])->s, "X-Apsi-WS-Id")) idv = ((AList *)pr.o)->v[1]; }
             c->wsid = idv.t == T_INT ? idv.i : atoll(a_is(idv, O_STR) ? STR(idv)->s : "0");
         } else {
-        k = snprintf(line, sizeof line, "Content-Length: %lld\r\nConnection: %s\r\n\r\n", (long long)STR(body)->len, keep ? "keep-alive" : "close");
+        {   /* Content-Length and Connection without printf */
+            char dg[24]; int nd = 0; unsigned long long L = (unsigned long long)STR(body)->len;
+            do { dg[nd++] = (char)('0' + L % 10); L /= 10; } while (L);
+            memcpy(line, "Content-Length: ", 16); k = 16;
+            while (nd) line[k++] = dg[--nd];
+            const char *cv = keep ? "\r\nConnection: keep-alive\r\n\r\n" : "\r\nConnection: close\r\n\r\n";
+            size_t cl = strlen(cv); memcpy(line + k, cv, cl); k += (int)cl;
+        }
         out_add(c, line, (size_t)k); if (!head_only) out_add(c, STR(body)->s, (size_t)STR(body)->len);
         c->state = C_WRITE; c->close_after |= !keep;
         }
