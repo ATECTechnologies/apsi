@@ -1418,9 +1418,18 @@ AV a_format(AV v, const char *spec) {
     }
     return sb_done(&b);
 }
-static inline int ndigits_u64(uint64_t u) { int d = 1; while (u >= 10) { u /= 10; d++; } return d; }
-static inline void put_digits(char *end, uint64_t u) {   /* the digits of u, written backwards from end */
-    do { *--end = (char)('0' + u % 10); u /= 10; } while (u);
+static inline int ndigits_u64(uint64_t u) {      /* (comparisons, no division) */
+    int d = 1;
+    while (u >= 10000) { u /= 10000; d += 4; }
+    return d + (u >= 10) + (u >= 100) + (u >= 1000);
+}
+static const char a_d2[201] = "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+                              "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+                              "8081828384858687888990919293949596979899";
+static inline void put_digits(char *end, uint64_t u) {   /* the digits of u, written backwards from end, two at a time */
+    while (u >= 100) { uint64_t q = u / 100; unsigned r = (unsigned)(u - q * 100); u = q; end -= 2; end[0] = a_d2[2 * r]; end[1] = a_d2[2 * r + 1]; }
+    if (u >= 10) { end -= 2; end[0] = a_d2[2 * u]; end[1] = a_d2[2 * u + 1]; }
+    else *--end = (char)('0' + u);
 }
 static AV concat_small(int n, AV *parts) {     /* (the usual f"item-{i}": no buffers, digits written in place) */
     {
@@ -1445,7 +1454,12 @@ static AV concat_small(int n, AV *parts) {     /* (the usual f"item-{i}": no buf
                 if (v < 0) *w = '-';
                 put_digits(w + dl[i], v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v);
                 w += dl[i];
-            } else { AStr *t = STR(parts[i]); memcpy(w, t->s, (size_t)t->len); w += t->len; }
+            } else {
+                AStr *t = STR(parts[i]); int64_t m = t->len;
+                if (m <= 16) for (int64_t k = 0; k < m; k++) w[k] = t->s[k];     /* (short pieces: no call) */
+                else memcpy(w, t->s, (size_t)m);
+                w += m;
+            }
         }
         *w = 0; o->len = total; o->nchars = chars; o->ascii = ascii; o->hash = 0;
         return a_obj(o);
