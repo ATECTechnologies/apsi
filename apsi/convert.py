@@ -290,6 +290,7 @@ class Converter:
         self.cur_class = None
         self.pre = []                          # statements to emit before the current statement
         self.lazy_py = {}                      # python modules imported but only loaded when used
+        self.local_imports = {}                # name -> the .apsi path of a module of the program (converted too)
         self.in_comprehension = False
         # PyTorch programs: models, losses, optimizers and training steps become native Apsi first
         from .convert_torch import rewrite, APSI
@@ -347,22 +348,54 @@ class Converter:
         for u in sorted(self.uses):
             head.append(f"use {u} as {u}" if u in ("linalg", "sci", "layers", "parallel", "data", "nn", "models", "torch")
                         else f"use {u}")
+        for name, path in sorted(self.local_imports.items()):
+            head.append(f'import "{path}" as {name}')
         for alias, mod in sorted(self.pyimports.items()):
             from .interop import PURE_MODULES
             head.append(f'let {alias} = pyimport("{mod}")' + ("" if mod in PURE_MODULES else "   # needs --allow-python"))
-        if len(head) > 1 or self.uses or self.pyimports:
+        if len(head) > 1 or self.uses or self.pyimports or self.local_imports:
             head.append("")
         return "\n".join(head + body_lines).rstrip() + "\n"
 
     # ------------------------------------------------------------ imports
+    def _local_path(self, mod):
+        """the .apsi path (from this file) of a module of the program: next to it, or at the top of the converted
+        folder (as a build that runs from there imports it); None for anything else"""
+        if not mod or self.filename.startswith("<"):
+            return None
+        from .pyconvert import PROJECT_ROOTS
+        here = os.path.dirname(os.path.abspath(self.filename))
+        rel = mod.replace(".", os.sep)
+        for base in [here] + [r for r in PROJECT_ROOTS if here.startswith(os.path.abspath(r) + os.sep)]:
+            for cand in (rel + ".py", os.path.join(rel, "__init__.py")):
+                full = os.path.join(base, cand)
+                if os.path.exists(full) and os.path.abspath(full) != os.path.abspath(self.filename):
+                    return os.path.relpath(full[:-3] + ".apsi", here).replace(os.sep, "/")
+        return None
+
     def _collect_imports(self, body):
         for s in ast.walk(ast.Module(body=body, type_ignores=[])):
             if isinstance(s, ast.Import):
                 for a in s.names:
+                    lp = self._local_path(a.name) if "." not in a.name or a.asname else None
+                    if lp is not None:                     # a module of the program: its Apsi version
+                        local = self._safe(a.asname or a.name)
+                        self.local_imports[local] = lp
+                        self.alias[a.asname or a.name] = "__apsi__." + local
+                        continue
                     local = a.asname or a.name.split(".")[0]
                     self.alias[local] = a.name if a.asname else a.name.split(".")[0]
                     if not self._native(a.name):
                         self.lazy_py[local] = (a.name if a.asname else a.name.split(".")[0], s)
+            elif isinstance(s, ast.ImportFrom) and s.module and not s.level and self._local_path(s.module):
+                lp = self._local_path(s.module)
+                mname = "_m_" + s.module.replace(".", "_")
+                self.local_imports[mname] = lp
+                for a in s.names:
+                    if a.name == "*":
+                        self.warn(s, f"'from {s.module} import *' — names are resolved one by one")
+                        continue
+                    self.alias[a.asname or a.name] = f"__apsi__.{mname}.{a.name}"
             elif isinstance(s, ast.ImportFrom) and s.module:
                 for a in s.names:
                     if a.name == "*":
@@ -1190,8 +1223,9 @@ class Converter:
         alias = self._safe(root_mod.replace(".", "_")) + ("_py" if root_mod in ("numpy", "math", "random", "torch",
                                                                                 "json", "time", "os", "sys") else "")
         self.pyimports[alias] = root_mod
-        self.warn(node, f"{full} has no Apsi equivalent: it is called through pyimport(\"{root_mod}\") "
-                        f"(run with --allow-python)")
+        if not _shim_has(root_mod, parts[1:]):
+            self.warn(node, f"{full} has no Apsi equivalent: it is called through pyimport(\"{root_mod}\") "
+                            f"(run with --allow-python)")
         return ".".join([alias] + parts[1:])
 
     def _use_py(self, alias):
@@ -1200,7 +1234,7 @@ class Converter:
             mod, node = self.lazy_py[key]
             self.pyimports[self._safe(alias)] = mod
             from .interop import PURE_MODULES
-            if mod in PURE_MODULES:
+            if mod in PURE_MODULES or _shim_has(mod, []):
                 return
             self.warn(node, f"'{mod}' has no Apsi equivalent: it is loaded with pyimport() — run with "
                             f"--allow-python (libraries that reach the network or the system need --allow-python=all)")
@@ -1644,6 +1678,32 @@ def _postprocess(text):
     return text
 
 
+_SHIMS = {}
+
+
+def _shim_has(mod, attrs):
+    """the module (and attribute) Apsi's own lib/_py modules give native programs (aot/cgen.py PY_NATIVE): the
+    converted pyimport() then becomes Apsi code when the program is built, with no Python"""
+    from .aot.cgen import PY_NATIVE
+    path = PY_NATIVE.get(mod)
+    if path is None or not path.startswith("_py/"):
+        return False
+    if not attrs:
+        return True
+    if path not in _SHIMS:
+        f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aot", "lib", path + ".apsi")
+        try:
+            with open(f, encoding="utf-8") as fh:
+                _SHIMS[path] = fh.read()
+        except OSError:
+            _SHIMS[path] = ""
+    src = _SHIMS[path]
+    name = attrs[0]
+    if mod == "os" and name == "path" and len(attrs) > 1:
+        return re.search(r"^    fn " + re.escape(attrs[1]) + r"\b", src, re.M) is not None
+    return re.search(r"^(?:fn|let|var|class) " + re.escape(name) + r"\b", src, re.M) is not None
+
+
 def convert_source(source, filename="<python>"):
     c = Converter(source, filename)
     out = c.convert()
@@ -1680,7 +1740,42 @@ def idiomatic_blockers(tree):
     def add(node, why):
         out.append((getattr(node, "lineno", 1), why))
 
+    own_classes = {n.name for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
     for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler) and node.type is not None:
+            kinds = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
+            for k in kinds:
+                if isinstance(k, ast.Attribute) or (isinstance(k, ast.Name) and k.id not in _EXC_BASES and
+                                                    k.id not in own_classes):
+                    add(node, f"catching {_dotted(k) or 'an error'} (an error kind from a library)")
+                    break
+        if isinstance(node, ast.Name) and node.id in ("SystemExit", "KeyboardInterrupt", "GeneratorExit",
+                                                       "BaseException"):
+            add(node, f"{node.id} (Python's own exit / interrupt exceptions)")
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for it in node.items:
+                if _is_open(it.context_expr):
+                    mode = ""
+                    if len(it.context_expr.args) > 1 and isinstance(it.context_expr.args[1], ast.Constant):
+                        mode = str(it.context_expr.args[1].value)
+                    for kw in it.context_expr.keywords:
+                        if kw.arg == "mode" and isinstance(kw.value, ast.Constant):
+                            mode = str(kw.value.value)
+                    if "b" in mode:
+                        add(node, "a file opened in binary mode")
+                    if isinstance(it.optional_vars, ast.Name):
+                        fv = it.optional_vars.id
+                        parents = {}
+                        for x in ast.walk(node):
+                            for ch in ast.iter_child_nodes(x):
+                                parents[id(ch)] = x
+                        for x in ast.walk(node):
+                            if isinstance(x, ast.Name) and x.id == fv and x is not it.optional_vars:
+                                par = parents.get(id(x))
+                                if not (isinstance(par, ast.Attribute) and par.value is x) and \
+                                        not (isinstance(par, ast.For) and par.iter is x):
+                                    add(x, f"the file object '{fv}' used as a value")
+                                    break
         if isinstance(node, ast.Match):
             add(node, "a match statement")
         elif isinstance(node, (ast.AsyncFunctionDef, ast.Await, ast.AsyncFor, ast.AsyncWith)):

@@ -1,5 +1,10 @@
 # Python's tempfile for converted programs (native): gettempdir, mkdtemp, mkstemp, NamedTemporaryFile-free subset,
-let _getenv = __builtin("getenv")
+let _getenv0 = __builtin("getenv")
+fn _getenv(k):
+    try:                                     # (no --allow-env: as if it were not set)
+        return _getenv0(k)
+    except Exception:
+        return none
 # TemporaryDirectory (a context manager)
 fn gettempdir():
     if _native_info()["os"] == "windows":

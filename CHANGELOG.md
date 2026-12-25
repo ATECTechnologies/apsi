@@ -330,6 +330,11 @@
   Test programs that use every one of them print the same as Python.
 - `apsi convert` of a folder: a module at the top of the folder is found from every subfolder, as when a build runs
   from the top. godot-master's 132 Python files convert and pass the checker.
+- `apsi convert --idiomatic` writes plain Apsi (no `use pycompat`) for more programs, and falls back to Python's exact
+  semantics where plain Apsi would differ: Python's exit / interrupt exceptions, error kinds from libraries, files
+  opened in binary mode, a file object passed as a value. The program's own modules become `import "x.apsi"`. A call
+  into a module that Apsi has its own version of no longer counts as a place to review. On godot-master: 104 of 132
+  files plain Apsi, all 132 pass the checker, review notes 423 -> 145.
 - SQLite `$N` parameters are sent as plain `?` in order (Python 3.14 rejects numbered `?N` with a list).
 - The CPU report reads AVX2 / AVX-512 with cpuid on every Windows version.
 - docs/PINN.md: low-precision training with float64 refinement (`precision="bf16"`, `refine`, `stages`).

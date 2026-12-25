@@ -1,5 +1,10 @@
 # Python's platform for converted programs (native)
-let _getenv = __builtin("getenv")
+let _getenv0 = __builtin("getenv")
+fn _getenv(k):
+    try:                                     # (no --allow-env: as if it were not set)
+        return _getenv0(k)
+    except Exception:
+        return none
 fn system():
     let o = _native_info()["os"]
     return "Windows" if o == "windows" else ("Darwin" if o == "macos" else "Linux")

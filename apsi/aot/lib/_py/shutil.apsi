@@ -1,5 +1,10 @@
 # Python's shutil for converted programs (native): copyfile, copy, copy2, copyfileobj-free subset, copytree,
-let _getenv = __builtin("getenv")
+let _getenv0 = __builtin("getenv")
+fn _getenv(k):
+    try:                                     # (no --allow-env: as if it were not set)
+        return _getenv0(k)
+    except Exception:
+        return none
 # rmtree, move, which, disk_usage-free subset, get_terminal_size
 fn _join(a, b) = b if a == "" else (a + b if a.endswith("/") or a.endswith("\\") else a + "/" + b)
 fn _base(p) = p.replace("\\", "/").rstrip("/").split("/")[-1]
