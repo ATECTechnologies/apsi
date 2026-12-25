@@ -29,8 +29,40 @@ class CheckError(NativeError):
         self.err, self.src, self.path = err, src, path
 
 
+def _check_mark(src, path):
+    """where a passed check of this source is noted: the source, Apsi's version, and the name, size and time of
+    every .apsi file beside it (what it may import) - any change checks again"""
+    import hashlib
+    from .. import __version__
+    h = hashlib.sha256(src.encode("utf-8", "surrogatepass") + b"\0" + __version__.encode())
+    d = os.path.dirname(os.path.abspath(path))
+    try:
+        for f in sorted(os.listdir(d)):
+            if f.endswith(".apsi"):
+                st = os.stat(os.path.join(d, f))
+                h.update(f"{f}|{st.st_size}|{st.st_mtime_ns}".encode())
+    except OSError:
+        return None
+    return os.path.join(_cache_root(), "checked", h.hexdigest()[:32])
+
+
 def check(src, path):
-    """The checker runs first, as for apsi run: a built program has no check errors."""
+    """The checker runs first, as for apsi run: a built program has no check errors. A source that passed before,
+    unchanged with the files beside it, is not checked again (the checker loads the interpreter: most of a cached
+    build's time)."""
+    mark = _check_mark(src, path)
+    if mark is not None and os.path.isfile(mark):
+        return
+    _check(src, path)
+    if mark is not None:
+        try:
+            os.makedirs(os.path.dirname(mark), exist_ok=True)
+            open(mark, "w").close()
+        except OSError:
+            pass
+
+
+def _check(src, path):
     from ..checker import Checker
     from ..errors import ApsiError
     from ..interpreter import Interpreter, CheckFailed

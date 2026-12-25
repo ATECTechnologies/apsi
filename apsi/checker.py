@@ -10,7 +10,6 @@ from . import ast as A
 from .errors import TypeCheckError, UnitError, NameErr, ParseError, LexError, did_you_mean
 from .units import Dim, DIMLESS, DIM_NAMES, dim_name
 from .parser import parse
-from . import ops
 
 ZERO = "ZERO"          # literal 0: compatible with any unit in + and -
 
@@ -99,7 +98,7 @@ class Checker:
             return Info(None, False, None, "builtin")
         if name in self.builtins:
             v = self.builtins[name]
-            return Info(ops.dim_of(v) if not callable(v) else None, False, None, "builtin")
+            return Info(_dim_of(v) if not callable(v) else None, False, None, "builtin")
         if node is not None and not self.pyc:
             # Python-mode programs keep Python's rule: an unknown name is a NameError when (and if) it runs
             from .errors import did_you_mean
@@ -545,7 +544,7 @@ class Checker:
             names = {k: "builtin" for k in members}
 
             def dim(k):
-                return ops.dim_of(members[k]) if not callable(members[k]) else None
+                return _dim_of(members[k]) if not callable(members[k]) else None
         if s.names is not None:
             return self._decl_names(s, names, s.path, sc, dim)
         if s.alias or s.py:
@@ -1002,4 +1001,9 @@ def is_python_mode(prog):
 
 
 import builtins as _bi  # noqa: E402
+
+
+def _dim_of(v):                        # (apsi.ops loads NumPy: only when a builtin's value is looked at)
+    from . import ops
+    return ops.dim_of(v)
 _PY_EXC = {k for k, v in vars(_bi).items() if isinstance(v, type) and issubclass(v, BaseException)}

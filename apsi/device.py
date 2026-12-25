@@ -70,6 +70,40 @@ def resolve_precision(want=None, device="cpu", training=False):
     return w
 
 
+def _win_cpuid7(k32):
+    """cpuid leaf 7's ebx (AVX2: bit 5, AVX-512F: bit 16) on 64-bit x86 Windows, from 30 bytes of machine code in a
+    page of its own (IsProcessorFeaturePresent does not know AVX2 on older Windows 10); None elsewhere or on failure."""
+    import ctypes
+    import platform
+    if platform.machine().lower() not in ("amd64", "x86_64") or ctypes.sizeof(ctypes.c_void_p) != 8:
+        return None
+    code = bytes([0x53, 0x89, 0xC8, 0x49, 0x89, 0xD0, 0x31, 0xC9, 0x0F, 0xA2, 0x41, 0x89, 0x00, 0x41, 0x89, 0x58, 0x04,
+                  0x41, 0x89, 0x48, 0x08, 0x41, 0x89, 0x50, 0x0C, 0x5B, 0xC3])   # cpuid(rcx) -> [rdx] eax ebx ecx edx
+    try:
+        k32.VirtualAlloc.restype = ctypes.c_void_p
+        k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
+        k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+        mem = k32.VirtualAlloc(None, 4096, 0x3000, 0x04)          # MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE
+        if not mem:
+            return None
+        try:
+            ctypes.memmove(mem, code, len(code))
+            old = ctypes.c_ulong(0)
+            if not k32.VirtualProtect(ctypes.c_void_p(mem), ctypes.c_size_t(4096), 0x20, ctypes.byref(old)):  # EXECUTE_READ
+                return None
+            fn = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32))(mem)
+            out = (ctypes.c_uint32 * 4)()
+            fn(0, out)
+            if out[0] < 7:
+                return 0
+            fn(7, out)
+            return int(out[1])
+        finally:
+            k32.VirtualFree(ctypes.c_void_p(mem), 0, 0x8000)          # MEM_RELEASE
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def _windows_cpu():
     """Windows has no /proc: the vector unit from IsProcessorFeaturePresent, the rated clock from the registry and
     the physical cores from GetLogicalProcessorInformation. Returns (flags, GHz or None, cores or None)."""
@@ -77,10 +111,17 @@ def _windows_cpu():
     flags, ghz, cores = "", None, None
     try:
         k32 = ctypes.windll.kernel32
-        if k32.IsProcessorFeaturePresent(40):                # PF_AVX2_INSTRUCTIONS_AVAILABLE
-            flags += " avx2"
-        if k32.IsProcessorFeaturePresent(41):                # PF_AVX512F_INSTRUCTIONS_AVAILABLE
-            flags += " avx512f"
+        leaf7 = _win_cpuid7(k32)
+        if leaf7 is not None:                                # (the processor's own answer: every Windows version)
+            if leaf7 & (1 << 5):
+                flags += " avx2"
+            if leaf7 & (1 << 16):
+                flags += " avx512f"
+        else:
+            if k32.IsProcessorFeaturePresent(40):            # PF_AVX2_INSTRUCTIONS_AVAILABLE (newer Windows only)
+                flags += " avx2"
+            if k32.IsProcessorFeaturePresent(41):            # PF_AVX512F_INSTRUCTIONS_AVAILABLE
+                flags += " avx512f"
         n = ctypes.c_ulong(0)
         k32.GetLogicalProcessorInformation(None, ctypes.byref(n))
         size = 32 if ctypes.sizeof(ctypes.c_void_p) == 8 else 24
@@ -101,6 +142,11 @@ def _windows_cpu():
     except OSError:
         pass
     return flags, ghz, cores
+
+
+def _arm():
+    import platform
+    return platform.machine().lower() in ("arm64", "aarch64") or platform.machine().lower().startswith("arm")
 
 
 def cpu_report():
@@ -124,7 +170,8 @@ def cpu_report():
     cores = None
     if os.name == "nt":
         flags, ghz, cores = _windows_cpu()
-    lanes, simd = (16, "AVX-512") if " avx512f" in flags else ((8, "AVX2/FMA") if " avx2" in flags else (4, "SSE/NEON"))
+    lanes, simd = (16, "AVX-512") if " avx512f" in flags else ((8, "AVX2/FMA") if " avx2" in flags else
+                                                                     (4, "NEON" if _arm() else "SSE2"))
     if cores is None:
         cores = max(1, threads // 2) if " ht" in flags else threads
     peak = cores * lanes * 2 * 2 * ghz if ghz else None

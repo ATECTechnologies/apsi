@@ -103,13 +103,19 @@ _QMARK = {}
 
 
 def _qmark(sql):
-    """$1 placeholders as SQLite's ?1, remembered per statement."""
+    """$1 placeholders as plain ? and the order the parameters go in (sqlite3 deprecates numbered ?1 with a
+    sequence: an error from Python 3.14), remembered per statement. Returns (sql, order) - order None for no $."""
     if "$" not in sql:
-        return sql
+        return sql, None
     out = _QMARK.get(sql)
     if out is None:
         import re
-        out = re.sub(r"\$(\d+)", r"?\1", sql)
+        order = []
+
+        def one(m):
+            order.append(int(m.group(1)) - 1)
+            return "?"
+        out = (re.sub(r"\$(\d+)", one, sql), order)
         if len(_QMARK) < 1024:
             _QMARK[sql] = out
     return out
@@ -807,7 +813,12 @@ class SQLite:
 
     def _run(self, sql, params):
         import sqlite3
-        sql = _qmark(sql)
+        sql, order = _qmark(sql)
+        if order is not None:
+            params = list(params or ())
+            if any(i >= len(params) for i in order):
+                raise DatabaseError(f"the statement uses ${max(order) + 1}, but {len(params)} parameter(s) were given")
+            params = [params[i] for i in order]
         with self._lock:
             try:
                 cur = self.c.execute(sql, params)

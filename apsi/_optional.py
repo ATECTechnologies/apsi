@@ -88,10 +88,11 @@ def install():
     """the stand-in, when NumPy is not installed (returns True then)"""
     if "numpy" in sys.modules:
         return getattr(sys.modules["numpy"], "__apsi_stand_in__", False)
-    try:
-        import numpy  # noqa: F401
-        return False
-    except ImportError:
+    try:                                              # (found, not imported: apsi build / run start faster)
+        import importlib.util
+        if importlib.util.find_spec("numpy") is not None:
+            return False
+    except (ImportError, ValueError):
         pass
     root = _module("numpy")
     root.__path__ = []

@@ -9,7 +9,13 @@ import re
 from fractions import Fraction
 from functools import lru_cache
 
-import numpy as np
+class _LazyNumpy:                     # NumPy is loaded on first use (apsi build / run never use it here)
+    def __getattr__(self, k):
+        import numpy
+        return getattr(numpy, k)
+
+
+np = _LazyNumpy()
 
 from .errors import UnitError
 
