@@ -55,6 +55,10 @@
   metaclass, is found when it is compiled: `apsi run` then runs it on the Python host, as before.
 
 ### Faster (measured on a 2-core Xeon at 2.3 GHz, Linux; best of several runs, the machine is noisy)
+- **Matrix products of medium size use every core properly.** The worker threads wait awake for about 0.1 ms
+  before they sleep, so back-to-back products no longer pay a wake-up each time. On the owner's Ryzen 5 5500
+  (Linux VM, 4 cores, same session), 128 x 128 went from 39.8 to 93.0-106.4 GFLOP/s in float64 and from 52.4-63.1 to
+  167.4-231.0 in float32. NumPy (OpenBLAS) in the same session: 48.6 and 91.3. Other sizes are unchanged.
 - **Objects with 5 to 32 fields** get their field table copied from the class, and attribute sites no longer
   share inline-cache slots when they sit in the same column on different lines. A 10-field `__init__` run 100,000
   times no longer spends 235.5M + 138.0M instructions in the slow attribute-set paths; the web server benchmark went

@@ -43,6 +43,16 @@ static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER; static pthread_con
 #define WAIT(cv) pthread_cond_wait(&(cv), &pool_lock)
 #define WAKE_ALL(cv) pthread_cond_broadcast(&(cv))
 #endif
+#if defined(__ANXC__) && defined(__x86_64__)
+#define POOL_PAUSE() __builtin_anx_pause()
+#elif defined(__x86_64__) && defined(__GNUC__)
+#define POOL_PAUSE() __builtin_ia32_pause()
+#else
+#define POOL_PAUSE() ((void)0)
+#endif
+#ifndef POOL_SPIN
+#define POOL_SPIN 20000          /* pause loops (about 50-100 us) a thread waits awake before it sleeps: products in a */
+#endif                           /* row (a training step, a benchmark) find the helpers awake, with no wake-up cost */
 static void pool_work(void) {
     for (;;) {
         int64_t t = __atomic_fetch_add(&pool_next, 1, __ATOMIC_ACQ_REL);
@@ -66,6 +76,7 @@ static void *pool_thread(void *p)
     setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 5);
 #endif
     for (;;) {
+        for (int s = 0; s < POOL_SPIN && __atomic_load_n(&pool_gen, __ATOMIC_ACQUIRE) == seen; s++) POOL_PAUSE();
         LOCK();
         while (pool_gen == seen) WAIT(pool_cv);
         seen = pool_gen;
@@ -113,10 +124,12 @@ void a_parallel(PoolFn fn, void *ctx, int64_t ntasks) {
     LOCK();
     pool_fn = fn; pool_ctx = ctx; pool_ntasks = ntasks; pool_done = 0;
     __atomic_store_n(&pool_next, 0, __ATOMIC_RELEASE);
-    pool_gen++;
+    __atomic_store_n(&pool_gen, pool_gen + 1, __ATOMIC_RELEASE);   /* (after the work's fields: a spinning helper
+                                                                      that sees it sees them) */
     WAKE_ALL(pool_cv);
     UNLOCK();
     pool_work();
+    for (int s = 0; s < POOL_SPIN && __atomic_load_n(&pool_done, __ATOMIC_ACQUIRE) < ntasks; s++) POOL_PAUSE();
     LOCK();
     while (__atomic_load_n(&pool_done, __ATOMIC_ACQUIRE) < ntasks) WAIT(pool_cv_done);
     UNLOCK();
