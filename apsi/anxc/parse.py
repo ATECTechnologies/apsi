@@ -716,6 +716,7 @@ class Parser:
                 ty = self.vector_attr(ty, dattrs)
                 if "typedef" in st:
                     self.declare(name, ("typedef", ty))
+                    _name_anon(ty, name)
                 elif ty.kind == "func":
                     fn = self.function(ty, name, st | {a for a in dattrs if isinstance(a, str)}, first)
                     if fn == "body":
@@ -970,6 +971,7 @@ class Parser:
             ty = self.vector_attr(ty, attrs)
             if "typedef" in st:
                 self.declare(name, ("typedef", ty))
+                _name_anon(ty, name)
             elif ty.kind == "func":
                 g = self.find_global(name) or Obj(name, ty)
                 if g not in self.globals:
@@ -1806,6 +1808,12 @@ class Parser:
         if a.op == "num" and b.op == "num":
             return self.num(self.eval(n), self.t_int)
         return n
+
+
+def _name_anon(ty, name):
+    """typedef struct { ... } Name: the struct is known as Name (apsi convert of C names its class so)"""
+    if ty is not None and ty.kind in ("struct", "union") and ty.tag is None and ty.name is None:
+        ty.name = name
 
 
 def _with_const(ty):

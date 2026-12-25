@@ -1,0 +1,2 @@
+# `import urllib.parse` in a native program: urllib.parse is Apsi's own (urllib_parse.apsi)
+import "urllib_parse.apsi" as parse

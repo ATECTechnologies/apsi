@@ -1,0 +1,94 @@
+# Python's io for native programs: StringIO and BytesIO (text and bytes kept in memory), and open
+class UnsupportedOperation(OSError):
+    pass
+
+class _Mem:
+    fn __init__(self, initial, empty):
+        self._v = initial if initial != none else empty
+        self._empty = empty
+        self._pos = 0
+        self.closed = false
+    fn getvalue(self) = self._v
+    fn _check(self):
+        if self.closed:
+            raise ValueError("I/O operation on closed file.")
+    fn read(self, size=-1):
+        self._check()
+        let r = self._v[self._pos:] if size == none or size < 0 else self._v[self._pos:self._pos + size]
+        self._pos = self._pos + len(r)
+        return r
+    fn readline(self, size=-1):
+        self._check()
+        let rest = self._v[self._pos:]
+        let nl = "\n" if isinstance(self._empty, str) else b"\n"
+        let i = rest.find(nl)
+        var line = rest if i < 0 else rest[0:i + 1]
+        if size != none and size >= 0:
+            line = line[0:size]
+        self._pos = self._pos + len(line)
+        return line
+    fn readlines(self, hint=-1):
+        var out = []
+        while true:
+            let l = self.readline()
+            if len(l) == 0:
+                break
+            out.append(l)
+        return out
+    fn write(self, s):
+        self._check()
+        if isinstance(self._empty, str) and not isinstance(s, str):
+            raise TypeError(f"string argument expected, got '{type(s).__name__}'")
+        var v = self._v
+        if self._pos > len(v):
+            v = v + ("\0" if isinstance(self._empty, str) else b"\0") * (self._pos - len(v))
+        self._v = v[0:self._pos] + s + v[self._pos + len(s):]
+        self._pos = self._pos + len(s)
+        return len(s)
+    fn writelines(self, lines):
+        for l in lines:
+            self.write(l)
+    fn seek(self, pos, whence=0):
+        self._check()
+        if whence == 0:
+            self._pos = pos
+        elif whence == 1:
+            self._pos = self._pos + pos
+        else:
+            self._pos = len(self._v) + pos
+        if self._pos < 0:
+            raise ValueError(f"Negative seek position {self._pos}")
+        return self._pos
+    fn tell(self) = self._pos
+    fn truncate(self, size=none):
+        let n = self._pos if size == none else size
+        self._v = self._v[0:n]
+        return n
+    fn flush(self):
+        pass
+    fn close(self):
+        self.closed = true
+    fn readable(self) = true
+    fn writable(self) = true
+    fn seekable(self) = true
+    fn isatty(self) = false
+    fn __iter__(self) = iter(self.readlines())
+    fn __enter__(self) = self
+    fn __exit__(self, *exc):
+        self.close()
+        return false
+
+class StringIO(_Mem):
+    fn __init__(self, initial_value="", newline="\n"):
+        super().__init__(initial_value, "")
+
+class BytesIO(_Mem):
+    fn __init__(self, initial_bytes=b""):
+        super().__init__(bytes(initial_bytes), b"")
+    fn getbuffer(self) = self._v
+
+fn open(file, mode="r", buffering=-1, encoding=none, errors=none, newline=none) = File(str(file), mode, newline)
+let SEEK_SET = 0
+let SEEK_CUR = 1
+let SEEK_END = 2
+let DEFAULT_BUFFER_SIZE = 8192

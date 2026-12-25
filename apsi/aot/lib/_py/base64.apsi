@@ -1,0 +1,93 @@
+# Python's base64 for native programs: Base64 (standard and URL-safe), Base32 and Base16, bytes in and out
+class Error(ValueError):
+    pass
+
+fn _b(s) = s.encode("ascii") if isinstance(s, str) else bytes(s)
+
+fn b64encode(s, altchars=none):
+    var t = __b64enc(_b(s), false)
+    if altchars != none:
+        let a = _b(altchars).decode("ascii")
+        t = t.replace("+", a[0]).replace("/", a[1])
+    return t.encode("ascii")
+
+fn b64decode(s, altchars=none, validate=false):
+    var t = _b(s).decode("ascii")
+    if altchars != none:
+        let a = _b(altchars).decode("ascii")
+        t = t.replace(a[0], "+").replace(a[1], "/")
+    if not validate:
+        t = "".join([c for c in t if c.isalnum() or c == "+" or c == "/" or c == "="])
+    if len(t) % 4 != 0:
+        raise Error("Incorrect padding")
+    try:
+        return __b64dec(t, "raw")
+    except ValueError:
+        raise Error("Invalid base64-encoded string")
+
+fn standard_b64encode(s) = b64encode(s)
+fn standard_b64decode(s) = b64decode(s)
+fn urlsafe_b64encode(s) = b64encode(s, b"-_")
+fn urlsafe_b64decode(s) = b64decode(s, b"-_")
+fn encodebytes(s):
+    let t = b64encode(s)
+    var out = b""
+    var i = 0
+    while i < len(t):
+        out = out + t[i:i + 76] + b"\n"
+        i += 76
+    return out
+fn decodebytes(s) = b64decode(s)
+
+let _HEX = "0123456789ABCDEF"
+fn b16encode(s):
+    let d = _b(s)
+    return "".join([_HEX[x >> 4] + _HEX[x & 15] for x in d]).encode("ascii")
+fn b16decode(s, casefold=false):
+    var t = _b(s).decode("ascii")
+    if casefold:
+        t = t.upper()
+    if len(t) % 2 != 0 or any([not (c in _HEX) for c in t]):
+        raise Error("Non-base16 digit found")
+    return bytes([_HEX.index(t[i]) * 16 + _HEX.index(t[i + 1]) for i in range(0, len(t), 2)])
+
+let _B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+fn b32encode(s):
+    let d = _b(s)
+    var out = []
+    var i = 0
+    while i < len(d):
+        let chunk = d[i:i + 5]
+        var v = 0
+        for x in chunk:
+            v = v * 256 + x
+        v = v << (8 * (5 - len(chunk)))
+        let n = [0, 2, 4, 5, 7, 8][len(chunk)]
+        for k in range(8):
+            out.append(_B32[(v >> (35 - 5 * k)) & 31] if k < n else "=")
+        i += 5
+    return "".join(out).encode("ascii")
+fn b32decode(s, casefold=false):
+    var t = _b(s).decode("ascii")
+    if casefold:
+        t = t.upper()
+    if len(t) % 8 != 0:
+        raise Error("Incorrect padding")
+    var out = []
+    var i = 0
+    while i < len(t):
+        let q = t[i:i + 8]
+        let pad = len(q) - len(q.rstrip("="))
+        var v = 0
+        for c in q.rstrip("="):
+            if not (c in _B32):
+                raise Error("Non-base32 digit found")
+            v = v * 32 + _B32.index(c)
+        v = v << (5 * pad)
+        let nb = {0: 5, 1: 4, 3: 3, 4: 2, 6: 1}.get(pad, -1)
+        if nb < 0:
+            raise Error("Incorrect padding")
+        for k in range(nb):
+            out.append((v >> (32 - 8 * k)) & 255)
+        i += 8
+    return bytes(out)

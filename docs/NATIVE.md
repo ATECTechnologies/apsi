@@ -127,7 +127,9 @@ groups, back-references, lazy quantifiers, look-ahead and look-behind, flags I M
 
 More of Python's library is written in Apsi for native programs, so a converted program needs no Python for it:
 `subprocess`, `shutil`, `glob`, `fnmatch`, `platform`, `shlex`, `tempfile`, `uuid`, `argparse`, `pathlib`, `signal`,
-`atexit`, `zlib` and `gzip`.
+`atexit`, `zlib`, `gzip`, `io` (`StringIO`, `BytesIO`), `base64` (64, 32, 16), `textwrap`, `csv` (reader, writer,
+`DictReader`, `DictWriter`, the excel dialects and their options) and `urllib.parse` (quote, urlencode, urlsplit /
+urlparse, parse_qs, urljoin as RFC 3986).
 
 - `zlib` and `gzip` use the system's zlib when the computer has one (`libz.so.1` on Linux, `libz.dylib` on macOS,
   `zlib1.dll` on Windows): the compressed bytes are then those of a Python that uses the same zlib. Without it, Apsi's

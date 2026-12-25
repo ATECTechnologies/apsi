@@ -1,0 +1,74 @@
+# Python's textwrap for native programs: wrap, fill, shorten, dedent, indent
+fn _words(text):
+    return text.split()
+
+fn wrap(text, width=70, initial_indent="", subsequent_indent="", break_long_words=true, **kw):
+    var lines = []
+    var cur = initial_indent
+    var empty = true
+    for w0 in _words(text.expandtabs()):
+        var w = w0
+        while true:
+            let ind = initial_indent if len(lines) == 0 else subsequent_indent
+            let need = len(cur) + (0 if empty else 1) + len(w)
+            if need <= width:
+                cur = cur + ("" if empty else " ") + w
+                empty = false
+                break
+            if not empty:
+                lines.append(cur)
+                cur = subsequent_indent
+                empty = true
+                continue
+            if break_long_words and width - len(cur) > 0:
+                let room = width - len(cur)
+                lines.append(cur + w[0:room])
+                w = w[room:]
+                cur = subsequent_indent
+                if len(w) == 0:
+                    break
+                continue
+            cur = cur + w
+            empty = false
+            break
+    if not empty:
+        lines.append(cur)
+    return lines
+
+fn fill(text, width=70, **kw) = "\n".join(wrap(text, width, **kw))
+
+fn shorten(text, width, placeholder=" [...]", **kw):
+    let t = " ".join(text.split())
+    if len(t) <= width:
+        return t
+    var out = ""
+    for w in t.split(" "):
+        let cand = w if out == "" else out + " " + w
+        if len(cand) + len(placeholder) > width:
+            break
+        out = cand
+    return (out + placeholder) if out != "" else placeholder.lstrip()
+
+fn dedent(text):
+    let lines = text.split("\n")
+    var margin = none
+    for l in lines:
+        if l.strip() == "":
+            continue
+        let ind = l[0:len(l) - len(l.lstrip())]
+        if margin == none:
+            margin = ind
+        else:
+            var k = 0
+            while k < len(margin) and k < len(ind) and margin[k] == ind[k]:
+                k += 1
+            margin = margin[0:k]
+    let m = margin if margin != none else ""
+    return "\n".join(["" if l.strip() == "" else l[len(m):] for l in lines])
+
+fn indent(text, prefix, predicate=none):
+    var out = []
+    for l in text.splitlines(true):
+        let ok = predicate(l) if predicate != none else l.strip() != ""
+        out.append(prefix + l if ok else l)
+    return "".join(out)

@@ -194,7 +194,7 @@ PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/colle
              "types": "_py/types", "contextlib": "_py/contextlib",
              "hashlib": "_py/hashlib", "subprocess": "_py/subprocess", "shutil": "_py/shutil", "glob": "_py/glob",
              "fnmatch": "_py/fnmatch", "platform": "_py/platform", "shlex": "_py/shlex", "tempfile": "_py/tempfile",
-             "uuid": "_py/uuid", "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge", "signal": "_py/signal", "zlib": "_py/zlib", "gzip": "_py/gzip", "atexit": "_py/atexit"}
+             "uuid": "_py/uuid", "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge", "signal": "_py/signal", "zlib": "_py/zlib", "gzip": "_py/gzip", "atexit": "_py/atexit", "io": "_py/io", "base64": "_py/base64", "textwrap": "_py/textwrap", "csv": "_py/csv", "urllib": "_py/urllib", "urllib.parse": "_py/urllib_parse"}
 
 # C types in cload(...).fn(name, [types], result): C spelling, AV -> C, C -> AV
 FFI = {

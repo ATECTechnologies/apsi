@@ -1,0 +1,210 @@
+# Python's urllib.parse for native programs: quote / unquote, urlencode, urlsplit / urlparse, parse_qs, urljoin
+let _SAFE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-~"
+let _HEXD = "0123456789ABCDEF"
+
+fn quote(string, safe="/", encoding="utf-8", errors=none):
+    let b = string.encode("utf-8") if isinstance(string, str) else bytes(string)
+    let ok = _SAFE + (safe if isinstance(safe, str) else safe.decode("ascii"))
+    var out = []
+    for x in b:
+        let c = chr(x)
+        if x < 128 and c in ok:
+            out.append(c)
+        else:
+            out.append("%" + _HEXD[x >> 4] + _HEXD[x & 15])
+    return "".join(out)
+
+fn quote_plus(string, safe="", encoding="utf-8", errors=none):
+    if isinstance(string, str) and " " in string:
+        return quote(string, safe + " ").replace(" ", "+")
+    return quote(string, safe)
+
+fn unquote_to_bytes(string):
+    let b = string.encode("utf-8") if isinstance(string, str) else bytes(string)
+    var out = []
+    var i = 0
+    while i < len(b):
+        if b[i] == 37 and i + 2 < len(b):
+            let h = b[i + 1:i + 3].decode("ascii").upper()
+            if len(h) == 2 and h[0] in _HEXD and h[1] in _HEXD:
+                out.append(_HEXD.index(h[0]) * 16 + _HEXD.index(h[1]))
+                i += 3
+                continue
+        out.append(b[i])
+        i += 1
+    return bytes(out)
+
+fn unquote(string, encoding="utf-8", errors="replace"):
+    if not ("%" in string):
+        return string
+    return unquote_to_bytes(string).decode("utf-8", errors)
+
+fn unquote_plus(string, encoding="utf-8", errors="replace") = unquote(string.replace("+", " "))
+
+fn urlencode(query, doseq=false, safe="", encoding=none, errors=none, quote_via=quote_plus):
+    let items = list(query.items()) if isinstance(query, dict) else list(query)
+    var out = []
+    for kv in items:
+        let k = quote_via(str(kv[0]), safe)
+        let v = kv[1]
+        if doseq and (isinstance(v, list) or isinstance(v, tuple)):
+            for x in v:
+                out.append(k + "=" + quote_via(str(x), safe))
+        else:
+            out.append(k + "=" + quote_via(str(v), safe))
+    return "&".join(out)
+
+class SplitResult:
+    fn __init__(self, scheme, netloc, path, query, fragment):
+        self.scheme = scheme
+        self.netloc = netloc
+        self.path = path
+        self.query = query
+        self.fragment = fragment
+        let host = netloc.rsplit("@", 1)[-1]
+        self.username = netloc.rsplit("@", 1)[0].split(":")[0] if "@" in netloc else none
+        self.password = netloc.rsplit("@", 1)[0].split(":", 1)[1] if "@" in netloc and ":" in netloc.rsplit("@", 1)[0] else none
+        var h = host
+        var port = none
+        if h.startswith("["):
+            let j = h.find("]")
+            if h[j + 1:].startswith(":") and h[j + 2:].isdigit():
+                port = int(h[j + 2:])
+            h = h[1:j]
+        elif ":" in h:
+            let p = h.rsplit(":", 1)
+            h = p[0]
+            port = int(p[1]) if p[1].isdigit() else none
+        self.hostname = h.lower() if h != "" else none
+        self.port = port
+    fn geturl(self) = urlunsplit((self.scheme, self.netloc, self.path, self.query, self.fragment))
+    fn __iter__(self) = iter([self.scheme, self.netloc, self.path, self.query, self.fragment])
+    fn __getitem__(self, i) = [self.scheme, self.netloc, self.path, self.query, self.fragment][i]
+    fn __len__(self) = 5
+    fn __eq__(self, o) = list(self) == list(o)
+    fn __repr__(self) = f"SplitResult(scheme={repr(self.scheme)}, netloc={repr(self.netloc)}, path={repr(self.path)}, query={repr(self.query)}, fragment={repr(self.fragment)})"
+
+class ParseResult(SplitResult):
+    fn __init__(self, scheme, netloc, path, params, query, fragment):
+        super().__init__(scheme, netloc, path, query, fragment)
+        self.params = params
+    fn geturl(self) = urlunparse((self.scheme, self.netloc, self.path, self.params, self.query, self.fragment))
+    fn __iter__(self) = iter([self.scheme, self.netloc, self.path, self.params, self.query, self.fragment])
+    fn __getitem__(self, i) = [self.scheme, self.netloc, self.path, self.params, self.query, self.fragment][i]
+    fn __len__(self) = 6
+    fn __repr__(self) = f"ParseResult(scheme={repr(self.scheme)}, netloc={repr(self.netloc)}, path={repr(self.path)}, params={repr(self.params)}, query={repr(self.query)}, fragment={repr(self.fragment)})"
+
+fn urlsplit(url, scheme="", allow_fragments=true):
+    var rest = url.strip()
+    var sch = scheme
+    let i = rest.find(":")
+    if i > 0 and rest[0].isalpha() and all([c.isalnum() or c in "+-." for c in rest[0:i]]):
+        sch = rest[0:i].lower()
+        rest = rest[i + 1:]
+    var netloc = ""
+    if rest.startswith("//"):
+        rest = rest[2:]
+        var end = len(rest)
+        for c in "/?#":
+            let k = rest.find(c)
+            if k >= 0 and k < end:
+                end = k
+        netloc = rest[0:end]
+        rest = rest[end:]
+    var frag = ""
+    if allow_fragments and "#" in rest:
+        let p = rest.split("#", 1)
+        rest = p[0]
+        frag = p[1]
+    var query = ""
+    if "?" in rest:
+        let p = rest.split("?", 1)
+        rest = p[0]
+        query = p[1]
+    return SplitResult(sch, netloc, rest, query, frag)
+
+fn urlparse(url, scheme="", allow_fragments=true):
+    let s = urlsplit(url, scheme, allow_fragments)
+    var path = s.path
+    var params = ""
+    let semi = path.rfind(";")
+    if semi >= 0 and not ("/" in path[semi:]):
+        params = path[semi + 1:]
+        path = path[0:semi]
+    return ParseResult(s.scheme, s.netloc, path, params, s.query, s.fragment)
+
+fn urlunsplit(parts):
+    let p = list(parts)
+    var url = p[2]
+    if p[1] != "" or (p[0] != "" and url.startswith("//")):
+        if url != "" and not url.startswith("/"):
+            url = "/" + url
+        url = "//" + p[1] + url
+    if p[0] != "":
+        url = p[0] + ":" + url
+    if p[3] != "":
+        url = url + "?" + p[3]
+    if p[4] != "":
+        url = url + "#" + p[4]
+    return url
+
+fn urlunparse(parts):
+    let p = list(parts)
+    let path = p[2] + (";" + p[3] if p[3] != "" else "")
+    return urlunsplit([p[0], p[1], path, p[4], p[5]])
+
+fn parse_qsl(qs, keep_blank_values=false, strict_parsing=false, encoding="utf-8", errors="replace", max_num_fields=none, separator="&"):
+    var out = []
+    for part in qs.split(separator):
+        if part == "":
+            continue
+        let kv = part.split("=", 1)
+        let k = unquote_plus(kv[0])
+        let v = unquote_plus(kv[1]) if len(kv) > 1 else ""
+        if v != "" or keep_blank_values:
+            out.append((k, v))
+    return out
+
+fn parse_qs(qs, keep_blank_values=false, strict_parsing=false, encoding="utf-8", errors="replace", max_num_fields=none, separator="&"):
+    var d = {}
+    for kv in parse_qsl(qs, keep_blank_values, strict_parsing, encoding, errors, max_num_fields, separator):
+        if kv[0] in d:
+            d[kv[0]].append(kv[1])
+        else:
+            d[kv[0]] = [kv[1]]
+    return d
+
+fn _remove_dots(path):
+    var out = []
+    let segs = path.split("/")
+    for i in range(len(segs)):
+        let s = segs[i]
+        if s == "..":
+            if len(out) > 1:
+                out.pop()
+            if i == len(segs) - 1:
+                out.append("")
+        elif s == ".":
+            if i == len(segs) - 1:
+                out.append("")
+        else:
+            out.append(s)
+    return "/".join(out)
+
+fn urljoin(base, url, allow_fragments=true):
+    if base == "":
+        return url
+    if url == "":
+        return base
+    let b = urlsplit(base, "", allow_fragments)
+    let u = urlsplit(url, b.scheme, allow_fragments)
+    if u.scheme != b.scheme:
+        return url
+    if u.netloc != "":
+        return urlunsplit([u.scheme, u.netloc, _remove_dots(u.path), u.query, u.fragment])
+    if u.path == "":
+        return urlunsplit([b.scheme, b.netloc, b.path, u.query if u.query != "" else b.query, u.fragment])
+    if u.path.startswith("/"):
+        return urlunsplit([b.scheme, b.netloc, _remove_dots(u.path), u.query, u.fragment])
+    let basedir = b.path[0:b.path.rfind("/") + 1] if "/" in b.path else ("/" if b.netloc != "" else "")
+    return urlunsplit([b.scheme, b.netloc, _remove_dots(basedir + u.path), u.query, u.fragment])

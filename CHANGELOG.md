@@ -345,6 +345,19 @@
 - Native `zlib`, `gzip` and `atexit` for converted programs: the system's zlib when there is one (the same bytes as
   Python), else Apsi's own deflate and inflate; godot's shader builders now run without Python at all and still
   write their fixtures byte for byte.
+- `apsi convert program.c`: C into Apsi through ANX's own C front end (docs/C.md). Types, loops over ranges,
+  C's integer division and wrap-around, structs as classes, arrays and indexed pointers as lists, printf as
+  f-strings; what it cannot say is refused by line. The programs in `tests/cconvert` print the same as gcc's
+  builds on `apsi run` and natively.
+- Native `io` (StringIO, BytesIO), `base64`, `textwrap`, `csv` and `urllib.parse` for converted programs, with the
+  same output as Python in `tests/native_pystd/text_modules.py`.
+- `apsi convert --idiomatic` keeps `b"..."` literals as bytes (they became text).
+- `apsi convert --idiomatic`: a name used only inside one block is declared where it is first set (`var ax =
+  0.0`, `let k1x, k1v = vdp(x, v)`) instead of `= none` at the top of the function, so a native build keeps it a
+  Float; a loop variable read again by a later loop that rebinds it no longer forces `use pycompat`;
+  `time.perf_counter()` / `monotonic()` / `process_time()` are numbers of seconds (`clock() / 1s`) as in Python,
+  and `time.time()` stays Python's. The user's `hard.py` converted this way prints the same as Python, 50 times
+  faster as a native program on this machine (0.106 s against 5.3 s, same run).
 - `use pytext`: Python's text of values (None, True, 'strings' in lists, range(a, b)) with Apsi's semantics, on both
   engines; `apsi convert --idiomatic` writes it for programs that print values.
 - godot-master's `tests/python_build/validate_builders.py` (its GLES3 and RD shader builders, with `methods.py`

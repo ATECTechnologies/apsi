@@ -61,6 +61,13 @@ class NativePyStd(unittest.TestCase):
     def test_zlib_own_deflate(self):                      # without the system's zlib: Apsi's own
         self.same("zlib_gzip", env={"APSI_OWN_ZLIB": "1"})
 
+    def test_text_modules(self):                          # base64, io, textwrap, csv, urllib.parse: Apsi's own
+        with open(os.path.join(self.conv, "text_modules.apsi"), encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertNotIn("use pycompat", src)
+        self.assertIn('b"foobar"', src)                   # bytes stay bytes
+        self.same("text_modules")
+
     def test_text_of_values(self):
         with open(os.path.join(self.conv, "text_of_values.apsi"), encoding="utf-8") as fh:
             src = fh.read()

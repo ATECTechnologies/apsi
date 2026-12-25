@@ -1,0 +1,199 @@
+# Python's csv for native programs: reader, writer, DictReader, DictWriter (the excel dialect and its options)
+let QUOTE_MINIMAL = 0
+let QUOTE_ALL = 1
+let QUOTE_NONNUMERIC = 2
+let QUOTE_NONE = 3
+
+class Error(Exception):
+    pass
+
+class excel:
+    fn __init__(self):
+        self.delimiter = ","
+        self.quotechar = "\""
+        self.lineterminator = "\r\n"
+        self.quoting = QUOTE_MINIMAL
+        self.skipinitialspace = false
+        self.doublequote = true
+        self.escapechar = none
+
+class excel_tab(excel):
+    fn __init__(self):
+        super().__init__()
+        self.delimiter = "\t"
+
+class _Opts:
+    fn __init__(self, dialect, kw):
+        let d = excel_tab() if dialect == "excel-tab" else (dialect if dialect != none and not isinstance(dialect, str) else excel())
+        self.delimiter = kw.get("delimiter", d.delimiter)
+        self.quotechar = kw.get("quotechar", d.quotechar)
+        self.lineterminator = kw.get("lineterminator", d.lineterminator)
+        self.quoting = kw.get("quoting", d.quoting)
+        self.skipinitialspace = kw.get("skipinitialspace", d.skipinitialspace)
+        self.doublequote = kw.get("doublequote", d.doublequote)
+        self.escapechar = kw.get("escapechar", d.escapechar)
+
+fn _lines(f):
+    if isinstance(f, list) or isinstance(f, tuple):
+        return list(f)
+    if isinstance(f, str):
+        return f.splitlines(true)
+    return f.readlines() if hasattr(f, "readlines") else list(f)
+
+class _Reader:
+    fn __init__(self, f, o):
+        self._rows = _parse("".join(_lines(f)), o)
+        self._i = 0
+        self.line_num = 0
+    fn __iter__(self) = self
+    fn __next__(self):
+        if self._i >= len(self._rows):
+            raise StopIteration()
+        let r = self._rows[self._i]
+        self._i += 1
+        self.line_num = self._i
+        return r
+
+fn _parse(text, o):
+    var rows = []
+    var row = []
+    var field = []
+    var i = 0
+    var inq = false
+    var quoted = false
+    let q = o.quotechar
+    let n = len(text)
+    while i < n:
+        let c = text[i]
+        if inq:
+            if c == q and o.doublequote and i + 1 < n and text[i + 1] == q:
+                field.append(q)
+                i += 2
+                continue
+            if c == q:
+                inq = false
+            elif o.escapechar != none and c == o.escapechar and i + 1 < n:
+                field.append(text[i + 1])
+                i += 1
+            else:
+                field.append(c)
+            i += 1
+            continue
+        if c == q and len(field) == 0 and o.quoting != QUOTE_NONE:
+            inq = true
+            quoted = true
+        elif c == o.delimiter:
+            row.append(_value("".join(field), quoted, o))
+            field = []
+            quoted = false
+            if o.skipinitialspace:
+                while i + 1 < n and text[i + 1] == " ":
+                    i += 1
+        elif c == "\r" or c == "\n":
+            if c == "\r" and i + 1 < n and text[i + 1] == "\n":
+                i += 1
+            row.append(_value("".join(field), quoted, o))
+            rows.append(row if not (len(row) == 1 and row[0] == "" and not quoted) else [])
+            row = []
+            field = []
+            quoted = false
+        elif o.escapechar != none and c == o.escapechar and i + 1 < n:
+            field.append(text[i + 1])
+            i += 1
+        else:
+            field.append(c)
+        i += 1
+    if inq:
+        raise Error("unexpected end of data")
+    if len(field) > 0 or len(row) > 0 or quoted:
+        row.append(_value("".join(field), quoted, o))
+        rows.append(row)
+    return rows
+
+fn _value(s, quoted, o):
+    if o.quoting == QUOTE_NONNUMERIC and not quoted and s != "":
+        return float(s)
+    return s
+
+fn reader(csvfile, dialect="excel", **kw) = _Reader(csvfile, _Opts(dialect, kw))
+
+class _Writer:
+    fn __init__(self, f, o):
+        self._f = f
+        self._o = o
+    fn _field(self, v):
+        let o = self._o
+        let s = "" if v == none else (repr(v) if isinstance(v, float) else str(v))
+        var need = o.quoting == QUOTE_ALL or (o.quoting == QUOTE_NONNUMERIC and not (isinstance(v, int) or isinstance(v, float)))
+        if o.quoting == QUOTE_MINIMAL:
+            need = any([c in s for c in [o.delimiter, o.quotechar, "\r", "\n"]])
+        if o.quoting == QUOTE_NONE:
+            if o.escapechar != none:
+                var t = s.replace(o.escapechar, o.escapechar + o.escapechar)
+                for c in [o.delimiter, o.quotechar]:
+                    t = t.replace(c, o.escapechar + c)
+                return t
+            return s
+        if need:
+            return o.quotechar + (s.replace(o.quotechar, o.quotechar + o.quotechar) if o.doublequote else s.replace(o.quotechar, o.escapechar + o.quotechar)) + o.quotechar
+        return s
+    fn writerow(self, row):
+        let r = list(row)
+        var line = self._o.delimiter.join([self._field(v) for v in r])
+        if len(r) == 1 and line == "":
+            line = self._o.quotechar + self._o.quotechar
+        let t = line + self._o.lineterminator
+        self._f.write(t)
+        return len(t)
+    fn writerows(self, rows):
+        for r in rows:
+            self.writerow(r)
+
+fn writer(csvfile, dialect="excel", **kw) = _Writer(csvfile, _Opts(dialect, kw))
+
+class DictReader:
+    fn __init__(self, f, fieldnames=none, restkey=none, restval=none, dialect="excel", **kw):
+        self.reader = reader(f, dialect, **kw)
+        self._names = fieldnames
+        self.restkey = restkey
+        self.restval = restval
+    fn _fieldnames(self):
+        if self._names == none:
+            try:
+                self._names = next(self.reader)
+            except StopIteration:
+                self._names = []
+        return self._names
+    fn __getattr__(self, name):
+        if name == "fieldnames":
+            return self._fieldnames()
+        raise AttributeError(name)
+    fn __iter__(self) = self
+    fn __next__(self):
+        let names = self._fieldnames()
+        var row = next(self.reader)
+        while len(row) == 0:
+            row = next(self.reader)
+        var d = {}
+        for k in range(len(names)):
+            d[names[k]] = row[k] if k < len(row) else self.restval
+        if len(row) > len(names):
+            d[self.restkey] = row[len(names):]
+        return d
+
+class DictWriter:
+    fn __init__(self, f, fieldnames, restval="", extrasaction="raise", dialect="excel", **kw):
+        self.writer = writer(f, dialect, **kw)
+        self.fieldnames = list(fieldnames)
+        self.restval = restval
+        self.extrasaction = extrasaction
+    fn writeheader(self) = self.writer.writerow(self.fieldnames)
+    fn writerow(self, d):
+        if self.extrasaction == "raise":
+            let extra = [k for k in d if not (k in self.fieldnames)]
+            if len(extra) > 0:
+                raise ValueError("dict contains fields not in fieldnames: " + ", ".join([repr(k) for k in extra]))
+        return self.writer.writerow([d.get(k, self.restval) for k in self.fieldnames])
+    fn writerows(self, rows):
+        for r in rows:
+            self.writerow(r)

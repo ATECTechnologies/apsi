@@ -84,7 +84,9 @@ SIMPLE.update({
     "math.nan": "nan", "math.fsum": "fsum", "math.pow": "pow", "math.isclose": "approx", "math.trunc": "int",
     "random.random": "rand", "random.seed": "seed",
     "json.loads": "json_parse", "json.dumps": "json_str",
-    "time.time": "clock", "time.perf_counter": "clock", "time.monotonic": "clock", "time.process_time": "clock",
+    # Python's clocks are numbers of seconds; Apsi's clock() is a time with its unit
+    "time.perf_counter": "fn() => clock() / 1s", "time.monotonic": "fn() => clock() / 1s",
+    "time.process_time": "fn() => clock() / 1s",
     "sys.maxsize": "9223372036854775807", "sys.float_info.epsilon": "2.220446049250313e-16",
     "sys.float_info.max": "1.7976931348623157e308", "sys.float_info.min": "2.2250738585072014e-308",
     "sys.float_info.dig": "15", "sys.setrecursionlimit": "set_recursion_limit", "sys.getrecursionlimit": "fn() => 1000",
@@ -246,7 +248,64 @@ def analyse(body, params=()):
             flat.append(s)
     walk(flat, 0)
     info.reassigned_params = {p for p in info.params if p in info.assign}
+    # a name used only inside one nested block and first set there by a plain assignment is that block's own: it
+    # is declared where it is set (Float stays Float: a native build keeps it unboxed) instead of `= none` above
+    local = {name: first for name in info.nested if name not in info.params and name not in info.globals
+             for first in [_block_local(flat, name)] if first is not None}
+    for name, first in list(local.items()):         # a, b = ...: every name of it the block's own, or none
+        t = first.targets[0]
+        if isinstance(t, ast.Tuple) and any(e.id not in local or local[e.id] is not first for e in t.elts):
+            del local[name]
+    for name in local:
+        info.nested.discard(name)
     return info
+
+
+def _block_local(body, name):
+    """the first statement `name = ...` (or `a, name = ...`) when every use of name is inside one statement list
+    below the top and that statement is its first use there; else None"""
+    def uses(node):
+        return any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(node)) or \
+            any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == name
+                for n in ast.walk(node))
+
+    def lists(s):
+        for field in ("body", "orelse", "finalbody"):
+            sub = getattr(s, field, None)
+            if sub and isinstance(sub, list):
+                yield sub
+        for h in getattr(s, "handlers", []) or []:
+            yield h.body
+
+    stmts, depth = body, 0
+    while True:
+        users = [s for s in stmts if uses(s)]
+        if len(users) != 1:
+            break
+        s = users[0]
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.Global, ast.Nonlocal)):
+            return None
+        inner = [l for l in lists(s) if any(uses(x) for x in l)]
+        # the name in the statement's own header (a loop's target or iterable, a condition): not only one block
+        head = [getattr(s, f) for f in ("test", "iter", "target", "items") if getattr(s, f, None) is not None]
+        if len(inner) != 1 or any(uses(h) if not isinstance(h, list) else any(uses(x) for x in h) for h in head):
+            break
+        stmts, depth = inner[0], depth + 1
+    if depth == 0:
+        return None
+    first = next(s for s in stmts if uses(s))
+    if any(isinstance(n, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)) for s in stmts for n in ast.walk(s)
+           if uses(n)):
+        return None
+    if not (isinstance(first, ast.Assign) and len(first.targets) == 1) or uses(first.value):
+        return None
+    t = first.targets[0]
+    if isinstance(t, ast.Name) and t.id == name:
+        return first
+    if isinstance(t, ast.Tuple) and all(isinstance(e, ast.Name) for e in t.elts) and \
+            any(e.id == name for e in t.elts) and len({e.id for e in t.elts}) == len(t.elts):
+        return first
+    return None
 
 
 def _is_main_guard(s):
@@ -354,7 +413,8 @@ class Converter:
             head.append(f'import "{path}" as {name}')
         for alias, mod in sorted(self.pyimports.items()):
             from .interop import PURE_MODULES
-            head.append(f'let {alias} = pyimport("{mod}")' + ("" if mod in PURE_MODULES else "   # needs --allow-python"))
+            head.append(f'let {alias} = pyimport("{mod}")' + ("" if mod in PURE_MODULES or _shim_has(mod, None)
+                                                              else "   # needs --allow-python"))
         if len(head) > 1 or self.uses or self.pyimports or self.local_imports:
             head.append("")
         return "\n".join(head + body_lines).rstrip() + "\n"
@@ -1165,9 +1225,10 @@ class Converter:
             return "false", PREC["atom"]
         if isinstance(v, str):
             return _q(v), PREC["atom"]
-        if isinstance(v, bytes):
-            self.warn(n, "bytes literal converted to a string")
-            return _q(v.decode("latin-1")), PREC["atom"]
+        if isinstance(v, bytes):                      # Apsi has bytes literals, with Python's escapes
+            body = "".join(chr(c) if 32 <= c < 127 and c not in (34, 92) else
+                           {34: '\\"', 92: "\\\\", 10: "\\n", 13: "\\r", 9: "\\t"}.get(c, f"\\x{c:02x}") for c in v)
+            return f'b"{body}"', PREC["atom"]
         if isinstance(v, complex):
             raise Unsupported("complex numbers (use sci.fft/real/imag for spectra)")
         if v is Ellipsis:
@@ -1530,6 +1591,14 @@ class Converter:
         return out
 
     def _call(self, func, args, kws):
+        m = re.match(r"fn\(([^)]*)\) => (.*)$", func)
+        if m and not kws:                                   # a template: its body with the arguments in place
+            ps = [x.strip() for x in m.group(1).split(",") if x.strip()]
+            if len(ps) == len(args):
+                body = m.group(2)
+                for p_, a_ in zip(ps, args):
+                    body = re.sub(rf"\b{re.escape(p_)}\b", "(" + a_ + ")" if not re.fullmatch(r"[\w.]+", a_) else a_, body)
+                return body if re.fullmatch(r"[\w.]+(\(.*\))?", body) else f"({body})"
         return f"{func}(" + ", ".join(list(args) + [f"{k}={v}" for k, v in kws]) + ")"
 
     def _file_call(self, n, fv, meth, args):
@@ -1760,6 +1829,15 @@ def _percent_as_fstring(text, right):
     return ast.JoinedStr(values=values)
 
 
+def _rebound_by_loop(name, loops):
+    """the read is inside a later `for name in ...` that binds it again (not in that loop's iterable)"""
+    for g in loops:
+        if name.id in {t.id for t in ast.walk(g.target) if isinstance(t, ast.Name)} and \
+                (g.body[0].lineno <= name.lineno <= g.end_lineno) and not any(x is name for x in ast.walk(g.iter)):
+            return True
+    return False
+
+
 def _makes_text(tree):
     """whether the program turns values into text (print, str, repr, format, f-strings, %): then `use pytext`
     keeps Python's spelling of None, True and 'strings' in lists"""
@@ -1900,9 +1978,10 @@ def idiomatic_blockers(tree):
                 continue
             names = {t.id for t in ast.walk(f.target) if isinstance(t, ast.Name)}
             if isinstance(f, ast.For):
+                later = [g for g in own if isinstance(g, ast.For) and g is not f and g.lineno > f.end_lineno]
                 for n in own:
                     if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in names and \
-                            n.lineno > f.end_lineno:
+                            n.lineno > f.end_lineno and not _rebound_by_loop(n, later):
                         add(n, f"the loop variable '{n.id}' read after its loop")
             # a function made inside the loop that reads the loop variable sees its last value in Python
             host = [f] if isinstance(f, ast.For) else [p for p in own if isinstance(p, (ast.ListComp, ast.SetComp,
@@ -2027,8 +2106,52 @@ def _read_program(src):
         return fh.read()
 
 
+def _made_by_convert(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read(200).startswith("# Converted from")
+    except OSError:
+        return False
+
+
+def cmd_convert_c(args, paths):
+    """apsi convert program.c: C into Apsi (cconvert.py)"""
+    from .cconvert import convert_c, Unsupported
+    from .anxc.lex import CError
+    rc = 0
+    for p in paths:
+        out = args.output if args.output and len(paths) == 1 else os.path.splitext(p)[0] + ".apsi"
+        try:
+            text = convert_c(p, include_dirs=[os.path.dirname(os.path.abspath(p))])
+        except (Unsupported, CError) as e:
+            print(f"✗ {p}: {e}", file=sys.stderr)
+            rc = 1
+            continue
+        if args.stdout:
+            sys.stdout.write(text)
+            continue
+        if os.path.exists(out) and not args.force and not _made_by_convert(out):
+            print(f"✗ {out} exists and was not made by apsi convert (--force to overwrite)", file=sys.stderr)
+            rc = 1
+            continue
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        print(f"✓ {p} → {out}")
+        if not args.no_check:
+            for msg in _check(text, out):
+                print("  " + msg.replace("\n", "\n  "), file=sys.stderr)
+                rc = 1
+    return rc
+
+
 def cmd_convert(args):
     paths = list(args.paths)
+    cs = [p for p in paths if p.lower().endswith(".c")]
+    if cs:
+        if len(cs) != len(paths):
+            print("convert C files and Python files in separate commands", file=sys.stderr)
+            return 2
+        return cmd_convert_c(args, cs)
     excl = list(getattr(args, "exclude", None) or [])
     if getattr(args, "project", False):
         roots = list(dict.fromkeys(project_root(p) for p in paths if os.path.exists(p)))
@@ -2259,7 +2382,7 @@ def _plan(jobs, only, excl, reason="named"):
 def add_parser(sub):
     p = sub.add_parser("convert", help="translate Python files, Jupyter notebooks or folders into Apsi (numpy, math, "
                                        "torch, … mapped)")
-    p.add_argument("paths", nargs="+", help=".py or .ipynb files, or folders")
+    p.add_argument("paths", nargs="+", help=".py or .ipynb files, or folders; or .c files (C into Apsi)")
     p.add_argument("-o", "--output", help="output file or folder (default: a file next to it; a folder becomes a new "
                                           "folder NAME-apsi beside it, with its other files)")
     p.add_argument("--in-place", action="store_true", help="a folder: write the .apsi files next to the .py files")
