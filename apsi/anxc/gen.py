@@ -33,6 +33,14 @@ def ity(ty):
     return ir.IntType(8 * ty.size)
 
 
+class _SelfRef:
+    """a global's own address inside its initializer (resolved once the global exists)"""
+    def __init__(self, add):
+        self.add = add
+        self._anx_add = add
+        self._anx_target = None
+
+
 class Gen:
     def __init__(self, tgt, module_name="anxc"):
         self.tgt = tgt
@@ -179,6 +187,9 @@ class Gen:
         return f
 
     def global_var(self, o):
+        return self._global_var(o)
+
+    def _global_var(self, o):
         if o in self.gvars:
             return self.gvars[o]
         size = max(o.ty.size, 1) if o.ty.complete else 1
@@ -200,7 +211,11 @@ class Gen:
             data[:len(o.str_data)] = o.str_data
         elif o.init is not None:
             self.gvars[o] = None                              # (a reference to itself while initialising)
-            self.const_init(o.init, o.ty, data, 0, relocs)
+            prev, self._self_obj = getattr(self, "_self_obj", None), o
+            try:
+                self.const_init(o.init, o.ty, data, 0, relocs)
+            finally:
+                self._self_obj = prev
         if relocs:                                            # { [k x i8], i8*, ... }: bytes and addresses
             parts, vals, pos = [], [], 0
             for off, ptr in sorted(relocs, key=lambda r: r[0]):
@@ -215,6 +230,17 @@ class Gen:
                 vals.append(ir.Constant(ir.ArrayType(I8, size - pos), bytearray(data[pos:])))
             st = ir.LiteralStructType(parts, packed=True)
             g = ir.GlobalVariable(self.m, st, name=o.name)
+            if any(isinstance(v, _SelfRef) for v in vals) or any(isinstance(r[1], _SelfRef) for r in relocs):
+                def own(v):
+                    if not isinstance(v, _SelfRef):
+                        return v
+                    q = g.bitcast(P8)
+                    if v.add:
+                        q = q.gep([ir.Constant(I64, v.add)])
+                    q._anx_target, q._anx_add = g, v.add
+                    return q
+                vals = [own(v) for v in vals]
+                relocs = [(off, own(ptr)) for off, ptr in relocs]
             g.initializer = ir.Constant(st, vals)
         else:
             g = ir.GlobalVariable(self.m, ir.ArrayType(I8, size), name=o.name)
@@ -326,8 +352,11 @@ class Gen:
         if base is None:
             raise CError(f"not a constant initializer ({e.op})")
         g = self.declare_fn(base) if base.ty.kind == "func" else self.global_var(base)
-        if g is None:
-            raise CError(f"{base.name} refers to itself while it is initialised")
+        if g is None:                                     # its own address (static T *p = &p): filled in once
+            if getattr(self, "_self_obj", None) is not base:   # the global exists
+                raise CError(f"{base.name} refers to itself while it is initialised")
+            p = _SelfRef(add)
+            return p
         p = g.bitcast(P8)
         if add:
             p = p.gep([ir.Constant(I64, add)])

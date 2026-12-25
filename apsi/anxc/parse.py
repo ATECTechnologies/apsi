@@ -6,7 +6,11 @@ C11 without: _Generic, complex types, VLAs, K&R definitions; with the GNU extens
 __attribute__ (sysv_abi, ms_abi, noreturn, unused, aligned, packed: read, the ABI ones kept), statement expressions
 ({ ... }), __builtin_* (gen.py), case ranges are not needed."""
 from .ctype import CType, Target, layout, field
-from .lex import CError
+from .lex import CError, tokenize as _tokenize
+
+
+def tokenize_text(s):
+    return [x for x in _tokenize(s, "<asm>") if x[0] != "nl"]
 
 
 class N:
@@ -165,6 +169,106 @@ class Parser:
         self.t_ptrdiff = self.t_llong if T.win else self.t_long
 
     # ---- tokens
+    def asm_stmt(self, t):
+        """GCC extended asm. ANX C runs one kind: "cpuid" with its leaf in eax (and ecx), results in eax ebx ecx
+        edx (the processor checks of zstd, libwebp, SDL, ...), as __builtin_anx_cpuid. Any other is an error."""
+        start = self.pos
+        self.next()
+        while self.peek()[1] in ("volatile", "__volatile__", "__volatile", "inline", "goto"):
+            self.next()
+        self.expect("(")
+        text = ""
+        while self.peek()[0] == "str":
+            text += self.next()[1][1:-1]
+        groups, cur, depth = [[]], [], 0
+        while True:
+            x = self.next()
+            if x[0] == "eof":
+                self.err("unterminated asm statement", t)
+            if x[1] == "(" and x[0] == "punct":
+                depth += 1
+            elif x[1] == ")" and x[0] == "punct":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif x[1] == ":" and depth == 0 and x[0] == "punct":
+                groups.append([])
+                continue
+            groups[-1].append(x)
+        self.expect(";")
+        body = " ".join(text.replace("\\n", " ").replace("\\t", " ").replace(";", " ; ").split()).strip()
+        body = {".byte 0x0f, 0x01, 0xd0": "xgetbv", ".byte 0x0f,0x01,0xd0": "xgetbv", "rep ; nop": "pause",
+                "rep nop": "pause", "bswapl %0": "bswap %0", "bswapq %0": "bswap %0"}.get(body, body)
+        if body not in ("cpuid", "xgetbv", "bswap %0", "pause", ""):
+            self.err("inline assembly is not supported by ANX C (only cpuid, xgetbv, bswap, pause and empty "
+                     "barriers)", t)
+
+        def operands(toks):
+            out, k = [], 0
+            while k < len(toks):
+                if toks[k][0] != "str":
+                    k += 1
+                    continue
+                cons = toks[k][1][1:-1]
+                k += 1
+                if k >= len(toks) or toks[k][1] != "(":
+                    self.err("asm operand without (expression)", t)
+                d, j = 0, k
+                while j < len(toks):
+                    if toks[j][1] == "(":
+                        d += 1
+                    elif toks[j][1] == ")":
+                        d -= 1
+                        if d == 0:
+                            break
+                    j += 1
+                out.append((cons.lstrip("=+&"), toks[k:j + 1]))
+                k = j + 1
+            return out
+        outs = operands(groups[1]) if len(groups) > 1 else []
+        ins = operands(groups[2]) if len(groups) > 2 else []
+        reg = {"a": 0, "b": 1, "c": 2, "d": 3}
+        mk = lambda s_: [(k_, v_, t[2], t[3], frozenset(), True) for k_, v_, *_ in tokenize_text(s_)]  # noqa: E731
+        new = None
+        if body in ("", "pause"):                   # a compiler barrier (no code: ANX keeps memory order) / pause
+            new = mk("__builtin_anx_pause();" if body == "pause" else ";")
+        elif body == "xgetbv":
+            ecx = next((e for c_, e in ins if c_ == "c"), None) or mk("0")
+            new = mk("{ unsigned long long __anx_x = __builtin_anx_xgetbv(") + ecx + mk(");")
+            for c_, e in outs:
+                if c_ == "a":
+                    new += e + mk("= (unsigned int)__anx_x;")
+                elif c_ == "d":
+                    new += e + mk("= (unsigned int)(__anx_x >> 32);")
+            new += mk("}")
+        elif body == "bswap %0":
+            if not outs:
+                self.err("bswap needs an output", t)
+            o = outs[0][1]
+            x = next((e for c_, e in ins if c_ in ("0", "r")), o)
+            new = mk("{") + o + mk("= sizeof(") + o + mk(") == 8 ? __builtin_bswap64(") + x + \
+                mk(") : __builtin_bswap32(") + x + mk("); }")
+        if new is not None:
+            self.toks[start:self.pos] = new
+            self.pos = start
+            return self.stmt()
+        leaf = next((e for c_, e in ins if c_ == "a"), None)
+        sub = next((e for c_, e in ins if c_ == "c"), None)
+        if leaf is None:
+            for c_, e in outs:                      # "+a"(x): the leaf comes in through the output
+                if c_ == "a":
+                    leaf = e
+        if leaf is None or any(c_ not in reg for c_, _ in outs):
+            self.err("cpuid needs its leaf in eax (\"a\") and results in a, b, c or d", t)
+        new = mk("{ unsigned int __anx_r[4]; __builtin_anx_cpuid(") + leaf + mk(",") + \
+            (sub if sub is not None else mk("0")) + mk(", __anx_r);")
+        for c_, e in outs:
+            new += e + mk(f"= __anx_r[{reg[c_]}];")
+        new += mk("}")
+        self.toks[start:self.pos] = new
+        self.pos = start
+        return self.stmt()
+
     def peek(self, k=0):
         return self.toks[self.pos + k] if self.pos + k < len(self.toks) else ("eof", "", "?", 0, frozenset(), True)
 
@@ -515,6 +619,19 @@ class Parser:
             variadic = False
             if self.at("void") and self.at(")", 1):
                 self.next()
+            self.push()                                     # (prototype scope: a later parameter may use an
+            self._in_params = getattr(self, "_in_params", 0) + 1    # earlier one, as in `size_t n, char a[n]`)
+            try:
+                return self._param_list(ty, params, variadic)
+            finally:
+                self._in_params -= 1
+                self.pop()
+        if self.accept("["):
+            return self._array_suffix(ty)
+        return ty
+
+    def _param_list(self, ty, params, variadic):
+        if True:
             while not self.accept(")"):
                 if self.accept("..."):
                     variadic = True
@@ -528,13 +645,17 @@ class Parser:
                 elif pt.kind == "func":
                     pt = self.tgt.ptr(pt)
                 params.append((pt, pname))
+                if pname:
+                    self.declare(pname, Obj(pname, pt, local=True))
                 if not self.accept(","):
                     self.expect(")")
                     break
             ft = self.tgt.func(ty, [p[0] for p in params], variadic)
             ft.name = [p[1] for p in params]
             return ft
-        if self.accept("["):
+
+    def _array_suffix(self, ty):
+        if True:
             while self.peek()[1] in ("static", "const", "restrict", "__restrict"):
                 self.next()
             n = None
@@ -544,16 +665,18 @@ class Parser:
                 try:
                     n = self.eval(e)
                 except CError:
-                    if getattr(self, "fn", None) is None:
+                    if getattr(self, "_in_params", 0):
+                        pass                                  # (a parameter: becomes a pointer, size unused)
+                    elif getattr(self, "fn", None) is None:
                         raise
-                    vla = e                                   # a variable-length array (its size at run time)
+                    else:
+                        vla = e                               # a variable-length array (its size at run time)
             self.expect("]")
             inner = self.type_suffix(ty)
             t = self.tgt.array(inner, n)
             if vla is not None:
                 t.vla = vla
             return t
-        return ty
 
     def typename(self):
         ty, _ = self.declspec()
@@ -862,11 +985,11 @@ class Parser:
                 for a in attrs:
                     if isinstance(a, tuple) and a[0] == "aligned":
                         o.align = max(o.align, a[1])
+                self.declare(name, o)                    # (in scope in its own initializer: static T x = &x)
                 if self.accept("="):
                     o.init = self.initializer(ty)
                     o.ty = o.init.ty if o.init.ty is not None else ty
                 self.globals.append(o)
-                self.declare(name, o)
             elif ty.kind == "array" and getattr(ty, "vla", None) is not None:
                 o = Obj(name, self.tgt.ptr(ty.base), local=True)        # the array's address, made at run time
                 self.declare(name, o)
@@ -1017,8 +1140,8 @@ class Parser:
             n.name = t[1]
             n.a = self.stmt() if not self.at("}") else N("block")
             return n
-        if w == "__asm__" or w == "asm":
-            self.err("inline assembly is not supported by ANX C", t)
+        if w in ("__asm__", "asm", "__asm"):
+            return self.asm_stmt(t)
         e = self.expr()
         self.expect(";")
         return N("expr", None, e, tok=t)

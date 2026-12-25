@@ -310,11 +310,17 @@
   the same shader language. They are not yet run through dxc, Metal or a browser.
 - ANX C: `__FILE__` and `__LINE__`; the `__SIZEOF_*__` macros; its own `<assert.h>`, `<inttypes.h>`, `<float.h>`,
   `<iso646.h>`, `<stdalign.h>` and `<stdnoreturn.h>`.
+  - GCC inline assembly for the forms libraries use to look at the processor: `cpuid`, `xgetbv`, `bswap`,
+    `pause` and empty barriers. Other assembly is still an error.
+  - A parameter's array size may name an earlier parameter (`size_t n, const char a[n]`).
+  - A static variable may hold its own address (`static T *p = &p`).
   - Tried on godot-master's third-party C (each file compiled to an object by ANX):
     - all files: zlib 10/10, libogg 2/2, wslay 4/4, minizip 3/3, libtheora 47/47
     - freetype 205/207
     - libjpeg-turbo 56/63: the 7 that fail are fragments that other files include
-    - zstd 10/26: the rest need GCC inline assembly (cpuid), which ANX does not have
+    - zstd 26/26 and libwebp 125/125 (both need the assembly above)
+    - brotli 12/12
+    - mbedtls 105/110: the rest need settings from Godot's own build
 - `apsi convert` of a folder: a module at the top of the folder is found from every subfolder, as when a build runs
   from the top. godot-master's 132 Python files convert and pass the checker.
 - SQLite `$N` parameters are sent as plain `?` in order (Python 3.14 rejects numbered `?N` with a list).
