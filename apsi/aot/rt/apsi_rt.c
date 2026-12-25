@@ -3741,19 +3741,19 @@ static int radix_numbers(AList *l, int kind, int rev) {
     uint64_t *a = (uint64_t *)malloc(sizeof(uint64_t) * (size_t)n * 2), *b;
     if (!a) return 0;
     b = a + n;
-    for (int64_t i = 0; i < n; i++) {
-        uint64_t u = (uint64_t)l->v[i].i;
+    int64_t (*cnt)[2048] = (int64_t (*)[2048])calloc(6 * 2048, sizeof(int64_t));   /* (threads sort too) */
+    if (!cnt) { free(a); return 0; }
+    int64_t *c0 = cnt[0], *c1 = cnt[1], *c2 = cnt[2], *c3 = cnt[3], *c4 = cnt[4], *c5 = cnt[5];
+    const AV *src = l->v;
+    for (int64_t i = 0; i < n; i++) {               /* the keys and all six digit counts in one pass */
+        uint64_t u = (uint64_t)src[i].i;
         if (kind == 1) {
-            if (u == 0x8000000000000000ull) { free(a); return 0; }     /* -0.0 */
+            if (u == 0x8000000000000000ull) { free(a); free(cnt); return 0; }     /* -0.0 */
             u = (u >> 63) ? ~u : (u | 0x8000000000000000ull);
         } else u ^= 0x8000000000000000ull;
         a[i] = u;
-    }
-    int64_t (*cnt)[2048] = (int64_t (*)[2048])calloc(6 * 2048, sizeof(int64_t));   /* (threads sort too) */
-    if (!cnt) { free(a); return 0; }
-    for (int64_t i = 0; i < n; i++) {
-        uint64_t u = a[i];
-        for (int d = 0; d < 6; d++) cnt[d][(u >> (11 * d)) & 2047]++;
+        c0[u & 2047]++; c1[(u >> 11) & 2047]++; c2[(u >> 22) & 2047]++;
+        c3[(u >> 33) & 2047]++; c4[(u >> 44) & 2047]++; c5[u >> 55]++;
     }
     for (int d = 0; d < 6; d++) {
         int64_t *c = cnt[d];
