@@ -53,6 +53,47 @@ fn replace(a, b):
 fn chmod(p, mode):
     __fs("chmod", p, mode)
 fn cpu_count() = __cpu_count()
+fn getpid() = __os_pid()
+fn kill(pid, sig):
+    __os_kill(int(pid), int(sig))
+
+class stat_result:
+    fn __init__(self, p):
+        self.st_size = __fs("size", p) if __fs("isfile", p) else 0
+        self.st_mtime = __fs("mtime", p)
+        self.st_atime = __fs("atime", p)
+        self.st_ctime = __fs("ctime", p)
+        self.st_mode = __fs("mode", p)
+    fn __repr__(self) = f"os.stat_result(st_mode={self.st_mode}, st_size={self.st_size}, st_mtime={self.st_mtime})"
+
+fn stat(p) = stat_result(str(p))
+fn walk(top, topdown=true, onerror=none, followlinks=false):
+    # as Python's: a generator; with topdown, changing dirs in place changes what is walked
+    let d = str(top)
+    var names = []
+    try:
+        names = __fs("list", d)
+    except OSError as e:
+        if onerror != none:
+            onerror(e)
+        return
+    var dirs = []
+    var files = []
+    for n in names:
+        if __fs("isdir", path.join(d, n)):
+            dirs.append(n)
+        else:
+            files.append(n)
+    if topdown:
+        yield (d, dirs, files)
+    for n in dirs:
+        for x in walk(path.join(d, n), topdown, onerror, followlinks):
+            yield x
+    if not topdown:
+        yield (d, dirs, files)
+
+fn rmdir(p):
+    __fs("rmdir", str(p))
 
 class _Path:
     fn join(self, *parts):
@@ -118,5 +159,19 @@ class _Path:
         return sep.join(parts) if len(parts) > 0 else "."
     fn getsize(self, p) = __fs("size", p)
     fn getmtime(self, p) = __fs("mtime", p)
+    fn getatime(self, p) = __fs("atime", p)
+    fn getctime(self, p) = __fs("ctime", p)
+    fn islink(self, p) = false
+    fn lexists(self, p) = self.exists(p)
+    fn samefile(self, a, b) = self.abspath(a) == self.abspath(b)
+    fn commonpath(self, ps):
+        let split = [self.abspath(p).replace("\\", "/").split("/") if self.isabs(p) else self.normpath(p).replace("\\", "/").split("/") for p in ps]
+        var out = []
+        var i = 0
+        while all([i < len(q) for q in split]) and all([q[i] == split[0][i] for q in split]):
+            out.append(split[0][i])
+            i += 1
+        let j = "/".join(out)
+        return (j if j != "" else "/").replace("/", sep) if self.isabs(ps[0]) else j.replace("/", sep)
     fn expanduser(self, p) = p.replace("~", getenv("HOME", getenv("USERPROFILE", "~")), 1) if p.startswith("~") else p
 let path = _Path()

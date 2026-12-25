@@ -88,7 +88,7 @@ let PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/c
                  "contextlib": "_py/contextlib", "hashlib": "_py/hashlib",
                  "subprocess": "_py/subprocess", "shutil": "_py/shutil", "glob": "_py/glob", "fnmatch": "_py/fnmatch",
                  "platform": "_py/platform", "shlex": "_py/shlex", "tempfile": "_py/tempfile", "uuid": "_py/uuid",
-                 "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge"}
+                 "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge", "signal": "_py/signal"}
 
 let FFI = {
     "f64": ["double", "a_c_f64({})", "a_float({})"], "f32": ["float", "(float)a_c_f64({})", "a_float({})"],
@@ -3251,14 +3251,15 @@ fn e_call_inner(e):
         mod_init(mid, lm[1])
         if fid == "pyfrom":
             let n = F(args[1], 0)
-            if not (n in lm[2]):
-                raise NativeError(f"cannot import name '{n}' from '{modname}' in a native program", e)
+            if not (n in lm[2]):           # not in the native stand-in: Python's own, through the bridge
+                return bridge_call("py_from", [k_str(modname), k_str(n)], f"pyfrom({py_repr_str(modname)}, {py_repr_str(n)})")
             return hold(gload_of(n, mid))
         if fid == "pystar":                    # from math import *: the names, in order
             var vals = []
             for a in args[1:]:
                 if not (F(a, 0) in lm[2]):
-                    raise NativeError(f"cannot import name '{F(a, 0)}' from '{modname}' in a native program", e)
+                    vals.append(hold(bridge_call("py_from", [k_str(modname), k_str(F(a, 0))], f"pyfrom({py_repr_str(modname)}, {py_repr_str(F(a, 0))})")))
+                    continue
                 vals.append(hold(gload_of(F(a, 0), mid)))
             let t = tmp()
             let joined = ", ".join(vals) if len(vals) > 0 else "A_NONE"
@@ -3396,12 +3397,25 @@ fn super_attr(call, name, node):
 
 var G_py_mods = {}
 
+fn bridge_call(bfn, vals, need):
+    # _bridge.bfn(*vals): a Python object through the bridge process (lib/_py/_bridge.apsi)
+    G_py_needed.append(need)
+    let r = resolve_use(mk0("Use", ["_bridge", none, none, true]))
+    let lm = local_module(r[1])
+    let mid = lm[0]
+    mod_init(mid, lm[1])
+    let fv = hold(gload_of(bfn, mid))
+    let t = tmp()
+    emit(f"{{ AV it[] = {{{', '.join(vals)}}}; {t} = a_call({fv}, {len(vals)}, it, NULL); }}")
+    return t
+
 fn py_mod_check(e):
     # m.name of a native stand-in module (let m = pyimport("contextlib")) that it does not have: needs Python
     if K(e, "Attr") and K(F(e, 0), "Name") and F(F(e, 0), 0) in G_py_mods and not (F(e, 1).startswith("__") and F(e, 1).endswith("__")) and where_(F(F(e, 0), 0))[0] == "global":
         let mn = G_py_mods[F(F(e, 0), 0)]
         if not (F(e, 1) in mn[1]):
-            raise NativeError(f"{mn[0]}.{F(e, 1)} is not in native programs' {mn[0]} (it needs Python)", e)
+            # a name the native stand-in lacks: Python's own, through the bridge
+            return bridge_call("py_from", [k_str(mn[0]), k_str(F(e, 1))], f"pyfrom({py_repr_str(mn[0])}, {py_repr_str(F(e, 1))})")
         # math.sqrt: the stand-in's own global, read directly (live, as Python's module attribute)
         return f"a_gload(G[{gslot(F(e, 1), mn[2])}], {cstr(F(e, 1))})"
     return none

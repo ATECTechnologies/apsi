@@ -547,8 +547,9 @@ fn save_csv(path, data, header=""):
     write_text(path, "\n".join(out) + "\n")
 
 class File:
-    fn __init__(self, path, mode):
+    fn __init__(self, path, mode, newline=none):
         self.path = path
+        self.newline = newline
         self.mode = mode
         self.closed = false
         self.buf = []
@@ -558,7 +559,13 @@ class File:
         if self.binary:
             self.text = b""
         if "r" in mode:
-            self.text = __fs("readb", path) if self.binary else read_text(path)
+            if self.binary:
+                self.text = __fs("readb", path)
+            elif newline is none:
+                self.text = read_text(path)
+            else:
+                # newline="" or "\n": no translation, as Python keeps "\r"
+                self.text = __fs("readb", path).decode("utf-8")
         elif "w" in mode:
             if self.binary:
                 __fs("writeb", path, b"")
@@ -604,6 +611,28 @@ class File:
             self.flush()
         return len(str(s))
 
+    fn writelines(self, lines):
+        for l in lines:
+            self.write(l)
+
+    fn tell(self) = self.pos
+
+    fn seek(self, offset, whence=0):
+        let n = len(self.text)
+        self.pos = max(0, min(n, offset if whence == 0 else (self.pos + offset if whence == 1 else n + offset)))
+        return self.pos
+
+    fn readable(self) = "r" in self.mode or "+" in self.mode
+    fn writable(self) = "w" in self.mode or "a" in self.mode or "x" in self.mode or "+" in self.mode
+    fn seekable(self) = true
+    fn isatty(self) = false
+
+    fn __next__(self):
+        let l = self.readline()
+        if len(l) == 0:
+            raise StopIteration()
+        return l
+
     fn flush(self):
         if len(self.buf) > 0:
             if self.binary:
@@ -627,7 +656,7 @@ class File:
         self.close()
         return false
 
-fn open(path, mode="r", encoding="utf-8") = File(path, mode)
+fn open(path, mode="r", encoding="utf-8", newline=none, errors=none, buffering=-1) = File(str(path), mode, newline)
 
 fn save_npy(path, x):
     # a tensor as a NumPy .npy file (.npy added when missing); the path written

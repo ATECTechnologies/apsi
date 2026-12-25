@@ -1,0 +1,39 @@
+# Python's signal module in native programs: the numbers, and handlers kept (only SIG_DFL / SIG_IGN act)
+let SIG_DFL = 0
+let SIG_IGN = 1
+let SIGINT = 2
+let SIGTERM = 15
+let SIGABRT = 6
+let SIGKILL = 9
+let SIGHUP = 1
+let SIGQUIT = 3
+let SIGUSR1 = 10
+let SIGUSR2 = 12
+let SIGALRM = 14
+let SIGCHLD = 17
+let SIGPIPE = 13
+let NSIG = 65
+
+var _handlers = {}
+
+fn signal(sig, handler):
+    let old = _handlers.get(sig, SIG_DFL)
+    _handlers[sig] = handler
+    return old
+
+fn getsignal(sig) = _handlers.get(sig, SIG_DFL)
+
+fn raise_signal(sig):
+    let h = _handlers.get(sig, SIG_DFL)
+    if h == SIG_IGN:
+        return
+    if h != SIG_DFL:
+        h(sig, none)
+        return
+    if sig == SIGINT:
+        raise KeyboardInterrupt()
+    __os_kill(__os_pid(), sig)
+
+fn strsignal(sig):
+    let names = {2: "Interrupt", 15: "Terminated", 9: "Killed", 6: "Aborted", 1: "Hangup", 3: "Quit"}
+    return names.get(sig, none)

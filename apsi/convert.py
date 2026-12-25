@@ -513,7 +513,7 @@ class Converter:
             try:
                 self.stmt(s, ind)
             except Unsupported as e:
-                self.warn(s, str(e))
+                self.warn(s, f"not converted: {e}")
                 self.emit(f"# NOTE: not converted — {e}", ind)
                 for line in ast.get_source_segment(self.source, s).splitlines() if ast.get_source_segment(self.source, s) else []:
                     self.emit(f"#     {line}", ind)
@@ -546,7 +546,7 @@ class Converter:
                 try:
                     self.stmt(s, ind)
                 except Unsupported as e:
-                    self.warn(s, str(e))
+                    self.warn(s, f"not converted: {e}")
                     self.emit(f"# NOTE: not converted — {e}", ind)
                     seg = ast.get_source_segment(self.source, s) or ""
                     for line in seg.splitlines():

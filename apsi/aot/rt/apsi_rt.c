@@ -863,8 +863,23 @@ _Noreturn void a_raise(AV exc) {
     if (a_is(exc, O_STR)) exc = make_exc(a_exc_classes[31], exc);     /* raise "message" */
     a_exc = exc;
     if (!a_handler) {
-        AV msg = a_to_str(exc);
         AInst *s = a_is(exc, O_INST) ? (AInst *)exc.o : NULL;
+        if (s) {                                                 /* SystemExit not caught: the program ends, as Python */
+            int is_exit = 0;
+            A_EACH_CLASS(c, s->cls) if (!strcmp(c->name->s, "SystemExit")) { is_exit = 1; break; }
+            if (is_exit) {
+                AV ar = dict_get_str(s->attrs, "args"), code = A_NONE;
+                if (a_is(ar, O_TUPLE) && LIST(ar)->len > 0) code = LIST(ar)->v[0];
+                fflush(stdout);
+                if (code.t == T_NONE) exit(0);
+                if (code.t == T_INT) exit((int)code.i);
+                if (code.t == T_BOOL) exit(code.i ? 1 : 0);
+                AV m = a_to_str(code);
+                fprintf(stderr, "%s\n", STR(m)->s);
+                exit(1);
+            }
+        }
+        AV msg = a_to_str(exc);
         AFrame *at = a_frame;                                    /* the error is shown where the program's own code is */
         while (at && frame_internal(at) && at->prev) at = at->prev;
         if (at && frame_internal(at)) at = a_frame;

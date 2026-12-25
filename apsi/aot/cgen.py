@@ -194,7 +194,7 @@ PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/colle
              "types": "_py/types", "contextlib": "_py/contextlib",
              "hashlib": "_py/hashlib", "subprocess": "_py/subprocess", "shutil": "_py/shutil", "glob": "_py/glob",
              "fnmatch": "_py/fnmatch", "platform": "_py/platform", "shlex": "_py/shlex", "tempfile": "_py/tempfile",
-             "uuid": "_py/uuid", "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge"}
+             "uuid": "_py/uuid", "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge", "signal": "_py/signal"}
 
 # C types in cload(...).fn(name, [types], result): C spelling, AV -> C, C -> AV
 FFI = {
@@ -1487,13 +1487,25 @@ class CGen:
             return
         self.assign_many(s.targets, s.value)
 
+    def bridge_call(self, fn, vals, need):
+        """_bridge.fn(*vals): a Python object through the bridge process (lib/_py/_bridge.apsi)"""
+        self.py_needed.append(need)
+        r = self.resolve_use(A.Use("_bridge", None, None, True))
+        mid, cname, pub = self.local_module(r[1])
+        self.emit(f"if (!M[{mid}]) {{ M[{mid}] = 1; {cname}(NULL, 0, NULL, NULL); }}")
+        fv = self.hold(f"a_gload(G[{self.gslot(fn, mid)}], {cstr(fn)})")
+        t = self.tmp()
+        self.emit(f"{{ AV it[] = {{{', '.join(vals)}}}; {t} = a_call({fv}, {len(vals)}, it, NULL); }}")
+        return t
+
     def py_mod_check(self, e):
         """m.name of a native stand-in module (see s_Let) that it does not have: needs the Python host"""
         if isinstance(e, A.Attr) and isinstance(e.obj, A.Name) and e.obj.id in self.py_mods and \
                 not (e.name.startswith("__") and e.name.endswith("__")) and self.where(e.obj.id)[0] == "global":
             mod, names, mid = self.py_mods[e.obj.id]
             if e.name not in names:
-                raise NativeError(f"{mod}.{e.name} is not in native programs' {mod} (it needs Python)", e)
+                # a name the native stand-in lacks: Python's own, through the bridge
+                return self.bridge_call("py_from", [self.k_str(mod), self.k_str(e.name)], f"pyfrom({mod!r}, {e.name!r})")
             # math.sqrt: the stand-in's own global, read directly (live, as Python's module attribute)
             return f"a_gload(G[{self.gslot(e.name, mid)}], {cstr(e.name)})"
         return None
@@ -3012,14 +3024,17 @@ finally:
             self.emit(f"if (!M[{mid}]) {{ M[{mid}] = 1; {cname}(NULL, 0, NULL, NULL); }}")
             if f.id == "pyfrom":
                 n = e.args[1].value
-                if n not in pub:
-                    raise NativeError(f"cannot import name '{n}' from '{e.args[0].value}' in a native program", e)
+                if n not in pub:      # not in the native stand-in: Python's own, through the bridge
+                    return self.bridge_call("py_from", [self.k_str(e.args[0].value), self.k_str(n)],
+                                            f"pyfrom({e.args[0].value!r}, {n!r})")
                 return self.hold(f"a_gload(G[{self.gslot(n, mid)}], {cstr(n)})")
             if f.id == "pystar":                       # from math import *: the names, in order
                 vals = []
                 for a in e.args[1:]:
                     if a.value not in pub:
-                        raise NativeError(f"cannot import name '{a.value}' from '{e.args[0].value}' in a native program", e)
+                        vals.append(self.hold(self.bridge_call("py_from", [self.k_str(e.args[0].value), self.k_str(a.value)],
+                                                               f"pyfrom({e.args[0].value!r}, {a.value!r})")))
+                        continue
                     vals.append(self.hold(f"a_gload(G[{self.gslot(a.value, mid)}], {cstr(a.value)})"))
                 t = self.tmp()
                 self.emit(f"{{ AV it[] = {{{', '.join(vals) or 'A_NONE'}}}; {t} = a_tuple({len(vals)}, it); }}")

@@ -330,6 +330,9 @@ BI(lb_fs) {
     if (!strcmp(op, "isfile")) return a_bool(!stat(rp, &st) && S_ISREG(st.st_mode));
     if (!strcmp(op, "size")) { if (stat(rp, &st)) a_error("FileNotFoundError", "no file '%s'", path); return a_int((int64_t)st.st_size); }
     if (!strcmp(op, "mtime")) { if (stat(rp, &st)) a_error("FileNotFoundError", "no file '%s'", path); return a_float((double)st.st_mtime); }
+    if (!strcmp(op, "atime")) { if (stat(rp, &st)) a_error("FileNotFoundError", "no file '%s'", path); return a_float((double)st.st_atime); }
+    if (!strcmp(op, "ctime")) { if (stat(rp, &st)) a_error("FileNotFoundError", "no file '%s'", path); return a_float((double)st.st_ctime); }
+    if (!strcmp(op, "mode")) { if (stat(rp, &st)) a_error("FileNotFoundError", "no file '%s'", path); return a_int((int64_t)st.st_mode); }
     if (!strcmp(op, "mkdir")) { if (mkdirs(rp)) a_error("OSError", "cannot make the folder '%s': %s", path, strerror(errno)); return A_NONE; }
     if (!strcmp(op, "remove")) { if (remove(rp)) a_error("OSError", "cannot remove '%s': %s", path, strerror(errno)); return A_NONE; }
     if (!strcmp(op, "rmdir")) {

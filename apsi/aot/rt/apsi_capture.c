@@ -384,6 +384,30 @@ BI(tb_rt_readline) {
     if (c->len) { AV r = a_strn(c->buf, (int64_t)c->len); c->len = 0; return r; }
     return A_NONE;
 }
+/* os.getpid() and os.kill(pid, sig) of native programs (lib/_py/os.apsi) */
+BI(tb_os_pid) {
+    UNUSED;
+#ifdef _WIN32
+    return a_int((int64_t)GetCurrentProcessId());
+#else
+    return a_int((int64_t)getpid());
+#endif
+}
+BI(tb_os_kill) {
+    UNUSED;
+    a_need(A_PERM_FFI, "os.kill() of a process");
+    if (a[0].t != T_INT || a[1].t != T_INT) a_error("TypeError", "os.kill(pid, sig) takes two ints");
+#ifdef _WIN32
+    if (a[0].i == (int64_t)GetCurrentProcessId()) { fflush(NULL); ExitProcess((UINT)(128 + a[1].i)); }
+    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)a[0].i);
+    if (!h || !TerminateProcess(h, (UINT)(128 + a[1].i))) { if (h) CloseHandle(h); a_error("OSError", "cannot stop the process %lld", (long long)a[0].i); }
+    CloseHandle(h);
+#else
+    fflush(NULL);
+    if (kill((pid_t)a[0].i, (int)a[1].i)) a_error("OSError", "cannot signal the process %lld: %s", (long long)a[0].i, strerror(errno));
+#endif
+    return A_NONE;
+}
 BI(tb_rt_kill) {
     UNUSED;
     if (a[0].t != T_INT || a[0].i < 0 || a[0].i >= RT_PROCS || !rt_procs[a[0].i].used) return A_NONE;

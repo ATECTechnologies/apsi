@@ -3327,7 +3327,7 @@ BI(tb_rt_label) {   /* __rt_label(cells, need_px[, mask, c, split, join]): group
     free(seen); free(stack); free(mem); free(parts); free(prof);
     a_ntmp = sp; return out;
 }
-BI(tb_rt_cap_open); BI(tb_rt_cap_read); BI(tb_rt_cap_close); BI(tb_rt_run); BI(tb_rt_spawn); BI(tb_rt_write); BI(tb_rt_readline); BI(tb_rt_kill);     /* apsi_capture.c */
+BI(tb_rt_cap_open); BI(tb_rt_cap_read); BI(tb_rt_cap_close); BI(tb_rt_run); BI(tb_rt_spawn); BI(tb_rt_write); BI(tb_rt_readline); BI(tb_rt_kill); BI(tb_os_pid); BI(tb_os_kill);     /* apsi_capture.c */
 BI(tb_backend) { UNUSED; return a_str("native"); }
 BI(tb_card) { UNUSED; return a_bool(a_gpu_available()); }      /* __card(): tensors can live on a card here */          /* __backend(): shared modules ask which runtime runs them */
 BI(tb_gpu_devices) {          /* __gpu_devices(): [[index, name, "major.minor", multiprocessors, memory bytes], ...] */
@@ -3454,7 +3454,7 @@ static const TEnt tensor_builtins[] = {
     {"record", tb_record}, {"item", tb_item}, {"to_float", tb_to_float}, {"tolist", tb_tolist},
     {"param_count", tb_param_count}, {"tree_map", tb_tree_map}, {"tree_leaves", tb_tree_leaves},
     {"to_gpu", tb_to_gpu}, {"gpu_tensor", tb_to_gpu}, {"to_host", tb_to_host}, {"to_cpu", tb_to_host},
-    {"gpu_available", tb_gpu_available}, {"__gpu_info", tb_gpu_info}, {"__gpu_devices", tb_gpu_devices}, {"__backend", tb_backend}, {"__rt_gray", tb_rt_gray}, {"__rt_mask", tb_rt_mask}, {"__rt_sub", tb_rt_sub}, {"__rt_cells", tb_rt_cells}, {"__rt_bg", tb_rt_bg}, {"__rt_label", tb_rt_label}, {"__rt_cap_open", tb_rt_cap_open}, {"__rt_cap_read", tb_rt_cap_read}, {"__rt_cap_close", tb_rt_cap_close}, {"__rt_run", tb_rt_run}, {"__rt_spawn", tb_rt_spawn}, {"__rt_write", tb_rt_write}, {"__rt_readline", tb_rt_readline}, {"__rt_kill", tb_rt_kill}, {"__card", tb_card}, {"gpu_sync", tb_gpu_sync},
+    {"gpu_available", tb_gpu_available}, {"__gpu_info", tb_gpu_info}, {"__gpu_devices", tb_gpu_devices}, {"__backend", tb_backend}, {"__rt_gray", tb_rt_gray}, {"__rt_mask", tb_rt_mask}, {"__rt_sub", tb_rt_sub}, {"__rt_cells", tb_rt_cells}, {"__rt_bg", tb_rt_bg}, {"__rt_label", tb_rt_label}, {"__rt_cap_open", tb_rt_cap_open}, {"__rt_cap_read", tb_rt_cap_read}, {"__rt_cap_close", tb_rt_cap_close}, {"__rt_run", tb_rt_run}, {"__rt_spawn", tb_rt_spawn}, {"__rt_write", tb_rt_write}, {"__rt_readline", tb_rt_readline}, {"__rt_kill", tb_rt_kill}, {"__os_pid", tb_os_pid}, {"__os_kill", tb_os_kill}, {"__card", tb_card}, {"gpu_sync", tb_gpu_sync},
     {NULL, NULL}};
 /* the maths built-ins of the core take tensors and nodes through these */
 static const TEnt tensor_overrides[] = {

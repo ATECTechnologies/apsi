@@ -330,6 +330,15 @@
   objects themselves, so the program stays Apsi and only the library runs in Python (docs/NATIVE.md). Needs Python
   and `--allow-ffi`. New runtime calls `__rt_spawn`, `__rt_write`, `__rt_readline` and `__rt_kill` start a helper
   with both pipes.
+- A name that Apsi's own stand-in for a Python module lacks (`math.comb`, `os.something`) no longer stops the native
+  build: that one name comes from Python through the bridge, and the rest stays native.
+- Native files act more like Python's: `writelines`, `seek`, `tell`, `readable`, `writable`, `next(f)`, and
+  `open(..., newline="")` / `newline="\n"` keep `\r` as Python does. `open` takes `newline`, `errors` and `buffering`.
+- Native `os` adds `getpid`, `kill`, `stat`, `walk` (a generator, as Python's), `rmdir`, `path.getatime`,
+  `path.getctime` and `path.commonpath`. A new native `signal` holds the signal numbers and handlers.
+- A `SystemExit` nobody catches ends a native program with its code, as Python does, instead of printing an error.
+- godot-master's `header_guards.py`, `file_format.py`, `copyright_headers.py`, `purge_cache.py` and `check_ci_log.py`,
+  converted and built natively, change the same files and print the same as Python in our test folders.
 - Converted Python programs built natively now get Apsi's own `subprocess`, `shutil`, `glob`, `fnmatch`, `platform`,
   `shlex`, `tempfile`, `uuid` and `argparse`, written in Apsi, so they no longer need Python for these modules.
   Test programs that use every one of them print the same as Python.
