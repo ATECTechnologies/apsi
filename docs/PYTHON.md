@@ -405,7 +405,7 @@ total 27.0
 The output is the same as `python inventory.py` prints. What the converter wrote:
 
 ```apsi
-# Converted from inventory.py by `apsi convert` 3.09.5 (Python's exact semantics).
+# Converted from inventory.py by `apsi convert` 3.12.2 (Python's exact semantics).
 use pycompat
 let dataclass = pyfrom("dataclasses", "dataclass")
 let json = pyimport("json")

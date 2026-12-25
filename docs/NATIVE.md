@@ -7,7 +7,7 @@ Apsi has two ways to turn a program into machine code:
 - **`@native` functions** inside `apsi run`: single numeric functions compiled with LLVM while the rest of the
   program runs on the Python host.
 
-**`apsi run` uses Apsi's own runtime (3.09.5):**
+**`apsi run` uses Apsi's own runtime (3.12.2):**
 
 ```bash
 apsi run app.apsi                    # compiled once (cached), then the machine code runs; no Python at run time

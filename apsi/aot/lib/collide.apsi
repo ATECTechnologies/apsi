@@ -1,0 +1,1223 @@
+# shared: use collide - hit boxes that fit each object's shape, for games (docs/COLLIDE.md)
+#
+# Shapes: sphere, box (oriented), capsule, hull (any convex set of points), mesh (any triangles: concave, static)
+# and compound (several shapes as one object). fit(vertices, kind) makes the tightest one of a kind for a model's
+# vertices; fit_scene(models) makes one per object, so a whole scene goes in at once and every object keeps its own
+# hit box. A World finds the touching pairs (sweep and prune, then GJK / EPA on the shapes themselves), casts rays,
+# sweeps a moving shape (no tunnelling through thin walls) and slides a character along what it hits.
+# Plain Apsi: the same file for apsi run and native programs.
+
+let EPS = 1e-9
+
+# ---------------------------------------------------------------- vectors (lists of 3 Floats)
+fn v3(x, y, z) = [float(x), float(y), float(z)]
+fn vadd(a, b) = [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+fn vsub(a, b) = [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+fn vmul(a, k) = [a[0] * k, a[1] * k, a[2] * k]
+fn vdot(a, b) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+fn vcross(a, b) = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+fn vlen2(a) = a[0] * a[0] + a[1] * a[1] + a[2] * a[2]
+fn vlen(a) = sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+fn vneg(a) = [-a[0], -a[1], -a[2]]
+
+fn vunit(a):
+    let l = vlen(a)
+    return [a[0] / l, a[1] / l, a[2] / l] if l > EPS else [1.0, 0.0, 0.0]
+
+fn _p3(v) = [float(v[0]), float(v[1]), float(v[2])]
+
+# rotation matrices (rows), from a quaternion [x, y, z, w] (gfx.quat's order) or none
+fn _mat(q):
+    if q == none:
+        return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let x = float(q[0])
+    let y = float(q[1])
+    let z = float(q[2])
+    let w = float(q[3])
+    return [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w),
+            2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w),
+            2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)]
+
+fn _mv(m, v) = [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+                m[6] * v[0] + m[7] * v[1] + m[8] * v[2]]
+fn _mtv(m, v) = [m[0] * v[0] + m[3] * v[1] + m[6] * v[2], m[1] * v[0] + m[4] * v[1] + m[7] * v[2],
+                 m[2] * v[0] + m[5] * v[1] + m[8] * v[2]]
+fn _mm(a, b):
+    var r = [0.0] * 9
+    for i in 0..3:
+        for j in 0..3:
+            r[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j]
+    return r
+
+# ---------------------------------------------------------------- shapes (local space)
+class Shape:
+    fn __init__(self, kind, data):
+        self.kind = kind          # "sphere" "box" "capsule" "hull" "mesh" "compound"
+        self.d = data
+        self.offset = [0.0, 0.0, 0.0]   # (inside a compound: where it sits, and its turn)
+        self.rot = _mat(none)
+
+    fn support(self, d):
+        let k = self.kind
+        let e = self.d
+        if k == "sphere":
+            let l = vlen(d)
+            let r = e[1] / l if l > EPS else 0.0
+            return [e[0][0] + d[0] * r, e[0][1] + d[1] * r, e[0][2] + d[2] * r]
+        if k == "box":                   # [center, axes (9, rows), half sizes]
+            let c = e[0]
+            let ax = e[1]
+            let h = e[2]
+            var p = [c[0], c[1], c[2]]
+            for i in 0..3:
+                let s = h[i] if ax[i * 3] * d[0] + ax[i * 3 + 1] * d[1] + ax[i * 3 + 2] * d[2] >= 0.0 else -h[i]
+                p[0] += ax[i * 3] * s
+                p[1] += ax[i * 3 + 1] * s
+                p[2] += ax[i * 3 + 2] * s
+            return p
+        if k == "capsule":               # [a, b, radius]
+            let a = e[0]
+            let b = e[1]
+            let p = a if vdot(d, a) >= vdot(d, b) else b
+            let l = vlen(d)
+            let r = e[2] / l if l > EPS else 0.0
+            return [p[0] + d[0] * r, p[1] + d[1] * r, p[2] + d[2] * r]
+        # hull: [flat points]
+        let pts = e[0]
+        var best = 0
+        var bd = -inf
+        var i = 0
+        let n = len(pts)
+        while i < n:
+            let v = pts[i] * d[0] + pts[i + 1] * d[1] + pts[i + 2] * d[2]
+            if v > bd:
+                bd = v
+                best = i
+            i += 3
+        return [pts[best], pts[best + 1], pts[best + 2]]
+
+    fn bounds(self):
+        """(lo, hi) of the shape in its own space"""
+        let k = self.kind
+        if k == "mesh":
+            return (self.d[2][0], self.d[2][1])
+        if k == "compound":
+            var lo = [inf, inf, inf]
+            var hi = [-inf, -inf, -inf]
+            for c in self.d[0]:
+                let b = _child_bounds(c)
+                for j in 0..3:
+                    lo[j] = min(lo[j], b[0][j])
+                    hi[j] = max(hi[j], b[1][j])
+            return (lo, hi)
+        var lo = [0.0, 0.0, 0.0]
+        var hi = [0.0, 0.0, 0.0]
+        for j in 0..3:
+            var d = [0.0, 0.0, 0.0]
+            d[j] = 1.0
+            hi[j] = self.support(d)[j]
+            d[j] = -1.0
+            lo[j] = self.support(d)[j]
+        return (lo, hi)
+
+    fn volume(self):
+        let k = self.kind
+        if k == "sphere":
+            return 4.0 / 3.0 * pi * self.d[1] * self.d[1] * self.d[1]
+        if k == "box":
+            return 8.0 * self.d[2][0] * self.d[2][1] * self.d[2][2]
+        if k == "capsule":
+            let r = self.d[2]
+            return pi * r * r * (vlen(vsub(self.d[1], self.d[0])) + 4.0 / 3.0 * r)
+        let b = self.bounds()
+        return (b[1][0] - b[0][0]) * (b[1][1] - b[0][1]) * (b[1][2] - b[0][2])
+
+    fn __repr__(self):
+        if self.kind == "sphere":
+            return f"sphere(r={self.d[1]:.4g})"
+        if self.kind == "box":
+            return f"box(half={self.d[2][0]:.4g}, {self.d[2][1]:.4g}, {self.d[2][2]:.4g})"
+        if self.kind == "capsule":
+            return f"capsule(length={vlen(vsub(self.d[1], self.d[0])):.4g}, r={self.d[2]:.4g})"
+        if self.kind == "hull":
+            return f"hull({len(self.d[0]) // 3} points)"
+        if self.kind == "mesh":
+            return f"mesh({len(self.d[0]) // 9} triangles)"
+        return f"compound({len(self.d[0])} parts)"
+
+fn _child_bounds(c):
+    let b = c.bounds()
+    var lo = [inf, inf, inf]
+    var hi = [-inf, -inf, -inf]
+    for i in 0..8:
+        let p = vadd(_mv(c.rot, [b[1][0] if i % 2 == 1 else b[0][0], b[1][1] if (i // 2) % 2 == 1 else b[0][1],
+                                 b[1][2] if i // 4 == 1 else b[0][2]]), c.offset)
+        for j in 0..3:
+            lo[j] = min(lo[j], p[j])
+            hi[j] = max(hi[j], p[j])
+    return (lo, hi)
+
+fn sphere(center=[0.0, 0.0, 0.0], radius=1.0) = Shape("sphere", [_p3(center), float(radius)])
+
+fn box(half=[0.5, 0.5, 0.5], center=[0.0, 0.0, 0.0], rotation=none):
+    """an oriented box: half sizes along its own axes, turned by a quaternion"""
+    let m = _mat(rotation)
+    return Shape("box", [_p3(center), [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]],
+                         [abs(float(half[0])), abs(float(half[1])), abs(float(half[2]))]])
+
+fn capsule(a=[0.0, -0.5, 0.0], b=[0.0, 0.5, 0.0], radius=0.25) = Shape("capsule", [_p3(a), _p3(b), float(radius)])
+
+fn hull(points):
+    var flat = []
+    for p in points:
+        flat.append(float(p[0]))
+        flat.append(float(p[1]))
+        flat.append(float(p[2]))
+    if len(flat) == 0:
+        raise ValueError("collide.hull: no points")
+    return Shape("hull", [flat])
+
+fn compound(parts):
+    """several shapes as one hit box: parts are shapes, or (shape, offset) / (shape, offset, quaternion)"""
+    var kids = []
+    for p in parts:
+        var s = p
+        var off = [0.0, 0.0, 0.0]
+        var q = none
+        if isinstance(p, tuple) or isinstance(p, list):
+            s = p[0]
+            off = _p3(p[1]) if len(p) > 1 else off
+            q = p[2] if len(p) > 2 else none
+        if s.kind == "mesh" or s.kind == "compound":
+            raise ValueError("collide.compound: parts are convex shapes (sphere, box, capsule, hull)")
+        var c = Shape(s.kind, s.d)
+        c.offset = off
+        c.rot = _mat(q)
+        kids.append(c)
+    return Shape("compound", [kids])
+
+fn mesh(vertices):
+    """any triangles, as hit boxes of their own (concave levels, terrain): every 3 rows a triangle"""
+    var t = []
+    for v in vertices:
+        t.append(float(v[0]))
+        t.append(float(v[1]))
+        t.append(float(v[2]))
+    let n = len(t) // 9
+    if n == 0:
+        raise ValueError("collide.mesh: no triangles")
+    var ids = list(0..n)
+    var nodes = []
+    _bvh(t, ids, 0, n, nodes)
+    return Shape("mesh", [t, nodes, (nodes[0][0], nodes[0][1])])
+
+# a bounding volume tree of triangles: nodes [lo, hi, left, right, first, count] (a leaf: count > 0)
+fn _tri_box(t, i):
+    let b = i * 9
+    let lo = [min(t[b], t[b + 3], t[b + 6]), min(t[b + 1], t[b + 4], t[b + 7]), min(t[b + 2], t[b + 5], t[b + 8])]
+    let hi = [max(t[b], t[b + 3], t[b + 6]), max(t[b + 1], t[b + 4], t[b + 7]), max(t[b + 2], t[b + 5], t[b + 8])]
+    return (lo, hi)
+
+fn _bvh(t, ids, a, b, nodes):
+    var lo = [inf, inf, inf]
+    var hi = [-inf, -inf, -inf]
+    for k in a..b:
+        let bb = _tri_box(t, ids[k])
+        for j in 0..3:
+            lo[j] = min(lo[j], bb[0][j])
+            hi[j] = max(hi[j], bb[1][j])
+    let me = len(nodes)
+    nodes.append([lo, hi, -1, -1, a, b - a])
+    if b - a <= 4:
+        return me
+    var ax = 0
+    for j in 1..3:
+        if hi[j] - lo[j] > hi[ax] - lo[ax]:
+            ax = j
+    let part = sorted(ids[a:b], key=fn(i) => t[i * 9 + ax] + t[i * 9 + 3 + ax] + t[i * 9 + 6 + ax])
+    for k in a..b:
+        ids[k] = part[k - a]
+    let m = (a + b) // 2
+    let l = _bvh(t, ids, a, m, nodes)
+    let r = _bvh(t, ids, m, b, nodes)
+    nodes[me] = [lo, hi, l, r, a, 0]
+    if me == 0:
+        nodes[0].append(ids)
+    return me
+
+fn _mesh_tris(s, lo, hi):
+    """the triangles of a mesh whose boxes meet (lo, hi), each a hull"""
+    let nodes = s.d[1]
+    let ids = nodes[0][6] if len(nodes[0]) > 6 else list(0..len(s.d[0]) // 9)
+    let t = s.d[0]
+    var out = []
+    var stack = [0]
+    while len(stack) > 0:
+        let nd = nodes[stack.pop()]
+        if nd[0][0] > hi[0] or nd[1][0] < lo[0] or nd[0][1] > hi[1] or nd[1][1] < lo[1] or nd[0][2] > hi[2] or nd[1][2] < lo[2]:
+            continue
+        if nd[5] > 0:
+            for k in nd[4]..(nd[4] + nd[5]):
+                let i = ids[k]
+                let bb = _tri_box(t, i)
+                if bb[0][0] <= hi[0] and bb[1][0] >= lo[0] and bb[0][1] <= hi[1] and bb[1][1] >= lo[1] and bb[0][2] <= hi[2] and bb[1][2] >= lo[2]:
+                    out.append(Shape("hull", [t[i * 9:i * 9 + 9]]))
+        else:
+            stack.append(nd[2])
+            stack.append(nd[3])
+    return out
+
+# ---------------------------------------------------------------- fitting a shape to a model
+fn _points(vertices):
+    var pts = []
+    for v in vertices:
+        pts.append([float(v[0]), float(v[1]), float(v[2])])
+    if len(pts) == 0:
+        raise ValueError("collide.fit: no vertices")
+    return pts
+
+fn _mean(pts):
+    var c = [0.0, 0.0, 0.0]
+    for p in pts:
+        c[0] += p[0]
+        c[1] += p[1]
+        c[2] += p[2]
+    return vmul(c, 1.0 / len(pts))
+
+fn _axes(pts, c):
+    """the principal axes of the points (Jacobi on the covariance): rows of a rotation"""
+    var a = [0.0] * 9
+    for p in pts:
+        let d = vsub(p, c)
+        for i in 0..3:
+            for j in 0..3:
+                a[i * 3 + j] += d[i] * d[j]
+    var v = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    for sweep in 0..24:
+        var off = abs(a[1]) + abs(a[2]) + abs(a[5])
+        if off < 1e-12 * (abs(a[0]) + abs(a[4]) + abs(a[8]) + 1e-30):
+            break
+        for pq in [[0, 1], [0, 2], [1, 2]]:
+            let p = pq[0]
+            let q = pq[1]
+            let apq = a[p * 3 + q]
+            if abs(apq) < 1e-30:
+                continue
+            let th = (a[q * 3 + q] - a[p * 3 + p]) / (2.0 * apq)
+            let t = (1.0 if th >= 0.0 else -1.0) / (abs(th) + sqrt(th * th + 1.0))
+            let cs = 1.0 / sqrt(t * t + 1.0)
+            let sn = t * cs
+            for k in 0..3:                   # a = J^T a J
+                let akp = a[k * 3 + p]
+                let akq = a[k * 3 + q]
+                a[k * 3 + p] = cs * akp - sn * akq
+                a[k * 3 + q] = sn * akp + cs * akq
+            for k in 0..3:
+                let apk = a[p * 3 + k]
+                let aqk = a[q * 3 + k]
+                a[p * 3 + k] = cs * apk - sn * aqk
+                a[q * 3 + k] = sn * apk + cs * aqk
+            for k in 0..3:
+                let vkp = v[k * 3 + p]
+                let vkq = v[k * 3 + q]
+                v[k * 3 + p] = cs * vkp - sn * vkq
+                v[k * 3 + q] = sn * vkp + cs * vkq
+    # rows: the eigenvectors, the largest spread first
+    let ev = [a[0], a[4], a[8]]
+    let order = sorted([0, 1, 2], key=fn(i) => -ev[i])
+    var r = []
+    for i in order:
+        r.append(v[i])
+        r.append(v[3 + i])
+        r.append(v[6 + i])
+    return r
+
+fn _fit_box(pts):
+    let c = _mean(pts)
+    let ax = _axes(pts, c)
+    var best = none
+    for axes in [ax, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]]:       # oriented, and aligned: the smaller
+        var lo = [inf, inf, inf]
+        var hi = [-inf, -inf, -inf]
+        for p in pts:
+            for i in 0..3:
+                let s = axes[i * 3] * p[0] + axes[i * 3 + 1] * p[1] + axes[i * 3 + 2] * p[2]
+                lo[i] = min(lo[i], s)
+                hi[i] = max(hi[i], s)
+        let half = [(hi[0] - lo[0]) / 2.0, (hi[1] - lo[1]) / 2.0, (hi[2] - lo[2]) / 2.0]
+        let mid = [(hi[0] + lo[0]) / 2.0, (hi[1] + lo[1]) / 2.0, (hi[2] + lo[2]) / 2.0]
+        let ctr = [axes[0] * mid[0] + axes[3] * mid[1] + axes[6] * mid[2], axes[1] * mid[0] + axes[4] * mid[1] + axes[7] * mid[2],
+                   axes[2] * mid[0] + axes[5] * mid[1] + axes[8] * mid[2]]
+        let s = Shape("box", [ctr, axes, half])
+        if best == none or s.volume() < best.volume() - 1e-12:
+            best = s
+    return best
+
+fn _fit_sphere(pts):
+    # Ritter's sphere, then grown by the points still outside (exact for every point)
+    var a = pts[0]
+    var b = a
+    for p in pts:
+        if vlen2(vsub(p, a)) > vlen2(vsub(b, a)):
+            b = p
+    var c2 = b
+    for p in pts:
+        if vlen2(vsub(p, b)) > vlen2(vsub(c2, b)):
+            c2 = p
+    var c = vmul(vadd(b, c2), 0.5)
+    var r = vlen(vsub(c2, b)) / 2.0
+    for p in pts:
+        let d = vlen(vsub(p, c))
+        if d > r:
+            let nr = (r + d) / 2.0
+            c = vadd(c, vmul(vsub(p, c), (nr - r) / d))
+            r = nr
+    return Shape("sphere", [c, r * (1.0 + 1e-9)])
+
+fn _fit_capsule(pts):
+    let c = _mean(pts)
+    let ax = _axes(pts, c)
+    let u = [ax[0], ax[1], ax[2]]
+    var r = 0.0
+    for p in pts:
+        let d = vsub(p, c)
+        let along = vdot(d, u)
+        r = max(r, vlen(vsub(d, vmul(u, along))))
+    # the segment: as short as the points allow with that radius
+    var lo = inf
+    var hi = -inf
+    for p in pts:
+        let d = vsub(p, c)
+        let along = vdot(d, u)
+        let side = vlen(vsub(d, vmul(u, along)))
+        let cap = sqrt(max(r * r - side * side, 0.0))
+        lo = min(lo, along + cap)
+        hi = max(hi, along - cap)
+    if hi < lo:
+        let m = (lo + hi) / 2.0
+        lo = m
+        hi = m
+    return Shape("capsule", [vadd(c, vmul(u, lo)), vadd(c, vmul(u, hi)), r * (1.0 + 1e-9)])
+
+fn _directions():
+    var out = []
+    for x in [-1.0, 0.0, 1.0]:
+        for y in [-1.0, 0.0, 1.0]:
+            for z in [-1.0, 0.0, 1.0]:
+                if x != 0.0 or y != 0.0 or z != 0.0:
+                    out.append(vunit([x, y, z]))
+    let g = (1.0 + sqrt(5.0)) / 2.0
+    for p in [[0.0, 1.0, g], [0.0, -1.0, g], [1.0, g, 0.0], [-1.0, g, 0.0], [g, 0.0, 1.0], [g, 0.0, -1.0]]:
+        out.append(vunit(p))
+        out.append(vunit(vneg(p)))
+    return out
+
+let _DIRS = _directions()
+
+fn _fit_hull(pts, most=64):
+    if len(pts) <= most:
+        return hull(pts)
+    var keep = []
+    var seen = set()
+    for d in _DIRS:                        # the extreme points in 38 directions: inside the model's own hull
+        var best = 0
+        var bd = -inf
+        for i in 0..len(pts):
+            let v = vdot(pts[i], d)
+            if v > bd:
+                bd = v
+                best = i
+        if not (best in seen):
+            seen.add(best)
+            keep.append(pts[best])
+    return hull(keep)
+
+fn fit(vertices, kind="auto"):
+    """the hit box of one model, fitted to its vertices (rows: x, y, z first, as gfx / geometry give them):
+    "box" (oriented to the model), "sphere", "capsule", "hull" (the model's convex shape), or "auto": the box,
+    sphere or capsule with the least volume"""
+    let pts = _points(vertices)
+    if kind == "box":
+        return _fit_box(pts)
+    if kind == "sphere":
+        return _fit_sphere(pts)
+    if kind == "capsule":
+        return _fit_capsule(pts)
+    if kind == "hull":
+        return _fit_hull(pts)
+    if kind == "mesh":
+        return mesh(vertices)
+    if kind != "auto":
+        raise ValueError(f"collide.fit: kind is auto, box, sphere, capsule, hull or mesh, not {kind}")
+    var best = _fit_box(pts)
+    for s in [_fit_sphere(pts), _fit_capsule(pts)]:
+        if s.volume() < best.volume():
+            best = s
+    return best
+
+fn fit_scene(models, kind="auto"):
+    """one hit box per object of a scene (a list of models, each its vertices): never one box round all of it"""
+    return [fit(m, kind) for m in models]
+
+# ---------------------------------------------------------------- GJK distance and EPA depth on support maps
+# A support map: fn(d) -> the farthest point along d. Minkowski difference A - B: sa(d) - sb(-d).
+
+fn _closest_simplex(s):
+    """the point of the simplex s (1 to 4 points) nearest the origin, and the points that make it"""
+    let n = len(s)
+    if n == 1:
+        return (s[0], s)
+    if n == 2:
+        let a = s[0]
+        let ab = vsub(s[1], a)
+        let t = -vdot(a, ab) / max(vlen2(ab), 1e-300)
+        if t <= 0.0:
+            return (a, [a])
+        if t >= 1.0:
+            return (s[1], [s[1]])
+        return (vadd(a, vmul(ab, t)), s)
+    if n == 3:
+        return _closest_tri(s[0], s[1], s[2])
+    # a tetrahedron: the origin inside, or the nearest of its faces
+    let a = s[0]
+    let b = s[1]
+    let c = s[2]
+    let d = s[3]
+    var inside = true
+    for f in [[a, b, c, d], [a, c, d, b], [a, d, b, c], [b, d, c, a]]:
+        let nrm = vcross(vsub(f[1], f[0]), vsub(f[2], f[0]))
+        let side_o = vdot(nrm, vneg(f[0]))
+        let side_p = vdot(nrm, vsub(f[3], f[0]))
+        if side_o * side_p < 0.0 or (abs(side_p) < 1e-300):
+            inside = false
+    if inside:
+        return ([0.0, 0.0, 0.0], s)
+    var best = none
+    for f in [[a, b, c], [a, c, d], [a, d, b], [b, d, c]]:
+        let r = _closest_tri(f[0], f[1], f[2])
+        if best == none or vlen2(r[0]) < vlen2(best[0]):
+            best = r
+    return best
+
+fn _closest_tri(a, b, c):
+    # Ericson, Real-Time Collision Detection 5.1.5, for the point (the origin)
+    let ab = vsub(b, a)
+    let ac = vsub(c, a)
+    let ap = vneg(a)
+    let d1 = vdot(ab, ap)
+    let d2 = vdot(ac, ap)
+    if d1 <= 0.0 and d2 <= 0.0:
+        return (a, [a])
+    let bp = vneg(b)
+    let d3 = vdot(ab, bp)
+    let d4 = vdot(ac, bp)
+    if d3 >= 0.0 and d4 <= d3:
+        return (b, [b])
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+        let v = d1 / (d1 - d3)
+        return (vadd(a, vmul(ab, v)), [a, b])
+    let cp = vneg(c)
+    let d5 = vdot(ab, cp)
+    let d6 = vdot(ac, cp)
+    if d6 >= 0.0 and d5 <= d6:
+        return (c, [c])
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+        let w = d2 / (d2 - d6)
+        return (vadd(a, vmul(ac, w)), [a, c])
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return (vadd(b, vmul(vsub(c, b), w)), [b, c])
+    let den = 1.0 / (va + vb + vc)
+    let v = vb * den
+    let w = vc * den
+    return (vadd(a, vadd(vmul(ab, v), vmul(ac, w))), [a, b, c])
+
+fn gjk(sa, sb, guess=[1.0, 0.0, 0.0]):
+    """(distance, direction from B to A, simplex): distance 0 when the shapes overlap"""
+    var v = guess if vlen2(guess) > EPS else [1.0, 0.0, 0.0]
+    var w = vsub(sa(vneg(v)), sb(v))
+    var s = [w]
+    v = w
+    for it in 0..64:
+        let dd = vlen2(v)
+        if dd < 1e-20:
+            return (0.0, [0.0, 0.0, 0.0], s)
+        w = vsub(sa(vneg(v)), sb(v))
+        if dd - vdot(v, w) <= 1e-10 * dd + 1e-18:
+            break
+        var dup = false
+        for p in s:
+            if vlen2(vsub(p, w)) < 1e-24:
+                dup = true
+        if dup:
+            break
+        s.append(w)
+        let r = _closest_simplex(s)
+        if vlen2(r[0]) >= dd - 1e-18 * dd:
+            break
+        v = r[0]
+        s = r[1]
+        if len(s) == 4:
+            return (0.0, [0.0, 0.0, 0.0], s)
+    return (vlen(v), v, s)
+
+fn _epa(sa, sb, simplex):
+    """(depth, normal from B to A) of overlapping shapes: the expanding polytope on A - B"""
+    var pts = list(simplex)
+    let dirs = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]]
+    var k = 0
+    while len(pts) < 4 and k < 6:              # a full tetrahedron round the origin first
+        let w = vsub(sa(dirs[k]), sb(vneg(dirs[k])))
+        var dup = false
+        for p in pts:
+            if vlen2(vsub(p, w)) < 1e-18:
+                dup = true
+        if not dup:
+            pts.append(w)
+        k += 1
+    if len(pts) < 4:
+        return (0.0, [0.0, 1.0, 0.0])
+    var faces = [[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]]
+    let ctr = vmul(vadd(vadd(pts[0], pts[1]), vadd(pts[2], pts[3])), 0.25)
+    fn orient(f):
+        let n = vcross(vsub(pts[f[1]], pts[f[0]]), vsub(pts[f[2]], pts[f[0]]))
+        return [f[0], f[2], f[1]] if vdot(n, vsub(pts[f[0]], ctr)) < 0.0 else f
+    faces = [orient(f) for f in faces]
+    var best_d = 0.0
+    var best_n = [0.0, 1.0, 0.0]
+    for it in 0..64:
+        best_d = inf
+        var bi = -1
+        for i in 0..len(faces):
+            let f = faces[i]
+            let n = vcross(vsub(pts[f[1]], pts[f[0]]), vsub(pts[f[2]], pts[f[0]]))
+            let l = vlen(n)
+            if l < 1e-300:
+                continue
+            let d = vdot(vmul(n, 1.0 / l), pts[f[0]])
+            if d < best_d:
+                best_d = d
+                bi = i
+                best_n = vmul(n, 1.0 / l)
+        if bi < 0:
+            break
+        let w = vsub(sa(best_n), sb(vneg(best_n)))
+        if vdot(w, best_n) - best_d < 1e-9 * max(1.0, best_d):
+            break
+        let wi = len(pts)
+        pts.append(w)
+        var edges = []
+        var keep = []
+        for f in faces:
+            let n = vcross(vsub(pts[f[1]], pts[f[0]]), vsub(pts[f[2]], pts[f[0]]))
+            if vdot(n, vsub(w, pts[f[0]])) > 0.0:
+                for e in [[f[0], f[1]], [f[1], f[2]], [f[2], f[0]]]:
+                    var found = -1
+                    for j in 0..len(edges):
+                        if edges[j][0] == e[1] and edges[j][1] == e[0]:
+                            found = j
+                    if found >= 0:
+                        edges.pop(found)
+                    else:
+                        edges.append(e)
+            else:
+                keep.append(f)
+        for e in edges:
+            keep.append([e[0], e[1], wi])
+        faces = keep
+    return (max(best_d, 0.0), best_n)
+
+# ---------------------------------------------------------------- objects in a world
+class Body:
+    fn __init__(self, id, shape, position, rotation, layer, mask, static, data):
+        self.id = id
+        self.shape = shape
+        self.pos = _p3(position)
+        self.q = rotation
+        self.m = _mat(rotation)
+        self.layer = layer
+        self.mask = mask
+        self.static = static
+        self.data = data
+        self.lo = [0.0, 0.0, 0.0]
+        self.hi = [0.0, 0.0, 0.0]
+        self.local = shape.bounds()
+        self.cache = none
+        self.update()
+
+    fn update(self):
+        self.cache = none
+        let b = self.local
+        let p = self.pos
+        if self.q == none:                   # not turned: the box moved
+            self.lo = [b[0][0] + p[0], b[0][1] + p[1], b[0][2] + p[2]]
+            self.hi = [b[1][0] + p[0], b[1][1] + p[1], b[1][2] + p[2]]
+            return
+        # turned: the box round the turned box (center and |M| times the half sizes)
+        let m = self.m
+        let c = [(b[0][0] + b[1][0]) * 0.5, (b[0][1] + b[1][1]) * 0.5, (b[0][2] + b[1][2]) * 0.5]
+        let h = [(b[1][0] - b[0][0]) * 0.5, (b[1][1] - b[0][1]) * 0.5, (b[1][2] - b[0][2]) * 0.5]
+        var lo = [0.0, 0.0, 0.0]
+        var hi = [0.0, 0.0, 0.0]
+        for j in 0..3:
+            let cj = m[j * 3] * c[0] + m[j * 3 + 1] * c[1] + m[j * 3 + 2] * c[2] + p[j]
+            let ej = abs(m[j * 3]) * h[0] + abs(m[j * 3 + 1]) * h[1] + abs(m[j * 3 + 2]) * h[2]
+            lo[j] = cj - ej
+            hi[j] = cj + ej
+        self.lo = lo
+        self.hi = hi
+
+    fn parts(self, lo=none, hi=none):
+        """the convex pieces of this body in world space: (support map, piece) each"""
+        let s = self.shape
+        if s.kind == "compound":
+            return [_piece(c, _mm(self.m, c.rot), vadd(_mv(self.m, c.offset), self.pos)) for c in s.d[0]]
+        if s.kind == "mesh":
+            var l = lo ?? self.lo
+            var h = hi ?? self.hi
+            # the query box in the mesh's own space (its corners turned back)
+            var llo = [inf, inf, inf]
+            var lhi = [-inf, -inf, -inf]
+            for i in 0..8:
+                let p = _mtv(self.m, vsub([h[0] if i % 2 == 1 else l[0], h[1] if (i // 2) % 2 == 1 else l[1],
+                                           h[2] if i // 4 == 1 else l[2]], self.pos))
+                for j in 0..3:
+                    llo[j] = min(llo[j], p[j])
+                    lhi[j] = max(lhi[j], p[j])
+            return [_piece(t, self.m, self.pos) for t in _mesh_tris(s, llo, lhi)]
+        if self.cache == none:
+            self.cache = [_piece(s, self.m, self.pos)]
+        return self.cache
+
+# a convex piece in world space: its kind, what an exact test needs, and its support map (for GJK / EPA)
+class Piece:
+    fn __init__(self, kind, c, r, ax, h, a, b, sup):
+        self.kind = kind
+        self.c = c          # sphere / box: the center
+        self.r = r          # sphere / capsule: the radius
+        self.ax = ax        # box: its 3 axes (rows, 9 numbers)
+        self.h = h          # box: half sizes
+        self.a = a          # capsule: the segment
+        self.b = b
+        self.sup = sup
+
+fn _piece(s, m, p):
+    let sup = fn(d) => vadd(_mv(m, s.support(_mtv(m, d))), p)
+    let e = s.d
+    if s.kind == "sphere":
+        return Piece("sphere", vadd(_mv(m, e[0]), p), e[1], none, none, none, none, sup)
+    if s.kind == "box":
+        let ax = e[1]
+        let x = _mv(m, [ax[0], ax[1], ax[2]])
+        let y = _mv(m, [ax[3], ax[4], ax[5]])
+        let z = _mv(m, [ax[6], ax[7], ax[8]])
+        return Piece("box", vadd(_mv(m, e[0]), p), 0.0, [x[0], x[1], x[2], y[0], y[1], y[2], z[0], z[1], z[2]], e[2], none, none, sup)
+    if s.kind == "capsule":
+        return Piece("capsule", none, e[2], none, none, vadd(_mv(m, e[0]), p), vadd(_mv(m, e[1]), p), sup)
+    return Piece("hull", none, 0.0, none, none, none, none, sup)
+
+# ---- exact contacts of simple pieces: (depth, normal pushing a out of b), or none
+fn _seg_closest(p, a, b):
+    let ab = vsub(b, a)
+    let t = max(0.0, min(1.0, vdot(vsub(p, a), ab) / max(vlen2(ab), 1e-300)))
+    return vadd(a, vmul(ab, t))
+
+fn _seg_seg(p1, q1, p2, q2):
+    """the nearest points of two segments (Ericson 5.1.9)"""
+    let d1 = vsub(q1, p1)
+    let d2 = vsub(q2, p2)
+    let r = vsub(p1, p2)
+    let a = vdot(d1, d1)
+    let e = vdot(d2, d2)
+    let f = vdot(d2, r)
+    var s = 0.0
+    var t = 0.0
+    if a <= 1e-300 and e <= 1e-300:
+        return (p1, p2)
+    if a <= 1e-300:
+        t = max(0.0, min(1.0, f / e))
+    else:
+        let c = vdot(d1, r)
+        if e <= 1e-300:
+            s = max(0.0, min(1.0, -c / a))
+        else:
+            let b = vdot(d1, d2)
+            let den = a * e - b * b
+            s = max(0.0, min(1.0, (b * f - c * e) / den)) if den > 1e-300 else 0.0
+            t = (b * s + f) / e
+            if t < 0.0:
+                t = 0.0
+                s = max(0.0, min(1.0, -c / a))
+            elif t > 1.0:
+                t = 1.0
+                s = max(0.0, min(1.0, (b - c) / a))
+    return (vadd(p1, vmul(d1, s)), vadd(p2, vmul(d2, t)))
+
+fn _balls(c1, r1, c2, r2):
+    let d = vsub(c1, c2)
+    let l2 = vlen2(d)
+    let rr = r1 + r2
+    if l2 > rr * rr:
+        return none
+    let l = sqrt(l2)
+    return (rr - l, vmul(d, 1.0 / l) if l > 1e-12 else [0.0, 1.0, 0.0])
+
+fn _ball_box(c, r, bx):
+    """a sphere (c, r) against a box piece: normal pushes the sphere out"""
+    let d = vsub(c, bx.c)
+    let ax = bx.ax
+    let h = bx.h
+    var loc = [ax[0] * d[0] + ax[1] * d[1] + ax[2] * d[2], ax[3] * d[0] + ax[4] * d[1] + ax[5] * d[2],
+               ax[6] * d[0] + ax[7] * d[1] + ax[8] * d[2]]
+    var q = [max(-h[0], min(h[0], loc[0])), max(-h[1], min(h[1], loc[1])), max(-h[2], min(h[2], loc[2]))]
+    let dl = [loc[0] - q[0], loc[1] - q[1], loc[2] - q[2]]
+    let l2 = vlen2(dl)
+    if l2 > r * r:
+        return none
+    if l2 > 1e-24:
+        let l = sqrt(l2)
+        let n = [dl[0] / l, dl[1] / l, dl[2] / l]
+        return (r - l, [ax[0] * n[0] + ax[3] * n[1] + ax[6] * n[2], ax[1] * n[0] + ax[4] * n[1] + ax[7] * n[2],
+                        ax[2] * n[0] + ax[5] * n[1] + ax[8] * n[2]])
+    # the center inside the box: out through the nearest face
+    var best = 0
+    var bd = inf
+    for i in 0..3:
+        let g = h[i] - abs(loc[i])
+        if g < bd:
+            bd = g
+            best = i
+    let sg = 1.0 if loc[best] >= 0.0 else -1.0
+    return (bd + r, [ax[best * 3] * sg, ax[best * 3 + 1] * sg, ax[best * 3 + 2] * sg])
+
+fn _box_box(a, b):
+    """separating axes (15) of two boxes: the axis of least overlap, normal pushing a out of b"""
+    let t = vsub(a.c, b.c)
+    var axes = []
+    for i in 0..3:
+        axes.append([a.ax[i * 3], a.ax[i * 3 + 1], a.ax[i * 3 + 2]])
+    for i in 0..3:
+        axes.append([b.ax[i * 3], b.ax[i * 3 + 1], b.ax[i * 3 + 2]])
+    for i in 0..3:
+        for j in 0..3:
+            let c = vcross(axes[i], axes[3 + j])
+            let l = vlen(c)
+            if l > 1e-6:
+                axes.append(vmul(c, 1.0 / l))
+    var best = inf
+    var bn = [0.0, 1.0, 0.0]
+    for n in axes:
+        var ra = 0.0
+        var rb = 0.0
+        for i in 0..3:
+            ra += a.h[i] * abs(a.ax[i * 3] * n[0] + a.ax[i * 3 + 1] * n[1] + a.ax[i * 3 + 2] * n[2])
+            rb += b.h[i] * abs(b.ax[i * 3] * n[0] + b.ax[i * 3 + 1] * n[1] + b.ax[i * 3 + 2] * n[2])
+        let dist = vdot(t, n)
+        let o = ra + rb - abs(dist)
+        if o < 0.0:
+            return none
+        if o < best - 1e-12:
+            best = o
+            bn = n if dist >= 0.0 else vneg(n)
+    return (best, bn)
+
+fn _flip(r) = none if r == none else (r[0], vneg(r[1]))
+
+fn _contact(pa, pb):
+    let ka = pa.kind
+    let kb = pb.kind
+    if ka == "sphere" and kb == "sphere":
+        return _balls(pa.c, pa.r, pb.c, pb.r)
+    if ka == "sphere" and kb == "box":
+        return _ball_box(pa.c, pa.r, pb)
+    if ka == "box" and kb == "sphere":
+        return _flip(_ball_box(pb.c, pb.r, pa))
+    if ka == "box" and kb == "box":
+        return _box_box(pa, pb)
+    if ka == "sphere" and kb == "capsule":
+        return _balls(pa.c, pa.r, _seg_closest(pa.c, pb.a, pb.b), pb.r)
+    if ka == "capsule" and kb == "sphere":
+        return _balls(_seg_closest(pb.c, pa.a, pa.b), pa.r, pb.c, pb.r)
+    if ka == "capsule" and kb == "capsule":
+        let q = _seg_seg(pa.a, pa.b, pb.a, pb.b)
+        return _balls(q[0], pa.r, q[1], pb.r)
+    let g = gjk(pa.sup, pb.sup, [1.0, 0.0, 0.0])
+    if g[0] > 1e-9:
+        return none
+    let e = _epa(pa.sup, pb.sup, g[2])
+    return (e[0], vneg(e[1]))       # (EPA's normal is A - B's: a leaves against it)
+
+fn _ray_piece(pc, o, d, t0, t1):
+    """(t, normal) where a ray first meets a piece, or none"""
+    if pc.kind == "sphere":
+        let m = vsub(o, pc.c)
+        let b = vdot(m, d)
+        let c = vlen2(m) - pc.r * pc.r
+        if c > 0.0 and b > 0.0:
+            return none
+        let disc = b * b - c
+        if disc < 0.0:
+            return none
+        let t = max(-b - sqrt(disc), 0.0)
+        if t < t0 or t > t1:
+            return none
+        return (t, vunit(vsub(vadd(o, vmul(d, t)), pc.c)))
+    if pc.kind == "box":
+        let rel = vsub(o, pc.c)
+        var lo = t0
+        var hi = t1
+        var n = [0.0, 1.0, 0.0]
+        for i in 0..3:
+            let ax = [pc.ax[i * 3], pc.ax[i * 3 + 1], pc.ax[i * 3 + 2]]
+            let e = vdot(ax, rel)
+            let f = vdot(ax, d)
+            if abs(f) < 1e-300:
+                if abs(e) > pc.h[i]:
+                    return none
+                continue
+            var ta = (-pc.h[i] - e) / f
+            var tb = (pc.h[i] - e) / f
+            var sg = -1.0
+            if ta > tb:
+                let x = ta
+                ta = tb
+                tb = x
+                sg = 1.0
+            if ta > lo:
+                lo = ta
+                n = vmul(ax, sg)
+            hi = min(hi, tb)
+            if lo > hi:
+                return none
+        return (lo, n)
+    return _cast(pc.sup, fn(dd) => o, d, t0, t1)
+
+class Contact:
+    fn __init__(self, a, b, normal, depth):
+        self.a = a              # the two bodies' ids
+        self.b = b
+        self.normal = normal    # from b to a: move a by normal * depth to part them
+        self.depth = depth
+    fn __repr__(self) = f"Contact({self.a}, {self.b}, depth={self.depth:.4g})"
+
+class Hit:
+    fn __init__(self, body, t, point, normal):
+        self.body = body        # the id of what was hit
+        self.t = t              # how far along: the distance for a ray, 0..1 of the move for a sweep
+        self.point = point
+        self.normal = normal
+    fn __repr__(self) = f"Hit({self.body}, t={self.t:.4g})"
+
+fn _overlap_box(a, b) = a.lo[0] <= b.hi[0] and a.hi[0] >= b.lo[0] and a.lo[1] <= b.hi[1] and a.hi[1] >= b.lo[1] and a.lo[2] <= b.hi[2] and a.hi[2] >= b.lo[2]
+
+fn _pair(a, b):
+    """the deepest contact between two bodies, or none"""
+    var best = none
+    let lo = [max(a.lo[0], b.lo[0]), max(a.lo[1], b.lo[1]), max(a.lo[2], b.lo[2])]
+    let hi = [min(a.hi[0], b.hi[0]), min(a.hi[1], b.hi[1]), min(a.hi[2], b.hi[2])]
+    for pa in a.parts(lo, hi):
+        for pb in b.parts(lo, hi):
+            let e = _contact(pa, pb)
+            if e != none and (best == none or e[0] > best[0]):
+                best = e
+    if best == none:
+        return none
+    return Contact(a.id, b.id, best[1], best[0])
+
+fn _slab(lo, hi, o, inv, limit):
+    """(t0, t1) where a ray is inside a box, or none"""
+    var t0 = 0.0
+    var t1 = limit
+    for j in 0..3:
+        var ta = (lo[j] - o[j]) * inv[j]
+        var tb = (hi[j] - o[j]) * inv[j]
+        if ta > tb:
+            let x = ta
+            ta = tb
+            tb = x
+        t0 = max(t0, ta)
+        t1 = min(t1, tb)
+        if t0 > t1:
+            return none
+    return (t0, t1)
+
+fn _body_tree(bs, a, b, nodes):
+    """nodes [lo, hi, left, right, first, count] over bodies a..b (sorted in place; a leaf: count > 0)"""
+    var lo = [inf, inf, inf]
+    var hi = [-inf, -inf, -inf]
+    for k in a..b:
+        let x = bs[k]
+        for j in 0..3:
+            lo[j] = min(lo[j], x.lo[j])
+            hi[j] = max(hi[j], x.hi[j])
+    let me = len(nodes)
+    nodes.append([lo, hi, -1, -1, a, b - a])
+    if b - a <= 4:
+        return me
+    var ax = 0
+    for j in 1..3:
+        if hi[j] - lo[j] > hi[ax] - lo[ax]:
+            ax = j
+    let part = sorted(bs[a:b], key=fn(x) => x.lo[ax] + x.hi[ax])
+    for k in a..b:
+        bs[k] = part[k - a]
+    let m = (a + b) // 2
+    let l = _body_tree(bs, a, m, nodes)
+    let r = _body_tree(bs, m, b, nodes)
+    nodes[me] = [lo, hi, l, r, a, 0]
+    return me
+
+class World:
+    fn __init__(self):
+        self.bodies = {}
+        self.next_id = 1
+        self.tree = none          # a bounding volume tree of the bodies' boxes, made again after a change
+        self.order = none         # the bodies by the low x of their boxes (pairs)
+        self.gen = 0              # bodies added or removed
+        self.order_gen = 0
+
+    fn _nodes(self):
+        if self.tree == none:
+            let bs = list(self.bodies.values())
+            var nodes = []
+            if len(bs) > 0:
+                _body_tree(bs, 0, len(bs), nodes)
+            self.tree = (bs, nodes)
+        return self.tree
+
+    fn _query(self, lo, hi):
+        """the bodies whose boxes meet (lo, hi)"""
+        let tr = self._nodes()
+        let bs = tr[0]
+        let nodes = tr[1]
+        var out = []
+        if len(nodes) == 0:
+            return out
+        var stack = [0]
+        while len(stack) > 0:
+            let nd = nodes[stack.pop()]
+            if nd[0][0] > hi[0] or nd[1][0] < lo[0] or nd[0][1] > hi[1] or nd[1][1] < lo[1] or nd[0][2] > hi[2] or nd[1][2] < lo[2]:
+                continue
+            if nd[5] > 0:
+                for k in nd[4]..(nd[4] + nd[5]):
+                    let b = bs[k]
+                    if b.lo[0] <= hi[0] and b.hi[0] >= lo[0] and b.lo[1] <= hi[1] and b.hi[1] >= lo[1] and b.lo[2] <= hi[2] and b.hi[2] >= lo[2]:
+                        out.append(b)
+            else:
+                stack.append(nd[2])
+                stack.append(nd[3])
+        return out
+
+    fn add(self, shape, position=[0.0, 0.0, 0.0], rotation=none, layer=1, mask=-1, static=false, data=none):
+        """a body with its hit box; layer: the bits it is on, mask: the layers it touches. Its id."""
+        let id = self.next_id
+        self.next_id = id + 1
+        self.bodies[id] = Body(id, shape, position, rotation, layer, mask, static, data)
+        self.tree = none
+        self.gen += 1
+        return id
+
+    fn add_scene(self, models, kind="auto", static=true, layer=1, mask=-1):
+        """every object of a scene at once, each with its own fitted hit box: their ids"""
+        return [self.add(s, static=static, layer=layer, mask=mask) for s in fit_scene(models, kind)]
+
+    fn remove(self, id):
+        self.bodies.pop(id, none)
+        self.tree = none
+        self.gen += 1
+
+    fn move(self, id, position, rotation=none):
+        let b = self.bodies[id]
+        b.pos = [float(position[0]), float(position[1]), float(position[2])]
+        if rotation != none:
+            b.q = rotation
+            b.m = _mat(rotation)
+        b.update()
+        self.tree = none
+
+    fn position(self, id) = self.bodies[id].pos
+    fn body(self, id) = self.bodies[id]
+    fn __len__(self) = len(self.bodies)
+
+    fn _sorted(self):
+        # the order of the last frame, fixed by insertion: bodies move a little each frame, so this is ~n steps
+        if self.order == none or len(self.order) != len(self.bodies) or self.order_gen != self.gen:
+            self.order = sorted(list(self.bodies.values()), key=fn(b) => b.lo[0])
+            self.order_gen = self.gen
+            return self.order
+        var o = self.order
+        let n = len(o)
+        for i in 1..n:
+            let x = o[i]
+            let k = x.lo[0]
+            var j = i - 1
+            while j >= 0 and o[j].lo[0] > k:
+                o[j + 1] = o[j]
+                j -= 1
+            o[j + 1] = x
+        return o
+
+    fn pairs(self):
+        """the touching pairs: (id, id) whose boxes meet, in one sweep along x"""
+        let bs = self._sorted()
+        var out = []
+        let n = len(bs)
+        for i in 0..n:
+            let a = bs[i]
+            let ahi = a.hi
+            let alo = a.lo
+            let ax = ahi[0]
+            var j = i + 1
+            while j < n:
+                let b = bs[j]
+                let blo = b.lo
+                if blo[0] > ax:
+                    break
+                let bhi = b.hi
+                if blo[1] <= ahi[1] and bhi[1] >= alo[1] and blo[2] <= ahi[2] and bhi[2] >= alo[2] and not (a.static and b.static) and band(a.layer, b.mask) != 0 and band(b.layer, a.mask) != 0:
+                    out.append((a.id, b.id) if a.id < b.id else (b.id, a.id))
+                j += 1
+        return out
+
+    fn contacts(self):
+        """every contact now: normal and depth from the shapes themselves (not their boxes)"""
+        var out = []
+        for p in self.pairs():
+            let c = _pair(self.bodies[p[0]], self.bodies[p[1]])
+            if c != none:
+                out.append(c)
+        return out
+
+    fn touching(self, a, b):
+        let x = self.bodies[a]
+        let y = self.bodies[b]
+        return _overlap_box(x, y) and _pair(x, y) != none
+
+    fn overlap(self, shape, position=[0.0, 0.0, 0.0], rotation=none, mask=-1):
+        """the ids of the bodies a shape there would touch"""
+        let q = Body(0, shape, position, rotation, -1, mask, false, none)
+        var out = []
+        for b in self._query(q.lo, q.hi):
+            if band(b.layer, mask) != 0 and _pair(q, b) != none:
+                out.append(b.id)
+        return sorted(out)
+
+    fn raycast(self, origin, direction, max_distance=1e30, mask=-1, ignore=none):
+        """the nearest Hit along a ray, or none"""
+        let o = _p3(origin)
+        let d = vunit(_p3(direction))
+        let inv = [1.0 / d[j] if abs(d[j]) > 1e-300 else 1e300 for j in 0..3]
+        var best = none
+        var limit = float(max_distance)
+        let tr = self._nodes()
+        let bs = tr[0]
+        let nodes = tr[1]
+        var stack = [0] if len(nodes) > 0 else []
+        while len(stack) > 0:
+            let nd = nodes[stack.pop()]
+            if _slab(nd[0], nd[1], o, inv, limit) == none:
+                continue
+            if nd[5] == 0:
+                stack.append(nd[2])
+                stack.append(nd[3])
+                continue
+            for k in nd[4]..(nd[4] + nd[5]):
+                let b = bs[k]
+                if band(b.layer, mask) == 0 or b.id == ignore:
+                    continue
+                let tt = _slab(b.lo, b.hi, o, inv, limit)
+                if tt == none:
+                    continue
+                let t0 = tt[0]
+                let t1 = tt[1]
+                let lo = [min(o[j] + d[j] * t0, o[j] + d[j] * t1) for j in 0..3]
+                let hi = [max(o[j] + d[j] * t0, o[j] + d[j] * t1) for j in 0..3]
+                for pc in b.parts(lo, hi):
+                    let h = _ray_piece(pc, o, d, t0, limit)
+                    if h != none and h[0] < limit:
+                        limit = h[0]
+                        best = Hit(b.id, h[0], vadd(o, vmul(d, h[0])), h[1])
+        return best
+
+    fn sweep(self, id, delta, mask=none):
+        """the first Hit when body id moves by delta (t: 0..1 of the move), or none: nothing thin is passed through"""
+        let me = self.bodies[id]
+        let dv = _p3(delta)
+        let dl = vlen(dv)
+        if dl < EPS:
+            return none
+        let m = me.mask if mask == none else mask
+        let lo = [min(me.lo[j], me.lo[j] + dv[j]) for j in 0..3]
+        let hi = [max(me.hi[j], me.hi[j] + dv[j]) for j in 0..3]
+        var best = none
+        var limit = 1.0
+        for b in self._query(lo, hi):
+            if b.id == id or band(b.layer, m) == 0:
+                continue
+            for pa in me.parts():
+                for pb in b.parts(lo, hi):
+                    let h = _cast(pb.sup, pa.sup, vmul(dv, 1.0 / dl), 0.0, dl * limit)
+                    if h != none and h[0] / dl < limit:
+                        limit = h[0] / dl
+                        best = Hit(b.id, limit, vadd(me.pos, vmul(dv, limit)), h[1])
+        return best
+
+    fn slide(self, id, delta, iterations=3, skin=1e-4):
+        """move body id by delta, stopping at what it hits and sliding along it (a character controller); the
+        position it ends at"""
+        var rest = _p3(delta)
+        for it in 0..iterations:
+            if vlen(rest) < EPS:
+                break
+            let h = self.sweep(id, rest)
+            let me = self.bodies[id]
+            if h == none:
+                self.move(id, vadd(me.pos, rest))
+                break
+            let go = max(h.t - skin / max(vlen(rest), EPS), 0.0)
+            self.move(id, vadd(me.pos, vmul(rest, go)))
+            let left = vmul(rest, 1.0 - go)
+            rest = vsub(left, vmul(h.normal, vdot(left, h.normal)))   # the part along the surface
+        self.push_out(id)
+        return self.bodies[id].pos
+
+    fn push_out(self, id, iterations=4):
+        """move body id out of what it overlaps (static or not): the move made"""
+        let start = self.bodies[id].pos
+        for it in 0..iterations:
+            let me = self.bodies[id]
+            var worst = none
+            for b in self._query(me.lo, me.hi):
+                if b.id == id or band(b.layer, me.mask) == 0 or band(me.layer, b.mask) == 0:
+                    continue
+                let c = _pair(me, b)
+                if c != none and (worst == none or c.depth > worst.depth):
+                    worst = c
+            if worst == none or worst.depth < 1e-9:
+                break
+            self.move(id, vadd(me.pos, vmul(worst.normal, worst.depth + 1e-6)))
+        return vsub(self.bodies[id].pos, start)
+
+fn _cast(sb, sa, d, t0, t1):
+    """(t, normal) where shape sa moving along unit d from t0 first touches sb, or none (conservative advancement
+    on the GJK distance)"""
+    var t = t0
+    var n = [0.0, 0.0, 0.0]
+    for it in 0..96:
+        let off = vmul(d, t)
+        let g = gjk(fn(x) => vadd(sa(x), off), sb, vneg(d))
+        if g[0] <= 1e-7:
+            if it == 0 and t == t0:
+                n = vneg(d)
+            return (t, vunit(n) if vlen2(n) > 0.0 else vneg(d))
+        n = g[1]
+        let closing = -vdot(g[1], d) / g[0]          # how fast the gap closes along d (0..1)
+        if closing <= 1e-12:
+            return none
+        t += g[0] / closing
+        if t > t1:
+            return none
+    return none

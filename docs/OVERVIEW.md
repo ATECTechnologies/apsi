@@ -1,4 +1,4 @@
-# Apsi 3.09.5 — project overview
+# Apsi 3.12.2 — project overview
 
 **Apsi** is a programming language for **AI**, **physics** and **servers**. Physical units, tensor-shape
 checking, automatic differentiation, number formats from FP64 down to FP4, data pipelines and a hardened
@@ -29,10 +29,10 @@ Download from [apsi.dev/download](https://apsi.dev/download) (built yourself: th
 
 | System | File |
 |---|---|
-| Windows 10/11 (x64) | `ApsiSetup-3.09.5-x64.exe` — setup wizard with its own Python; no administrator rights needed |
-| Any Linux (also WSL) | `sh ApsiSetup-3.09.5-linux.sh` — one-file installer, no root; commands, `.apsi` file type with icon, editor support |
-| Ubuntu / Debian | `sudo apt install ./apsi_3.09.5_all.deb` |
-| Any system with Python 3.11+ | `pip install apsi-3.09.5-py3-none-any.whl` |
+| Windows 11 (x64) | `ApsiSetup-3.12.2-x64.exe` — setup wizard with its own Python; no administrator rights needed |
+| Any Linux (also WSL) | `sh ApsiSetup-3.12.2-linux.sh` — one-file installer, no root; commands, `.apsi` file type with icon, editor support |
+| Ubuntu / Debian | `sudo apt install ./apsi_3.12.2_all.deb` |
+| Any system with Python 3.11+ | `pip install apsi-3.12.2-py3-none-any.whl` |
 | Code editors | the setup wizard adds Apsi to VS Code, Cursor, Windsurf, VSCodium, Sublime Text, Vim/Neovim and Notepad++ it finds (`apsi editors install` does the same later) |
 
 The installer adds `apsi` to your PATH, registers `.apsi` files (icon, *Run with Apsi*, *Edit*, and
@@ -103,7 +103,7 @@ apsi                    # interactive REPL
 | **Servers** | `use web`: asyncio protocol + worker pool + multi-process, 20,000+ req/s on 2 vCPU at 50–1,000 connections; WebSocket routes, rooms and client; `.env` files and secrets (`use env`); protection against slowloris, request smuggling, path traversal, header injection and DoS; JWT, API keys, rate limits, CORS, TLS, metrics |
 | **AI models** | `use models`: Apsi checkpoints (`.apsim`: units, compressed tensors, SHA-256, signatures, sharding), GGUF (bit-exact Q8_0/Q4_0), safetensors read/write, memory-mapped loading, INT8/FP8/FP4 compression (4–16× less RAM), `qlinear`; ONNX Runtime, Hugging Face and PyTorch models served as an API in a few lines |
 | **Tooling** | `run`, `check`, `test`, `fmt`, `watch`, `bench`, `build`, `compile`, `convert`, `new`, `task`, `doc`, `lsp`, `repl`, `serve`, `doctor`, `editors`, `pkg`; extensions for VS Code, Cursor, Windsurf, VSCodium, Sublime Text, Vim/Neovim and Notepad++ with live diagnostics, unit hovers, go to definition, tasks, snippets and themes; web playground (WebAssembly) |
-| **Platforms** | Windows 10/11 and Linux installers; CI on Windows Server 2022/2025 and Ubuntu 22.04/24.04; Python 3.12 and newer (3.12, 3.13, 3.14) |
+| **Platforms** | Windows 11 and Linux installers; CI on Windows Server 2022/2025 and Ubuntu 22.04/24.04; Python 3.12 and newer (3.12, 3.13, 3.14) |
 
 ## Commands
 
@@ -205,7 +205,7 @@ Apsi is designed and developed by ATEC, with the assistance of Claude, the AI mo
 
 ## Documentation
 
-- [`WHATS-NEW.md`](WHATS-NEW.md) — **what is new in 3.09.5**, and how to move to it from an earlier version
+- [`WHATS-NEW.md`](WHATS-NEW.md) — **what is new in 3.12.2** ([3.09.5](WHATS-NEW-3.09.5.md): how to move from an earlier version)
 - [`GETTING-STARTED.md`](GETTING-STARTED.md) — install, first program, units checked before running, tests, first model, first library
 - [Worked examples](COOKBOOK.md#worked-examples) — 28 complete, real tasks (a revenue report, a notes API, a support bot, a 500 Hz controller, a library, …), each run as shown and explained line by line
 - [`NATIVE.md`](NATIVE.md) — **native code**: native programs (`apsi build --native`), `@native`, `parallel for`, `@gpu`, benchmarks against C, C++, Rust, Go, Java, JavaScript, C#, Julia and Mojo

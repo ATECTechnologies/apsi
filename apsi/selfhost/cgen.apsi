@@ -993,12 +993,52 @@ fn rename_pat(p, ren):
         return rename(p, ren)
     return [rename_pat(x, ren) for x in list_items(p)]
 
+# the names a for / comprehension target binds
+fn pat_names(p):
+    if type(p) == type(""):
+        return [p]
+    if is_tup(p) and len(p) == 3 and p[1] == "*":
+        return pat_names(p[2])
+    if is_pl(p):
+        return pat_names(pl_items(p))
+    if is_tup(p):
+        var out = []
+        for x in p[1:]:
+            out += pat_names(x)
+        return out
+    if is_list(p) and not is_node(p):
+        var out = []
+        for x in p:
+            out += pat_names(x)
+        return out
+    return []
+
 fn rename(e, ren):
     if len(ren) == 0 or e == none:
         return e
     if K(e, "Name"):
         if F(e, 0) in ren:
             setF(e, 0, ren[F(e, 0)])
+        return e
+    if KS(e, {"ListComp", "SetComp", "GenExp", "DictComp"}):
+        # a comprehension inside: its own variables shadow the names being renamed (after the first iterable)
+        let o = 2 if K(e, "DictComp") else 1
+        var cur = {}
+        for k in ren.keys():
+            cur[k] = ren[k]
+        var cls = [[F(e, o), F(e, o + 1), F(e, o + 2)]]
+        for m in list_items(F(e, o + 3) ?? []):
+            cls.append([m[1], m[2], m[3]])
+        for cl in cls:
+            rename(cl[1], cur)
+            for t in list_items(cl[0]):
+                if is_node(t):
+                    rename(t, cur)
+                for nm in pat_names(t):
+                    cur.pop(nm, none)
+            rename(cl[2], cur)
+        for k in range(o):
+            rename(F(e, k), cur)
         return e
     if K(e, "Lambda"):
         for p in F(e, 0):                      # defaults are evaluated outside: the comprehension's names

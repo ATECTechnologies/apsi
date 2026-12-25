@@ -469,6 +469,9 @@ class Interpreter:
             if k not in ("f16", "f32", "f64"):
                 self.globals.vars.setdefault(k, v)
         self.globals.vars["einsum"] = sci.einsum
+        from . import pcm as _pcm                          # sound samples <-> tensors (use audio)
+        self.globals.vars.setdefault("pcm_decode", _pcm.pcm_decode)
+        self.globals.vars.setdefault("pcm_encode", _pcm.pcm_encode)
         self.modules["crypto"] = crypto.module()
         self.modules.lazy("pqc", lambda: __import__("apsi.pqc", fromlist=["module"]).module())
         self.modules.lazy("gfx", lambda: __import__("apsi.gfx", fromlist=["module"]).module())

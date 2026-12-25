@@ -1,0 +1,64 @@
+# collide's tree and sweep-and-prune against testing every pair / every body (random scenes)
+use collide
+var seed = 7
+fn rnd():
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return seed / 2147483648.0
+fn rq():
+    let a = [rnd() - 0.5, rnd() - 0.5, rnd() - 0.5, rnd() - 0.5]
+    let l = sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3])
+    return [a[0] / l, a[1] / l, a[2] / l, a[3] / l]
+var w = collide.World()
+var ids = []
+for i in 0..300:
+    let k = i % 4
+    var s = collide.sphere([0.0, 0.0, 0.0], 0.2 + rnd())
+    if k == 1:
+        s = collide.box([0.2 + rnd(), 0.2 + rnd(), 0.2 + rnd()])
+    elif k == 2:
+        s = collide.capsule([0.0, -rnd(), 0.0], [0.0, rnd(), 0.0], 0.1 + rnd() * 0.5)
+    elif k == 3:
+        s = collide.hull([[rnd(), rnd(), rnd()] for j in 0..8])
+    ids.append(w.add(s, [rnd() * 20.0, rnd() * 20.0, rnd() * 20.0], rq() if i % 3 == 0 else none))
+var bad = 0
+# pairs: the same as every pair whose boxes meet
+var want = []
+for i in 0..len(ids):
+    for j in (i + 1)..len(ids):
+        let a = w.body(ids[i])
+        let b = w.body(ids[j])
+        if a.lo[0] <= b.hi[0] and a.hi[0] >= b.lo[0] and a.lo[1] <= b.hi[1] and a.hi[1] >= b.lo[1] and a.lo[2] <= b.hi[2] and a.hi[2] >= b.lo[2]:
+            want.append((ids[i], ids[j]))
+let got = sorted(w.pairs())
+if got != sorted(want):
+    bad += 1
+    print("pairs differ", len(got), len(want))
+# contacts: every exact contact parts the pair (pushing a by normal * depth leaves them apart, or just touching)
+var n = 0
+for c in w.contacts():
+    n += 1
+    let a = w.body(c.a)
+    let p = a.pos
+    w.move(c.a, [p[0] + c.normal[0] * (c.depth + 1e-4), p[1] + c.normal[1] * (c.depth + 1e-4), p[2] + c.normal[2] * (c.depth + 1e-4)], a.q)
+    if w.touching(c.a, c.b):
+        bad += 1
+        print("still touching", c, a.shape.kind, w.body(c.b).shape.kind)
+    w.move(c.a, p, a.q)
+# rays: the tree's nearest hit is the nearest of all bodies
+for r in 0..200:
+    let o = [rnd() * 20.0, rnd() * 20.0, -5.0]
+    let d = [rnd() - 0.5, rnd() - 0.5, 1.0]
+    let h = w.raycast(o, d)
+    var best = 1e30
+    for i in ids:
+        var w1 = collide.World()
+        let b = w.body(i)
+        w1.add(b.shape, b.pos, b.q)
+        let h1 = w1.raycast(o, d)
+        if h1 != none and h1.t < best:
+            best = h1.t
+    let ht = h.t if h != none else 1e30
+    if abs(ht - best) > 1e-6:
+        bad += 1
+        print("ray", r, ht, best)
+print(f"{len(got)} pairs, {n} contacts, 200 rays: {bad} wrong")

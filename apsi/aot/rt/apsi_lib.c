@@ -1790,10 +1790,15 @@ int a_gpu_kernels_run(const AGk *const *gs, int n, AV *a, AV rangers, AV *out) {
 
 /* ------------------------------------------------------------------ small global built-ins */
 static int64_t ival(AV v, const char *what) { if (v.t == T_INT || v.t == T_BOOL) return v.i; a_error("TypeError", "%s takes whole numbers", what); }
-BI(lg_band) { (void)self; (void)kw; (void)n; return a_int(ival(a[0], "band") & ival(a[1], "band")); }
-BI(lg_bor) { (void)self; (void)kw; (void)n; return a_int(ival(a[0], "bor") | ival(a[1], "bor")); }
-BI(lg_bxor) { (void)self; (void)kw; (void)n; return a_int(ival(a[0], "bxor") ^ ival(a[1], "bxor")); }
-BI(lg_bnot) { (void)self; (void)kw; (void)n; return a_int(~ival(a[0], "bnot")); }
+/* band / bor / bxor / bnot: Ints of any size (past 64 bits through the big-number code, as apsi run) */
+static int bigish(AV v) { return a_is(v, O_BIG); }
+#define BITOP(nm, op, cop) BI(nm) { (void)self; (void)kw; (void)n; \
+    if (bigish(a[0]) || bigish(a[1])) return a_binop(op, a[0], a[1]); \
+    return a_int(ival(a[0], #nm + 3) cop ival(a[1], #nm + 3)); }
+BITOP(lg_band, OP_AND, &)
+BITOP(lg_bor, OP_OR, |)
+BITOP(lg_bxor, OP_XOR, ^)
+BI(lg_bnot) { (void)self; (void)kw; (void)n; if (bigish(a[0])) return a_binop(OP_SUB, a_big_neg(a[0]), a_int(1)); return a_int(~ival(a[0], "bnot")); }
 BI(lg_shl) { (void)self; (void)kw; (void)n; int64_t k = ival(a[1], "shl"); if (k < 0 || k > 63) a_error("ValueError", "shl: the shift is 0 to 63"); return a_int((int64_t)((uint64_t)ival(a[0], "shl") << k)); }
 BI(lg_shr) { (void)self; (void)kw; (void)n; int64_t k = ival(a[1], "shr"); if (k < 0 || k > 63) a_error("ValueError", "shr: the shift is 0 to 63"); return a_int(ival(a[0], "shr") >> k); }
 BI(lg_platform) {

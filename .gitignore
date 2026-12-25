@@ -38,3 +38,4 @@ examples/cookbook/log.txt
 # files test programs write when run from the source folder
 tests/native_aot/out/
 tests/native_aot/*.apsim
+tests/results/

@@ -128,15 +128,16 @@ let lit = gfx.draw(vs, fs, verts, {"scene": scene, "shadow_map": shadow}, 1280, 
   texture v points up (v = 0 is an image's bottom row), so a shadow map from `draw_depth` is read with
   `light_pos.xy * 0.5 + 0.5`. `gfx.perspective(fov_y, aspect, near, far)`, `gfx.ortho(l, r, b, t, near, far)` and
   `gfx.look_at(eye, target, up)` make matrices for these conventions.
-- `gfx.texture(image, repeat=false, mipmaps=false, bits=32)` keeps an image on the card: `repeat` wraps uv round
-  (tiled floors), `mipmaps` makes the chain of smaller copies (sampled trilinearly, and anisotropically up to 16x when
-  the card can: no shimmer far away), `bits=8` stores 8 bits a channel (a quarter of the memory). `gfx.surface(image)`
-  is all three. `gfx.save(image, path)` writes a PNG.
+- `gfx.texture(image, repeat=false, mipmaps=true, bits=32)` keeps an image on the card: `repeat` wraps uv round
+  (tiled floors), `mipmaps` (on unless `mipmaps=false`) makes the chain of smaller copies (sampled trilinearly, and
+  anisotropically up to 16x when the card can), so textures far away or at a slant do not shimmer when the camera
+  moves; up close the image is the same. `bits=8` stores 8 bits a channel (a quarter of the memory).
+  `gfx.surface(image)` is all three. `gfx.save(image, path)` writes a PNG.
 - `use geometry`: `plane`, `cube`, `sphere`, `cylinder`, `torus`, `obj(path)` (Wavefront models) give vertices of
   position, normal, uv and tangent (12 floats); `tag(vertices, [values])` adds a material to every vertex;
   `tangents`, `normal_map(height)`, `bricks`, `noise`, `checker`, `sky` (a panorama) make what textured lighting
   needs. `examples/gfx_materials.apsi` uses all of it.
-- `gfx.texture(image)` (no options) keeps an image on the card as it was; `draw(..., keep=true)` / `draw_depth(..., keep=true)` keep the
+- `draw(..., keep=true)` / `draw_depth(..., keep=true)` keep the
   result there as a texture for the next pass (a shadow map never comes back to the processor).
 - Through Vulkan on any vendor's card, or Mesa's lavapipe on the processor; `gfx.device()` names the device.
   The same in `apsi run`, `apsi build` and `apsi build --native` (the C runtime reads what each binding is from a
@@ -146,7 +147,7 @@ let lit = gfx.draw(vs, fs, verts, {"scene": scene, "shadow_map": shadow}, 1280, 
 ### Windows
 
 ```
-let win = gfx.window("My game", 1280, 720, vsync=true)
+let win = gfx.window("My game", 1280, 720, vsync=true)     # aa=4: smooth edges (4 samples a pixel) unless aa=1
 while win.open():
     if win.pressed("escape"):
         break

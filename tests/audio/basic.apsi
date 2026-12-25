@@ -1,0 +1,38 @@
+use audio
+let t = audio.tone(440.0, 0.5, 8000)
+print(t, t.frames(), round(float(t.data[100, 0]), 5))
+var s = audio.Sound(t.data, 8000, {"intro": 0, "loop": 1000, "end": 3000}, [(1000, 3000)], {"title": "Test", "artist": "Apsi"}, "t")
+audio.save("apsi_audio_test.wav", s)
+let i = audio.info("apsi_audio_test.wav")
+print(i["format"], i["bits"], i["rate"], i["channels"], i["frames"], i["seconds"], i["markers"], i["tags"])
+let b = audio.load("apsi_audio_test.wav")
+print(b, b.markers)
+print(b.section("loop").frames(), b.section("end").frames(), b.cut(0.1, 0.2).frames())
+print(round(float(abs(b.data - t.data).max()), 6))
+# 24-bit and float files read back exactly
+audio.save("apsi_audio_24.wav", b, 24)
+print(round(float(abs(audio.load("apsi_audio_24.wav").data - b.data).max()), 7))
+audio.save("apsi_audio_f.wav", b, 32, true)
+print(float(abs(audio.load("apsi_audio_f.wav").data - b.data).max()), audio.info("apsi_audio_f.wav")["format"])
+# resampling
+let r = b.resample(16000)
+print(r.frames(), r.rate, r.markers["loop"])
+# the mixer: a voice in the world, louder near, silent beyond its reach, panned by direction
+var m = audio.Mixer(8000)
+let v = m.play(b, position=[2.0, 0.0, 0.0], min_distance=1.0, max_distance=10.0)
+let g = m._gains(v)
+print([round(x, 4) for x in g])
+v.position = [-2.0, 0.0, 0.0]
+print([round(x, 4) for x in m._gains(v)])
+v.position = [0.0, 0.0, -20.0]
+print([round(x, 4) for x in m._gains(v)])
+v.position = [0.0, 0.0, -0.5]
+print([round(x, 4) for x in m._gains(v)])
+v.position = [5.0, 0.0, 0.0]
+let blk = m.render(1024)
+print(blk.shape, m.playing())
+let blk2 = m.render(4000)
+print(m.playing(), round(float(abs(blk2).max()), 4))
+let lp = m.play(b.part(0, 100), loop=true)
+let blk3 = m.render(250)
+print(m.playing(), round(float(blk3[0, 0]), 5), round(float(blk3[150, 0]), 5), round(float(b.data[50, 0]), 5))

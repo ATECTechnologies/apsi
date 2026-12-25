@@ -337,9 +337,10 @@ def place(vertices, at=(0.0, 0.0, 0.0), axis=(0.0, 1.0, 0.0), degrees=0.0, scale
     return transform(vertices, m)
 
 
-def texture(image, repeat=False, mipmaps=False, bits=32):
+def texture(image, repeat=False, mipmaps=True, bits=32):
     """the image (height, width, 1..4 channels) as a texture on the card, uploaded once. repeat: uv wraps round;
-    mipmaps: the chain of smaller copies, sampled trilinearly (and anisotropically when the card can); bits=8:
+    mipmaps (on unless False): the chain of smaller copies, sampled trilinearly (and anisotropically when the card
+    can): no shimmer far away; bits=8:
     8 bits a channel (values 0..1)"""
     if bits not in (8, 32):
         raise ValueError(f"gfx.texture: bits is 8 or 32, not {bits}")
@@ -701,7 +702,7 @@ def look_at_relative(eye, target, up):
 class Window:
     """a window drawn with Vulkan: `while win.open():` ... `win.present(vs, fs, vertices, resources)`"""
 
-    def __init__(self, title="Apsi", width=1280, height=720, vsync=True, aa=1, max_fps=0, scale=1.0, fullscreen=False):
+    def __init__(self, title="Apsi", width=1280, height=720, vsync=True, aa=4, max_fps=0, scale=1.0, fullscreen=False):
         self.aa = aa
         self.scale = _scale_bits(scale)
         self._max_fps_arg = max_fps
@@ -838,7 +839,7 @@ def _scale_bits(scale):
     return (q << 13) if q > 4 else 0
 
 
-def window(title="Apsi", width=1280, height=720, vsync=True, aa=1, max_fps=0, scale=1.0, fullscreen=False):
+def window(title="Apsi", width=1280, height=720, vsync=True, aa=4, max_fps=0, scale=1.0, fullscreen=False):
     """aa=2/4/8/16: every frame anti-aliased (samples a pixel; the card's most if fewer); max_fps: frames paced to
     at most this rate (30, 60, 120, 144, 165, 240, ... steady frame times without vsync), or "screen": the screen's
     own rate (win.refresh_rate()); vsync=true follows the screen at any rate; win.dt() / win.fps() / win.frame_ms()

@@ -1,0 +1,337 @@
+# shared: use audio - game sound: WAV files with their names inside, a mixer with 3D sound and its reach (docs/AUDIO.md)
+#
+#   let s = audio.load("door.wav")            # samples as a Float32 tensor [frames, channels], -1..1
+#   print(audio.info("music.wav"))            # format, length, and the names in the file: markers, loops, tags
+#   let intro = audio.load("music.wav").section("intro")    # the part between two named markers
+#   var mix = audio.Mixer(48000)
+#   let v = mix.play(s, volume=0.8, position=[3.0, 0.0, 1.0], min_distance=1.0, max_distance=30.0)
+#   mix.listener([0.0, 0.0, 0.0], forward=[0.0, 0.0, -1.0])
+#   let block = mix.render(1024)               # [1024, 2]: what to send to the speakers
+# Plain Apsi (samples move as tensors; pcm_decode / pcm_encode do the bytes): the same for apsi run and native.
+
+fn _u16(b, i) = b[i] + b[i + 1] * 256
+fn _u32(b, i) = b[i] + b[i + 1] * 256 + b[i + 2] * 65536 + b[i + 3] * 16777216
+fn _le16(x) = bytes([band(x, 255), band(x // 256, 255)])
+fn _le32(x) = bytes([band(x, 255), band(x // 256, 255), band(x // 65536, 255), band(x // 16777216, 255)])
+fn _text(b) = b.decode("latin-1").split("\x00")[0]
+
+class Sound:
+    fn __init__(self, data, rate, markers=none, loops=none, tags=none, name=""):
+        self.data = data                    # Float32 tensor [frames, channels]
+        self.rate = int(rate)
+        self.channels = data.shape[1]
+        self.markers = markers ?? {}        # name -> frame
+        self.loops = loops ?? []            # (start frame, end frame) pairs (a WAV's smpl loops)
+        self.tags = tags ?? {}              # title, artist, ... (a WAV's LIST INFO)
+        self.name = name
+
+    fn frames(self) = self.data.shape[0]
+    fn seconds(self) = self.data.shape[0] / float(self.rate)
+    fn __len__(self) = self.data.shape[0]
+    fn __repr__(self):
+        let names = ", ".join(sorted(list(self.markers.keys())))
+        let extra = "" if names == "" else ", markers: " + names
+        return f"Sound({self.seconds():.3f} s, {self.rate} Hz, {self.channels} ch{extra})"
+
+    fn part(self, start, end):
+        """frames start .. end as a sound of its own (markers inside kept, moved)"""
+        let a = max(0, min(int(start), self.frames()))
+        let b = max(a, min(int(end), self.frames()))
+        var mk = {}
+        for k in self.markers:
+            let f = self.markers[k]
+            if f >= a and f <= b:
+                mk[k] = f - a
+        return Sound(self.data[a:b], self.rate, mk, [], self.tags, self.name)
+
+    fn cut(self, start_s, end_s) = self.part(int(start_s * self.rate), int(end_s * self.rate))
+
+    fn section(self, name):
+        """from the marker `name` to the next marker (or the end)"""
+        if not (name in self.markers):
+            let have = ", ".join(sorted(list(self.markers.keys())))
+            let what = self.name if self.name != "" else "the sound"
+            raise KeyError(f"audio: no marker {name!r} in {what} (it has: {have})")
+        let a = self.markers[name]
+        var b = self.frames()
+        for k in self.markers:
+            let f = self.markers[k]
+            if f > a and f < b:
+                b = f
+        return self.part(a, b)
+
+    fn mono(self):
+        if self.channels == 1:
+            return self
+        var m = self.data[:, 0]
+        for c in 1..self.channels:
+            m = m + self.data[:, c]
+        return Sound((m * (1.0 / self.channels)).reshape([self.frames(), 1]), self.rate, self.markers, self.loops, self.tags, self.name)
+
+    fn gain(self, db) = Sound(self.data * (10.0 ^ (db / 20.0)), self.rate, self.markers, self.loops, self.tags, self.name)
+
+    fn resample(self, rate):
+        """at another rate (linear interpolation; markers moved with it)"""
+        let r = int(rate)
+        if r == self.rate:
+            return self
+        let n = self.frames()
+        let m = max(1, int(n * r / self.rate))
+        let pos = arange(m) * (float(self.rate) / r)
+        let i0 = clip(floor(pos), 0, n - 1)
+        let i1 = clip(i0 + 1, 0, n - 1)
+        let f = (pos - i0).reshape([m, 1])
+        let d = self.data[i0.astype("int64")] * (1.0 - f) + self.data[i1.astype("int64")] * f
+        var mk = {}
+        for k in self.markers:
+            mk[k] = int(self.markers[k] * r / self.rate)
+        return Sound(d, r, mk, [(int(a * r / self.rate), int(b * r / self.rate)) for (a, b) in self.loops], self.tags, self.name)
+
+# ---------------------------------------------------------------- WAV files
+fn _chunks(b):
+    if len(b) < 12 or b[0:4] != b"RIFF" or b[8:12] != b"WAVE":
+        raise ValueError("audio: not a WAV file (RIFF / WAVE)")
+    var out = []
+    var i = 12
+    while i + 8 <= len(b):
+        let id = b[i:i + 4].decode("latin-1")
+        let n = _u32(b, i + 4)
+        out.append((id, i + 8, min(n, len(b) - i - 8)))
+        i += 8 + n + n % 2
+    return out
+
+fn _parse(b, want_data):
+    var fmt = none
+    var data = none
+    var cues = {}
+    var labels = {}
+    var loops = []
+    var tags = {}
+    for (id, at, n) in _chunks(b):
+        if id == "fmt ":
+            var code = _u16(b, at)
+            let ch = _u16(b, at + 2)
+            let rate = _u32(b, at + 4)
+            let bits = _u16(b, at + 14)
+            if code == 65534 and n >= 26:                 # WAVE_FORMAT_EXTENSIBLE: the real format in its GUID
+                code = _u16(b, at + 24)
+            fmt = (code, ch, rate, bits)
+        elif id == "data":
+            data = (at, n)
+        elif id == "cue ":
+            let k = _u32(b, at)
+            for j in 0..k:
+                let p = at + 4 + j * 24
+                cues[_u32(b, p)] = _u32(b, p + 20)          # cue id -> sample offset
+        elif id == "LIST" and n >= 4:
+            let kind = b[at:at + 4]
+            var p = at + 4
+            while p + 8 <= at + n:
+                let sid = b[p:p + 4].decode("latin-1")
+                let sn = _u32(b, p + 4)
+                if kind == b"adtl" and (sid == "labl" or sid == "note"):
+                    if sid == "labl":
+                        labels[_u32(b, p + 8)] = _text(b[p + 12:p + 8 + sn])
+                elif kind == b"INFO":
+                    let names = {"INAM": "title", "IART": "artist", "ICMT": "comment", "ICOP": "copyright",
+                                 "ICRD": "date", "IGNR": "genre", "IPRD": "album", "ISFT": "software"}
+                    tags[names.get(sid, sid)] = _text(b[p + 8:p + 8 + sn])
+                p += 8 + sn + sn % 2
+        elif id == "smpl" and n >= 36:
+            let k = _u32(b, at + 28)
+            for j in 0..k:
+                let p = at + 36 + j * 24
+                loops.append((_u32(b, p + 8), _u32(b, p + 12) + 1))
+    if fmt == none or data == none:
+        raise ValueError("audio: a WAV file without its fmt or data part")
+    var markers = {}
+    for cid in cues:
+        markers[labels.get(cid, f"cue{cid}")] = cues[cid]
+    return (fmt, data, markers, loops, tags)
+
+fn _decode(b, fmt, data):
+    let code = fmt[0]
+    if code != 1 and code != 3:
+        raise ValueError(f"audio: WAV format {code} is not read (PCM and float are)")
+    return pcm_decode(b[data[0]:data[0] + data[1]], fmt[3], fmt[1], code == 3)
+
+fn load(path):
+    """a WAV file as a Sound (PCM 8, 16, 24 or 32 bits, float 32 or 64; any number of channels)"""
+    let b = read_bytes(path)
+    let p = _parse(b, true)
+    return Sound(_decode(b, p[0], p[1]), p[0][2], p[2], p[3], p[4], str(path))
+
+fn info(path):
+    """what is in a WAV file without reading its samples: format, length, and the names inside it"""
+    let b = read_bytes(path)
+    let p = _parse(b, false)
+    let f = p[0]
+    let frames = p[1][1] // max(1, f[1] * f[3] // 8)
+    return {"format": "float" if f[0] == 3 else "pcm", "bits": f[3], "rate": f[2], "channels": f[1],
+            "frames": frames, "seconds": frames / float(f[2]), "markers": p[2], "loops": p[3], "tags": p[4]}
+
+fn save(path, sound, bits=16, float=false):
+    """a Sound as a WAV file, with its markers (cue + labl) and tags (LIST INFO)"""
+    let pcm = pcm_encode(sound.data, bits, float)
+    let ch = sound.channels
+    var body = b"fmt " + _le32(16) + _le16(3 if float else 1) + _le16(ch) + _le32(sound.rate) + \
+        _le32(sound.rate * ch * bits // 8) + _le16(ch * bits // 8) + _le16(bits)
+    body = body + b"data" + _le32(len(pcm)) + pcm + (b"\x00" if len(pcm) % 2 == 1 else b"")
+    let names = sorted(list(sound.markers.keys()), key=fn(k) => sound.markers[k])
+    if len(names) > 0:
+        var cue = _le32(len(names))
+        var adtl = b"adtl"
+        var k = 1
+        for nm in names:
+            cue = cue + _le32(k) + _le32(sound.markers[nm]) + b"data" + _le32(0) + _le32(0) + _le32(sound.markers[nm])
+            var t = nm.encode() + b"\x00"
+            let tn = len(t)
+            if tn % 2 == 1:
+                t = t + b"\x00"
+            adtl = adtl + b"labl" + _le32(4 + tn) + _le32(k) + t
+            k += 1
+        body = body + b"cue " + _le32(len(cue)) + cue + b"LIST" + _le32(len(adtl)) + adtl
+    if len(sound.tags) > 0:
+        let ids = {"title": "INAM", "artist": "IART", "comment": "ICMT", "copyright": "ICOP", "date": "ICRD",
+                   "genre": "IGNR", "album": "IPRD", "software": "ISFT"}
+        var info = b"INFO"
+        for k in sorted(list(sound.tags.keys())):
+            var t = str(sound.tags[k]).encode() + b"\x00"
+            let tn = len(t)
+            if tn % 2 == 1:
+                t = t + b"\x00"
+            info = info + ids.get(k, k[0:4].upper()).encode() + _le32(tn) + t
+        body = body + b"LIST" + _le32(len(info)) + info
+    write_bytes(path, b"RIFF" + _le32(4 + len(body)) + b"WAVE" + body)
+
+fn tone(freq=440.0, seconds=1.0, rate=48000, volume=0.5, shape="sine"):
+    """a test sound: sine, square, saw or noise"""
+    let n = int(seconds * rate)
+    let t = arange(n) * (1.0 / rate)
+    var x = sin(t * (2.0 * pi * freq))
+    if shape == "square":
+        x = (x >= 0.0).astype("float32") * 2.0 - 1.0
+    elif shape == "saw":
+        let ph = t * freq
+        x = (ph - floor(ph)) * 2.0 - 1.0
+    elif shape == "noise":
+        x = rand(n) * 2.0 - 1.0
+    return Sound((x * volume).astype("float32").reshape([n, 1]), rate)
+
+# ---------------------------------------------------------------- mixing, 3D sound and its reach
+class Voice:
+    fn __init__(self, sound, volume, pan, loop, position, min_distance, max_distance, rolloff, at):
+        self.sound = sound
+        self.volume = float(volume)
+        self.pan = float(pan)                  # -1 left .. 1 right (a sound without a position)
+        self.loop = loop
+        self.position = position               # none: not in the world (music, interface)
+        self.min_distance = float(min_distance)    # full volume up to here
+        self.max_distance = float(max_distance)    # silent beyond: the sound's reach
+        self.rolloff = rolloff                 # "inverse" (as in the real world), "linear" or "none"
+        self.at = int(at)                      # the next frame it plays
+        self.playing = true
+        self.gains = none                      # the last gain per channel (changes are ramped: no clicks)
+
+    fn stop(self):
+        self.playing = false
+
+    fn seconds_played(self) = self.at / float(self.sound.rate)
+
+class Mixer:
+    fn __init__(self, rate=48000, channels=2):
+        self.rate = int(rate)
+        self.channels = int(channels)
+        self.voices = []
+        self.ear = [0.0, 0.0, 0.0]
+        self.fwd = [0.0, 0.0, -1.0]
+        self.up = [0.0, 1.0, 0.0]
+        self.master = 1.0
+
+    fn listener(self, position, forward=[0.0, 0.0, -1.0], up=[0.0, 1.0, 0.0]):
+        self.ear = [float(position[0]), float(position[1]), float(position[2])]
+        self.fwd = [float(forward[0]), float(forward[1]), float(forward[2])]
+        self.up = [float(up[0]), float(up[1]), float(up[2])]
+
+    fn play(self, sound, volume=1.0, pan=0.0, loop=false, position=none, min_distance=1.0, max_distance=50.0,
+            rolloff="inverse", start=0.0):
+        """a Voice playing sound from start seconds; with a position it is placed in the world (3D)"""
+        let s = sound.resample(self.rate) if sound.rate != self.rate else sound
+        let v = Voice(s, volume, pan, loop, position, min_distance, max_distance, rolloff, int(start * self.rate))
+        self.voices.append(v)
+        return v
+
+    fn stop_all(self):
+        for v in self.voices:
+            v.stop()
+        self.voices = []
+
+    fn playing(self) = len([v for v in self.voices if v.playing])
+
+    fn _gains(self, v):
+        """the voice's gain for each output channel now: distance, reach and direction"""
+        var g = v.volume * self.master
+        var pan = v.pan
+        if v.position != none:
+            let d = [float(v.position[0]) - self.ear[0], float(v.position[1]) - self.ear[1], float(v.position[2]) - self.ear[2]]
+            let dist = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+            if dist >= v.max_distance:
+                g = 0.0
+            elif v.rolloff == "linear":
+                g *= 1.0 - max(0.0, dist - v.min_distance) / max(v.max_distance - v.min_distance, 1e-9)
+            elif v.rolloff == "inverse":
+                # 1 / distance past min_distance, faded to 0 at the reach so the edge is not heard
+                let inv = v.min_distance / max(dist, v.min_distance)
+                let edge = v.min_distance / v.max_distance
+                g *= max(0.0, (inv - edge) / (1.0 - edge)) if edge < 1.0 else 1.0
+            # left / right: the direction across the listener's right axis
+            let f = self.fwd
+            let u = self.up
+            let right = [f[1] * u[2] - f[2] * u[1], f[2] * u[0] - f[0] * u[2], f[0] * u[1] - f[1] * u[0]]
+            let rl = sqrt(right[0] * right[0] + right[1] * right[1] + right[2] * right[2])
+            if dist > 1e-9 and rl > 1e-12:
+                pan = (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]) / (dist * rl)
+        if self.channels == 1:
+            return [g]
+        let a = (max(-1.0, min(1.0, pan)) + 1.0) * pi / 4.0         # equal power: the same loudness across
+        var out = [g * cos(a), g * sin(a)]
+        for c in 2..self.channels:
+            out.append(0.0)
+        return out
+
+    fn render(self, frames):
+        """the next frames of everything playing, mixed: a Float32 tensor [frames, channels], clipped to -1..1"""
+        let n = int(frames)
+        var out = zeros([n, self.channels]).astype("float32")
+        var still = []
+        let ramp = (arange(n) * (1.0 / max(n, 1))).astype("float32")
+        for v in self.voices:
+            if not v.playing:
+                continue
+            let gs = self._gains(v)
+            let prev = v.gains ?? gs
+            let src = v.sound.data
+            let total = src.shape[0]
+            var done = 0
+            while done < n and v.playing:
+                if v.at >= total:
+                    if v.loop and total > 0:
+                        v.at = 0
+                    else:
+                        v.playing = false
+                        break
+                let k = min(n - done, total - v.at)
+                let r = ramp[done:done + k]
+                for c in 0..self.channels:
+                    let sc = c if c < v.sound.channels else (0 if v.sound.channels == 1 else -1)
+                    if sc < 0:
+                        continue
+                    let gc = r * (gs[c] - prev[c]) + prev[c]             # gain changes ramp over the block
+                    out[done:done + k, c] = out[done:done + k, c] + src[v.at:v.at + k, sc] * gc
+                v.at += k
+                done += k
+            v.gains = gs
+            if v.playing:
+                still.append(v)
+        self.voices = still
+        return clip(out, -1.0, 1.0)

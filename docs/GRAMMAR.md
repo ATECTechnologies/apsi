@@ -1,6 +1,6 @@
 # The Apsi grammar
 
-The full grammar of Apsi 3.09.5, as Python's reference has its own. Apsi's parser (`apsi/parser.py`, and the
+The full grammar of Apsi 3.12.2, as Python's reference has its own. Apsi's parser (`apsi/parser.py`, and the
 self-hosted one in `apsi/selfhost/parser.apsi`) reads exactly this; when the two disagree, the parser is the bug.
 
 Notation (EBNF): `a b` sequence, `a | b` choice, `[a]` optional, `{a}` zero or more, `"x"` a literal token,

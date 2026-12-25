@@ -12,7 +12,7 @@
   <a href="https://github.com/ATECTechnologies/apsi/actions/workflows/darwin-arm64.yml"><img src="https://github.com/ATECTechnologies/apsi/actions/workflows/darwin-arm64.yml/badge.svg" alt="darwin-arm64"></a>
 </p>
 <p align="center">
-  <a href="https://apsi.dev/download"><img src="https://img.shields.io/badge/download-3.09.5-2ea44f" alt="Download Apsi 3.09.5"></a>
+  <a href="https://apsi.dev/download"><img src="https://img.shields.io/badge/download-3.12.2-2ea44f" alt="Download Apsi 3.12.2"></a>
   <img src="https://img.shields.io/badge/compiler-ANX%20(Apsi's%20own)-0f9d8a" alt="ANX: Apsi's own compiler">
   <img src="https://img.shields.io/badge/64--bit-x86--64%20%7C%20ARM64-555" alt="64-bit only">
   <img src="https://img.shields.io/badge/python-3.11%20to%203.14%20(host)-3776ab" alt="Python 3.11 to 3.14">
@@ -23,7 +23,7 @@
 <p align="center">
   <a href="https://apsi.dev">Website</a> ·
   <a href="https://apsi.dev/docs">Documentation</a> ·
-  <a href="docs/WHATS-NEW.md">What's new in 3.09.5</a> ·
+  <a href="docs/WHATS-NEW.md">What's new in 3.12.2</a> ·
   <a href="https://apsi.dev/download">Download</a>
 </p>
 
@@ -51,7 +51,7 @@ apsi run physics.apsi                  # compiled by ANX to machine code once (c
 apsi build --native physics.apsi       # physics / physics.exe: one file, Apsi's own runtime inside
 ```
 
-## ANX: Apsi's own tool chain (3.09.5)
+## ANX: Apsi's own tool chain (3.12.2)
 
 ```
             ┌──────── apsi run / apsi build --native (the default) ──────────────┐
@@ -98,8 +98,8 @@ Download: [apsi.dev/download](https://apsi.dev/download) — every version, with
 | System | File | Install |
 |---|---|---|
 | Windows 11 or later (x64) | `ApsiSetup-3.12.2-x64.exe` | double-click (no administrator rights; Windows 10 is not supported) |
-| Any Linux, also WSL | `ApsiSetup-3.09.5-linux.sh` | `sh ApsiSetup-3.09.5-linux.sh` (no root) |
-| Ubuntu / Debian | `apsi_3.09.5_all.deb` | `sudo apt install ./apsi_3.09.5_all.deb` |
+| Any Linux, also WSL | `ApsiSetup-3.12.2-linux.sh` | `sh ApsiSetup-3.12.2-linux.sh` (no root) |
+| Ubuntu / Debian | `apsi_3.12.2_all.deb` | `sudo apt install ./apsi_3.12.2_all.deb` |
 
 From this repository: `pip install numpy`, then `./apsi.sh run examples/01_hello.apsi` (Linux, macOS) or
 `apsi.bat run examples\01_hello.apsi` (Windows). Native builds use ANX, Apsi's own compiler and linker, on every

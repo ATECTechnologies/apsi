@@ -4,7 +4,7 @@
 
 | | Target |
 |---|---|
-| Operating system | **Windows 10 / 11** (build 10240 or newer), **Linux** kernel 4.15+ (Ubuntu 18.04+, Debian 10+, Fedora, Arch, …) |
+| Operating system | **Windows 11** or newer (Windows 10 is not supported: the installer refuses it), **Linux**: Ubuntu 26.04 LTS, Debian 13, current Fedora and Arch, or newer |
 | CPU | x86-64-v3 (AVX2 + FMA): Intel Core i5-7500 / i7-6700 or newer, any AMD Ryzen, or ARM64 |
 | GPU (optional) | NVIDIA compute capability 7.5+ (GTX 1660 / RTX 20xx or newer) + CuPy |
 | Python | 3.11 or newer (checked with 3.11, 3.12, 3.13 and 3.14; NumPy only for the Python host; the Windows installer and the portable Linux build bring their own 3.12) |
@@ -17,12 +17,12 @@ After installing, run `apsi doctor` to check your machine against these targets.
 
 | System | File | How |
 |---|---|---|
-| Windows 10/11 (64-bit) | `ApsiSetup-3.09.5-x64.exe` | double-click (contains Python 3.12 + numpy; no administrator rights needed) |
-| Windows, portable | `apsi-3.09.5-windows-x64.zip` | unzip and run `apsi.cmd` (works from a USB stick) |
-| Ubuntu / Debian / Mint | `apsi_3.09.5_all.deb` | `sudo apt install ./apsi_3.09.5_all.deb` |
-| Any system with Python 3.11+ | `apsi-3.09.5-py3-none-any.whl` | `pip install apsi-3.09.5-py3-none-any.whl` |
+| Windows 11 (64-bit) | `ApsiSetup-3.12.2-x64.exe` | double-click (contains Python 3.12 + numpy; no administrator rights needed) |
+| Windows, portable | `apsi-3.12.2-windows-x64.zip` | unzip and run `apsi.cmd` (works from a USB stick) |
+| Ubuntu / Debian / Mint | `apsi_3.12.2_all.deb` | `sudo apt install ./apsi_3.12.2_all.deb` |
+| Any system with Python 3.11+ | `apsi-3.12.2-py3-none-any.whl` | `pip install apsi-3.12.2-py3-none-any.whl` |
 
-**Download:** the Windows installer, the Linux installer (`ApsiSetup-3.09.5-linux.sh`) and the `.deb` are on
+**Download:** the Windows installer, the Linux installer (`ApsiSetup-3.12.2-linux.sh`) and the `.deb` are on
 [apsi.dev/download](https://apsi.dev/download), each with its SHA-256. When you build Apsi yourself
 ([BUILD.md](BUILD.md)), all of these files are in the `dist/` folder.
 
@@ -45,12 +45,12 @@ After installing, run `apsi doctor` to check your machine against these targets.
 9. Registers in *Settings → Apps* so it can be removed normally. Every change is recorded and undone on uninstall;
    a failed install rolls back completely.
 
-Unattended install: `ApsiSetup-3.09.5-x64.exe --silent [--dir PATH] [--profile strict] [--no-editors] [--with-torch]`.
+Unattended install: `ApsiSetup-3.12.2-x64.exe --silent [--dir PATH] [--profile strict] [--no-editors] [--with-torch]`.
 Windows older than 10 and 32-bit Windows are not supported.
 
 ### Uninstalling
 
-*Settings → Apps → Apsi 3.09.5 → Uninstall*, or *Start → Apsi → Uninstall Apsi 3.09.5*. Other installed versions stay.
+*Settings → Apps → Apsi 3.12.2 → Uninstall*, or *Start → Apsi → Uninstall Apsi 3.12.2*. Other installed versions stay.
 
 If you set up the **GPU helper** (the installer's *GPU helper* option, or `apsi gpu setup`), it runs with administrator
 rights and keeps the files of one Apsi version open. The uninstaller turns it off first and asks for administrator
@@ -72,7 +72,7 @@ for doing it by hand: [Turning the GPU helper off](GPU.md#turning-the-gpu-helper
 
 ---
 
-## Windows 10 / 11 from source
+## Windows 11 from source
 
 ### 1. Install Python (if you do not have it)
 

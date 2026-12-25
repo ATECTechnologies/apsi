@@ -308,6 +308,17 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `use collide` (docs/COLLIDE.md): hit boxes fitted to each model (oriented box, sphere, capsule, convex hull,
+  triangle mesh, compound); a scene in one call with one hit box per object; contacts (exact for sphere / box /
+  capsule pairs, GJK + EPA otherwise), rays and box queries through a tree, sweeps that do not tunnel, sliding.
+- `use audio` (docs/AUDIO.md): WAV files (8/16/24/32-bit, float) with their markers, loops and tags; sections by
+  marker name; resampling; a mixer with 3D gains, reach (`max_distance`) and equal-power panning.
+- `pcm_decode(bytes, bits, channels, float)` / `pcm_encode(tensor, bits, float)`: samples between bytes and
+  Float32 tensors, both engines; a decoded sound encodes back to the same bytes.
+- `gfx.texture` mipmaps by default (trilinear and anisotropic: no shimmer far away); `gfx.window` anti-aliases by
+  default (`aa=4`). `mipmaps=false` / `aa=1` give the old behaviour.
+- `tests/test_mass_diff.py`: 10,000 generated programs, `apsi run` against native builds (`APSI_MASS_TESTS=1`);
+  `tests/run_all_tests.bat` / `.sh` run every test with it.
 - The self-hosted front-end (`--selfhost`) builds with machine code: `@native` and typed functions, `@gpu`
   kernels, `@kernel` shaders and `parallel for` loops get the same LLVM / PTX / SPIR-V code as with the Python
   front-end, and the C is byte-identical (see docs/SELFHOST.md, "Machine code").
@@ -386,6 +397,10 @@
 - docs/PINN.md: low-precision training with float64 refinement (`precision="bf16"`, `refine`, `stages`).
 
 ### Fixed
+- Native: a comprehension inside another one that reuses its variable name (`[v * sum([v for v in xs]) for v in
+  ys]`) read the outer variable inside the inner one. Found by the generated tests. Both front-ends.
+- Native `band` / `bor` / `bxor` / `bnot` raised TypeError for Ints past 64 bits; they now give the exact result,
+  as `apsi run`.
 - ANX: LICM could move a value out of an outer loop when an inner loop's new preheader held it (an LZ77 match
   finder with lazy matching built wrong). Tail duplication copied a loop header whose phi took a value made
   around it, losing that value (Adler-32's `n -= k` crashed). Both cases are in `tests/test_anx_loops.py`.

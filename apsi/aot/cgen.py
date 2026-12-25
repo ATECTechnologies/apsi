@@ -751,6 +751,20 @@ class Analyzer:
             if e.id in ren:
                 e.id = ren[e.id]
             return e
+        if isinstance(e, (A.ListComp, A.SetComp, A.GenExp, A.DictComp)):
+            # a comprehension inside: its own variables shadow the names being renamed (after the first iterable)
+            cur = dict(ren)
+            for targets, it, cond in [(e.targets, e.iter, e.cond)] + list(e.more or []):
+                self.rename(it, cur)
+                for t in targets:
+                    if isinstance(t, A.AST):
+                        self.rename(t, cur)
+                    for nm in _pat_names(t):
+                        cur.pop(nm, None)
+                self.rename(cond, cur)
+            for f in ("elem", "key", "value"):
+                self.rename(getattr(e, f, None), cur)
+            return e
         if isinstance(e, A.Lambda):
             for p in e.params:                     # defaults are evaluated outside: the comprehension's names
                 if p.default is not None:
@@ -3188,6 +3202,17 @@ finally:
 
     def e_Spread(self, e):
         raise NativeError("*x is only allowed in calls and literals", e)
+
+
+def _pat_names(p):
+    """the names a for / comprehension target binds"""
+    if isinstance(p, str):
+        return [p]
+    if isinstance(p, tuple) and len(p) == 2 and p[0] == "*":
+        return _pat_names(p[1])
+    if isinstance(p, (list, tuple)):
+        return [n for x in p for n in _pat_names(x)]
+    return []
 
 
 def _own_parse(text):

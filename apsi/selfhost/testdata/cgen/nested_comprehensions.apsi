@@ -1,0 +1,6 @@
+fn f():
+    return [v * sum([v for v in [3, 8, 20] if v % 2 == 0]) for v in list(0..6)]
+print(f())
+print([v * sum([v for v in [3, 8, 20] if v % 2 == 0]) for v in list(0..6)])
+print([v * len([v for v in [1, 2]]) for v in [5, 6]])
+print([[v + w for w in [10]] + [v for v in [7]] + [v] for v in [1, 2]])

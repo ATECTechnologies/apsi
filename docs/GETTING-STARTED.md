@@ -4,10 +4,10 @@ This guide takes you from installation to a first program, a first trained model
 
 ## 1. Install
 
-Apsi 3.09.5 runs on **Windows 10 or newer** and **Linux** (x86-64) and needs **Python 3.11 or newer** to run its compiler (NumPy only for the Python host: `apsi run --python` and tensors in the REPL). The installers check for Python and offer to install it.
+Apsi 3.12.2 runs on **Windows 11 or newer** and **Linux** (x86-64; Ubuntu 26.04 LTS, Debian 13, current Fedora and Arch, or newer) and needs **Python 3.11 or newer** to run its compiler (NumPy only for the Python host: `apsi run --python` and tensors in the REPL). The installers check for Python and offer to install it.
 
-- Windows: download `ApsiSetup-3.09.5-x64.exe` from [apsi.dev/download](https://apsi.dev/download) and run it. Details: [Install on Windows](INSTALL.md).
-- Linux: download `ApsiSetup-3.09.5-linux.sh` from [apsi.dev/download](https://apsi.dev/download) and run `sh ApsiSetup-3.09.5-linux.sh`, or install the `.deb` with `sudo apt install ./apsi_3.09.5_all.deb`. Details: [Install on Linux](INSTALL-LINUX.md).
+- Windows: download `ApsiSetup-3.12.2-x64.exe` from [apsi.dev/download](https://apsi.dev/download) and run it. Details: [Install on Windows](INSTALL.md).
+- Linux: download `ApsiSetup-3.12.2-linux.sh` from [apsi.dev/download](https://apsi.dev/download) and run `sh ApsiSetup-3.12.2-linux.sh`, or install the `.deb` with `sudo apt install ./apsi_3.12.2_all.deb`. Details: [Install on Linux](INSTALL-LINUX.md).
 
 Check the installation:
 
@@ -227,7 +227,7 @@ See [Libraries](LIBRARIES.md).
 
 ## 6. Where to go next
 
-- [What's new in 3.09.5](WHATS-NEW.md) — machine code by default, games, physics, libraries, and how to upgrade
+- [What's new in 3.12.2](WHATS-NEW.md) — supported systems, hit boxes and game sound, a build with no Python, C to Apsi
 - [Every documentation page](README.md), grouped by task.
 - [From Python](PYTHON.md) — `apsi convert` an existing program and run it unchanged.
 - [Language reference](LANGUAGE.md) — syntax, types, units, modules.
