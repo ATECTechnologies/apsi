@@ -47,6 +47,13 @@ def compile_glsl(src, name, with_library=True, flavor="vulkan"):
     return emit(st, flavor), st
 
 
+def compile_text(src, name, lang, with_library=True):
+    """(HLSL / MSL / WGSL text, Stage) of the GPU function `name` in src: lang "hlsl", "msl" or "wgsl"."""
+    from .textlang import emit
+    st = front(src, with_library).stage(name)
+    return emit(st, lang), st
+
+
 def front_of_program(prog, with_library=True):
     """the shader front end over an already parsed program (the program's own functions win over the library's)"""
     from .. import ast as A

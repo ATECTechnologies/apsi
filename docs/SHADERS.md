@@ -59,6 +59,14 @@ fn fs(normal: Vec3, world: Vec3, light_pos: Vec3, scene: Uniform[Scene], shadow_
 
 In a compiled program a `@vertex` / `@fragment` function's value is its SPIR-V (`Bytes`), for a pipeline.
 
+## HLSL, Metal and WebGPU too
+
+`apsi.shader.compile_text(src, name, lang)` writes the same stage as **HLSL** (`lang="hlsl"`: Direct3D 12 through
+dxc to DXIL, or Vulkan through `dxc -spirv`; `[[vk::binding]]` keeps Vulkan's numbers), **MSL** (`"msl"`: Metal) or
+**WGSL** (`"wgsl"`: WebGPU in the browser). The resource numbering is the SPIR-V writer's (buffers, then uniforms,
+then textures); matrices stay column-major in every language. WGSL and Metal have no 64-bit floats. These three are
+written by Apsi but not yet run through dxc, Metal or a browser here.
+
 ## The language
 
 - Types: `Float` (32-bit on the GPU), `Float64`, `Int` (32-bit), `UInt`, `Bool`, `Vec2`-`Vec4`, `IVec2`-`IVec4`,
