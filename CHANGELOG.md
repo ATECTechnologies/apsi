@@ -55,6 +55,14 @@
   metaclass, is found when it is compiled: `apsi run` then runs it on the Python host, as before.
 
 ### Faster (measured on a 2-core Xeon at 2.3 GHz, Linux; best of several runs, the machine is noisy)
+- **Objects with 5 to 32 fields** get their field table copied from the class, and attribute sites no longer
+  share inline-cache slots when they sit in the same column on different lines. A 10-field `__init__` run 100,000
+  times no longer spends 235.5M + 138.0M instructions in the slow attribute-set paths; the web server benchmark went
+  from 56.0k to 45.9k instructions a request (callgrind, start-up included).
+- **f-strings** 18% fewer instructions (`a_concat_strs` 79.7M -> 65.6M for 200k `f"item-{i}"`); **`sorted()` of
+  numbers** 33% fewer (`sort_list` 88.8M -> 59.1M for 300k floats).
+- **Cached `apsi build`**: NumPy is no longer imported at start-up, and a source that already passed the checker
+  (unchanged, with the files beside it unchanged) is not checked again. hello: about 250 ms -> 160 ms on Linux.
 - **`use pqc` faster** (instructions a call under callgrind, the runtime built by ANX; same bytes out, NIST ACVP
   vectors pass): ML-KEM-768 key pair 1.21M -> 0.87M, encapsulate 1.46M -> 1.10M, decapsulate 1.95M -> 1.44M;
   ML-DSA-65 key pair 4.57M -> 3.40M, sign 20.1M -> 13.9M, verify 4.22M -> 3.12M. Keccak works plane by plane (few
@@ -294,6 +302,24 @@
 - ANX compiles faster: jump threading keeps its maps up to date instead of making them again after every change,
   and makes the users map only once a thread is possible. apsi_rt.c: 51.4 s before, 43-47 s after (one machine,
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
+
+### New in this round
+- `app.spa(dir)` (both engines): a React / JSX / Vue / Svelte build with client-side routes. Native static files are
+  sent as bytes (images, fonts and wasm were read as text).
+- Shaders: `apsi.shader.compile_text(src, name, "hlsl" | "msl" | "wgsl")` writes HLSL, Metal and WebGPU code from
+  the same shader language. They are not yet run through dxc, Metal or a browser.
+- ANX C: `__FILE__` and `__LINE__`; the `__SIZEOF_*__` macros; its own `<assert.h>`, `<inttypes.h>`, `<float.h>`,
+  `<iso646.h>`, `<stdalign.h>` and `<stdnoreturn.h>`.
+  - Tried on godot-master's third-party C (each file compiled to an object by ANX):
+    - all files: zlib 10/10, libogg 2/2, wslay 4/4, minizip 3/3, libtheora 47/47
+    - freetype 205/207
+    - libjpeg-turbo 56/63: the 7 that fail are fragments that other files include
+    - zstd 10/26: the rest need GCC inline assembly (cpuid), which ANX does not have
+- `apsi convert` of a folder: a module at the top of the folder is found from every subfolder, as when a build runs
+  from the top. godot-master's 132 Python files convert and pass the checker.
+- SQLite `$N` parameters are sent as plain `?` in order (Python 3.14 rejects numbered `?N` with a list).
+- The CPU report reads AVX2 / AVX-512 with cpuid on every Windows version.
+- docs/PINN.md: low-precision training with float64 refinement (`precision="bf16"`, `refine`, `stages`).
 
 ### Fixed
 - Native `grad(f, wrt)` and `value_and_grad(f, wrt)` ignored `wrt` and always differentiated the first

@@ -251,6 +251,9 @@ def analyse(body, params=()):
     return b
 
 
+PROJECT_ROOTS = []      # the tops of folders being converted: their modules are importable from every file in them
+
+
 # ------------------------------------------------------------------------------------------------ converter
 class Converter:
     def __init__(self, source, filename="<python>", base_dir=None, packages=None, out_path=None, vendored=False):
@@ -794,6 +797,16 @@ class Converter:
                 apsi = cand[:-3] + ".apsi"
                 self.local_modules.add(os.path.join(base, cand))
                 return os.path.relpath(os.path.join(base, apsi), self.base_dir).replace(os.sep, "/")
+        if not level and rel and not self.vendored:
+            for root in PROJECT_ROOTS:                  # a module at the top of the converted project (a build's
+                if os.path.abspath(root) == os.path.abspath(base):   # scripts import it from any folder)
+                    continue
+                for cand in (rel + ".py", os.path.join(rel, "__init__.py")):
+                    if os.path.exists(os.path.join(root, cand)) and \
+                            os.path.abspath(self.base_dir).startswith(os.path.abspath(root) + os.sep):
+                        self.local_modules.add(os.path.join(root, cand))
+                        return os.path.relpath(os.path.join(root, cand[:-3] + ".apsi"),
+                                               self.base_dir).replace(os.sep, "/")
         return None
 
     def _package(self, module, node=None):

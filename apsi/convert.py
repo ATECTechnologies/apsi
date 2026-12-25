@@ -1878,6 +1878,9 @@ def cmd_convert(args):
             dest = args.output or (os.path.abspath(p).rstrip(os.sep) + "-apsi")
             if getattr(args, "in_place", False):
                 dest = None
+            from . import pyconvert as _pc
+            if os.path.abspath(p) not in _pc.PROJECT_ROOTS:          # (the folder's top: on sys.path, as when
+                _pc.PROJECT_ROOTS.append(os.path.abspath(p))         # a build runs from there)
             for root, dirs, files in os.walk(p):
                 dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("__pycache__", "venv", ".venv",
                                                                                    "node_modules", "build", "dist")

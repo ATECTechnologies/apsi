@@ -219,6 +219,14 @@ class Preprocessor:
         while i < len(toks):
             t = toks[i]
             m = self.macros.get(t[1]) if t[0] == "id" else None
+            if m is None and t[0] == "id" and t[1] in ("__FILE__", "__LINE__"):
+                if t[1] == "__LINE__":                      # (the line where it stands, or where its macro was used)
+                    out.append(("num", str(t[3] or 0), t[2], t[3], t[4], t[5]))
+                else:
+                    f = str(t[2] or "").replace("\\", "\\\\").replace('"', '\\"')
+                    out.append(("str", '"' + f + '"', t[2], t[3], t[4], t[5]))
+                i += 1
+                continue
             if m is None or t[1] in t[4]:
                 out.append(t)
                 i += 1
