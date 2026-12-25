@@ -1295,8 +1295,7 @@ static size_t http_request(Srv *S, Conn *c) {
     if (clen < 0) clen = 0;
     if (!chunked && clen > S->max_body) { a_ntmp = sp; respond_error(c, 413, "body too large"); return 0; }
     if (c->inl < hlen + (size_t)clen) { a_ntmp = sp; if (c->state == C_HEAD) { c->state = C_BODY; c->deadline = now_s() + S->t_body; } return 0; }
-    /* the request, to the program */
-    AV req = a_dict(); A_PUSH(req); ADict *R = (ADict *)req.o;
+    /* the request, to the program: (method, path, query, target, headers, peer, version, body) (lib/web.apsi) */
     char *qm = strchr(target, '?'); AV path = a_strn(target, qm ? qm - target : (int64_t)strlen(target)); A_PUSH(path);
     /* the keys and the usual values made once (a request allocates only what is its own) */
     static AV rk[14]; static int rk_ready;
@@ -1306,12 +1305,14 @@ static size_t http_request(Srv *S, Conn *c) {
         for (int i = 0; i < 14; i++) rk[i] = a_str(names[i]);
         a_root(rk, 14); rk_ready = 1;
     }
-    AV mv = !strcmp(method, "GET") ? rk[8] : !strcmp(method, "POST") ? rk[9] : a_str(method);
-    a_dict_set(R, rk[0], mv); a_dict_set(R, rk[1], path); a_dict_set(R, rk[2], qm && qm[1] ? a_str(qm + 1) : rk[12]);
-    a_dict_set(R, rk[3], qm ? a_str(target) : path); a_dict_set(R, rk[4], hd);
-    a_dict_set(R, rk[5], !strcmp(c->peer, "127.0.0.1") ? rk[13] : a_str(c->peer));
-    a_dict_set(R, rk[6], !strcmp(ver, "HTTP/1.1") ? rk[10] : !strcmp(ver, "HTTP/1.0") ? rk[11] : a_str(ver));
-    a_dict_set(R, rk[7], chunked ? cbody : (clen > 0 ? a_strn(c->in + hlen, clen) : rk[12]));
+    AV rv[8];
+    rv[0] = !strcmp(method, "GET") ? rk[8] : !strcmp(method, "POST") ? rk[9] : a_str(method); A_PUSH(rv[0]);
+    rv[1] = path; rv[2] = qm && qm[1] ? a_str(qm + 1) : rk[12]; A_PUSH(rv[2]);
+    rv[3] = qm ? a_str(target) : path; A_PUSH(rv[3]); rv[4] = hd;
+    rv[5] = !strcmp(c->peer, "127.0.0.1") ? rk[13] : a_str(c->peer); A_PUSH(rv[5]);
+    rv[6] = !strcmp(ver, "HTTP/1.1") ? rk[10] : !strcmp(ver, "HTTP/1.0") ? rk[11] : a_str(ver); A_PUSH(rv[6]);
+    rv[7] = chunked ? cbody : (clen > 0 ? a_strn(c->in + hlen, clen) : rk[12]); A_PUSH(rv[7]);
+    AV req = a_tuple(8, rv); A_PUSH(req);
     AV res = A_NONE; AHandler h; double t0 = now_s(); int failed = 0;
     if (S->shed > 0 && t0 - S->round_start > S->shed) {
         /* overloaded: this round of the event loop has run longer than shed_after, so the requests still waiting in
@@ -1958,6 +1959,8 @@ BI(lb_at_exit) {
     at_exit_fns[at_exit_n++] = a[0];
     return a[0];
 }
+/* __hex08(n): n as 8 hex digits (the web server's request ids, every request) */
+BI(lb_hex08) { (void)self; (void)kw; (void)n; char b[24]; snprintf(b, sizeof b, "%08llx", (unsigned long long)a[0].i); return a_str(b); }
 BI(lb_isatty) {                       /* __isatty() is standard error; __isatty(fd) the given one */
     (void)self; (void)kw;
     int fd = n > 0 && a[0].t == T_INT ? (int)a[0].i : 2;
@@ -2240,5 +2243,5 @@ static const TEnt lib_builtins[] = {
     {"__password_hash", lb_password_hash}, {"__password_verify", lb_password_verify},
     {"__la", lb_la}, {"__fft", lb_fft}, {"__special", lb_special}, {"__conv2d", lb_conv2d}, {"__maxpool2d", lb_maxpool2d},
     {"__time", lb_time}, {"__sleep", lb_sleep}, {"__fs", lb_fs}, {"__st_load", lb_st_load}, {"__st_save", lb_st_save},
-    {"__npy_load", lb_npy_load}, {"__gguf_save", lb_gguf_save}, {"__gguf_read", lb_gguf_read}, {"__gguf_tensor", lb_gguf_tensor}, {"__user_key", lb_user_key}, {"__st_header", lb_st_header}, {"__npy_map", lb_npy_map}, {"__npy_flush", lb_npy_flush}, {"__npy_save", lb_npy_save}, {"__npz_save", lb_npz_save}, {"__npz_load", lb_npz_load}, {"__http_serve", lb_http_serve}, {"__is_dev", lb_is_dev}, {"__frombuffer", lb_frombuffer}, {"__pk", lb_pk}, {"__dec", lb_dec}, {"__re", lb_re}, {"__mt", lb_mt}, {"__pymode", lb_pymode}, {"__pytext", lb_pytext}, {"__subclass", lb_subclass}, {"__task", lb_task}, {"__in_task", lb_in_task}, {"__suspend", lb_suspend}, {"__cpu_count", lb_cpu_count}, {"__set_threads", lb_set_threads}, {"__setraw", lb_setraw}, {"__upk", lb_upk}, {"__frame", lb_frame}, {"__sqlite", lb_sqlite}, {"__net", lb_net}, {"__ct", lb_ct}, {"__is_cplx", lb_is_cplx}, {"__ckron", lb_ckron}, {"__is_traced", lb_is_traced}, {"__qfmt", lb_qfmt}, {"__apsi_version", lb_apsi_version}, {"__arity", lb_arity}, {"__localtime", lb_localtime}, {"__isatty", lb_isatty}, {"__at_exit", lb_at_exit}, {"__rec_dict", lb_rec_dict}, {"__is_rec", lb_is_rec}, {"__argv", lb_argv}, {"__environ_names", lb_environ_names}, {"__builtin", lb_builtin}, {"__setenv", lb_setenv}, {"__gen_step", lb_gen_step}, {"__is_coro", lb_is_coro}, {"__meminfo", lb_meminfo}, {"__mono_ns", lb_mono_ns}, {"__wait_until_ns", lb_wait_until_ns}, {"__rt_mode", lb_rt_mode}, {"__ws_send", lb_ws_send}, {"__ws_close", lb_ws_close}, {"__disk_free", lb_disk_free},
+    {"__npy_load", lb_npy_load}, {"__gguf_save", lb_gguf_save}, {"__gguf_read", lb_gguf_read}, {"__gguf_tensor", lb_gguf_tensor}, {"__user_key", lb_user_key}, {"__st_header", lb_st_header}, {"__npy_map", lb_npy_map}, {"__npy_flush", lb_npy_flush}, {"__npy_save", lb_npy_save}, {"__npz_save", lb_npz_save}, {"__npz_load", lb_npz_load}, {"__http_serve", lb_http_serve}, {"__is_dev", lb_is_dev}, {"__frombuffer", lb_frombuffer}, {"__pk", lb_pk}, {"__dec", lb_dec}, {"__re", lb_re}, {"__mt", lb_mt}, {"__pymode", lb_pymode}, {"__pytext", lb_pytext}, {"__subclass", lb_subclass}, {"__task", lb_task}, {"__in_task", lb_in_task}, {"__suspend", lb_suspend}, {"__cpu_count", lb_cpu_count}, {"__set_threads", lb_set_threads}, {"__setraw", lb_setraw}, {"__upk", lb_upk}, {"__frame", lb_frame}, {"__sqlite", lb_sqlite}, {"__net", lb_net}, {"__ct", lb_ct}, {"__is_cplx", lb_is_cplx}, {"__ckron", lb_ckron}, {"__is_traced", lb_is_traced}, {"__qfmt", lb_qfmt}, {"__apsi_version", lb_apsi_version}, {"__arity", lb_arity}, {"__localtime", lb_localtime}, {"__isatty", lb_isatty}, {"__hex08", lb_hex08}, {"__at_exit", lb_at_exit}, {"__rec_dict", lb_rec_dict}, {"__is_rec", lb_is_rec}, {"__argv", lb_argv}, {"__environ_names", lb_environ_names}, {"__builtin", lb_builtin}, {"__setenv", lb_setenv}, {"__gen_step", lb_gen_step}, {"__is_coro", lb_is_coro}, {"__meminfo", lb_meminfo}, {"__mono_ns", lb_mono_ns}, {"__wait_until_ns", lb_wait_until_ns}, {"__rt_mode", lb_rt_mode}, {"__ws_send", lb_ws_send}, {"__ws_close", lb_ws_close}, {"__disk_free", lb_disk_free},
     {NULL, NULL}};

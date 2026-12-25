@@ -29,11 +29,19 @@ runtime's built-in functions) comes from `selfhost/checker_env.apsi` and `selfho
 Python front-end by `python apsi/selfhost/gen_env.py`; run it again after adding a built-in, a module or a runtime
 function.
 
+## Machine code
+
+A build's machine code (`@native` functions and functions with typed or guessed parameters, `@gpu` kernels,
+`@kernel` shaders, `parallel for` loops) is made by the Python compilers, as for the Python front-end
+(`cgen.machine_code_parts`), and handed to apsic as a plan (`aot/selfhost.py` `plan()`, `apsic ... --plan FILE`):
+the C of every wrapper and table with its number left open, the names it reads, and the trees of the `@gpu` bounds
+helpers. apsic puts them where the Python front-end does, so the C is the same with either front-end, machine code
+included (`test_machine_code_parts_give_the_same_c`). With a plan apsic writes no typed C of its own
+(`--no-typed`); without LLVM there is no plan and its typed C stands in, as before. In `apsi_native`, which runs
+no Python, there is no plan either: those parts run as ordinary compiled code or typed C.
+
 ## What it does not do
 
-* The LLVM machine code the Python build adds for `@native` functions, functions with typed parameters, `@gpu`
-  kernels and `parallel for` loops: with `--selfhost` those run as ordinary compiled code (the same as
-  `APSI_NATIVE_LLVM=0` with the Python front-end). LLVM is a library the Apsi front-end cannot call yet.
 * Libraries installed with `apsi install`: the checker reports `use` of one as an unknown module.
 * `import M` of a Python package is recognised by name (the standard library and a fixed list of common packages);
   the Python front-end asks the Python installation.

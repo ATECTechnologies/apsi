@@ -1,0 +1,24 @@
+# Machine code of a build with the self-hosted front-end: typed, @native and guessed functions, parallel for
+# (tests/test_selfhost.py: the same C as the Python front-end, and the same output).
+fn fib(n: Int) -> Int:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+@native
+fn dot(xs, ys) -> Float:
+    var s = 0.0
+    for i in 0..len(xs):
+        s += xs[i] * ys[i]
+    return s
+
+fn guessme(a, b):
+    var t = 0
+    for i in 0..a:
+        t += i * b
+    return t
+
+var acc = [0.0] * 1000
+parallel for i in 0..1000:
+    acc[i] = i * 2.0
+print(fib(25), dot([1.0, 2.0], [3.0, 4.0]), guessme(1000, 3), acc[999])

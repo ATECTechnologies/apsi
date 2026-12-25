@@ -375,3 +375,29 @@ def test_typed_c_runs_like_the_host(tmp_path, monkeypatch):
     want = subprocess.run([sys.executable, "-m", "apsi", "run", "--python", src], capture_output=True, text=True,
                           timeout=300)
     assert got.stdout == want.stdout and got.returncode == want.returncode
+
+
+def test_machine_code_parts_give_the_same_c(tmp_path, monkeypatch):
+    """A build's machine code (@native, typed and guessed functions, parallel for, @gpu) with apsic: the C the Python
+    front-end writes, the same object files, and the same output."""
+    from apsi.aot.cgen import compile_c
+    from apsi.aot import selfhost
+    from apsi.aot.build import build
+    monkeypatch.chdir(ROOT)
+    for rel in ("tests/selfhost_machine_code.apsi", "examples/32_gpu.apsi"):
+        with open(rel, encoding="utf-8") as fh:
+            src = fh.read()
+        objs = []
+        ref = compile_c(src, rel, objs)
+        got, objs2 = selfhost.front(rel, src)
+        assert got == ref and objs2 == objs, rel
+    plan = selfhost.plan(open("tests/selfhost_machine_code.apsi", encoding="utf-8").read(),
+                         "tests/selfhost_machine_code.apsi", [])
+    if plan is None:
+        pytest.skip("no machine code in this build (no llvmlite)")
+    assert {v["kind"] for v in plan["fns"].values()} == {"native"} and plan["loops"]
+    src = os.path.join(ROOT, "tests", "selfhost_machine_code.apsi")
+    want = subprocess.run([build(src, str(tmp_path / "py"), perms=15)], capture_output=True, text=True, timeout=120)
+    monkeypatch.setenv("APSI_FRONTEND", "selfhost")
+    got = subprocess.run([build(src, str(tmp_path / "sh"), perms=15)], capture_output=True, text=True, timeout=120)
+    assert got.returncode == 0 and got.stdout == want.stdout == "75025 11.0 1498500 1998.0\n"

@@ -30,9 +30,9 @@ class HTTPError(Exception):
     fn __str__(self) = f"{self.status} {self.message}"
 
 class Response:
-    fn __init__(self, body="", status=200, headers=none, content_type=none):
+    fn __init__(self, body="", status=200, headers=none, content_type=none, _own=false):
         self.status = int(status)
-        self.headers = dict(headers) if headers != none else {}
+        self.headers = (headers if _own else dict(headers)) if headers != none else {}
         self.body = body if isinstance(body, bytes) else str(body)     # (bytes: images, fonts, wasm as they are)
         if content_type != none:
             if "Content-Type" not in self.headers:
@@ -137,7 +137,7 @@ class Request:
         self.peer = client
         self.scheme = "http"
         self.params = {}
-        self.id = f"{_ids:08x}"
+        self.id = __hex08(_ids)
         self.started = __time()
         self.user = none
         self.text = body
@@ -175,7 +175,7 @@ fn _json_response(obj, status=200, headers=none):
     if headers != none:
         for k in headers:
             h[k] = headers[k]
-    return Response(json_str(obj), status, h)
+    return Response(json_str(obj), status, h, none, true)       # (h is its own already: not copied again)
 
 fn _to_response(r):
     if isinstance(r, Response):
@@ -601,9 +601,9 @@ class App:
         return self.rooms[name]
 
     fn _ws_upgrade(self, raw):
-        let hd = raw["headers"]
+        let hd = raw[4]
         for wr in self.ws_routes:
-            let params = wr.match(raw["path"])
+            let params = wr.match(raw[1])
             if params == none:
                 continue
             let key = hd.get("sec-websocket-key", "")
@@ -625,10 +625,9 @@ class App:
             ws.route = wr
             ws.num = self.ws_next
             ws.id = __hash(str(self.ws_next) + str(__time()), "sha256")[0:12]
-            ws.path = raw["path"]
+            ws.path = raw[1]
             ws.params = params
-            let pq = raw["target"].partition("?")
-            ws.request = Request(raw["method"], raw["path"], _query(pq[2]), hd, raw["body"], raw["peer"])
+            ws.request = Request(raw[0], raw[1], _query(raw[2]), hd, raw[7], raw[5])
             ws.state = {}
             ws.rooms = []
             ws.closed = false
@@ -658,10 +657,10 @@ class App:
         return none
 
     fn _serve_one(self, raw):
-        if len(self.ws_routes) > 0 and raw["method"] == "GET" and raw["headers"].get("upgrade", "").lower() == "websocket":
+        # raw: (method, path, query, target, headers, peer, version, body) from the C server (rt/apsi_lib.c)
+        if len(self.ws_routes) > 0 and raw[0] == "GET" and raw[4].get("upgrade", "").lower() == "websocket":
             return self._ws_upgrade(raw)
-        let pq = raw["target"].partition("?")
-        let req = Request(raw["method"], raw["path"], _query(pq[2]), raw["headers"], raw["body"], raw["peer"])
+        let req = Request(raw[0], raw[1], _query(raw[2]), raw[4], raw[7], raw[5])
         let resp = self.dispatch(req)
         if isinstance(resp.headers, dict):
             return (resp.status, resp.headers, resp.body)     # the server adds the default headers it lacks

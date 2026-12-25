@@ -1800,10 +1800,7 @@ if {done}:
             return self._async_for(s)
         nl = self.native_loops.get(id(s))
         if nl is not None and id(s) not in self.gemm_done:
-            k = len(self.thunks)
-            self.thunks.append("\n".join(f"extern int64_t {sym}(int64_t *);" for sym, _ in nl["variants"]) +
-                               f"\nstatic const ANLoopVar nl_{k}[] = {{" +
-                               ", ".join(f"{{{sym}, {cstr(code)}}}" for sym, code in nl["variants"]) + "};")
+            k = self.native_loop_table(nl)
             vals = [self.hold(self.expr(A.Name(n, line=s.line, col=s.col))) for n in nl["names"]]
             r = self.tmp()
             self.emit(f"if (({{ AV nv[{len(vals)}] = {{{', '.join(vals)}}}; a_native_loop({len(nl['variants'])}, nl_{k}, "
@@ -2022,6 +2019,14 @@ if {done}:
             self.emit(f"{t2} = a_call({dv}, 1, &{t}, NULL);")
             t = t2
         self.store(s.name, t)
+
+    def native_loop_table(self, nl):
+        """The machine-code variants of a `parallel for` (aot/native_loops.py) as a C table: its number."""
+        k = len(self.thunks)
+        self.thunks.append("\n".join(f"extern int64_t {sym}(int64_t *);" for sym, _ in nl["variants"]) +
+                           f"\nstatic const ANLoopVar nl_{k}[] = {{" +
+                           ", ".join(f"{{{sym}, {cstr(code)}}}" for sym, code in nl["variants"]) + "};")
+        return k
 
     def vk_wrapper(self, s, vk):
         """the C function of a @kernel: its SPIR-V through Vulkan (a_vk_kernel), the body per index otherwise"""
@@ -3259,14 +3264,11 @@ def _gpu_shaders(prog):
     return out
 
 
-def compile_c(src, filename="<program>", sources_out=None):
-    _EV[0] = 0                               # evolve_deriv_1 … numbered per program: the same source, the same C
-    prog = _own_parse(src)
-    if os.environ.get("APSI_HOIST_LOOPS", "1") != "0":
-        from .hoist import hoist_loops            # the script's own loops: functions, so they run natively
-        hoist_loops(prog)
-    g = CGen(filename, src)
-    g.py_needed = []
+def machine_code_parts(prog, g, sources_out):
+    """The parts of a program that run as machine code in a build (sources_out: the object files they add), into g:
+    @kernel SPIR-V (g.vk_shaders), @gpu PTX with a helper function per kernel for its loop's bounds (put before the
+    function in prog.body; g.gpu_kernels), `parallel for` loops (g.native_loops) and @native / typed functions
+    (g.llvm_natives). Without a build (sources_out None): none, the ordinary compiled code runs."""
     # GPU functions: their SPIR-V with the other machine-code paths (a build); without it, ordinary compiled code
     g.vk_shaders = _gpu_shaders(prog) if sources_out is not None else {}
     if sources_out is not None and os.environ.get("APSI_NATIVE_LLVM", "1") != "0":
@@ -3325,6 +3327,16 @@ def compile_c(src, filename="<program>", sources_out=None):
                     nat["auto"] = not explicit
                     g.llvm_natives[id(st)] = nat
                     sources_out.append(nat["obj"])
+
+def compile_c(src, filename="<program>", sources_out=None):
+    _EV[0] = 0                               # evolve_deriv_1 … numbered per program: the same source, the same C
+    prog = _own_parse(src)
+    if os.environ.get("APSI_HOIST_LOOPS", "1") != "0":
+        from .hoist import hoist_loops            # the script's own loops: functions, so they run natively
+        hoist_loops(prog)
+    g = CGen(filename, src)
+    g.py_needed = []
+    machine_code_parts(prog, g, sources_out)
     c = g.program(prog)
     if g.py_needed:                       # read by build(): `apsi run` gives this program to the Python host
         c = f"/* apsi: needs-python {g.py_needed[0]} */\n" + c

@@ -308,6 +308,12 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- The self-hosted front-end (`--selfhost`) builds with machine code: `@native` and typed functions, `@gpu`
+  kernels, `@kernel` shaders and `parallel for` loops get the same LLVM / PTX / SPIR-V code as with the Python
+  front-end, and the C is byte-identical (see docs/SELFHOST.md, "Machine code").
+- Web server: the C server hands a request to `web.apsi` as a tuple, not a dict; JSON responses no longer copy
+  their headers; request ids come from a C builtin (`__hex08`). `benchmarks/web/srv.apsi` under callgrind, the
+  same script before and after: 44,608 -> 37,977 instructions per request; 2756 -> 3307 requests/s in that run.
 - `app.spa(dir)` (both engines): a React / JSX / Vue / Svelte build with client-side routes. Native static files are
   sent as bytes (images, fonts and wasm were read as text).
 - Shaders: `apsi.shader.compile_text(src, name, "hlsl" | "msl" | "wgsl")` writes HLSL, Metal and WebGPU code from

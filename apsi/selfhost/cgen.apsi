@@ -4,9 +4,10 @@
 #   use cgen
 #   let c = compile_c(read_text("app.apsi"), "app.apsi", "path/to/apsi/aot")
 #
-# The machine-code paths of the reference build (@native functions, @gpu kernels and `parallel for` loops compiled
-# with LLVM) are not here: they need LLVM. A program built from this C runs those functions as ordinary compiled
-# code (the reference does the same with APSI_NATIVE_LLVM=0). An error is raised as ValueError("line N: message").
+# The machine code of a build (@native functions, @gpu kernels, @kernel shaders, `parallel for` loops) is made by
+# the Python compilers and comes in as a plan (compile_c's plan: apsi/aot/selfhost.py plan()); its wrappers go
+# where cgen.py puts them. Without a plan those run as ordinary compiled code (the reference does the same with
+# APSI_NATIVE_LLVM=0). An error is raised as ValueError("line N: message").
 use parser
 use units
 use idioms
@@ -1149,6 +1150,12 @@ var G_local_mods = {}
 var G_compiling = set()
 var G_c_sources = []
 var G_thunks = []
+# the machine code of a build, made by the Python compilers (apsi/aot/selfhost.py plan()): wrappers by function
+# ("name:line:col") and `parallel for` tables by loop ("line:col"), each C piece with its number left open (G_mark)
+var G_plan_fns = {}
+var G_plan_loops = {}
+var G_mark = "\0"
+var G_native_support = false
 var G_gemm_done = set()
 var G_n_mods = 0
 var G_stmt_pos = none
@@ -2210,9 +2217,32 @@ fn subloop(s):
     finally:
         G_gemm_done.remove(id(s))
 
+# a plan's C pieces with the next numbers: the number of the first
+fn plan_pieces(pieces):
+    let k = len(G_thunks)
+    for x in pieces:
+        G_thunks.append(x.replace(G_mark, str(k)))
+    return k
+
 fn s_for(s):
     if F(s, 5):
         s_async_for(s)
+        return
+    let nl = G_plan_loops.get(f"{LN(s)}:{CL(s)}")
+    if nl != none and not (id(s) in G_gemm_done):     # parallel for as machine code on every core, the loop otherwise
+        let k = plan_pieces(nl["thunks"])
+        let vals = [hold(expr(mk("Name", [n], LN(s), CL(s)))) for n in nl["names"]]
+        let r = tmp()
+        emit(f"if (({{ AV nv[{len(vals)}] = {{{', '.join(vals)}}}; a_native_loop({nl['n']}, nl_{k}, {len(vals)}, nv, &{r}); }})) {{")
+        G_fn["ind"] += 1
+        if nl["red"] != none:
+            store(nl["red"], r)
+        G_fn["ind"] -= 1
+        emit("} else {")
+        G_fn["ind"] += 1
+        subloop(s)
+        G_fn["ind"] -= 1
+        emit("}")
         return
     if not (id(s) in G_gemm_done):
         let g = match_gemm(s)
@@ -2367,7 +2397,35 @@ fn ret(v0):
     emit(f"a_frame = fr.prev; return {v};")
 
 fn s_fndef(s):
+    let pf = G_plan_fns.get(f"{F(s, 0)}:{LN(s)}:{CL(s)}")
+    if pf != none and pf["kind"] == "vk":    # @kernel: its SPIR-V through Vulkan, the body per index otherwise
+        let decos = F(s, 6)
+        setF(s, 6, [])
+        var t0 = none
+        try:
+            t0 = make_function(s, F(s, 2), fn_body_of(s), fn_expr_of(s), F(s, 0))
+        finally:
+            setF(s, 6, decos)
+        let pair = tmp()
+        emit(f"{{ AV pr[1] = {{{t0}}}; {pair} = a_tuple(1, pr); }}")
+        let k = plan_pieces(pf["thunks"])
+        store(F(s, 0), hold(f"a_builtin({cstr(F(s, 0))}, vkw_{k}, {pair})"))
+        return
     var t = make_function(s, F(s, 2), fn_body_of(s), fn_expr_of(s), F(s, 0))
+    if pf != none and pf["kind"] == "gpu":   # @gpu: its PTX on the card, this body otherwise
+        let rngs = [hold(expr(mk("Name", [h], LN(s), CL(s)))) for h in pf["helpers"]]
+        let pair = tmp()
+        emit(f"{{ AV pr[{len(rngs) + 1}] = {{{', '.join([t] + rngs)}}}; {pair} = a_tuple({len(rngs) + 1}, pr); }}")
+        let k = plan_pieces(pf["thunks"])
+        store(F(s, 0), hold(f"a_builtin({cstr(F(s, 0))}, gpuw_{k}, {pair})"))
+        return
+    if pf != none and pf["kind"] == "native":    # @native / typed: machine code, this body otherwise
+        let k = plan_pieces(pf["thunks"] if G_native_support else pf["first"])
+        G_native_support = true
+        let w = f"natw_{k}"
+        G_thunks.append(f"static A_CC AV {w}_f(AFunc *fn, int n, AV *a, ADict *kw) {{ return {w}(n, a, kw, fn->cells[0]->v); }}")
+        store(F(s, 0), hold(f"a_func_fast({t}, {w}_f)"))
+        return
     let tc = G_typed.get(id(s))
     if tc != none:                       # typed C (typedc.apsi) when the arguments fit, this body otherwise
         store(F(s, 0), hold(f"a_builtin({cstr(F(s, 0))}, {typed_wrapper(tc)}, {t})"))
@@ -3593,7 +3651,7 @@ fn hoist_loops(prog):
     setF(prog, 0, out)
     return prog
 
-fn compile_c(src, filename, aot, typed=false):
+fn compile_c(src, filename, aot, typed=false, plan=none):
     G_typed_on = typed
     G_typed = {}
     AOT = aot
@@ -3624,7 +3682,22 @@ fn compile_c(src, filename, aot, typed=false):
     G_for_tpos = none
     G_n_with = 0
     G_py_needed = []
-    var c = program(hoist_loops(parse(src)))
+    G_plan_fns = {}
+    G_plan_loops = {}
+    G_native_support = false
+    let p = hoist_loops(parse(src))
+    if plan != none:
+        G_mark = plan["mark"]
+        G_plan_fns = plan["fns"]
+        G_plan_loops = plan["loops"]
+        var body = []
+        for st in F(p, 0):                   # the @gpu bounds helpers, each before its function
+            if K(st, "FnDef"):
+                for h in plan["before"].get(f"{F(st, 0)}:{LN(st)}:{CL(st)}") ?? []:
+                    body.append(h)
+            body.append(st)
+        setF(p, 0, body)
+    var c = program(p)
     if len(G_py_needed) > 0:
         c = f"/* apsi: needs-python {G_py_needed[0]} */\n" + c
     return c

@@ -224,11 +224,12 @@ static void h2_answer(Srv *S, Conn *c, H2 *h, H2Stream *s) {
     if (!h2_headers(h, (const unsigned char *)s->hb, s->hbl, hd, method, path, sizeof path, auth)) {
         a_ntmp = sp; h2_goaway(c, h, 9); return;                    /* COMPRESSION_ERROR / a malformed block */
     }
-    AV req = a_dict(); A_PUSH(req); ADict *R = (ADict *)req.o;
     char *qm = strchr(path, '?'); AV pth = a_strn(path, qm ? qm - path : (int64_t)strlen(path)); A_PUSH(pth);
-    a_dict_set(R, a_str("method"), a_str(method)); a_dict_set(R, a_str("path"), pth); a_dict_set(R, a_str("query"), a_str(qm ? qm + 1 : ""));
-    a_dict_set(R, a_str("target"), a_str(path)); a_dict_set(R, a_str("headers"), hd); a_dict_set(R, a_str("peer"), a_str(c->peer));
-    a_dict_set(R, a_str("version"), a_str("HTTP/2")); a_dict_set(R, a_str("body"), a_strn(s->body ? s->body : "", (int64_t)s->bodyl));
+    AV rv[8] = {a_str(method), pth, A_NONE, A_NONE, hd, A_NONE, A_NONE, A_NONE}; A_PUSH(rv[0]);   /* (as HTTP/1) */
+    rv[2] = a_str(qm ? qm + 1 : ""); A_PUSH(rv[2]); rv[3] = a_str(path); A_PUSH(rv[3]);
+    rv[5] = a_str(c->peer); A_PUSH(rv[5]); rv[6] = a_str("HTTP/2"); A_PUSH(rv[6]);
+    rv[7] = a_strn(s->body ? s->body : "", (int64_t)s->bodyl); A_PUSH(rv[7]);
+    AV req = a_tuple(8, rv); A_PUSH(req);
     AV res = A_NONE; AHandler hh; double t0 = now_s(); int failed = 0;
     if (!A_TRY(hh)) { res = a_call(S->handler, 1, &req, NULL); a_handler = hh.prev; }
     else { failed = 1; AV m = a_to_str(a_exc); fprintf(stderr, "[apsi web] %s %s: %s\n", method, path, STR(m)->s); }
