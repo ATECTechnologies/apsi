@@ -55,6 +55,16 @@
   metaclass, is found when it is compiled: `apsi run` then runs it on the Python host, as before.
 
 ### Faster (measured on a 2-core Xeon at 2.3 GHz, Linux; best of several runs, the machine is noisy)
+- **`use pqc` faster** (instructions a call under callgrind, the runtime built by ANX; same bytes out, NIST ACVP
+  vectors pass): ML-KEM-768 key pair 1.21M -> 0.87M, encapsulate 1.46M -> 1.10M, decapsulate 1.95M -> 1.44M;
+  ML-DSA-65 key pair 4.57M -> 3.40M, sign 20.1M -> 13.9M, verify 4.22M -> 3.12M. Keccak works plane by plane (few
+  values live: no spills); NTT sums and differences take one masked correction instead of a full reduction; the
+  matrix-vector products sum in 64 bits and reduce once; Decompose, Power2Round and UseHint use multiplies and shifts
+  in place of divisions (Decompose and Power2Round are now branch-free).
+- **ANX**: `(x << c) | (x >> (w - c))` is one `rol`; a store takes the value from its own register (was copied
+  through rax); an add / and / or / xor / mul may take the register of either operand that ends there; a value
+  used in an inner loop may take a callee-saved register from a value used less. Object tree benchmark:
+  1,705.8M -> 1,681.6M instructions.
 - **ANX: fewer loads and stores** (object tree benchmark under callgrind: 1,825.2M -> 1,705.8M; `__init__` 279 ->
   258 instructions a call): generated code reads `o.x` / sets `o.x = v` through pointers to the frame slot and
   K[] entry (nothing held in registers around them); an AV returned from its two parts goes straight to rax / rdx

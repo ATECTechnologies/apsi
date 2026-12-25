@@ -17,32 +17,30 @@ static const uint64_t pq_rc[24] = {
     0x0000000080008009ULL, 0x000000008000000aULL, 0x000000008000808bULL, 0x800000000000008bULL, 0x8000000000008089ULL,
     0x8000000000008003ULL, 0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
     0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL};
-static void pq_keccak(uint64_t *A) {            /* Keccak-f[1600], rounds unrolled by lane (no index arithmetic) */
-    uint64_t a0 = A[0], a1 = A[1], a2 = A[2], a3 = A[3], a4 = A[4], a5 = A[5], a6 = A[6], a7 = A[7], a8 = A[8],
-             a9 = A[9], a10 = A[10], a11 = A[11], a12 = A[12], a13 = A[13], a14 = A[14], a15 = A[15], a16 = A[16],
-             a17 = A[17], a18 = A[18], a19 = A[19], a20 = A[20], a21 = A[21], a22 = A[22], a23 = A[23], a24 = A[24];
-    for (int r = 0; r < 24; r++) {
-        uint64_t c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20, c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21, c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22,
-                 c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23, c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
-        uint64_t d0 = c4 ^ PQ_ROL(c1, 1), d1 = c0 ^ PQ_ROL(c2, 1), d2 = c1 ^ PQ_ROL(c3, 1), d3 = c2 ^ PQ_ROL(c4, 1),
-                 d4 = c3 ^ PQ_ROL(c0, 1);
-        uint64_t b0 = a0 ^ d0, b1 = PQ_ROL(a6 ^ d1, 44), b2 = PQ_ROL(a12 ^ d2, 43), b3 = PQ_ROL(a18 ^ d3, 21),
-                 b4 = PQ_ROL(a24 ^ d4, 14), b5 = PQ_ROL(a3 ^ d3, 28), b6 = PQ_ROL(a9 ^ d4, 20), b7 = PQ_ROL(a10 ^ d0, 3),
-                 b8 = PQ_ROL(a16 ^ d1, 45), b9 = PQ_ROL(a22 ^ d2, 61), b10 = PQ_ROL(a1 ^ d1, 1), b11 = PQ_ROL(a7 ^ d2, 6),
-                 b12 = PQ_ROL(a13 ^ d3, 25), b13 = PQ_ROL(a19 ^ d4, 8), b14 = PQ_ROL(a20 ^ d0, 18),
-                 b15 = PQ_ROL(a4 ^ d4, 27), b16 = PQ_ROL(a5 ^ d0, 36), b17 = PQ_ROL(a11 ^ d1, 10),
-                 b18 = PQ_ROL(a17 ^ d2, 15), b19 = PQ_ROL(a23 ^ d3, 56), b20 = PQ_ROL(a2 ^ d2, 62),
-                 b21 = PQ_ROL(a8 ^ d3, 55), b22 = PQ_ROL(a14 ^ d4, 39), b23 = PQ_ROL(a15 ^ d0, 41),
-                 b24 = PQ_ROL(a21 ^ d1, 2);
-        a0 = b0 ^ (~b1 & b2) ^ pq_rc[r]; a1 = b1 ^ (~b2 & b3); a2 = b2 ^ (~b3 & b4); a3 = b3 ^ (~b4 & b0); a4 = b4 ^ (~b0 & b1);
-        a5 = b5 ^ (~b6 & b7); a6 = b6 ^ (~b7 & b8); a7 = b7 ^ (~b8 & b9); a8 = b8 ^ (~b9 & b5); a9 = b9 ^ (~b5 & b6);
-        a10 = b10 ^ (~b11 & b12); a11 = b11 ^ (~b12 & b13); a12 = b12 ^ (~b13 & b14); a13 = b13 ^ (~b14 & b10); a14 = b14 ^ (~b10 & b11);
-        a15 = b15 ^ (~b16 & b17); a16 = b16 ^ (~b17 & b18); a17 = b17 ^ (~b18 & b19); a18 = b18 ^ (~b19 & b15); a19 = b19 ^ (~b15 & b16);
-        a20 = b20 ^ (~b21 & b22); a21 = b21 ^ (~b22 & b23); a22 = b22 ^ (~b23 & b24); a23 = b23 ^ (~b24 & b20); a24 = b24 ^ (~b20 & b21);
-    }
-    A[0] = a0; A[1] = a1; A[2] = a2; A[3] = a3; A[4] = a4; A[5] = a5; A[6] = a6; A[7] = a7; A[8] = a8; A[9] = a9;
-    A[10] = a10; A[11] = a11; A[12] = a12; A[13] = a13; A[14] = a14; A[15] = a15; A[16] = a16; A[17] = a17;
-    A[18] = a18; A[19] = a19; A[20] = a20; A[21] = a21; A[22] = a22; A[23] = a23; A[24] = a24;
+/* one round from S into T: theta's column parities and their mix (10 values), then plane by plane: the five lanes
+   that rho and pi bring to plane y, chi across them, out to T (few values live at once: no spills) */
+#define PQ_PLANE(T, y, S, i0, r0, i1, r1, i2, r2, i3, r3, i4, r4, d0, d1, d2, d3, d4) do { \
+    uint64_t b0 = PQ_ROLN(S[i0] ^ d0, r0), b1 = PQ_ROLN(S[i1] ^ d1, r1), b2 = PQ_ROLN(S[i2] ^ d2, r2), \
+             b3 = PQ_ROLN(S[i3] ^ d3, r3), b4 = PQ_ROLN(S[i4] ^ d4, r4); \
+    T[5 * y] = b0 ^ (~b1 & b2); T[5 * y + 1] = b1 ^ (~b2 & b3); T[5 * y + 2] = b2 ^ (~b3 & b4); \
+    T[5 * y + 3] = b3 ^ (~b4 & b0); T[5 * y + 4] = b4 ^ (~b0 & b1); } while (0)
+#define PQ_ROLN(x, n) ((n) ? PQ_ROL(x, (n) ? (n) : 1) : (x))
+static void pq_round(uint64_t *T, const uint64_t *S, uint64_t rc) {
+    uint64_t c0 = S[0] ^ S[5] ^ S[10] ^ S[15] ^ S[20], c1 = S[1] ^ S[6] ^ S[11] ^ S[16] ^ S[21],
+             c2 = S[2] ^ S[7] ^ S[12] ^ S[17] ^ S[22], c3 = S[3] ^ S[8] ^ S[13] ^ S[18] ^ S[23],
+             c4 = S[4] ^ S[9] ^ S[14] ^ S[19] ^ S[24];
+    uint64_t d0 = c4 ^ PQ_ROL(c1, 1), d1 = c0 ^ PQ_ROL(c2, 1), d2 = c1 ^ PQ_ROL(c3, 1), d3 = c2 ^ PQ_ROL(c4, 1),
+             d4 = c3 ^ PQ_ROL(c0, 1);
+    PQ_PLANE(T, 0, S, 0, 0, 6, 44, 12, 43, 18, 21, 24, 14, d0, d1, d2, d3, d4);
+    T[0] ^= rc;
+    PQ_PLANE(T, 1, S, 3, 28, 9, 20, 10, 3, 16, 45, 22, 61, d3, d4, d0, d1, d2);
+    PQ_PLANE(T, 2, S, 1, 1, 7, 6, 13, 25, 19, 8, 20, 18, d1, d2, d3, d4, d0);
+    PQ_PLANE(T, 3, S, 4, 27, 5, 36, 11, 10, 17, 15, 23, 56, d4, d0, d1, d2, d3);
+    PQ_PLANE(T, 4, S, 2, 62, 8, 55, 14, 39, 15, 41, 21, 2, d2, d3, d4, d0, d1);
+}
+static void pq_keccak(uint64_t *A) {            /* Keccak-f[1600]: two rounds a step, A -> E -> A */
+    uint64_t E[25];
+    for (int r = 0; r < 24; r += 2) { pq_round(E, A, pq_rc[r]); pq_round(A, E, pq_rc[r + 1]); }
 }
 typedef struct { uint64_t s[25]; int rate, pos; } PqSponge;   /* absorb, then squeeze (pos: bytes used of the block) */
 static void sp_init(PqSponge *k, int rate) { memset(k, 0, sizeof *k); k->rate = rate; }
@@ -120,15 +118,18 @@ static int16_t kmodq(int32_t x) {                      /* constant time: x in [-
     r += (r >> 31) & KQ;
     return (int16_t)r;
 }
+static int16_t kadd(int32_t x) { x -= KQ; x += (x >> 31) & KQ; return (int16_t)x; }   /* [0, 2q) -> [0, q) */
+static int16_t ksub(int32_t x) { x += (x >> 31) & KQ; return (int16_t)x; }              /* (-q, q) -> [0, q) */
 static void k_ntt(KPoly *f) {
     int i = 1;
     for (int len = 128; len >= 2; len >>= 1)
         for (int st = 0; st < 256; st += 2 * len) {
             int32_t z = kzeta[i++];
-            for (int j = st; j < st + len; j++) {
-                int16_t t = kmodq(z * f->c[j + len]);
-                f->c[j + len] = kmodq(f->c[j] - t);
-                f->c[j] = kmodq(f->c[j] + t);
+            int16_t *x = f->c + st, *y = x + len;            /* (both read before either is written) */
+            for (int j = 0; j < len; j++) {
+                int32_t u = x[j], t = kmodq(z * y[j]);
+                y[j] = ksub(u - t);
+                x[j] = kadd(u + t);
             }
         }
 }
@@ -137,10 +138,11 @@ static void k_intt(KPoly *f) {
     for (int len = 2; len <= 128; len <<= 1)
         for (int st = 0; st < 256; st += 2 * len) {
             int32_t z = kzeta[i--];
-            for (int j = st; j < st + len; j++) {
-                int16_t t = f->c[j];
-                f->c[j] = kmodq(t + f->c[j + len]);
-                f->c[j + len] = kmodq(z * (f->c[j + len] - t));
+            int16_t *x = f->c + st, *y = x + len;
+            for (int j = 0; j < len; j++) {
+                int32_t u = x[j], v = y[j];
+                x[j] = kadd(u + v);
+                y[j] = kmodq(z * (v - u));
             }
         }
     for (int j = 0; j < 256; j++) f->c[j] = kmodq(f->c[j] * 3303);
@@ -150,8 +152,8 @@ static void k_mul_acc(KPoly *r, const KPoly *a, const KPoly *b) {      /* r += a
         int32_t a0 = a->c[2 * i], a1 = a->c[2 * i + 1], b0 = b->c[2 * i], b1 = b->c[2 * i + 1];
         int32_t c0 = kmodq(a0 * b0 + kmodq(a1 * b1) * kgamma[i]);
         int32_t c1 = kmodq(a0 * b1 + a1 * b0);
-        r->c[2 * i] = kmodq(r->c[2 * i] + c0);
-        r->c[2 * i + 1] = kmodq(r->c[2 * i + 1] + c1);
+        r->c[2 * i] = kadd(r->c[2 * i] + c0);
+        r->c[2 * i + 1] = kadd(r->c[2 * i + 1] + c1);
     }
 }
 static void k_sample_ntt(KPoly *a, const uint8_t rho[32], uint8_t j, uint8_t i) {
@@ -215,7 +217,7 @@ static void k_decode(KPoly *f, const uint8_t *in, int d) {            /* ByteDec
         while (bits < d) { acc |= (uint32_t)in[o++] << bits; bits += 8; }
         int v = (int)(acc & ((1u << d) - 1));
         acc >>= d; bits -= d;
-        f->c[i] = (int16_t)(d == 12 ? v % KQ : v);
+        f->c[i] = (int16_t)(d == 12 ? kadd(v) : v);       /* (v < 2^12 < 2q) */
     }
 }
 static void k_compress(KPoly *f, int d) {
@@ -389,11 +391,11 @@ static void d_ntt(DPoly *w) {
     for (int len = 128; len >= 1; len >>= 1)
         for (int st = 0; st < 256; st += 2 * len) {
             int64_t z = dzm[++m];
-            for (int j = st; j < st + len; j++) {
-                int32_t t = d_norm(d_mont(z * w->c[j + len]));
-                int32_t lo = w->c[j] - t, hi = w->c[j] + t - DQ;
-                w->c[j + len] = d_norm(lo);
-                w->c[j] = d_norm(hi);
+            int32_t *x = w->c + st, *y = x + len;
+            for (int j = 0; j < len; j++) {
+                int32_t u = x[j], t = d_norm(d_mont(z * y[j]));
+                y[j] = d_norm(u - t);
+                x[j] = d_norm(u + t - DQ);
             }
         }
 }
@@ -402,21 +404,25 @@ static void d_intt(DPoly *w) {
     for (int len = 1; len < 256; len <<= 1)
         for (int st = 0; st < 256; st += 2 * len) {
             int64_t z = dzm_inv[--m];
-            for (int j = st; j < st + len; j++) {
-                int32_t t = w->c[j];
-                w->c[j] = d_norm(t + w->c[j + len] - DQ);
-                w->c[j + len] = d_norm(d_mont(z * ((int64_t)t - w->c[j + len] + DQ)));
+            int32_t *x = w->c + st, *y = x + len;
+            for (int j = 0; j < len; j++) {
+                int32_t u = x[j], v = y[j];
+                x[j] = d_norm(u + v - DQ);
+                y[j] = d_norm(d_mont(z * ((int64_t)u - v + DQ)));
             }
         }
-    for (int j = 0; j < 256; j++) w->c[j] = dmod((int64_t)w->c[j] * 8347681);
+    for (int j = 0; j < 256; j++) w->c[j] = d_norm(d_mont((int64_t)w->c[j] * 16382));   /* 256^-1 2^32 mod q */
 }
 static void d_pmul(DPoly *r, const DPoly *a, const DPoly *b) { for (int i = 0; i < 256; i++) r->c[i] = dmod((int64_t)a->c[i] * b->c[i]); }
-static void d_add(DPoly *r, const DPoly *a, const DPoly *b) { for (int i = 0; i < 256; i++) r->c[i] = dmod((int64_t)a->c[i] + b->c[i]); }
-static void d_sub(DPoly *r, const DPoly *a, const DPoly *b) { for (int i = 0; i < 256; i++) r->c[i] = dmod((int64_t)a->c[i] - b->c[i]); }
-static int32_t centered(int32_t r, int32_t alpha) {   /* r mod± alpha, r in [0, q) or any */
-    int32_t x = r % alpha; if (x < 0) x += alpha;
-    if (x > alpha / 2) x -= alpha;
-    return x;
+/* (every polynomial here has its coefficients in [0, q): a sum or difference needs one masked correction) */
+static void d_add(DPoly *r, const DPoly *a, const DPoly *b) { for (int i = 0; i < 256; i++) r->c[i] = d_norm(a->c[i] + b->c[i] - DQ); }
+static void d_sub(DPoly *r, const DPoly *a, const DPoly *b) { for (int i = 0; i < 256; i++) r->c[i] = d_norm(a->c[i] - b->c[i]); }
+static void d_macc(DPoly *r, const DPoly *a, const DPoly *x, int n) {   /* r = a[0] x[0] + ... + a[n-1] x[n-1] */
+    for (int i = 0; i < 256; i++) {                     /* (n <= 7 products below 2^46 each: one reduction) */
+        int64_t acc = 0;
+        for (int s = 0; s < n; s++) acc += (int64_t)a[s].c[i] * x[s].c[i];
+        r->c[i] = dmod(acc);
+    }
 }
 static int32_t d_center(int32_t r) { return r > (DQ - 1) / 2 ? r - DQ : r; }    /* [0, q) -> (-q/2, q/2] */
 
@@ -457,7 +463,7 @@ static void d_unpack(DPoly *w, const uint8_t *in, int bits, int32_t b, int neg) 
     for (int i = 0; i < 256; i++) {
         while (nb < bits) { acc |= (uint64_t)in[o++] << nb; nb += 8; }
         int32_t v = (int32_t)(acc & ((1ULL << bits) - 1)); acc >>= bits; nb -= bits;
-        w->c[i] = neg ? dmod((int64_t)b - v) : v;
+        w->c[i] = neg ? d_norm(b - v) : v;                /* (|b - v| < 2^20 < q) */
     }
 }
 static int bitlen(int32_t x) { int n = 0; while (x) { n++; x >>= 1; } return n; }
@@ -472,20 +478,31 @@ size_t apsi_mldsa_sizes(int set, int which) {         /* 0 public key, 1 secret 
 }
 
 static void d_power2round(int32_t r, int32_t *r1, int32_t *r0) {
-    int32_t x = centered(r, 1 << DD);
-    *r0 = x; *r1 = (r - x) >> DD;
+    int32_t r1_ = (r + (1 << (DD - 1)) - 1) >> DD;     /* r0 = r mod± 2^13 in (-2^12, 2^12] */
+    *r1 = r1_; *r0 = r - (r1_ << DD);
 }
 static void d_decompose(const DParams *p, int32_t r, int32_t *r1, int32_t *r0) {
-    int32_t x = centered(r, 2 * p->gamma2);
-    if (r - x == DQ - 1) { *r1 = 0; *r0 = x - 1; }
-    else { *r1 = (r - x) / (2 * p->gamma2); *r0 = x; }
+    /* r in [0, q): r1 = round(r / 2 gamma2) from multiplies and shifts, 0 in place of the top value (r - r0 = q - 1
+       wraps), r0 = r - r1 2 gamma2 taken below (q - 1) / 2; no branch, no division (constant time) */
+    int32_t a1 = (r + 127) >> 7;
+    if (p->gamma2 == (DQ - 1) / 32) {
+        a1 = (a1 * 1025 + (1 << 21)) >> 22;
+        a1 &= 15;
+    } else {
+        a1 = (a1 * 11275 + (1 << 23)) >> 24;
+        a1 ^= ((43 - a1) >> 31) & a1;
+    }
+    int32_t a0 = r - a1 * 2 * p->gamma2;
+    a0 -= (((DQ - 1) / 2 - a0) >> 31) & DQ;
+    *r1 = a1; *r0 = a0;
 }
 static int32_t d_usehint(const DParams *p, int h, int32_t r) {
     int32_t m = (DQ - 1) / (2 * p->gamma2), r1, r0;
     d_decompose(p, r, &r1, &r0);
-    if (h && r0 > 0) return (r1 + 1) % m;
-    if (h && r0 <= 0) return (r1 - 1 + m) % m;
-    return r1;
+    int32_t up = r1 + 1, dn = r1 - 1;
+    up &= -(int32_t)(up != m);                            /* (r1 + 1) mod m, (r1 - 1) mod m without a division */
+    dn += m & -(int32_t)(dn < 0);
+    return h ? (r0 > 0 ? up : dn) : r1;
 }
 static void d_expand_a(const DParams *p, DPoly *A, const uint8_t rho[32]) {
     for (int r = 0; r < p->k; r++) for (int s = 0; s < p->l; s++) d_rej_ntt(&A[r * p->l + s], rho, (uint8_t)s, (uint8_t)r);
@@ -522,8 +539,8 @@ int apsi_mldsa_keygen_internal(int set, const uint8_t xi[32], uint8_t *pk, uint8
     memcpy(pk, rho, 32);
     uint8_t *t0out = sk + 128 + 32 * ((k + l) * eb);
     for (int r = 0; r < k; r++) {
-        DPoly acc, tmp; memset(&acc, 0, sizeof acc);
-        for (int s = 0; s < l; s++) { d_pmul(&tmp, &A[r * l + s], &s1h[s]); d_add(&acc, &acc, &tmp); }
+        DPoly acc;
+        d_macc(&acc, &A[r * l], s1h, l);
         d_intt(&acc);
         d_add(&t, &acc, &s2[r]);
         for (int i = 0; i < 256; i++) d_power2round(t.c[i], &t1.c[i], &t0.c[i]);
@@ -592,8 +609,7 @@ int apsi_mldsa_sign_mu(int set, const uint8_t *sk, const uint8_t mu[64], const u
             yh[r] = y[r]; d_ntt(&yh[r]);
         }
         for (int r = 0; r < k; r++) {
-            DPoly tmp; memset(&w[r], 0, sizeof w[r]);
-            for (int s = 0; s < l; s++) { d_pmul(&tmp, &A[r * l + s], &yh[s]); d_add(&w[r], &w[r], &tmp); }
+            d_macc(&w[r], &A[r * l], yh, l);
             d_intt(&w[r]);
             for (int i = 0; i < 256; i++) { int32_t r0; d_decompose(&p, w[r].c[i], &w1[r].c[i], &r0); }
         }
@@ -678,7 +694,7 @@ int apsi_mldsa_verify_mu(int set, const uint8_t *pk, const uint8_t mu[64], const
     d_ntt(&c);
     for (int r = 0; r < k; r++) {
         DPoly acc, tmp; memset(&acc, 0, sizeof acc);
-        for (int s = 0; s < l; s++) { d_pmul(&tmp, &A[r * l + s], &z[s]); d_add(&acc, &acc, &tmp); }
+        d_macc(&acc, &A[r * l], z, l);
         d_pmul(&tmp, &c, &t1[r]); d_sub(&acc, &acc, &tmp);
         d_intt(&acc);
         for (int i = 0; i < 256; i++) w1[r].c[i] = d_usehint(&p, h[r].c[i], acc.c[i]);

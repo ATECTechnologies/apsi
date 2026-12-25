@@ -652,13 +652,16 @@ _RIP_LOCAL = os.environ.get("APSI_X64_RIP_LOCAL", "1") == "1"
 _RIP_CAST = os.environ.get("APSI_X64_RIP_CAST", "1") == "1"
 _RETIV = os.environ.get("APSI_X64_RETIV", "1") == "1"
 _BYTECMP = os.environ.get("APSI_X64_BYTECMP", "1") == "1"
+_STORE_REG = os.environ.get("APSI_X64_STORE_REG", "1") == "1"   # a store from the value's own register
 _COPY16 = os.environ.get("APSI_X64_COPY16", "1") == "1"
 _PRESET = os.environ.get("APSI_X64_PRESET", "1") == "1"         # a struct result's fields straight from rax / rdx                # static data addressed from rip
 _ARG_POOL = os.environ.get("APSI_X64_ARG_POOL", "1") == "1"   # a call's argument in any register the call leaves be
 _WPOW = float(os.environ.get("APSI_X64_WPOW", "1"))   # spill weight: uses per (range length ** this)
 _MOVE_COAL = os.environ.get("APSI_X64_MOVE_COAL", "1") == "1"   # a move's result in its source's register
+_EVICT_ANY = os.environ.get("APSI_X64_EVICT_ANY", "1") == "1"   # a scratch value may take a callee-saved register
+_COMM_COAL = os.environ.get("APSI_X64_COMM_COAL", "1") == "1"   # or its other operand's, when it commutes
 _MOVES = ("zext", "trunc", "ptrtoint", "inttoptr", "bitcast", "freeze",
-          "add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr")   # (an operation: its first operand's)
+          "add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "rotl")   # (an operation: its first operand's)
 _CALLEE_SPILL = os.environ.get("APSI_X64_CALLEE_POOL", "1") == "1"
 _SHARE = os.environ.get("APSI_X64_SHARE_SLOTS", "1") == "1"      # values whose ranges do not overlap: one slot
 _SHARE_MAX = int(os.environ.get("APSI_X64_SHARE_MAX", "6000"))    # (instructions: liveness of every value costs)
@@ -1726,8 +1729,13 @@ class FnGen:
             # a move (zext, trunc, a cast between integers and pointers) of a value whose range ends here takes
             # that value's register: the move disappears (src and result never live at once)
             ck0 = cand[k]
+            sks = []
             if _MOVE_COAL and not dbl and getattr(ck0, "opname", None) in _MOVES and ck0.operands:
-                sk = id(ck0.operands[0])
+                sks.append(id(ck0.operands[0]))
+                if _COMM_COAL and ck0.opname in ("add", "mul", "and", "or", "xor") and len(ck0.operands) == 2:
+                    sks.append(id(ck0.operands[1]))     # (either operand: the operation takes them either way)
+            took = False
+            for sk in sks:
                 need_c = k in across or k in bad
                 if sk in self.inreg and sk in active and hi.get(sk) == lo[k] and sk not in shared and \
                         sk not in shared.values() and cls_of.get(sk) in ("i", "c") and \
@@ -1737,7 +1745,10 @@ class FnGen:
                     cls_of[k] = cls_of[sk]
                     active.remove(sk)
                     active.append(k)
-                    continue
+                    took = True
+                    break
+            if took:
+                continue
             # live across a call, or a call's argument: a callee-saved register (rbx r12-r15)
             kind = "c" if (k in across or k in bad) else ("x" if dbl else "i")
             ck = cand[k]
@@ -1761,10 +1772,12 @@ class FnGen:
                 active.append(k)
             else:                                      # none free: the cheapest range to keep in memory gives
                 owners = set(shared.values())                            # its register (not one that values
-                same = [e for e in active if cls_of[e] == kind and e not in owners]   # coalesced into still use)
-                low = min(same, key=lambda e: weight[e]) if same else None
+                kinds = ("i", "c") if kind == "i" and _EVICT_ANY else (kind,)   # coalesced into still use;
+                same = [e for e in active if cls_of[e] in kinds and e not in owners]   # a value of no call takes
+                low = min(same, key=lambda e: weight[e]) if same else None              # a callee-saved one too)
                 if low is not None and weight[low] < weight[k]:
                     self.inreg[k] = self.inreg.pop(low)
+                    cls_of[k] = cls_of[low]
                     active.remove(low)
                     active.append(k)
         self.poolable = set(self.inreg)
@@ -2285,7 +2298,8 @@ class FnGen:
         m = getattr(self, "op_" + op.replace(" ", "_"), None)
         if m is not None:
             return m(ins, bb)
-        if op in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "sdiv", "srem", "udiv", "urem"):
+        if op in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "sdiv", "srem", "udiv", "urem",
+                  "rotl"):
             return self.int_binop(ins)
         if id(ins) in getattr(self, "fma", {}):
             m, c, opc = self.fma[id(ins)]
@@ -2404,6 +2418,12 @@ class FnGen:
         if not _is_int(t):
             raise Unsupported(f"{op} on {t}")
         w = t.width
+        if op == "rotl":                                  # rol r, c on the result's register (32 bits: rol r32)
+            d = self.dest(ins, "i")
+            self.int_into(d, ins.operands[0])
+            a.raw_rr([0xC1], 0, d, w=w == 64)
+            a.b.append(self.const_of(ins.operands[1]) & (w - 1))
+            return self.put_int(ins, r=d, clean=True)
         if w == 32 and op in ("shl", "lshr", "ashr") and self.const_of(ins.operands[1]) is not None and \
                 0 <= self.const_of(ins.operands[1]) < 32:
             # a 32-bit shift by a constant: the 32-bit instruction on the result's register (its top half cleared)
@@ -3364,9 +3384,15 @@ class FnGen:
                         base, disp = self.ptr_base(ptr, scalar=True)
                         a.store_imm(base, disp, cv, s)           # (no register: the constant in the instruction)
                         return
-                self.int_into(RAX, val)
+                w = self.where(val, "i") if _STORE_REG and (hasattr(val, "opname") or _tn(val) == "Argument") \
+                    else None
+                r = w[1] if w is not None and w[0] == "reg" and w[1] not in (RAX, RCX, RDX) and \
+                    not (s == 1 and w[1] in (4, 5, 6, 7)) else None
+                if r is None:                                 # (straight from the value's own register)
+                    self.int_into(RAX, val)
+                    r = RAX
                 base, disp = self.ptr_base(ptr, scalar=True)
-                a.store(base, disp, RAX, s)
+                a.store(base, disp, r, s)
             return
         base, disp = self.ptr_base(ptr, rax_ok=not atomic and (_scalar_int(t) or _is_fp(t)) and not _is_i128(t))
         if atomic:                                            # (a scalar is stored from its register or rcx / an

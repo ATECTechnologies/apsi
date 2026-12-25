@@ -22,7 +22,7 @@ import struct
 PURE = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "icmp", "fcmp", "fadd", "fsub", "fmul",
         "fdiv", "select", "zext", "sext", "trunc", "bitcast", "ptrtoint", "inttoptr", "sitofp", "fptosi", "uitofp",
         "fptoui", "extractvalue", "insertvalue", "getelementptr", "phi", "freeze", "fneg", "sdiv", "srem", "udiv",
-        "urem"}
+        "urem", "rotl"}
 TRAPS = {"sdiv", "srem", "udiv", "urem"}
 _MAYBE_DEAD = PURE | {"load", "alloca", "call"}              # (a call only when it is a pure intrinsic)
 PURE_CALLS = {"sadd", "ssub", "smul", "uadd", "usub", "umul", "sqrt", "fabs", "floor", "ceil", "trunc", "round",
@@ -3020,6 +3020,35 @@ def scalarize_phis(f):
     return True
 
 
+_ROTL = os.environ.get("APSI_X64_ROTL", "1") == "1"
+
+
+def rotates(f):
+    """(x << c) | (x >> (w - c)) (and with the two sides the other way round, or ^ / + for |): one rotate,
+    "rotl" x, c; the shifts are left to dead-code removal"""
+    if not _ROTL:
+        return False
+    done = False
+    for b in f.blocks:
+        for i in b.instructions:
+            if i.opname not in ("or", "xor", "add") or _tn(i.type) != "IntType" or i.type.width not in (32, 64):
+                continue
+            w = i.type.width
+            x, y = i.operands
+            if getattr(x, "opname", None) == "lshr":
+                x, y = y, x
+            if getattr(x, "opname", None) != "shl" or getattr(y, "opname", None) != "lshr" or \
+                    x.operands[0] is not y.operands[0]:
+                continue
+            c, d = const_int(x.operands[1]), const_int(y.operands[1])
+            if c is None or d is None or not (0 < c < w) or c + d != w:
+                continue
+            i.opname = "rotl"
+            i.operands = [x.operands[0], mk_int(i.type, c)]
+            done = True
+    return done
+
+
 def optimize(f, bodies=None, skip_extra=None, quick=False):
     """the passes, in order; returns f (changed in place). quick: a large function (C code): the passes that pay
     on every function (mem2reg, folding, one value numbering) and no inlining into it"""
@@ -3033,6 +3062,7 @@ def optimize(f, bodies=None, skip_extra=None, quick=False):
         simplify(f)
         scale_gep(f)
         gvn(f)
+        rotates(f)
         simplify(f)
         for b in f.blocks:
             for i in b.instructions:
@@ -3097,6 +3127,7 @@ def optimize(f, bodies=None, skip_extra=None, quick=False):
     if os.environ.get("APSI_X64_TAILDUP", "1") != "0" and "tail_dup" not in skip and tail_dup(f):
         f.optional_done.add("tail_dup")
         simplify(f)
+    rotates(f)
     simplify(f)
     if os.environ.get("APSI_X64_HOISTC", "1") != "0" and "hoist_consts" not in skip and hoist_consts(f):
         f.optional_done.add("hoist_consts")
