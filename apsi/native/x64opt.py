@@ -1592,11 +1592,29 @@ def _fresh(r):
     return _tn(r) == "GlobalVariable"
 
 
-def _may_alias(p, q):
+def _may_alias(p, q, sp=None, sq=None):
+    """p and q may name the same bytes (sp / sq: their accesses' sizes; known constant offsets from one base that
+    do not overlap: no)"""
     rp, rq = _root(p), _root(q)
     if rp is rq:
+        if sp and sq and _DISJOINT:
+            bp, bq = _byte_offset(p), _byte_offset(q)
+            if bp is not None and bq is not None and bp[0] is bq[0] and not bp[2] and not bq[2] and \
+                    (bp[1] + sp <= bq[1] or bq[1] + sq <= bp[1]):
+                return False
         return True
     return not (_fresh(rp) and _fresh(rq))
+
+
+_DISJOINT = __import__("os").environ.get("APSI_X64_DISJOINT", "1") == "1"
+
+
+def _tsize(t):
+    from .x64 import size_align
+    try:
+        return size_align(t)[0]
+    except Exception:
+        return None
 
 
 def _clobbers_all(i):
@@ -1828,7 +1846,9 @@ def load_gvn(f):
                     avail[k] = i
             elif op in ("store", "store atomic"):
                 v, p = i.operands
-                avail = {k: x for k, x in avail.items() if not _may_alias(_ptr_of[k[0]], p)} if avail else {}
+                sv = _tsize(v.type)
+                avail = {k: x for k, x in avail.items() if not _may_alias(_ptr_of[k[0]], p, _tsize(x.type), sv)} \
+                    if avail else {}
                 if op == "store":
                     avail[(id(p), str(v.type))] = v
                 _ptr_of[id(p)] = p

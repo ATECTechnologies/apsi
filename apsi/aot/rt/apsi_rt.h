@@ -426,6 +426,36 @@ static inline AV a_attrk_at(AV o, AV key, int pos) {   /* o.key at one place: th
     }
     return a_attrk_at_x(o, key, pos);
 }
+/* the same with the object, the key (and the value) read through pointers, where they are used: frame slots and
+   K[] (generated code); nothing of theirs is held in registers across the code around */
+static inline AV a_attrk_atp(const AV *op, const AV *kp, int pos) {
+    AV o = *op;
+    if (o.t == T_OBJ && o.o->kind == O_INST) {
+        ADict *d = ((AInst *)o.o)->attrs; int64_t i = a_at_ic[(unsigned)pos & 4095];
+        if (i < d->nent) {
+            ADEnt *e = &d->e[i];
+            if (e->used && e->k.i == kp->i && e->k.t == kp->t &&
+                !(e->v.t == T_OBJ && e->v.o->kind == O_INST && ((AInst *)e->v.o)->cls->dkind != 1)) return e->v;
+        }
+    }
+    return a_attrk_at_x(*op, *kp, pos);
+}
+static inline void a_setattrk_atp(const AV *op, const AV *kp, const AV *vp, int pos) {
+    if (op->t == T_OBJ && op->o->kind == O_INST) {
+        AInst *s = (AInst *)op->o;
+        if ((s->cls->has_descr & s->cls->has_setattr) < 0) {   /* (both known false: -1) */
+            ADict *d = s->attrs; int64_t i = a_at_ic[(unsigned)pos & 4095];
+            if (i < d->nent) {
+                ADEnt *e = &d->e[i];
+                if (e->k.i == kp->i && e->k.t == kp->t) {
+                    if (e->used) { e->v = *vp; return; }
+                    if ((uint8_t)e->v.tw == A_RESERVED) { e->v = *vp; e->used = 1; d->len++; return; }
+                }
+            }
+        }
+    }
+    a_setattrk_at_x(*op, *kp, *vp, pos);
+}
 /* a op= b: two Ints or two Floats here (no call), everything else in a_inplace_any */
 static inline AV a_inplace(int op, AV a, AV b) {
     int64_t r;

@@ -13,6 +13,15 @@ import re
 from .. import ast as A
 
 
+
+
+_SLOT_RE = re.compile(r"[SKG]\[[^\[\]]*\]$")
+
+
+def _slot_ref(x):
+    """x is a frame slot, a constant or a global of the generated code (S[..], K[n], G[n]): it has an address"""
+    return bool(_SLOT_RE.match(x))
+
 class _BindPattern:
     """Inside the code made for `async for`: bind the loop's targets to the item just awaited."""
 
@@ -1556,8 +1565,11 @@ class CGen:
             v = self.hold(val)
             o = self.expr(t.obj)
             ln, cl = getattr(t, "line", 0), getattr(t, "ncol", None) or getattr(t, "col", 0)
-            if ln and cl:                                     # (its place: the entry found there last time)
-                self.emit(f"a_setattrk_at({o}, {self.k_str(t.name)}, {v}, {(ln << 12) | min(cl, 4095)});")
+            k = self.k_str(t.name)
+            if ln and cl and _slot_ref(o) and _slot_ref(v) and _slot_ref(k):   # (through pointers: read where used)
+                self.emit(f"a_setattrk_atp(&{o}, &{k}, &{v}, {(ln << 12) | min(cl, 4095)});")
+            elif ln and cl:                                   # (its place: the entry found there last time)
+                self.emit(f"a_setattrk_at({o}, {k}, {v}, {(ln << 12) | min(cl, 4095)});")
             else:
                 self.emit(f"a_setattrk({o}, {self.k_str(t.name)}, {v});")
         elif isinstance(t, A.Index):
@@ -1589,6 +1601,10 @@ class CGen:
         pos = (ln << 12) | min(cl, 4095)
         if pos == stmt:
             return self.hold(v)
+        if m.group(1) == "a_attrk":                           # o.k of a frame slot: through pointers
+            ok = m.group(2).split(", ")
+            if len(ok) == 2 and _slot_ref(ok[0]) and _slot_ref(ok[1]):
+                return self.hold(f"a_attrk_atp(&{ok[0]}, &{ok[1]}, {pos})")
         return self.hold(f"{m.group(1)}_at({m.group(2)}, {pos})")
 
     @staticmethod

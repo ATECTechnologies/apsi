@@ -55,6 +55,11 @@
   metaclass, is found when it is compiled: `apsi run` then runs it on the Python host, as before.
 
 ### Faster (measured on a 2-core Xeon at 2.3 GHz, Linux; best of several runs, the machine is noisy)
+- **ANX: fewer loads and stores** (object tree benchmark under callgrind: 1,825.2M -> 1,705.8M; `__init__` 279 ->
+  258 instructions a call): generated code reads `o.x` / sets `o.x = v` through pointers to the frame slot and
+  K[] entry (nothing held in registers around them); an AV returned from its two parts goes straight to rax / rdx
+  (was copied through memory three times); a load after a store to other bytes of the same base takes the value
+  it had; a byte compare is `cmp r8, imm8` (no zero extension first); a 16-byte copy (an AV) is one movups pair.
 - **Fewer instructions in object code** (object tree benchmark under callgrind: 1,973.9M -> 1,825.2M): `o.x = v`
   remembers per place the entry it set last (as reads do), not a table keyed by class and name; ANX no longer
   zeroes a local struct whose initializer names every member (every function's AFrame); C's globals (i8 arrays,

@@ -1979,8 +1979,11 @@ fn assign_target(t, val):
         let o = expr(F(t, 0))
         let nc = F(t, 2)
         let cl = nc if nc != none and nc != 0 else CL(t)
-        if LN(t) != 0 and cl != none and cl != 0:
-            emit(f"a_setattrk_at({o}, {k_str(F(t, 1))}, {v}, {pos_of(LN(t), cl)});")
+        let k = k_str(F(t, 1))
+        if LN(t) != 0 and cl != none and cl != 0 and slot_ref(o) and slot_ref(v) and slot_ref(k):
+            emit(f"a_setattrk_atp(&{o}, &{k}, &{v}, {pos_of(LN(t), cl)});")
+        elif LN(t) != 0 and cl != none and cl != 0:
+            emit(f"a_setattrk_at({o}, {k}, {v}, {pos_of(LN(t), cl)});")
         else:
             emit(f"a_setattrk({o}, {k_str(F(t, 1))}, {v});")
     elif K(t, "Index"):
@@ -2013,7 +2016,20 @@ fn hold_at(e, v, col=none):
     let pos = pos_of(ln, cl)
     if pos == G_stmt_pos:
         return hold(v)
+    if name == "a_attrk":
+        let ok = v[open_ + 1:len(v) - 1].split(", ")
+        if len(ok) == 2 and slot_ref(ok[0]) and slot_ref(ok[1]):
+            return hold(f"a_attrk_atp(&{ok[0]}, &{ok[1]}, {pos})")
     return hold(f"{name}_at({v[open_ + 1:len(v) - 1]}, {pos})")
+
+
+fn slot_ref(x):
+    if len(x) < 4 or not (x[0] == "S" or x[0] == "K" or x[0] == "G") or x[1] != "[" or not x.endswith("]"):
+        return false
+    for c in x[2:len(x) - 1]:
+        if c == "[" or c == "]":
+            return false
+    return true
 
 fn hold(v):
     if simple_value(v):

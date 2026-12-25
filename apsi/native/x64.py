@@ -650,6 +650,9 @@ class Asm:
 _RIP = os.environ.get("APSI_X64_RIP", "1") == "1"
 _RIP_LOCAL = os.environ.get("APSI_X64_RIP_LOCAL", "1") == "1"
 _RIP_CAST = os.environ.get("APSI_X64_RIP_CAST", "1") == "1"
+_RETIV = os.environ.get("APSI_X64_RETIV", "1") == "1"
+_BYTECMP = os.environ.get("APSI_X64_BYTECMP", "1") == "1"
+_COPY16 = os.environ.get("APSI_X64_COPY16", "1") == "1"
 _PRESET = os.environ.get("APSI_X64_PRESET", "1") == "1"         # a struct result's fields straight from rax / rdx                # static data addressed from rip
 _ARG_POOL = os.environ.get("APSI_X64_ARG_POOL", "1") == "1"   # a call's argument in any register the call leaves be
 _WPOW = float(os.environ.get("APSI_X64_WPOW", "1"))   # spill weight: uses per (range length ** this)
@@ -1207,6 +1210,114 @@ class FnGen:
         if r is not None:
             return r
         return self.ripinfo.get(id(p))
+
+    def plan_copy16(self):
+        """16 bytes copied as two 8-byte loads and stores (an AV from args[] or K[] into a frame slot, one slot to
+        another): one movups through xmm0 at the first store; the loads and the second store are not made"""
+        self.copy16 = {}
+        if not _COPY16:
+            return
+        from .x64opt import _byte_offset
+        uses_of = {}
+        for bb in self.fn.blocks:
+            for i in bb.instructions:
+                for v in ([x for x, _ in i.incomings] if i.opname == "phi" else i.operands):
+                    uses_of.setdefault(id(v), []).append(i)
+
+        def root_kind(r):
+            t = _tn(r)
+            if getattr(r, "opname", None) == "alloca":
+                return "alloca"
+            return "arg" if t == "Argument" else "global" if t == "GlobalVariable" else None
+
+        def apart(p, q):                                      # p's and q's 16 bytes cannot overlap partly
+            bp, bq = _byte_offset(p), _byte_offset(q)
+            if bp is None or bq is None:
+                return False
+            if bp[0] is bq[0]:
+                return not bp[2] and not bq[2] and (bp[1] == bq[1] or abs(bp[1] - bq[1]) >= 16)
+            kp, kq = root_kind(bp[0]), root_kind(bq[0])
+            if kp is None or kq is None:
+                return False
+            return kp != kq and "alloca" in (kp, kq) or (kp == kq == "alloca") or (kp == kq == "global")
+
+        def plus8(a, b):                                      # b is a + 8 bytes
+            ba, bb_ = _byte_offset(a), _byte_offset(b)
+            return ba is not None and bb_ is not None and ba[0] is bb_[0] and not ba[2] and not bb_[2] and \
+                bb_[1] == ba[1] + 8 and (getattr(b, "opname", None) == "getelementptr" and b.operands[0] is a)
+        quiet = ("getelementptr", "bitcast", "load")
+        for bb in self.fn.blocks:
+            ins = bb.instructions
+            pos = {id(x): k for k, x in enumerate(ins)}
+            for k, l1 in enumerate(ins):
+                if l1.opname != "load" or not _scalar_int(l1.type) or size_align(l1.type)[0] != 8:
+                    continue
+                u1 = uses_of.get(id(l1), [])
+                if len(u1) != 1 or u1[0].opname != "store" or u1[0].operands[0] is not l1 or id(u1[0]) not in pos:
+                    continue
+                s1 = u1[0]
+                p, q = l1.operands[0], s1.operands[1]
+                if id(p) in self.preg or id(q) in self.preg or id(p) in self.xreg or id(q) in self.xreg:
+                    continue
+                l2 = s2 = None
+                for x in ins[k + 1:pos[id(s1)] + 12]:
+                    if x.opname == "load" and plus8(p, x.operands[0]) and _scalar_int(x.type) and \
+                            size_align(x.type)[0] == 8:
+                        u2 = uses_of.get(id(x), [])
+                        if len(u2) == 1 and u2[0].opname == "store" and u2[0].operands[0] is x and \
+                                plus8(q, u2[0].operands[1]) and id(u2[0]) in pos:
+                            l2, s2 = x, u2[0]
+                        break
+                if l2 is None or not (pos[id(s1)] < pos[id(l2)] < pos[id(s2)]):
+                    continue                                  # (p is still read after s1: by l2's address)
+                g8 = l2.operands[0]
+                if id(g8) not in self.agep and id(g8) not in self.ripskip and pos.get(id(g8), -1) < pos[id(s1)]:
+                    continue
+                lo, hi = k, pos[id(s2)]
+                mid = [x for x in ins[lo + 1:hi] if x is not s1 and x is not l2]
+                if any(x.opname not in quiet for x in mid) or not apart(p, q):
+                    continue
+                if any(id(x) in self.copy16 or id(x) in self.fused for x in (l1, s1, l2, s2)):
+                    continue
+                self.copy16[id(s1)] = (p, q)
+                for x in (l1, l2, s2):
+                    self.fused.add(id(x))
+
+    def plan_retiv(self):
+        """ret of a two-field struct built by insertvalues of single use (an AV from its parts): the parts go
+        straight to rax / rdx (or the result's memory); the insertvalues move to just before the ret (no other
+        value is made between, so the parts stay where they are) and are not made"""
+        self.retiv = {}
+        if not _RETIV or (self.exported and self.win):        # (Windows: a struct result through memory)
+            return
+        for bb in self.fn.blocks:
+            ins = bb.instructions
+            if not ins or ins[-1].opname != "ret" or not ins[-1].operands:
+                continue
+            r = ins[-1]
+            v = r.operands[0]
+            t = v.type
+            if _tn(t) != "LiteralStructType" or len(t.elements) != 2 or \
+                    not all(_scalar_int(e) and size_align(e)[0] == 8 for e in t.elements):
+                continue
+            chain, vals = [], {}
+            x = v
+            while getattr(x, "opname", None) == "insertvalue" and x in ins and self.uses.get(id(x), 0) == 1 and \
+                    len(x.indices) == 1:
+                chain.append(x)
+                vals.setdefault(x.indices[0], x.value)
+                x = x.aggregate
+            if not chain or len(vals) != 2 or not (_tn(x) == "Constant" and (
+                    x.constant is None or _tn(x.constant) == "_Undefined" or
+                    str(x.constant) in ("undef", "poison", "zeroinitializer"))):
+                continue
+            for c in chain:
+                ins.remove(c)
+            for c in reversed(chain):
+                ins.insert(len(ins) - 1, c)
+            for c in chain:
+                self.fused.add(id(c))
+            self.retiv[id(r)] = (vals[0], vals[1])
 
     def plan_preset(self):
         """a call that returns a small struct of two integers whose only uses are reads of its fields right after it
@@ -1868,6 +1979,8 @@ class FnGen:
         self.plan_lazy()
         self.plan_rip()
         self.plan_preset()
+        self.plan_retiv()
+        self.plan_copy16()
         self.plan_pool()
         if not early_slots:
             for arg in fn.args:
@@ -2853,6 +2966,38 @@ class FnGen:
                 self.int_into(RCX, rhs)
                 a._rr([0x39], RCX, L, w=False)
             return
+        if w == 8 and _BYTECMP:                               # a byte compare on the registers as they are (a
+            wl = self.where(lhs, "i")                         # value's low byte: no zero extension first)
+            if wl is not None and wl[0] == "reg":
+                L = wl[1]
+            else:
+                self.int_into(RAX, lhs)
+                L = RAX
+            wr = self.where(rhs, "i")
+            if wr is not None and wr[0] == "reg" and wr[1] == L and lhs is not rhs:
+                wr = None
+
+            def rr(op_, reg, rm):                             # op r/m8, r8 (a REX for sil / dil / r8b..)
+                if (reg | rm) & 8 or 4 <= reg <= 7 or 4 <= rm <= 7:
+                    a.b.append(0x40 | (4 if reg & 8 else 0) | (1 if rm & 8 else 0))
+                a.b.extend([op_, 0xC0 | ((reg & 7) << 3) | (rm & 7)])
+            if a.pending is not None:
+                a.flush()
+            if wr is not None and wr[0] == "imm":
+                if wr[1] & 0xFF == 0:
+                    rr(0x84, L, L)                            # test r8, r8
+                else:
+                    if L & 8 or 4 <= L <= 7:
+                        a.b.append(0x40 | (1 if L & 8 else 0))
+                    a.b.extend([0x80, 0xC0 | (7 << 3) | (L & 7), wr[1] & 0xFF])   # cmp r8, imm8
+            else:
+                if wr is not None and wr[0] == "reg":
+                    R = wr[1]
+                else:
+                    self.int_into(RCX, rhs)
+                    R = RCX
+                rr(0x38, R, L)                                # cmp L8, R8
+            return
         self.int_into(RAX, lhs)
         if op.startswith("s") and w < 64:
             self.sext(RAX, w)
@@ -3152,6 +3297,22 @@ class FnGen:
 
     def op_store(self, ins, bb, atomic=False):
         a = self.a
+        if id(ins) in self.copy16:                            # 16 bytes through xmm0 (plan_copy16)
+            p, q = self.copy16[id(ins)]
+            rp = self.rip_addr(p)
+            if rp is not None:
+                a.rip_rm([0x0F, 0x10], 0, rp[0], rp[1], w=False)   # movups xmm0, [rip + x]
+            else:
+                b, d = self.ptr_base(p)
+                a.raw_rm([0x0F, 0x10], 0, b, d, w=False)
+            rq = self.rip_addr(q)
+            if rq is not None:
+                a.rip_rm([0x0F, 0x11], 0, rq[0], rq[1], w=False)
+            else:
+                b, d = self.ptr_base(q)
+                a.raw_rm([0x0F, 0x11], 0, b, d, w=False)
+            self.last = None
+            return
         val, ptr = ins.operands
         t = val.type
         s, _ = size_align(t)
@@ -3880,6 +4041,19 @@ class FnGen:
     def op_ret(self, ins, bb):
         a = self.a
         v = ins.return_value if hasattr(ins, "return_value") else (ins.operands[0] if ins.operands else None)
+        if v is not None and id(ins) in self.retiv:          # (the parts of a struct built just for this)
+            p0, p1 = self.retiv[id(ins)]
+            if self.exported:
+                self.int_into(RDX, p1)
+                self.int_into(RAX, p0)
+            else:
+                a.load(RDX, RBP, self.retp)
+                self.int_into(RAX, p0)
+                a.store(RDX, 0, RAX)
+                self.int_into(RAX, p1)
+                a.store(RDX, 8, RAX)
+            a.jmp(self.lab + "@exit")
+            return
         if v is not None:
             t = v.type
             if self.exported:
