@@ -33,7 +33,7 @@ class Response:
     fn __init__(self, body="", status=200, headers=none, content_type=none):
         self.status = int(status)
         self.headers = dict(headers) if headers != none else {}
-        self.body = str(body)
+        self.body = body if isinstance(body, bytes) else str(body)     # (bytes: images, fonts, wasm as they are)
         if content_type != none:
             if "Content-Type" not in self.headers:
                 self.headers["Content-Type"] = content_type
@@ -320,7 +320,14 @@ let _MIME = {"html": "text/html; charset=utf-8", "htm": "text/html; charset=utf-
              "js": "text/javascript; charset=utf-8", "json": "application/json", "txt": "text/plain; charset=utf-8",
              "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif",
              "webp": "image/webp", "ico": "image/x-icon", "wasm": "application/wasm", "md": "text/markdown; charset=utf-8",
-             "xml": "application/xml", "pdf": "application/pdf", "csv": "text/csv; charset=utf-8"}
+             "xml": "application/xml", "pdf": "application/pdf", "csv": "text/csv; charset=utf-8",
+             "mjs": "text/javascript; charset=utf-8", "jsx": "text/javascript; charset=utf-8",
+             "tsx": "text/javascript; charset=utf-8", "ts": "text/javascript; charset=utf-8", "map": "application/json",
+             "webmanifest": "application/manifest+json", "woff": "font/woff", "woff2": "font/woff2", "ttf": "font/ttf",
+             "otf": "font/otf", "mp4": "video/mp4", "webm": "video/webm", "mp3": "audio/mpeg", "ogg": "audio/ogg",
+             "wav": "audio/wav", "avif": "image/avif"}
+let _TEXT_EXT = {"html": 1, "htm": 1, "css": 1, "js": 1, "mjs": 1, "jsx": 1, "tsx": 1, "ts": 1, "json": 1, "map": 1,
+                 "txt": 1, "svg": 1, "md": 1, "xml": 1, "csv": 1, "webmanifest": 1}
 
 class App:
     fn __init__(self, name="apsi", max_body=1048576, max_connections=10000, log=true, header_timeout=10.0,
@@ -394,7 +401,13 @@ class App:
         return self
 
     fn static(self, prefix, directory):
-        self.static_dirs.append([prefix.rstrip("/"), directory.rstrip("/")])
+        self.static_dirs.append([prefix.rstrip("/"), directory.rstrip("/"), false])
+        return self
+
+    fn spa(self, directory, prefix="/"):
+        # a single-page app (a React / JSX / Vue / Svelte build: dist/, build/, out/): its files, and index.html for
+        # every other GET under prefix that is not a file and has no extension (the app's own client-side routes)
+        self.static_dirs.append([prefix.rstrip("/"), directory.rstrip("/"), true])
         return self
 
     fn health(self, path="/health"):
@@ -441,9 +454,12 @@ class App:
                     if __fs("isdir", full, none):
                         full = full + "/index.html"
                     if not __fs("isfile", full, none):
-                        return none
-                    let data = read_text(full)
+                        let last = rel.rsplit("/", 1)[-1]
+                        if not pd[2] or "." in last or not __fs("isfile", root + "/index.html", none):
+                            return none
+                        full = root + "/index.html"            # (a client-side route of the app)
                     let ext = full.rsplit(".", 1)[1].lower() if "." in full else ""
+                    let data = read_text(full) if ext in _TEXT_EXT else __fs("readb", full, none)
                     let etag = "\"" + hash(data)[0:16] + "\""
                     hit = [now, __fs("mtime", full, none), __fs("size", full, none), data, etag,
                            _MIME.get(ext, "application/octet-stream")]

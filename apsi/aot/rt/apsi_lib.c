@@ -1324,7 +1324,7 @@ static size_t http_request(Srv *S, Conn *c) {
     if (failed || !a_is(res, O_TUPLE) || ((AList *)res.o)->len != 3) respond_error(c, 500, "internal error");
     else {
         AList *t = (AList *)res.o; int status = t->v[0].t == T_INT ? (int)t->v[0].i : 500;
-        AV body = t->v[2]; if (!a_is(body, O_STR)) body = a_to_str(body); A_PUSH(body);
+        AV body = t->v[2]; if (!a_is(body, O_STR) && !a_is(body, O_BYTES)) body = a_to_str(body); A_PUSH(body);   /* (bytes as they are) */
         char line[160]; int k = snprintf(line, sizeof line, "HTTP/1.1 %d %s\r\n", status, reason(status)); out_add(c, line, (size_t)k);
         AV hs = t->v[1];
         if (a_is(hs, O_DICT)) {       /* the response's own headers as a dict, then the server's defaults it lacks */

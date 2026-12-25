@@ -592,7 +592,16 @@ class App:
         if self.interp is not None:
             from .security import check_path
             directory = check_path(self.interp, directory, "read", "serving static files")
-        self.static_dirs.append(("/" + str(prefix).strip("/"), os.path.realpath(directory)))
+        self.static_dirs.append(("/" + str(prefix).strip("/"), os.path.realpath(directory), False))
+        return self
+
+    def spa(self, directory, prefix="/"):
+        """A single-page app (a React / JSX / Vue / Svelte build: dist/, build/, out/): its files, and index.html
+        for every other GET under prefix that is not a file and has no extension (the app's client-side routes)."""
+        if self.interp is not None:
+            from .security import check_path
+            directory = check_path(self.interp, directory, "read", "serving static files")
+        self.static_dirs.append(("/" + str(prefix).strip("/"), os.path.realpath(directory), True))
         return self
 
     def health(self, path="/health"):
@@ -713,7 +722,9 @@ class App:
     def _static(self, req):
         if req.method not in ("GET", "HEAD"):
             return None
-        for prefix, root in self.static_dirs:
+        for prefix, root, spa in self.static_dirs:
+            if prefix == "/":
+                prefix = ""
             if req.path == prefix or req.path.startswith(prefix + "/"):
                 rel = req.path[len(prefix):].lstrip("/") or "index.html"
                 full = os.path.realpath(os.path.join(root, unquote(rel)))
@@ -722,7 +733,10 @@ class App:
                 if os.path.isdir(full):
                     full = os.path.join(full, "index.html")
                 if not os.path.isfile(full):
-                    return None
+                    index = os.path.join(root, "index.html")
+                    if not spa or "." in rel.rsplit("/", 1)[-1] or not os.path.isfile(index):
+                        return None
+                    full = index                                # (a client-side route of the app)
                 ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
                 with open(full, "rb") as fh:
                     data = fh.read()

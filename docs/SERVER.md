@@ -169,6 +169,8 @@ app.after(fn(req, resp) => ...)                    # middleware after the handle
 app.rate_limit(100, per=1[s], burst=200)
 app.cors(["https://example.com"])                  # or "*"
 app.static("/assets", "public")
+app.spa("dist")          # a React / JSX / Vue / Svelte build: its files, and index.html for the app's own
+                         # routes (a GET that is no file and has no extension); your API routes still come first
 app.health()            # GET /health: status, name, uptime
 app.ready()             # GET /ready: 200 while serving, 503 once app.stop() was called (load balancers drain it)
 app.expose_metrics()    # GET /metrics: requests, errors, status codes, p50/p90/p99, req/s

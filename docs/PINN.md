@@ -112,6 +112,21 @@ Mixed second derivatives (∂²u/∂x∂y) are not in `d2u`; write that loss wit
 - **Check against what you know**: an exact solution, a conserved quantity or measurements, at points that were not
   in the training set.
 
+## Accuracy far below float32: low-precision training, float64 refinement
+
+Adam in low precision stalls around the precision of its numbers; the last digits come from a second-order method
+in float64. `use pinn` does both:
+
+- `net.fit(..., precision="bf16")` (also `"fp16"`, `"fp8_e4m3"`, `"tf32"`): the forward and backward passes see the
+  weights rounded to that format, while a float64 master copy keeps the small updates.
+- `net.refine(points, loss, steps=1000, tol=1e-15)`: float64 BFGS (L-BFGS above 4000 weights) with a strong-Wolfe
+  line search, from where `fit` stopped.
+- `pinn.stages(sizes, points, loss, n=3, precision="bf16")`: multi-stage training. Each new network learns what the
+  ones before left, scaled to size 1 first, and every stage ends with the float64 refinement.
+
+`examples/pinn_precision.apsi` solves u'' = -pi^2 sin(pi x) on [-1, 1] with a 20x20 tanh network whose first stage
+trains in BF16, and checks the largest error against sin(pi x) on 1,000 points not used in training: 8.4e-11.
+
 ## How it was checked
 
 The tests train the same network on the GPU (Taylor mode) and on the processor (autodiff) and compare every step to
