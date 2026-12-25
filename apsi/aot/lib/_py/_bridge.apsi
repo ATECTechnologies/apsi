@@ -1,0 +1,226 @@
+# The Python bridge of native programs: pyimport("any_library") / pyfrom("lib", "name") for a library Apsi has no
+# version of. A Python process runs beside the program (started on the first use, ended with it); the program asks
+# it, one JSON line at a time, to import, read attributes, call, index, and gets back plain values (none, bools,
+# numbers, text, bytes, lists, tuples, dicts) or handles to Python objects, which work from Apsi as the objects
+# themselves (attributes, calls, indexing, len, iteration, str, arithmetic, comparisons). The program stays Apsi; only
+# the library runs in Python. It needs Python (APSI_PYTHON, else python3 / python on the PATH) and --allow-ffi.
+let _SERVER = """import sys, json, importlib, base64, traceback
+objs = {}
+nxt = [1]
+def enc(v):
+    if v is None or isinstance(v, (bool, str)):
+        return v
+    if isinstance(v, int):
+        return v if -2**62 < v < 2**62 else {'__h': keep(v), 'type': 'int', 'repr': repr(v)}
+    if isinstance(v, float):
+        return v if v == v and v not in (float('inf'), float('-inf')) else {'__f': repr(v)}
+    if isinstance(v, (bytes, bytearray)):
+        return {'__b': base64.b64encode(bytes(v)).decode()}
+    if type(v) is list:
+        return [enc(x) for x in v]
+    if type(v) is tuple:
+        return {'__t': [enc(x) for x in v]}
+    if type(v) is dict and all(isinstance(k, (str, int, float, bool)) or k is None for k in v):
+        return {'__d': [[enc(k), enc(x)] for k, x in v.items()]}
+    return {'__h': keep(v), 'type': type(v).__name__, 'callable': callable(v)}
+def keep(v):
+    k = nxt[0]; nxt[0] += 1; objs[k] = v; return k
+def dec(v):
+    if isinstance(v, list):
+        return [dec(x) for x in v]
+    if isinstance(v, dict):
+        if '__h' in v: return objs[v['__h']]
+        if '__t' in v: return tuple(dec(x) for x in v['__t'])
+        if '__d' in v: return {dec(k): dec(x) for k, x in v['__d']}
+        if '__b' in v: return base64.b64decode(v['__b'])
+        if '__f' in v: return float(v['__f'])
+        return {k: dec(x) for k, x in v.items()}
+    return v
+OPS = {'+': lambda a, b: a + b, '-': lambda a, b: a - b, '*': lambda a, b: a * b, '/': lambda a, b: a / b,
+       '//': lambda a, b: a // b, '%': lambda a, b: a % b, '**': lambda a, b: a ** b, '@': lambda a, b: a @ b,
+       '==': lambda a, b: a == b, '!=': lambda a, b: a != b, '<': lambda a, b: a < b, '<=': lambda a, b: a <= b,
+       '>': lambda a, b: a > b, '>=': lambda a, b: a >= b, 'in': lambda a, b: a in b, '&': lambda a, b: a & b,
+       '|': lambda a, b: a | b, '^': lambda a, b: a ^ b}
+def run(r):
+    op = r['op']
+    if op == 'import': return importlib.import_module(r['name'])
+    o = objs[r['h']] if 'h' in r else None
+    if op == 'getattr': return getattr(o, r['name'])
+    if op == 'setattr': setattr(o, r['name'], dec(r['v'])); return None
+    if op == 'call': return o(*dec(r['args']), **dec(r['kw']))
+    if op == 'getitem': return o[dec(r['k'])]
+    if op == 'setitem': o[dec(r['k'])] = dec(r['v']); return None
+    if op == 'delitem': del o[dec(r['k'])]; return None
+    if op == 'len': return len(o)
+    if op == 'list': return list(o)
+    if op == 'str': return str(o)
+    if op == 'repr': return repr(o)
+    if op == 'bool': return bool(o)
+    if op == 'hash': return hash(o)
+    if op == 'binop': return OPS[r['o']](dec(r['a']), dec(r['b']))
+    if op == 'neg': return -o
+    if op == 'enter': return o.__enter__()
+    if op == 'exit': return o.__exit__(None, None, None)
+    if op == 'free':
+        for k in r['ids']: objs.pop(k, None)
+        return None
+    raise ValueError('unknown bridge operation ' + op)
+out = sys.stdout
+sys.stdout = sys.stderr
+out.write(json.dumps({'ready': sys.version.split()[0]}) + chr(10)); out.flush()
+for line in sys.stdin:
+    try:
+        res = {'ok': enc(run(json.loads(line)))}
+    except BaseException as e:
+        res = {'err': [type(e).__name__, str(e)]}
+    out.write(json.dumps(res) + chr(10)); out.flush()
+"""
+
+let _env = __builtin("getenv")
+var _proc = [none]
+
+fn _getenv(k):
+    try:
+        return _env(k)
+    except Exception:
+        return none
+
+fn _start():
+    if _proc[0] != none:
+        return _proc[0]
+    let win = _native_info()["os"] == "windows"
+    let py = _getenv("APSI_PYTHON") or ("python" if win else "python3")
+    let h = __rt_spawn([py, "-u", "-c", _SERVER])
+    if h < 0:
+        raise RuntimeError(f"pyimport: could not start Python ('{py}'); install Python or set APSI_PYTHON")
+    let first = __rt_readline(h)
+    if first == none or not ("ready" in first):
+        raise RuntimeError("pyimport: the Python bridge did not start")
+    _proc[0] = h
+    return h
+
+fn _ask(req):
+    let h = _start()
+    __rt_write(h, json_str(req) + "\n")
+    let line = __rt_readline(h)
+    if line == none:
+        raise RuntimeError("pyimport: the Python bridge has ended")
+    let r = json_parse(line)
+    if "err" in r:
+        let kind = r["err"][0]
+        let msg = r["err"][1]
+        if kind == "ModuleNotFoundError" or kind == "ImportError":
+            raise ImportError(msg)
+        if kind == "AttributeError":
+            raise AttributeError(msg)
+        if kind == "KeyError":
+            raise KeyError(msg)
+        if kind == "IndexError":
+            raise IndexError(msg)
+        if kind == "TypeError":
+            raise TypeError(msg)
+        if kind == "ValueError":
+            raise ValueError(msg)
+        if kind == "FileNotFoundError":
+            raise FileNotFoundError(msg)
+        if kind == "StopIteration":
+            raise StopIteration(msg)
+        raise RuntimeError(f"{kind}: {msg}")
+    return _dec(r["ok"])
+
+fn _enc(v):
+    if v == none or isinstance(v, bool) or isinstance(v, int) or isinstance(v, str):
+        return v
+    if isinstance(v, float):
+        return v if v == v and v != inf and v != -inf else {"__f": str(v)}
+    if isinstance(v, PyObj):
+        return {"__h": v._apsi_h}
+    if isinstance(v, bytes):
+        return {"__b": __b64enc(v)}
+    if isinstance(v, tuple):
+        return {"__t": [_enc(x) for x in v]}
+    if isinstance(v, list):
+        return [_enc(x) for x in v]
+    if isinstance(v, dict):
+        return {"__d": [[_enc(k), _enc(v[k])] for k in v]}
+    return str(v)
+
+fn _dec(v):
+    if isinstance(v, list):
+        return [_dec(x) for x in v]
+    if isinstance(v, dict):
+        if "__h" in v:
+            return PyObj(v["__h"], v.get("type", "object"))
+        if "__t" in v:
+            return tuple([_dec(x) for x in v["__t"]])
+        if "__d" in v:
+            var d = {}
+            for kv in v["__d"]:
+                d[_dec(kv[0])] = _dec(kv[1])
+            return d
+        if "__b" in v:
+            return __b64dec(v["__b"])
+        if "__f" in v:
+            return float(v["__f"])
+        var d = {}
+        for k in v:
+            d[k] = _dec(v[k])
+        return d
+    return v
+
+class PyObj:
+    fn __init__(self, h, t):
+        self._apsi_h = h
+        self._apsi_t = t
+    fn __getattr__(self, name) = _ask({"op": "getattr", "h": self._apsi_h, "name": name})
+    fn __call__(self, *args, **kw) = _ask({"op": "call", "h": self._apsi_h, "args": [_enc(a) for a in args], "kw": {k: _enc(kw[k]) for k in kw}})
+    fn __getitem__(self, k) = _ask({"op": "getitem", "h": self._apsi_h, "k": _enc(k)})
+    fn __setitem__(self, k, v):
+        _ask({"op": "setitem", "h": self._apsi_h, "k": _enc(k), "v": _enc(v)})
+    fn __len__(self) = _ask({"op": "len", "h": self._apsi_h})
+    fn __iter__(self) = iter(_ask({"op": "list", "h": self._apsi_h}))
+    fn __str__(self) = _ask({"op": "str", "h": self._apsi_h})
+    fn __repr__(self) = _ask({"op": "repr", "h": self._apsi_h})
+    fn __bool__(self) = _ask({"op": "bool", "h": self._apsi_h})
+    fn __hash__(self) = _ask({"op": "hash", "h": self._apsi_h})
+    fn __contains__(self, x) = _ask({"op": "binop", "o": "in", "a": _enc(x), "b": {"__h": self._apsi_h}})
+    fn __enter__(self) = _ask({"op": "enter", "h": self._apsi_h})
+    fn __exit__(self, *a) = _ask({"op": "exit", "h": self._apsi_h})
+    fn __neg__(self) = _ask({"op": "neg", "h": self._apsi_h})
+    fn _b(self, o, x) = _ask({"op": "binop", "o": o, "a": {"__h": self._apsi_h}, "b": _enc(x)})
+    fn _rb(self, o, x) = _ask({"op": "binop", "o": o, "a": _enc(x), "b": {"__h": self._apsi_h}})
+    fn __add__(self, x) = self._b("+", x)
+    fn __radd__(self, x) = self._rb("+", x)
+    fn __sub__(self, x) = self._b("-", x)
+    fn __rsub__(self, x) = self._rb("-", x)
+    fn __mul__(self, x) = self._b("*", x)
+    fn __rmul__(self, x) = self._rb("*", x)
+    fn __truediv__(self, x) = self._b("/", x)
+    fn __rtruediv__(self, x) = self._rb("/", x)
+    fn __floordiv__(self, x) = self._b("//", x)
+    fn __mod__(self, x) = self._b("%", x)
+    fn __pow__(self, x) = self._b("**", x)
+    fn __matmul__(self, x) = self._b("@", x)
+    fn __and__(self, x) = self._b("&", x)
+    fn __or__(self, x) = self._b("|", x)
+    fn __xor__(self, x) = self._b("^", x)
+    fn __eq__(self, x) = self._b("==", x)
+    fn __ne__(self, x) = self._b("!=", x)
+    fn __lt__(self, x) = self._b("<", x)
+    fn __le__(self, x) = self._b("<=", x)
+    fn __gt__(self, x) = self._b(">", x)
+    fn __ge__(self, x) = self._b(">=", x)
+
+fn py_import(name) = _ask({"op": "import", "name": name})
+fn py_from(name, attr):
+    let m = _ask({"op": "import", "name": name})
+    try:
+        return getattr(m, attr)
+    except AttributeError:
+        return _ask({"op": "import", "name": name + "." + attr})
+fn py_setattr(o, name, v):
+    _ask({"op": "setattr", "h": o._apsi_h, "name": name, "v": _enc(v)})
+fn py_stop():
+    if _proc[0] != none:
+        __rt_kill(_proc[0])
+        _proc[0] = none

@@ -202,12 +202,34 @@ These programs keep running with `apsi run`. A native build that reaches one of 
   `handler(ws, msg)`)
 - the module `python`; in programs converted from Python, Python modules other than the
   stand-ins listed under "Programs converted from Python"
-- Python modules (`pyimport`, `import numpy`), except `asyncio`
+- Python modules other than the ones Apsi has its own version of go through the Python bridge (below)
 
 Random numbers are the same as in `apsi run`: `seed`, `rand`, `randn`, `randint` and `permutation` draw NumPy's
 Generator (PCG64) sequence bit for bit. What draws from a generator of its own under `apsi run` does so natively too
 (a layer's `init(seed=…)` in `torch`, a seeded `DataLoader`, every environment and algorithm in `rl`), so dropout
 masks, shuffles, episodes and actions come out the same.
+
+### Python libraries in native programs: the bridge
+
+`pyimport("any_library")` (and what `apsi convert` writes for a library Apsi has no version of) works in a native
+program too. The first use starts a Python process beside the program, and the program talks to it one JSON line at
+a time (`lib/_py/_bridge.apsi`).
+
+- Plain values come back as Apsi values: none, bools, numbers, text, bytes, lists, tuples and dicts.
+- Anything else comes back as a handle that works like the object itself: attributes, calls with keyword
+  arguments, indexing, `len`, iteration, `str`, arithmetic, comparisons and `with`.
+- The program stays Apsi; only the library runs in Python.
+- It needs Python on the machine (`APSI_PYTHON`, else `python3` / `python` on the PATH) and `--allow-ffi`.
+- The modules Apsi has its own version of never use the bridge: math, json, re, os, sys, subprocess, shutil, glob,
+  pathlib, argparse and the others in "Programs converted from Python".
+- `apsi run` still gives such a program to the Python host, where the library runs in the same process.
+
+```apsi
+let difflib = pyimport("difflib")
+print(difflib.get_close_matches("appel", ["apple", "apply", "ample", "maple"]))   # ["apply", "apple", "maple"]
+let Fraction = pyimport("fractions").Fraction
+print(str(Fraction(1, 3) + Fraction(1, 6)))                                         # 1/2
+```
 
 ### Errors
 

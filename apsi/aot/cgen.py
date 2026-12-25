@@ -194,7 +194,7 @@ PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/colle
              "types": "_py/types", "contextlib": "_py/contextlib",
              "hashlib": "_py/hashlib", "subprocess": "_py/subprocess", "shutil": "_py/shutil", "glob": "_py/glob",
              "fnmatch": "_py/fnmatch", "platform": "_py/platform", "shlex": "_py/shlex", "tempfile": "_py/tempfile",
-             "uuid": "_py/uuid", "argparse": "_py/argparse"}
+             "uuid": "_py/uuid", "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge"}
 
 # C types in cload(...).fn(name, [types], result): C spelling, AV -> C, C -> AV
 FFI = {
@@ -3025,6 +3025,21 @@ finally:
                 self.emit(f"{{ AV it[] = {{{', '.join(vals) or 'A_NONE'}}}; {t} = a_tuple({len(vals)}, it); }}")
                 return t
             return self.module_obj(e.args[0].value, [(n, f"a_gload(G[{self.gslot(n, mid)}], {cstr(n)})") for n in pub])
+        if isinstance(f, A.Name) and f.id in ("pyimport", "pyfrom") and f.id not in self.mod_scope.bound and \
+                len(e.args) == (1 if f.id == "pyimport" else 2) and all(isinstance(x, A.Str) for x in e.args):
+            # any other Python module: through the bridge (lib/_py/_bridge.apsi: a Python process beside the program,
+            # its objects used from Apsi); apsi run still gives such a program to the Python host
+            what = e.args[0].value
+            self.py_needed.append(f"{f.id}({what!r})")
+            vals = [self.hold(self.expr(x)) for x in e.args]
+            r = self.resolve_use(A.Use("_bridge", None, None, True))
+            mid, cname, pub = self.local_module(r[1])
+            self.emit(f"if (!M[{mid}]) {{ M[{mid}] = 1; {cname}(NULL, 0, NULL, NULL); }}")
+            fn = "py_import" if f.id == "pyimport" else "py_from"
+            fv = self.hold(f"a_gload(G[{self.gslot(fn, mid)}], {cstr(fn)})")
+            t = self.tmp()
+            self.emit(f"{{ AV it[] = {{{', '.join(vals)}}}; {t} = a_call({fv}, {len(vals)}, it, NULL); }}")
+            return t
         if isinstance(f, A.Name) and f.id in ("pyimport", "pyfrom", "pymodule", "pystar") and f.id not in self.mod_scope.bound:
             # a Python module: an error if the built program gets here; apsi run gives such a program to the host
             what = e.args[0].value if e.args and isinstance(e.args[0], A.Str) else "a module"

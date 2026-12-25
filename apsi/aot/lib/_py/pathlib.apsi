@@ -1,0 +1,269 @@
+# Python's pathlib for converted programs (native): Path / PurePath / PosixPath / WindowsPath with the usual
+# properties (name, stem, suffix, suffixes, parent, parents, parts, anchor) and file operations
+class property:
+    fn __init__(self, fget=none, fset=none, fdel=none, doc=none):
+        self.fget = fget
+        self.fset = fset
+    fn setter(self, f) = property(self.fget, f)
+    fn getter(self, f) = property(f, self.fset)
+class staticmethod:
+    fn __init__(self, f):
+        self.f = f
+    fn __call__(self, *a, **k) = self.f(*a, **k)
+let _win = _native_info()["os"] == "windows"
+let _sep = "\\" if _win else "/"
+let _getenv0 = __builtin("getenv")
+fn _getenv(k):
+    try:
+        return _getenv0(k)
+    except Exception:
+        return none
+
+fn _norm(s):
+    var t = s.replace("\\", "/") if _win else s
+    var root = ""
+    if len(t) > 1 and t[1] == ":":
+        root = t[0:2]
+        t = t[2:]
+    let absolute = t.startswith("/")
+    var parts = [p for p in t.split("/") if p != "" and p != "."]
+    let head = root + ("/" if absolute else "")
+    return [head, parts]
+
+class Path:
+    fn __init__(self, *segs):
+        var full = ""
+        for sg in segs:
+            let x = sg._str if isinstance(sg, Path) else str(sg)
+            let xs = x.replace("\\", "/") if _win else x
+            if xs.startswith("/") or (len(xs) > 1 and xs[1] == ":"):
+                full = xs
+            elif full == "" or full.endswith("/"):
+                full = full + xs
+            else:
+                full = full + "/" + xs
+        let n = _norm(full)
+        self._head = n[0]
+        self._parts = n[1]
+        var s = self._head + "/".join(self._parts)
+        if s == "":
+            s = "."
+        self._str = s
+
+    fn __str__(self) = self._str.replace("/", _sep) if _win else self._str
+    fn __repr__(self) = f"Path('{self._str}')"
+    fn __fspath__(self) = str(self)
+    fn __eq__(self, o) = isinstance(o, Path) and o._str == self._str
+    fn __ne__(self, o) = not self.__eq__(o)
+    fn __hash__(self) = hash(self._str)
+    fn __lt__(self, o) = self._str < o._str
+    fn __truediv__(self, o) = Path(self, o)
+    fn __rtruediv__(self, o) = Path(o, self)
+    fn joinpath(self, *o) = Path(self, *o)
+    fn as_posix(self) = self._str
+    fn __len__(self) = len(self._str)
+
+    @property
+    fn name(self) = self._parts[-1] if len(self._parts) > 0 else ""
+    @property
+    fn suffix(self):
+        let n = self.name
+        let i = n.rfind(".")
+        return n[i:] if i > 0 else ""
+    @property
+    fn suffixes(self):
+        let n = self.name
+        if n.startswith("."):
+            return []
+        let bits = n.split(".")
+        return ["." + b for b in bits[1:]]
+    @property
+    fn stem(self):
+        let n = self.name
+        let i = n.rfind(".")
+        return n[0:i] if i > 0 else n
+    @property
+    fn parent(self):
+        if len(self._parts) == 0:
+            return self
+        let p = Path(".")
+        p._head = self._head
+        p._parts = self._parts[0:len(self._parts) - 1]
+        var s = p._head + "/".join(p._parts)
+        p._str = s if s != "" else "."
+        return p
+    @property
+    fn parents(self):
+        var out = []
+        var p = self.parent
+        while len(p._parts) > 0 or (p._str != self._str and len(out) == 0) :
+            out.append(p)
+            if len(p._parts) == 0:
+                break
+            p = p.parent
+        if len(out) == 0 or len(out[-1]._parts) > 0:
+            out.append(p)
+        return out
+    @property
+    fn parts(self) = ([self._head] if self._head != "" else []) + list(self._parts)
+    @property
+    fn anchor(self) = self._head
+    fn is_absolute(self) = self._head != ""
+    fn with_name(self, n) = Path(self.parent, n)
+    fn with_suffix(self, suf) = Path(self.parent, self.stem + suf)
+    fn with_stem(self, st) = Path(self.parent, st + self.suffix)
+    fn relative_to(self, other):
+        let o = other if isinstance(other, Path) else Path(other)
+        if o._head != self._head or self._parts[0:len(o._parts)] != o._parts:
+            raise ValueError(f"'{self._str}' is not in the subpath of '{o._str}'")
+        let r = self._parts[len(o._parts):]
+        return Path(*r) if len(r) > 0 else Path(".")
+    fn is_relative_to(self, other):
+        try:
+            self.relative_to(other)
+            return true
+        except ValueError:
+            return false
+    fn match(self, pat) = _fnm(self.name, pat) if not ("/" in pat) else _fnm(self._str, "*" + pat if not pat.startswith("/") else pat)
+
+    fn absolute(self) = self if self.is_absolute() else Path(__fs("cwd", "."), self)
+    fn resolve(self, strict=false):
+        let a = self.absolute()
+        var out = []
+        for p in a._parts:
+            if p == "..":
+                if len(out) > 0:
+                    out.pop()
+            else:
+                out.append(p)
+        let r = Path(".")
+        r._head = a._head
+        r._parts = out
+        r._str = a._head + "/".join(out)
+        return r
+    fn expanduser(self):
+        if self._str.startswith("~"):
+            return Path((_getenv("HOME") or _getenv("USERPROFILE") or "~") + self._str[1:])
+        return self
+    fn exists(self) = __fs("isfile", str(self)) or __fs("isdir", str(self))
+    fn is_file(self) = __fs("isfile", str(self))
+    fn is_dir(self) = __fs("isdir", str(self))
+    fn stat(self) = record(st_size=__fs("size", str(self)), st_mtime=__fs("mtime", str(self)))
+    fn read_text(self, encoding=none, errors=none) = read_text(str(self))
+    fn write_text(self, data, encoding=none, errors=none, newline=none):
+        write_text(str(self), data)
+        return len(data)
+    fn read_bytes(self) = __fs("readb", str(self))
+    fn write_bytes(self, data):
+        __fs("writeb", str(self), data)
+        return len(data)
+    fn mkdir(self, mode=511, parents=false, exist_ok=false):
+        if self.is_dir():
+            if not exist_ok:
+                raise FileExistsError(f"[Errno 17] File exists: '{self._str}'")
+            return
+        if not parents and not self.parent.is_dir():
+            raise FileNotFoundError(f"[Errno 2] No such file or directory: '{self._str}'")
+        __fs("mkdir", str(self))
+    fn rmdir(self):
+        __fs("rmdir", str(self))
+    fn unlink(self, missing_ok=false):
+        if not self.exists():
+            if missing_ok:
+                return
+            raise FileNotFoundError(f"[Errno 2] No such file or directory: '{self._str}'")
+        __fs("remove", str(self))
+    fn rename(self, target):
+        __fs("rename", str(self), str(target))
+        return target if isinstance(target, Path) else Path(target)
+    fn replace(self, target) = self.rename(target)
+    fn touch(self, mode=438, exist_ok=true):
+        if not self.exists():
+            __fs("writeb", str(self), b"")
+    fn iterdir(self) = [Path(self, n) for n in sorted(__fs("list", str(self)))]
+    fn glob(self, pattern):
+        var out = []
+        _glob(self, [p for p in pattern.replace("\\", "/").split("/") if p != ""], out)
+        return out
+    fn rglob(self, pattern) = self.glob("**/" + pattern)
+    fn walk(self):
+        var out = []
+        _walk(self, out)
+        return out
+    fn open(self, mode="r", encoding=none):
+        raise NotImplementedError("Path.open: read_text / write_text / read_bytes / write_bytes")
+    fn samefile(self, o) = self.resolve() == (o if isinstance(o, Path) else Path(o)).resolve()
+
+    @staticmethod
+    fn cwd() = Path(__fs("cwd", "."))
+    @staticmethod
+    fn home() = Path(_getenv("HOME") or _getenv("USERPROFILE") or "~")
+
+fn _walk(p, out):
+    var dirs = []
+    var files = []
+    for n in sorted(__fs("list", str(p))):
+        if __fs("isdir", str(Path(p, n))):
+            dirs.append(n)
+        else:
+            files.append(n)
+    out.append((p, dirs, files))
+    for d in dirs:
+        _walk(Path(p, d), out)
+
+fn _fnm(name, pat):
+    return _m(name, pat, 0, 0)
+fn _m(name, pat, i, j):
+    while j < len(pat):
+        let c = pat[j]
+        if c == "*":
+            while j < len(pat) and pat[j] == "*":
+                j += 1
+            if j == len(pat):
+                return true
+            for k in range(i, len(name) + 1):
+                if _m(name, pat, k, j):
+                    return true
+            return false
+        if i >= len(name):
+            return false
+        if c == "?" or c == name[i]:
+            i += 1
+            j += 1
+        elif c == "[":
+            let e = pat.find("]", j + 1)
+            if e < 0 or not (name[i] in pat[j + 1:e]):
+                return false
+            i += 1
+            j = e + 1
+        else:
+            return false
+    return i == len(name)
+
+fn _glob(base, parts, out):
+    if len(parts) == 0:
+        out.append(base)
+        return
+    let part = parts[0]
+    let rest = parts[1:]
+    if part == "**":
+        _glob(base, rest, out)
+        if base.is_dir():
+            for n in sorted(__fs("list", str(base))):
+                let p = Path(base, n)
+                if p.is_dir():
+                    _glob(p, parts, out)
+        return
+    if not base.is_dir():
+        return
+    for n in sorted(__fs("list", str(base))):
+        if _fnm(n, part):
+            let p = Path(base, n)
+            if len(rest) == 0 or p.is_dir():
+                _glob(p, rest, out)
+
+fn PurePath(*s) = Path(*s)
+fn PosixPath(*s) = Path(*s)
+fn WindowsPath(*s) = Path(*s)
+fn PurePosixPath(*s) = Path(*s)
+fn PureWindowsPath(*s) = Path(*s)

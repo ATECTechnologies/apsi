@@ -325,6 +325,11 @@
     - zstd 26/26 and libwebp 125/125 (both need the assembly above)
     - brotli 12/12
     - mbedtls 105/110: the rest need settings from Godot's own build
+- **Python libraries in native programs** go through a bridge. `pyimport("any_library")` starts a Python process
+  beside the program. Values come back as Apsi values, and other objects come back as handles that act like the
+  objects themselves, so the program stays Apsi and only the library runs in Python (docs/NATIVE.md). Needs Python
+  and `--allow-ffi`. New runtime calls `__rt_spawn`, `__rt_write`, `__rt_readline` and `__rt_kill` start a helper
+  with both pipes.
 - Converted Python programs built natively now get Apsi's own `subprocess`, `shutil`, `glob`, `fnmatch`, `platform`,
   `shlex`, `tempfile`, `uuid` and `argparse`, written in Apsi, so they no longer need Python for these modules.
   Test programs that use every one of them print the same as Python.

@@ -287,3 +287,113 @@ BI(tb_rt_run) {               /* a short helper process (ffprobe, ffmpeg -list_d
     a_ntmp = sp;
     return out;
 }
+
+/* a long-running helper process with both pipes (the Python bridge of pyimport in native programs):
+     __rt_spawn(args) -> handle (-1: it did not start)   its standard error stays the program's
+     __rt_write(handle, text)    __rt_readline(handle) -> the next line (without "\n"), none at the end
+     __rt_kill(handle) */
+#define RT_PROCS 8
+typedef struct {
+    int used;
+#ifdef _WIN32
+    HANDLE proc, rd, wr;
+#else
+    pid_t pid; int rd, wr;
+#endif
+    char *buf; size_t len, cap;
+} RtProc;
+static RtProc rt_procs[RT_PROCS];
+BI(tb_rt_spawn) {
+    UNUSED;
+    a_need(A_PERM_FFI, "pyimport() of a Python library in a native program (runs Python)");
+    int k = -1; for (int i = 0; i < RT_PROCS; i++) if (!rt_procs[i].used) { k = i; break; }
+    if (k < 0) a_error("RuntimeError", "too many helper processes");
+    int argc_; char **argv = rt_argv(a[0], &argc_);
+    RtProc *c = &rt_procs[k]; memset(c, 0, sizeof *c);
+    int ok = 0;
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE or_, ow, ir, iw;
+    if (CreatePipe(&or_, &ow, &sa, 1 << 20)) {
+        if (CreatePipe(&ir, &iw, &sa, 1 << 20)) {
+            SetHandleInformation(or_, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(iw, HANDLE_FLAG_INHERIT, 0);
+            STARTUPINFOA si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof si); si.cb = sizeof si;
+            si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = ow; si.hStdInput = ir; si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+            char *cmd = rt_cmdline(argv, argc_);
+            ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi) ? 1 : 0;
+            free(cmd); CloseHandle(ow); CloseHandle(ir);
+            if (ok) { CloseHandle(pi.hThread); c->proc = pi.hProcess; c->rd = or_; c->wr = iw; }
+            else { CloseHandle(or_); CloseHandle(iw); }
+        } else { CloseHandle(or_); CloseHandle(ow); }
+    }
+#else
+    int po[2], pin[2];
+    if (pipe(po) == 0) {
+        if (pipe(pin) == 0) {
+            posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+            posix_spawn_file_actions_adddup2(&fa, po[1], 1); posix_spawn_file_actions_adddup2(&fa, pin[0], 0);
+            posix_spawn_file_actions_addclose(&fa, po[0]); posix_spawn_file_actions_addclose(&fa, pin[1]);
+            int rc = posix_spawnp(&c->pid, argv[0], &fa, NULL, argv, environ);
+            posix_spawn_file_actions_destroy(&fa);
+            close(po[1]); close(pin[0]);
+            if (rc == 0) { ok = 1; c->rd = po[0]; c->wr = pin[1]; } else { close(po[0]); close(pin[1]); }
+        } else { close(po[0]); close(po[1]); }
+    }
+#endif
+    rt_argv_free(argv, argc_);
+    if (!ok) return a_int(-1);
+    c->used = 1;
+    return a_int(k);
+}
+static RtProc *rt_proc(AV h) {
+    int k = h.t == T_INT ? (int)h.i : -1;
+    if (k < 0 || k >= RT_PROCS || !rt_procs[k].used) a_error("ValueError", "not a running helper process");
+    return &rt_procs[k];
+}
+BI(tb_rt_write) {
+    UNUSED;
+    RtProc *c = rt_proc(a[0]); AV t = a_is(a[1], O_STR) || a_is(a[1], O_BYTES) ? a[1] : a_to_str(a[1]);
+    const char *p = STR(t)->s; size_t n_ = (size_t)STR(t)->len;
+    while (n_) {
+#ifdef _WIN32
+        DWORD k = 0; if (!WriteFile(c->wr, p, (DWORD)(n_ > (1u << 30) ? (1u << 30) : n_), &k, NULL) || k == 0) a_error("BrokenPipeError", "the helper process has ended");
+#else
+        ssize_t k = write(c->wr, p, n_); if (k < 0 && errno == EINTR) continue; if (k <= 0) a_error("BrokenPipeError", "the helper process has ended");
+#endif
+        p += k; n_ -= (size_t)k;
+    }
+    return A_NONE;
+}
+BI(tb_rt_readline) {
+    UNUSED;
+    RtProc *c = rt_proc(a[0]);
+    for (;;) {
+        for (size_t i = 0; i < c->len; i++) if (c->buf[i] == '\n') {
+            AV r = a_strn(c->buf, (int64_t)i);
+            memmove(c->buf, c->buf + i + 1, c->len - i - 1); c->len -= i + 1;
+            return r;
+        }
+        if (c->len + 65536 > c->cap) { c->cap = c->cap ? c->cap * 2 : 131072; c->buf = (char *)realloc(c->buf, c->cap); }
+#ifdef _WIN32
+        DWORD k = 0; if (!ReadFile(c->rd, c->buf + c->len, 65536, &k, NULL) || k == 0) break;
+#else
+        ssize_t k = read(c->rd, c->buf + c->len, 65536); if (k < 0 && errno == EINTR) continue; if (k <= 0) break;
+#endif
+        c->len += (size_t)k;
+    }
+    if (c->len) { AV r = a_strn(c->buf, (int64_t)c->len); c->len = 0; return r; }
+    return A_NONE;
+}
+BI(tb_rt_kill) {
+    UNUSED;
+    if (a[0].t != T_INT || a[0].i < 0 || a[0].i >= RT_PROCS || !rt_procs[a[0].i].used) return A_NONE;
+    RtProc *c = &rt_procs[a[0].i];
+#ifdef _WIN32
+    CloseHandle(c->wr); WaitForSingleObject(c->proc, 2000); TerminateProcess(c->proc, 0); CloseHandle(c->rd); CloseHandle(c->proc);
+#else
+    close(c->wr); int st = 0; if (waitpid(c->pid, &st, WNOHANG) == 0) { usleep(200000); if (waitpid(c->pid, &st, WNOHANG) == 0) { kill(c->pid, SIGTERM); waitpid(c->pid, &st, 0); } }
+    close(c->rd);
+#endif
+    free(c->buf); c->used = 0;
+    return A_NONE;
+}

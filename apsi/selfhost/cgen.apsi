@@ -88,7 +88,7 @@ let PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/c
                  "contextlib": "_py/contextlib", "hashlib": "_py/hashlib",
                  "subprocess": "_py/subprocess", "shutil": "_py/shutil", "glob": "_py/glob", "fnmatch": "_py/fnmatch",
                  "platform": "_py/platform", "shlex": "_py/shlex", "tempfile": "_py/tempfile", "uuid": "_py/uuid",
-                 "argparse": "_py/argparse"}
+                 "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge"}
 
 let FFI = {
     "f64": ["double", "a_c_f64({})", "a_float({})"], "f32": ["float", "(float)a_c_f64({})", "a_float({})"],
@@ -3265,6 +3265,19 @@ fn e_call_inner(e):
             emit(f"{{ AV it[] = {{{joined}}}; {t} = a_tuple({len(vals)}, it); }}")
             return t
         return module_obj(modname, [[n, gload_of(n, mid)] for n in lm[2]])
+    if fid != none and (fid == "pyimport" or fid == "pyfrom") and not (fid in G_mod_scope["bound_set"]) and len(args) == (1 if fid == "pyimport" else 2) and all([K(x, "Str") for x in args]):
+        let what = py_repr_str(F(args[0], 0))
+        G_py_needed.append(f"{fid}({what})")
+        let vals = [hold(expr(x)) for x in args]
+        let r = resolve_use(mk0("Use", ["_bridge", none, none, true]))
+        let lm = local_module(r[1])
+        let mid = lm[0]
+        mod_init(mid, lm[1])
+        let bfn = "py_import" if fid == "pyimport" else "py_from"
+        let fv = hold(gload_of(bfn, mid))
+        let t = tmp()
+        emit(f"{{ AV it[] = {{{', '.join(vals)}}}; {t} = a_call({fv}, {len(vals)}, it, NULL); }}")
+        return t
     if fid != none and fid in ("pyimport", "pyfrom", "pymodule", "pystar") and not (fid in G_mod_scope["bound_set"]):
         let what = py_repr_str(F(args[0], 0)) if len(args) > 0 and K(args[0], "Str") else "'a module'"
         for x in args:
