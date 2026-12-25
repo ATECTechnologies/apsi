@@ -220,8 +220,9 @@ a time (`lib/_py/_bridge.apsi`).
   arguments, indexing, `len`, iteration, `str`, arithmetic, comparisons and `with`.
 - The program stays Apsi; only the library runs in Python.
 - It needs Python on the machine (`APSI_PYTHON`, else `python3` / `python` on the PATH) and `--allow-ffi`.
-- The modules Apsi has its own version of never use the bridge: math, json, re, os, sys, subprocess, shutil, glob,
-  pathlib, argparse and the others in "Programs converted from Python".
+- The modules Apsi has its own version of use the bridge only for a name that version lacks (`math.comb`, say):
+  that one name comes from Python, and the rest of the module stays native. math, json, re, os, sys, signal,
+  subprocess, shutil, glob, pathlib, argparse and the others in "Programs converted from Python" are Apsi's own.
 - `apsi run` still gives such a program to the Python host, where the library runs in the same process.
 
 ```apsi

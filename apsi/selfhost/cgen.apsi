@@ -1429,6 +1429,7 @@ fn import_names(s):
 
 var G_import_chain = []
 var G_uses_mo = false
+var G_cyclic = {}      # files imported again while they were still being compiled (an import cycle)
 
 fn s_import(s):
     let path = import_path(s)
@@ -1441,10 +1442,11 @@ fn s_import(s):
     if len(G_import_chain) == 0 or G_import_chain[0] != none:
         chain = [abspath(G_filename)] + chain
     if path in chain:
-        let loop = chain[chain.index(path):] + [path]
-        G_import_chain = saved
-        raise NativeError("circular import: " + " -> ".join([basename(p) for p in loop]) + "; move the shared code into a third file that both import", s)
-    G_import_chain = G_import_chain + [path]
+        # an import cycle, as Python allows: the module is the one still starting (its names bound so far);
+        # its module object gets the rest once its body has run (below, where it was first imported)
+        G_cyclic[path] = true
+    else:
+        G_import_chain = G_import_chain + [path]
     var lm = none
     try:
         lm = local_module(path)
@@ -1453,6 +1455,12 @@ fn s_import(s):
     let mid = lm[0]
     let pub = lm[2]
     mod_init(mid, lm[1])
+    if path in G_cyclic and not (path in chain):
+        let cnames = module_names(path)
+        G_uses_mo = true
+        let carr = ", ".join([cstr(n) for n in cnames]) if len(cnames) > 0 else "NULL"
+        let cslots = ", ".join([f"G[{gslot(n, mid)}]" for n in cnames]) if len(cnames) > 0 else "A_NONE"
+        emit(f"if (MO[{mid}].t == T_OBJ) {{ static const char *nm[] = {{{carr}}}; a_module_fill(MO[{mid}], {len(cnames)}, nm, (AV[]){{{cslots}}}); }}")
     let vals = [[n, gload_of(n, mid)] for n in pub]     # (the public names' slots first, as the reference)
     let names = F(s, 2)
     let alias = F(s, 1)
@@ -2949,7 +2957,10 @@ fn e_name(e):
             return k_str("__main__")
         return k_str(splitext_root(basename(G_mod_info[G_mod_id][0])))
     if F(e, 0) == "__file__" and not ("__file__" in G_mod_scope["bound_set"]) and where_("__file__")[0] in ("builtin", "global"):
-        # the module's source file, as Python's __file__ (where it was when the program was built)
+        # the main module: the program's own file where it runs (Python's __main__.__file__ is absolute);
+        # a module it imports: its source file where it was when the program was built
+        if G_mod_id == 0 or G_mod_id == none:
+            return hold("a_exe_path()")
         return k_str(abspath(G_filename if G_mod_id == 0 or G_mod_id == none else G_mod_info[G_mod_id][0]))
     return load(F(e, 0), e)
 
@@ -3607,6 +3618,7 @@ fn compile_c(src, filename, aot, typed=false):
     G_py_mods = {}
     G_import_chain = []
     G_uses_mo = false
+    G_cyclic = {}
     G_n_mods = 0
     G_stmt_pos = none
     G_for_tpos = none

@@ -159,7 +159,7 @@ fn _dec(v):
                 d[_dec(kv[0])] = _dec(kv[1])
             return d
         if "__b" in v:
-            return __b64dec(v["__b"])
+            return __b64dec(v["__b"], "raw")
         if "__f" in v:
             return float(v["__f"])
         var d = {}

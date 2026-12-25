@@ -13,13 +13,61 @@ let byteorder = "little"
 class _Stream:
     fn __init__(self, err):
         self.err = err
+        self.encoding = "utf-8"
     fn write(self, s):
         if self.err:
             write_err(s)
         else:
             write_out(s)
         return len(s)
+    fn writelines(self, lines):
+        for l in lines:
+            self.write(l)
     fn flush(self):
         pass
+    fn isatty(self) = __isatty(2 if self.err else 1)
+    fn fileno(self) = 2 if self.err else 1
+    fn readable(self) = false
+    fn writable(self) = true
 let stdout = _Stream(false)
 let stderr = _Stream(true)
+let __stdout__ = stdout
+let __stderr__ = stderr
+
+class _Stdin:
+    fn readline(self):
+        try:
+            return input() + "\n"
+        except EOFError:
+            return ""
+    fn read(self):
+        var out = []
+        while true:
+            let l = self.readline()
+            if l == "":
+                break
+            out.append(l)
+        return "".join(out)
+    fn readlines(self):
+        var out = []
+        while true:
+            let l = self.readline()
+            if l == "":
+                break
+            out.append(l)
+        return out
+    fn __iter__(self) = iter(self.readlines())
+    fn isatty(self) = __isatty(0)
+    fn fileno(self) = 0
+let stdin = _Stdin()
+let __stdin__ = stdin
+let executable = __argv(true)[0] if len(__argv(true)) > 0 else ""
+fn getdefaultencoding() = "utf-8"
+fn getfilesystemencoding() = "utf-8"
+fn intern(s) = s
+# a native program has its modules built in: sys.path is kept for programs that change it, and finds nothing
+var path = [__fs("cwd", ".")]
+var modules = {}
+let prefix = ""
+let exec_prefix = ""
+let implementation_name = "apsi"

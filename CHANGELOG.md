@@ -337,6 +337,14 @@
 - Native `os` adds `getpid`, `kill`, `stat`, `walk` (a generator, as Python's), `rmdir`, `path.getatime`,
   `path.getctime` and `path.commonpath`. A new native `signal` holds the signal numbers and handlers.
 - A `SystemExit` nobody catches ends a native program with its code, as Python does, instead of printing an error.
+- Native programs: an import cycle works as in Python (each module sees the other's names bound so far, and the
+  rest once it has run); `getattr` / `hasattr` use the class's `__getattr__`; `str.maketrans`, `str.translate`
+  and `dict.fromkeys`; `list[int]`, `set[str]()` and `C[T]` as type hints; `sys.stdout.isatty()`, `sys.stdin`,
+  `sys.path`; `__file__` of the main module is the running program's own file; `re.RegexFlag`.
+- Bytes that a Python library returns through the bridge stay bytes (they came back as text).
+- godot-master's `tests/python_build/validate_builders.py` (its GLES3 and RD shader builders, with `methods.py`
+  through the bridge for zlib) built natively writes the same headers as Python, byte for byte, and
+  `validate_includes.py` fixes the same includes.
 - godot-master's `header_guards.py`, `file_format.py`, `copyright_headers.py`, `purge_cache.py` and `check_ci_log.py`,
   converted and built natively, change the same files and print the same as Python in our test folders.
 - Converted Python programs built natively now get Apsi's own `subprocess`, `shutil`, `glob`, `fnmatch`, `platform`,

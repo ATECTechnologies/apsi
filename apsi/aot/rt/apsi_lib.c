@@ -1929,12 +1929,13 @@ BI(lb_localtime) {
     } else { size_t k = strftime(b, sizeof b, "%Y-%m-%d %H:%M:%S", &tmv); snprintf(b + k, sizeof b - k, ".%03d", ms); }
     return a_str(b);
 }
-BI(lb_isatty) {
-    (void)self; (void)kw; (void)n; (void)a;
+BI(lb_isatty) {                       /* __isatty() is standard error; __isatty(fd) the given one */
+    (void)self; (void)kw;
+    int fd = n > 0 && a[0].t == T_INT ? (int)a[0].i : 2;
 #ifdef _WIN32
-    return a_bool(_isatty(2));
+    return a_bool(_isatty(fd));
 #else
-    return a_bool(isatty(2));
+    return a_bool(isatty(fd));
 #endif
 }
 /* ------------------------------------------------------------------ numeric formats (use precision)

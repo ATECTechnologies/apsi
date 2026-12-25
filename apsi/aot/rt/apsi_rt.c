@@ -2263,6 +2263,17 @@ AV a_getitem_x(AV o, AV i) {
         }
         break;
     }
+    case O_BUILTIN: {                    /* list[int], set[str], dict[str, int]: a type hint, the type itself */
+        static const char *gen[] = {"list", "dict", "set", "frozenset", "tuple", "type", "str", "int", "float", "bool", "bytes", NULL};
+        const char *nm = ((ABuiltin *)o.o)->name;
+        for (int k = 0; nm && gen[k]; k++) if (!strcmp(nm, gen[k])) return o;
+        break;
+    }
+    case O_CLASS: {                      /* C[int]: __class_getitem__, or the class itself (a generic's hint) */
+        AV f = class_lookup((AClass *)o.o, "__class_getitem__");
+        if (f.t != 255) { AV ca[2] = {o, i}; return a_call(f, 2, ca, NULL); }
+        return o;
+    }
     default: break;
     }
     a_error("TypeError", "'%s' object is not subscriptable", tname(o));
@@ -2722,6 +2733,8 @@ static int class_has_descr(AClass *c) {                        /* any property /
     A_EACH_CLASS(x, c) if (!any) for (int64_t i = 0; i < x->attrs->nent; i++) if (x->attrs->e[i].used && descr_kind(x->attrs->e[i].v)) { any = 1; break; }
     c->has_descr = any ? 1 : -1; return any;
 }
+static A_CC AV b_str_maketrans(int n, AV *a, ADict *kw, AV self);
+static A_CC AV b_dict_fromkeys(int n, AV *a, ADict *kw, AV self);
 AV a_getattr(AV o, const char *name) {
     if (a_is(o, O_INST) && !strcmp(name, "__class__")) return a_obj(((AInst *)o.o)->cls);
     if (a_is(o, O_INST) && !strcmp(name, "__dict__") && class_lookup(((AInst *)o.o)->cls, "__dict__").t == 255)
@@ -2733,6 +2746,8 @@ AV a_getattr(AV o, const char *name) {
         const char *bn = ((ABuiltin *)o.o)->name;
         if (!strcmp(bn, "int") && !strcmp(name, "from_bytes")) return a_builtin("from_bytes", b_int_from_bytes, A_NONE);
         if (!strcmp(bn, "float") && !strcmp(name, "fromhex")) return a_builtin("fromhex", b_float_fromhex, A_NONE);
+        if (!strcmp(bn, "str") && !strcmp(name, "maketrans")) return a_builtin("maketrans", b_str_maketrans, A_NONE);
+        if (!strcmp(bn, "dict") && !strcmp(name, "fromkeys")) return a_builtin("fromkeys", b_dict_fromkeys, A_NONE);
         if (!strcmp(bn, "str") || !strcmp(bn, "list") || !strcmp(bn, "dict") || !strcmp(bn, "set") || !strcmp(bn, "bytes") || !strcmp(bn, "tuple") || !strcmp(bn, "int") || !strcmp(bn, "float"))
             return a_builtin(name, b_unbound, a_str(name));
     }
@@ -2804,7 +2819,7 @@ static int edit_distance(const char *a, const char *b) {
 static const char *str_methods[] = {"upper", "lower", "strip", "lstrip", "rstrip", "split", "rsplit", "join", "replace", "startswith",
     "endswith", "find", "rfind", "index", "rindex", "count", "isdigit", "isalpha", "isascii", "isspace", "isalnum", "isupper", "islower",
     "title", "capitalize", "swapcase", "ljust", "rjust", "center", "zfill", "partition", "rpartition", "splitlines",
-    "removeprefix", "removesuffix", "casefold", "expandtabs", NULL};
+    "removeprefix", "removesuffix", "casefold", "expandtabs", "translate", NULL};
 static const char *list_methods[] = {"append", "extend", "pop", "insert", "index", "count", "remove", "reverse", "sort", "clear", "copy", NULL};
 static const char *dict_methods[] = {"get", "keys", "values", "items", "pop", "popitem", "setdefault", "update", "clear", "copy", NULL};
 static const char *set_methods[] = {"add", "discard", "remove", "clear", "copy", "union", "intersection", "difference",
@@ -3514,6 +3529,51 @@ static void utf8_put(SB *b, uint32_t c) {
     else { t[0] = (char)(0xF0 | (c >> 18)); t[1] = (char)(0x80 | ((c >> 12) & 0x3F)); t[2] = (char)(0x80 | ((c >> 6) & 0x3F)); t[3] = (char)(0x80 | (c & 0x3F)); k = 4; }
     sb_put(b, t, k);
 }
+/* str.translate(table) and str.maketrans(...), as Python's: the table maps code points to a str, a code point or None */
+static A_CC AV m_str_translate(int n, AV *a, ADict *kw, AV s) {
+    (void)kw; if (n < 1) a_error("TypeError", "translate() takes exactly one argument (0 given)");
+    AStr *x = STR(s); SB b = {0}; int64_t i = 0;
+    while (i < x->len) {
+        uint32_t cp; int k = utf8_dec((const unsigned char *)x->s + i, x->len - i, &cp);
+        AV r; int found = 0;
+        if (a_is(a[0], O_DICT)) found = a_dict_get(DICT(a[0]), a_int(cp), &r);
+        else { AV key = a_int(cp); AHandler h; if (!A_TRY(h)) { r = a_getitem(a[0], key); a_handler = h.prev; found = 1; } }
+        if (!found) sb_put(&b, x->s + i, k);
+        else if (r.t == T_NONE) {}
+        else if (r.t == T_INT) utf8_put(&b, (uint32_t)r.i);
+        else { AStr *t = STR(a_to_str(r)); sb_put(&b, t->s, t->len); }
+        i += k;
+    }
+    return sb_done(&b);
+}
+static A_CC AV b_str_maketrans(int n, AV *a, ADict *kw, AV self) {
+    (void)kw; (void)self; AV d = a_dict(); int sp = a_ntmp; A_PUSH(d);
+    if (n == 1) {
+        if (!a_is(a[0], O_DICT)) a_error("TypeError", "if you give only one argument to maketrans it must be a dict");
+        ADict *src = DICT(a[0]);
+        for (int64_t i = 0; i < src->nent; i++) if (src->e[i].used) {
+            AV k = src->e[i].k;
+            if (a_is(k, O_STR)) { uint32_t cp; if (STR(k)->nchars != 1) a_error("ValueError", "string keys in translate table must be of length 1"); utf8_dec((const unsigned char *)STR(k)->s, STR(k)->len, &cp); k = a_int(cp); }
+            a_dict_set(DICT(d), k, src->e[i].v);
+        }
+    } else if (n >= 2) {
+        AStr *x = STR(a[0]), *y = STR(a[1]);
+        if (x->nchars != y->nchars) a_error("ValueError", "the first two maketrans arguments must have equal length");
+        int64_t i = 0, j = 0;
+        while (i < x->len) {
+            uint32_t c1, c2; int k1 = utf8_dec((const unsigned char *)x->s + i, x->len - i, &c1), k2 = utf8_dec((const unsigned char *)y->s + j, y->len - j, &c2);
+            a_dict_set(DICT(d), a_int(c1), a_int(c2)); i += k1; j += k2;
+        }
+        if (n > 2) { AStr *z = STR(a[2]); i = 0; while (i < z->len) { uint32_t c; int k = utf8_dec((const unsigned char *)z->s + i, z->len - i, &c); a_dict_set(DICT(d), a_int(c), A_NONE); i += k; } }
+    }
+    a_ntmp = sp; return d;
+}
+static A_CC AV b_dict_fromkeys(int n, AV *a, ADict *kw, AV self) {     /* dict.fromkeys(keys, value=None) */
+    (void)kw; (void)self; AV d = a_dict(); int sp = a_ntmp; A_PUSH(d);
+    AV v = n > 1 ? a[1] : A_NONE, it = a_iter(a[0]), k; A_PUSH(it);
+    while (a_next(it, &k)) a_dict_set(DICT(d), k, v);
+    a_ntmp = sp; return d;
+}
 static int cased_cp(uint32_t c) {
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return 1;
     return c >= 0x80 && (case_find(case_lower, case_lower_n, c) || case_find(case_upper, case_upper_n, c));
@@ -4091,6 +4151,7 @@ static AV method_of(AV o, const char *name) {
         M("center", m_str_center); M("zfill", m_str_zfill); M("partition", m_str_partition); M("rpartition", m_str_rpartition);
         M("splitlines", m_str_splitlines); M("rsplit", m_str_rsplit); M("removeprefix", m_str_removeprefix);
         M("removesuffix", m_str_removesuffix); M("casefold", m_str_lower); M("expandtabs", m_str_expandtabs);
+        M("translate", m_str_translate); M("maketrans", b_str_maketrans);
         break;
     case O_LIST:
         M("append", m_list_append); M("extend", m_list_extend); M("pop", m_list_pop); M("insert", m_list_insert);
@@ -4900,6 +4961,27 @@ static int ncpu(void) { SYSTEM_INFO si; GetSystemInfo(&si); return (int)si.dwNum
 static int ncpu(void) { long n = sysconf(_SC_NPROCESSORS_ONLN); return n > 0 ? (int)n : 1; }
 #endif
 #include <time.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+/* the running program's own file, as an absolute path: Python's __file__ of the main module in a native program */
+extern char **a_argv;
+AV a_exe_path(void) {
+    static char buf[4096]; static int done = 0;
+    if (!done) {
+        done = 1; buf[0] = 0;
+#ifdef _WIN32
+        DWORD k = GetModuleFileNameA(NULL, buf, sizeof buf); if (k == 0 || k >= sizeof buf) buf[0] = 0;
+#elif defined(__APPLE__)
+        uint32_t sz = sizeof buf; char tmp[4096];
+        if (!_NSGetExecutablePath(tmp, &sz) && !realpath(tmp, buf)) snprintf(buf, sizeof buf, "%s", tmp);
+#else
+        ssize_t k = readlink("/proc/self/exe", buf, sizeof buf - 1); buf[k > 0 ? k : 0] = 0;
+#endif
+        if (!buf[0] && a_argv && a_argv[0]) { if (!realpath(a_argv[0], buf)) snprintf(buf, sizeof buf, "%s", a_argv[0]); }
+    }
+    return a_str(buf);
+}
 static A_CC AV b_cpu_threads(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; return a_int(ncpu()); }
 static A_CC AV b_clock(int n, AV *a, ADict *kw, AV self) {
     (void)n; (void)a; (void)kw; (void)self;
@@ -5000,8 +5082,25 @@ static A_CC AV b_oct(int n, AV *a, ADict *kw, AV self) {
 static A_CC AV b_bin(int n, AV *a, ADict *kw, AV self) {
     if (a_is(a[0], O_BIG)) return big_radix(a[0], 2, "0b"); (void)n; (void)kw; (void)self; AV s = a_format(a_int(a[0].i < 0 ? -a[0].i : a[0].i), "b"); SB b = {0}; sb_puts(&b, a[0].i < 0 ? "-0b" : "0b"); sb_put(&b, STR(s)->s, STR(s)->len); return sb_done(&b); }
 static A_CC AV b_callable(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_bool(a[0].t == T_OBJ && (a[0].o->kind == O_FUNC || a[0].o->kind == O_BUILTIN || a[0].o->kind == O_BOUND || a[0].o->kind == O_CLASS)); }
-static A_CC AV b_getattr(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV v = a_getattr(a[0], STR(a_to_str(a[1]))->s); if (v.t == 255) { if (n > 2) return a[2]; a_error("AttributeError", "'%s' object has no attribute '%s'", tname(a[0]), STR(a[1])->s); } return v; }
-static A_CC AV b_hasattr(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_bool(a_getattr(a[0], STR(a_to_str(a[1]))->s).t != 255); }
+static int exc_is_attr_error(AV e) {
+    if (!a_is(e, O_INST)) return 0;
+    A_EACH_CLASS(c, ((AInst *)e.o)->cls) if (!strcmp(c->name->s, "AttributeError")) return 1;
+    return 0;
+}
+/* getattr(o, name[, default]) and hasattr: as o.name, the class's __getattr__ included (an AttributeError from it:
+   the default, or false) */
+static AV getattr_or_missing(AV o, const char *name) {
+    AV v = a_getattr(o, name);
+    if (v.t != 255 || !a_is(o, O_INST) || !strcmp(name, "__getattr__")) return v;
+    AV f = inst_method(o, "__getattr__");
+    if (f.t == 255) return v;
+    AV k = a_str(name); AHandler h;
+    if (!A_TRY(h)) { v = a_call(f, 1, &k, NULL); a_handler = h.prev; return v; }
+    if (exc_is_attr_error(a_exc)) { AV miss; miss.tw = 255; miss.i = 0; return miss; }
+    a_raise(a_exc);
+}
+static A_CC AV b_getattr(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV v = getattr_or_missing(a[0], STR(a_to_str(a[1]))->s); if (v.t == 255) { if (n > 2) return a[2]; a_error("AttributeError", "'%s' object has no attribute '%s'", tname(a[0]), STR(a[1])->s); } return v; }
+static A_CC AV b_hasattr(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_bool(getattr_or_missing(a[0], STR(a_to_str(a[1]))->s).t != 255); }
 static A_CC AV b_setattr(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; a_setattr(a[0], STR(a_to_str(a[1]))->s, a[2]); return A_NONE; }
 static A_CC AV b_iter(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_iter(a[0]); }
 static A_CC AV b_next(int n, AV *a, ADict *kw, AV self) {

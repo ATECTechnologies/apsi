@@ -886,6 +886,7 @@ class CGen:
     def __init__(self, filename="<program>", source=""):
         self.filename = filename
         self.import_chain = []   # files of `import "file"` being compiled, innermost last
+        self.cyclic = set()      # files imported again while they were still being compiled (an import cycle)
         self.uses_mo = False     # an `import "file" as m`: the program keeps module objects (MO)
         self.py_mods = {}        # name -> (module, its names) of `let name = pyimport("m")` with a native stand-in
         self.source = source
@@ -1050,17 +1051,24 @@ class CGen:
             self.import_chain = [None]
         chain = ([os.path.abspath(self.filename)] if self.import_chain[:1] != [None] else []) + \
             [p for p in self.import_chain if p]
-        if path in chain:                                   # (as the Python host says it)
-            loop = chain[chain.index(path):] + [path]
-            self.import_chain = saved
-            raise NativeError("circular import: " + " -> ".join(os.path.basename(p) for p in loop)
-                              + "; move the shared code into a third file that both import", s)
-        self.import_chain = self.import_chain + [path]
+        if path in chain:
+            # an import cycle, as Python allows: the module is the one still starting (its names bound so far);
+            # its module object gets the rest once its body has run (below, where it was first imported)
+            self.cyclic.add(path)
+        else:
+            self.import_chain = self.import_chain + [path]
         try:
             mid, cname, pub = self.local_module(path)
         finally:
             self.import_chain = saved
         self.emit(f"if (!M[{mid}]) {{ M[{mid}] = 1; {cname}(NULL, 0, NULL, NULL); }}")
+        if path in self.cyclic and path not in chain:
+            names = self.module_names(path)
+            self.uses_mo = True
+            arr = ", ".join(cstr(n) for n in names) or "NULL"
+            slots = ", ".join(f"G[{self.gslot(n, mid)}]" for n in names) or "A_NONE"
+            self.emit(f"if (MO[{mid}].t == T_OBJ) {{ static const char *nm[] = {{{arr}}}; "
+                      f"a_module_fill(MO[{mid}], {len(names)}, nm, (AV[]){{{slots}}}); }}")
         vals = [(n, f"a_gload(G[{self.gslot(n, mid)}], {cstr(n)})") for n in pub]
         if s.names is not None:
             every = self.module_names(path)
@@ -2674,7 +2682,10 @@ finally:
         if e.id == "__name__" and self.where("__name__")[0] in ("builtin", "global") and "__name__" not in self.mod_scope.bound:
             return self.k_str("__main__" if self.mod_id in (0, None) else os.path.splitext(os.path.basename(self.mod_info[self.mod_id][0]))[0])
         if e.id == "__file__" and "__file__" not in self.mod_scope.bound and self.where("__file__")[0] in ("builtin", "global"):
-            # the module's source file, as Python's __file__ (where it was when the program was built)
+            # the main module: the program's own file where it runs (Python's __main__.__file__ is absolute);
+            # a module it imports: its source file where it was when the program was built
+            if self.mod_id in (0, None):
+                return self.hold("a_exe_path()")
             path = self.filename if self.mod_id in (0, None) else self.mod_info[self.mod_id][0]
             return self.k_str(os.path.abspath(path))
         return self.load(e.id, e)

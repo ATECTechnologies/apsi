@@ -14,6 +14,24 @@ let UNICODE = 32
 let NOFLAG = 0
 let error = ValueError
 
+class _RegexFlag:
+    # re.RegexFlag.MULTILINE and the rest, as Python's enum of the flags (plain ints here)
+    fn __init__(self):
+        self.NOFLAG = 0
+        self.IGNORECASE = 2
+        self.I = 2
+        self.MULTILINE = 8
+        self.M = 8
+        self.DOTALL = 16
+        self.S = 16
+        self.UNICODE = 32
+        self.U = 32
+        self.VERBOSE = 64
+        self.X = 64
+        self.ASCII = 256
+        self.A = 256
+let RegexFlag = _RegexFlag()
+
 fn _pat_of(p) = p.pattern if isinstance(p, Pattern) else p
 fn _flags_of(p, flags) = (p.flags | flags) if isinstance(p, Pattern) else flags
 
