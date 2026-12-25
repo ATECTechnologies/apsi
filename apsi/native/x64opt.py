@@ -3023,6 +3023,39 @@ def scalarize_phis(f):
 _ROTL = os.environ.get("APSI_X64_ROTL", "1") == "1"
 
 
+_NARROW = os.environ.get("APSI_X64_NARROW_CMP", "1") == "1"
+
+
+def narrow_cmps(f):
+    """x == c / x != c on a value widened from 8 or 16 bits (a char read and compared, as C does): the compare on
+    the narrow value (one cmp of a byte; the widening goes when nothing else uses it)"""
+    if not _NARROW:
+        return False
+    done = False
+    for b in f.blocks:
+        for i in b.instructions:
+            if i.opname != "icmp" or getattr(i, "op", None) not in ("==", "!=", "eq", "ne"):
+                continue
+            x, y = i.operands
+            if const_int(x) is not None and getattr(y, "opname", None) in ("sext", "zext"):
+                x, y = y, x
+            if getattr(x, "opname", None) not in ("sext", "zext"):
+                continue
+            c = const_int(y)
+            src = x.operands[0]
+            if c is None or _tn(src.type) != "IntType" or src.type.width not in (8, 16) or \
+                    _tn(x.type) != "IntType":
+                continue
+            w, W = src.type.width, x.type.width
+            v = sx(c, W) if x.opname == "sext" else c
+            lo, hi = (-(1 << (w - 1)), (1 << (w - 1)) - 1) if x.opname == "sext" else (0, (1 << w) - 1)
+            if not (lo <= v <= hi):
+                continue
+            i.operands = [src, mk_int(src.type, v)]
+            done = True
+    return done
+
+
 def rotates(f):
     """(x << c) | (x >> (w - c)) (and with the two sides the other way round, or ^ / + for |): one rotate,
     "rotl" x, c; the shifts are left to dead-code removal"""
@@ -3063,6 +3096,7 @@ def optimize(f, bodies=None, skip_extra=None, quick=False):
         scale_gep(f)
         gvn(f)
         rotates(f)
+        narrow_cmps(f)
         simplify(f)
         for b in f.blocks:
             for i in b.instructions:
@@ -3128,6 +3162,7 @@ def optimize(f, bodies=None, skip_extra=None, quick=False):
         f.optional_done.add("tail_dup")
         simplify(f)
     rotates(f)
+    narrow_cmps(f)
     simplify(f)
     if os.environ.get("APSI_X64_HOISTC", "1") != "0" and "hoist_consts" not in skip and hoist_consts(f):
         f.optional_done.add("hoist_consts")

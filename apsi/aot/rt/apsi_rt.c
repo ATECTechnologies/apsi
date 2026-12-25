@@ -459,7 +459,8 @@ void a_dict_set(ADict *d, AV k, AV v) {
     d->e[i].k = k; d->e[i].v = v; d->e[i].hash = h; d->e[i].used = 1;
     d->idx[slot] = (int32_t)i; d->len++;
 }
-static inline uint64_t hash_of(AV k) {          /* a string's hash is kept in it */
+static inline uint64_t hash_of(AV k) {          /* a string's hash is kept in it; an Int is its own (no call) */
+    if (k.t == T_INT || k.t == T_BOOL) return (uint64_t)k.i;
     if (k.t == T_OBJ && k.o->kind == O_STR && ((AStr *)k.o)->hash) return ((AStr *)k.o)->hash;
     return a_hash(k);
 }

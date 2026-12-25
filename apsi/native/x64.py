@@ -659,6 +659,7 @@ _ARG_POOL = os.environ.get("APSI_X64_ARG_POOL", "1") == "1"   # a call's argumen
 _WPOW = float(os.environ.get("APSI_X64_WPOW", "1"))   # spill weight: uses per (range length ** this)
 _MOVE_COAL = os.environ.get("APSI_X64_MOVE_COAL", "1") == "1"   # a move's result in its source's register
 _EVICT_ANY = os.environ.get("APSI_X64_EVICT_ANY", "1") == "1"   # a scratch value may take a callee-saved register
+_ARG_DIRECT = os.environ.get("APSI_X64_ARG_DIRECT", "1") == "1"   # an argument kept in an argument register
 _COMM_COAL = os.environ.get("APSI_X64_COMM_COAL", "1") == "1"   # or its other operand's, when it commutes
 _MOVES = ("zext", "trunc", "ptrtoint", "inttoptr", "bitcast", "freeze",
           "add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "rotl")   # (an operation: its first operand's)
@@ -2215,6 +2216,20 @@ class FnGen:
             off = (16 + 32 + 8 * nstack) if self.win else (16 + 8 * nstack)   # (above the return address)
             nstack += 1
             return off
+        arrive = []                                  # the register each integer argument comes in (None: stack)
+        ni_ = 0
+        for k_, arg_ in enumerate(self.fn.args):
+            if _scalar_int(arg_.type):
+                if self.win:
+                    arrive.append(ints[k_] if k_ < 4 else None)
+                else:
+                    arrive.append(ints[ni_] if ni_ < 6 else None)
+                    ni_ += 1
+            else:
+                arrive.append(None)
+                if _is_i128(arg_.type) and not self.win:
+                    ni_ += 2
+        taken = set()                                # registers earlier arguments were moved into
         for k, arg in enumerate(self.fn.args):
             t = arg.type
             if _is_fp(t):
@@ -2257,8 +2272,13 @@ class FnGen:
                 else:
                     clean = not (_is_int(t) and t.width < 64)
                 tgt = self.inreg.get(id(arg))
-                if tgt is not None and tgt[1] == "i" and tgt[0] not in self._arg_regs() and clean:
-                    a.mov_rr(tgt[0], r)                   # straight into its register (not another argument's)
+                later = {x for x in arrive[k + 1:] if x is not None}
+                if tgt is not None and tgt[1] == "i" and clean and tgt[0] != RAX and \
+                        (tgt[0] not in self._arg_regs() or (_ARG_DIRECT and tgt[0] not in later and
+                                                            tgt[0] not in taken)):
+                    if tgt[0] != r:                       # straight into its register (an argument register
+                        a.mov_rr(tgt[0], r)               # only when no later argument still arrives there)
+                    taken.add(tgt[0])
                     self.direct_args.add(id(arg))
                     continue
                 a.store(RBP, self.slot(arg), r)
