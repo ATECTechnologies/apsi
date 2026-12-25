@@ -342,6 +342,8 @@ class Converter:
         self.block(self.tree.body, 0, analyse(self.tree.body), top=True)
         self._flush_comments(10 ** 9, 0)
         self.lines = saved
+        if _makes_text(self.tree):
+            self.uses.add("pytext")                       # print / str / f-strings show values as Python does
         head = [f"# Converted from {os.path.basename(self.filename)} by `apsi convert`."]
         if self.warnings:
             head.append(f"# {len(self.warnings)} place(s) need a look — see the NOTE comments below.")
@@ -686,10 +688,6 @@ class Converter:
         for n in ast.walk(self.tree):
             if isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names:
                 return True
-            if isinstance(n, ast.FunctionDef):
-                for sub in ast.walk(n):
-                    if isinstance(sub, ast.Attribute) and False:
-                        pass
         return self._mutated_in_function(name)
 
     def _mutated_in_function(self, name):
@@ -1284,7 +1282,10 @@ class Converter:
             # ints bit by bit, sets union/intersection, dicts merged, boolean tensors element-wise — like Python
             return f"{fn}({self.ex(n.left)}, {self.ex(n.right)})", PREC["atom"]
         if op == "%" and isinstance(n.left, ast.Constant) and isinstance(n.left.value, str):
-            return f"{self.ex(n.left, PREC['%'])} % {self.ex(n.right, PREC['%'] + 1)}", PREC["%"]
+            js = _percent_as_fstring(n.left.value, n.right)   # "%s: %.2f" % (a, b) -> f"{a}: {b:.2f}"
+            if js is not None:
+                return self.e_JoinedStr(js)
+            raise Unsupported("%-formatting with * widths or %c")
         p = PREC[op]
         if op == "**":
             return f"{self.ex(n.left, p + 1)} ** {self.ex(n.right, p)}", p
@@ -1547,7 +1548,7 @@ class Converter:
         # builtins that differ
         if fname == "range" and not self._defined("range"):
             if len(args) == 1 and not kws:
-                return f"list(0..{args[0]})" if False else f"range({args[0]})"
+                return f"range({args[0]})"
             return None
         if fname == "print":
             return None
@@ -1570,8 +1571,6 @@ class Converter:
                 else:
                     self.warn(n, f"isinstance(…, {tn}) cannot be checked in Apsi (treated as false)")
                     tests.append("false")
-            if fname == "isinstance" and names and any(x == "float" for x in names) and "int" not in names:
-                tests.append(f"type({args[0]}) == \"Int\"") if False else None
             return "(" + " or ".join(tests) + ")"
         if fname == "sum" and not full_is_lib(full) and len(n.args) == 2 and not kws:
             return f"({args[1]} + sum({args[0]}))"
@@ -1702,6 +1701,81 @@ def _shim_has(mod, attrs):
     if mod == "os" and name == "path" and len(attrs) > 1:
         return re.search(r"^    fn " + re.escape(attrs[1]) + r"\b", src, re.M) is not None
     return re.search(r"^(?:fn|let|var|class) " + re.escape(name) + r"\b", src, re.M) is not None
+
+
+_PCT = re.compile(r"%(?:\(([^)]*)\))?([-+ 0#]*)(\*|\d+)?(?:\.(\*|\d+))?[hlL]?([diouxXeEfFgGcrsa%])")
+
+
+def _percent_as_fstring(text, right):
+    """Python's "..." % args as an f-string node (ast.JoinedStr), or None for what it cannot say (* widths, %c)"""
+    specs = list(_PCT.finditer(text))
+    named = any(m.group(1) is not None for m in specs)
+    used = [m for m in specs if m.group(5) != "%"]
+    if named:
+        args = None
+    elif isinstance(right, ast.Tuple):
+        args = list(right.elts)
+        if len(args) != len(used):
+            return None
+    elif len(used) == 1:
+        args = [right]
+    else:
+        return None
+    values, pos, k = [], 0, 0
+    for m in specs:
+        if m.start() > pos:
+            values.append(ast.Constant(text[pos:m.start()]))
+        pos = m.end()
+        key, flags, width, prec, conv = m.groups()
+        if conv == "%":
+            values.append(ast.Constant("%"))
+            continue
+        if width == "*" or prec == "*" or conv == "c":
+            return None
+        if named:
+            v = ast.Subscript(value=right, slice=ast.Constant(key), ctx=ast.Load())
+        else:
+            v, k = args[k], k + 1
+        width = width or ""
+        left = "-" in flags
+        if conv in "rsa":
+            spec = (("<" if left else ">") + width if width else "") + ("." + prec if prec else "")
+            if conv != "s" or spec:                        # (f"{x}" is str(x) already)
+                v = ast.Call(func=ast.Name(id={"r": "repr", "a": "ascii", "s": "str"}[conv], ctx=ast.Load()),
+                             args=[v], keywords=[])
+        else:
+            num = conv in "eEfFgG"
+            if not num and not (isinstance(v, ast.Constant) and type(v.value) is int):
+                v = ast.Call(func=ast.Name(id="int", ctx=ast.Load()), args=[v], keywords=[])   # (%d of 2.5: 2)
+            sign = "+" if "+" in flags else " " if " " in flags else ""
+            t = {"i": "d", "u": "d", "F": "f"}.get(conv, conv)
+            spec = ("<" if left else "") + sign + ("#" if "#" in flags else "") + \
+                ("0" if "0" in flags and not left else "") + width + ("." + prec if prec and num else "") + t
+            if spec == "d":
+                spec = ""
+        values.append(ast.FormattedValue(value=v, conversion=-1,
+                                         format_spec=ast.JoinedStr([ast.Constant(spec)]) if spec else None))
+    if pos < len(text):
+        values.append(ast.Constant(text[pos:]))
+    return ast.JoinedStr(values=values)
+
+
+def _makes_text(tree):
+    """whether the program turns values into text (print, str, repr, format, f-strings, %): then `use pytext`
+    keeps Python's spelling of None, True and 'strings' in lists"""
+    for n in ast.walk(tree):
+        if isinstance(n, ast.JoinedStr) and any(isinstance(v, ast.FormattedValue) for v in n.values):
+            return True
+        if isinstance(n, ast.Call):
+            f = n.func
+            if isinstance(f, ast.Name) and f.id in ("print", "str", "repr", "format", "ascii"):
+                return True
+            if isinstance(f, ast.Attribute) and f.attr in ("format", "format_map", "write", "writelines"):
+                return True
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mod) and isinstance(n.left, (ast.Constant, ast.JoinedStr)) \
+                and isinstance(getattr(n.left, "value", ""), str):
+            return True
+    return False
 
 
 def convert_source(source, filename="<python>"):
@@ -1954,7 +2028,6 @@ def _read_program(src):
 
 
 def cmd_convert(args):
-    import argparse  # noqa: F401
     paths = list(args.paths)
     excl = list(getattr(args, "exclude", None) or [])
     if getattr(args, "project", False):

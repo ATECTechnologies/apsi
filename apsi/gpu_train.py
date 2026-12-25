@@ -7043,7 +7043,6 @@ def pipe_ckpt_save(path, grid, params, t, step, epoch, batch=0, model=None):
             st.ops.sync()
     leaves, layout, n = _tree_layout(params)
     S = len(grid[0])
-    full = {}
 
     def stage_vec(s, name):
         """One stage's whole vector: the weights (first copy) or a moment gathered from every copy's slice."""

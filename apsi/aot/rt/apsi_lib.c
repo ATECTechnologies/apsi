@@ -1929,6 +1929,35 @@ BI(lb_localtime) {
     } else { size_t k = strftime(b, sizeof b, "%Y-%m-%d %H:%M:%S", &tmv); snprintf(b + k, sizeof b - k, ".%03d", ms); }
     return a_str(b);
 }
+/* __at_exit(fn): fn() when the program ends (its end, exit(), SystemExit or an error), the last given first;
+   an error in one is shown and the rest still run (Python's atexit). __at_exit(fn, true): before all of them
+   (the files a program left open: Python has closed those already when its exit functions run) */
+#define AT_EXIT_MAX 64
+static AV at_exit_fns[AT_EXIT_MAX + 1]; static int at_exit_n = 0, at_exit_rooted = 0;   /* [AT_EXIT_MAX]: the first */
+static void at_exit_run(void) {
+    static int running = 0;
+    if (running) return;
+    running = 1;
+    if (at_exit_fns[AT_EXIT_MAX].t != T_NONE) {
+        AV f = at_exit_fns[AT_EXIT_MAX]; at_exit_fns[AT_EXIT_MAX] = A_NONE; AHandler h;
+        if (!A_TRY(h)) { a_call(f, 0, NULL, NULL); a_handler = h.prev; }
+    }
+    while (at_exit_n > 0) {
+        AV f = at_exit_fns[--at_exit_n]; at_exit_fns[at_exit_n] = A_NONE;
+        AHandler h;
+        if (!A_TRY(h)) { a_call(f, 0, NULL, NULL); a_handler = h.prev; }
+        else { AV m = a_to_str(a_exc); fprintf(stderr, "Exception ignored in atexit callback: %s\n", STR(m)->s); }
+    }
+    fflush(stdout);
+}
+BI(lb_at_exit) {
+    (void)self; (void)kw; (void)n;
+    if (!at_exit_rooted) { at_exit_rooted = 1; a_root(at_exit_fns, AT_EXIT_MAX + 1); atexit(at_exit_run); }
+    if (n > 1 && a_truthy(a[1])) { at_exit_fns[AT_EXIT_MAX] = a[0]; return a[0]; }
+    if (at_exit_n >= AT_EXIT_MAX) a_error("RuntimeError", "too many exit functions (%d)", AT_EXIT_MAX);
+    at_exit_fns[at_exit_n++] = a[0];
+    return a[0];
+}
 BI(lb_isatty) {                       /* __isatty() is standard error; __isatty(fd) the given one */
     (void)self; (void)kw;
     int fd = n > 0 && a[0].t == T_INT ? (int)a[0].i : 2;
@@ -2113,6 +2142,8 @@ BI(lb_subclass) {                                             /* __subclass(C, B
     return a_bool(0);
 }
 BI(lb_pymode) { (void)self; (void)kw; if (n) a_pymode = a_truthy(a[0]); return a_bool(a_pymode); }
+extern int a_pytext;
+BI(lb_pytext) { (void)self; (void)kw; if (n) a_pytext = a_truthy(a[0]); return a_bool(a_pytext); }
 BI(lb_task) { (void)self; return a_task_new(n, a, kw); }               /* __task(f, args...) */
 void a_set_threads(int n);
 BI(lb_set_threads) { (void)self; (void)kw; (void)n; a_set_threads((int)a[0].i); return a_int(a_threads()); }
@@ -2209,5 +2240,5 @@ static const TEnt lib_builtins[] = {
     {"__password_hash", lb_password_hash}, {"__password_verify", lb_password_verify},
     {"__la", lb_la}, {"__fft", lb_fft}, {"__special", lb_special}, {"__conv2d", lb_conv2d}, {"__maxpool2d", lb_maxpool2d},
     {"__time", lb_time}, {"__sleep", lb_sleep}, {"__fs", lb_fs}, {"__st_load", lb_st_load}, {"__st_save", lb_st_save},
-    {"__npy_load", lb_npy_load}, {"__gguf_save", lb_gguf_save}, {"__gguf_read", lb_gguf_read}, {"__gguf_tensor", lb_gguf_tensor}, {"__user_key", lb_user_key}, {"__st_header", lb_st_header}, {"__npy_map", lb_npy_map}, {"__npy_flush", lb_npy_flush}, {"__npy_save", lb_npy_save}, {"__npz_save", lb_npz_save}, {"__npz_load", lb_npz_load}, {"__http_serve", lb_http_serve}, {"__is_dev", lb_is_dev}, {"__frombuffer", lb_frombuffer}, {"__pk", lb_pk}, {"__dec", lb_dec}, {"__re", lb_re}, {"__mt", lb_mt}, {"__pymode", lb_pymode}, {"__subclass", lb_subclass}, {"__task", lb_task}, {"__in_task", lb_in_task}, {"__suspend", lb_suspend}, {"__cpu_count", lb_cpu_count}, {"__set_threads", lb_set_threads}, {"__setraw", lb_setraw}, {"__upk", lb_upk}, {"__frame", lb_frame}, {"__sqlite", lb_sqlite}, {"__net", lb_net}, {"__ct", lb_ct}, {"__is_cplx", lb_is_cplx}, {"__ckron", lb_ckron}, {"__is_traced", lb_is_traced}, {"__qfmt", lb_qfmt}, {"__apsi_version", lb_apsi_version}, {"__arity", lb_arity}, {"__localtime", lb_localtime}, {"__isatty", lb_isatty}, {"__rec_dict", lb_rec_dict}, {"__is_rec", lb_is_rec}, {"__argv", lb_argv}, {"__environ_names", lb_environ_names}, {"__builtin", lb_builtin}, {"__setenv", lb_setenv}, {"__gen_step", lb_gen_step}, {"__is_coro", lb_is_coro}, {"__meminfo", lb_meminfo}, {"__mono_ns", lb_mono_ns}, {"__wait_until_ns", lb_wait_until_ns}, {"__rt_mode", lb_rt_mode}, {"__ws_send", lb_ws_send}, {"__ws_close", lb_ws_close}, {"__disk_free", lb_disk_free},
+    {"__npy_load", lb_npy_load}, {"__gguf_save", lb_gguf_save}, {"__gguf_read", lb_gguf_read}, {"__gguf_tensor", lb_gguf_tensor}, {"__user_key", lb_user_key}, {"__st_header", lb_st_header}, {"__npy_map", lb_npy_map}, {"__npy_flush", lb_npy_flush}, {"__npy_save", lb_npy_save}, {"__npz_save", lb_npz_save}, {"__npz_load", lb_npz_load}, {"__http_serve", lb_http_serve}, {"__is_dev", lb_is_dev}, {"__frombuffer", lb_frombuffer}, {"__pk", lb_pk}, {"__dec", lb_dec}, {"__re", lb_re}, {"__mt", lb_mt}, {"__pymode", lb_pymode}, {"__pytext", lb_pytext}, {"__subclass", lb_subclass}, {"__task", lb_task}, {"__in_task", lb_in_task}, {"__suspend", lb_suspend}, {"__cpu_count", lb_cpu_count}, {"__set_threads", lb_set_threads}, {"__setraw", lb_setraw}, {"__upk", lb_upk}, {"__frame", lb_frame}, {"__sqlite", lb_sqlite}, {"__net", lb_net}, {"__ct", lb_ct}, {"__is_cplx", lb_is_cplx}, {"__ckron", lb_ckron}, {"__is_traced", lb_is_traced}, {"__qfmt", lb_qfmt}, {"__apsi_version", lb_apsi_version}, {"__arity", lb_arity}, {"__localtime", lb_localtime}, {"__isatty", lb_isatty}, {"__at_exit", lb_at_exit}, {"__rec_dict", lb_rec_dict}, {"__is_rec", lb_is_rec}, {"__argv", lb_argv}, {"__environ_names", lb_environ_names}, {"__builtin", lb_builtin}, {"__setenv", lb_setenv}, {"__gen_step", lb_gen_step}, {"__is_coro", lb_is_coro}, {"__meminfo", lb_meminfo}, {"__mono_ns", lb_mono_ns}, {"__wait_until_ns", lb_wait_until_ns}, {"__rt_mode", lb_rt_mode}, {"__ws_send", lb_ws_send}, {"__ws_close", lb_ws_close}, {"__disk_free", lb_disk_free},
     {NULL, NULL}};

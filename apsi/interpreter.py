@@ -487,6 +487,9 @@ class Interpreter:
         self.globals.vars.setdefault("enum_type", _enum_type)
         from . import structures as _st
         self.modules.lazy("collections", _st.module)
+        from . import fmt as _fmt
+        _fmt.PY_TEXT[0] = False                            # `use pytext`: Python's text for values (fmt.py)
+        self.modules.lazy("pytext", lambda: (_fmt.PY_TEXT.__setitem__(0, True), {})[1])
         for k, v in _st.FUNCTIONS.items():
             self.globals.vars.setdefault(k, v)
         self.modules.lazy("db", lambda: __import__("apsi.db", fromlist=["module"]).module(self))
@@ -730,7 +733,6 @@ class Interpreter:
         self._library_finder(os.path.abspath(path))
         if path not in self.module_cache:
             import sys as _sys
-            stem = os.path.splitext(os.path.basename(path))[0]
             dotted = self._dotted_name(path)
             taken = _sys.modules.get(dotted)
             name = dotted if all(p.isidentifier() for p in dotted.split(".")) and (

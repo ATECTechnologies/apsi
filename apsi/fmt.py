@@ -11,6 +11,9 @@ from .values import (Function, StructType, StructInstance, Record, RangeVal, Nam
 
 
 _INF = float("inf")
+# `use pytext` (what `apsi convert --idiomatic` writes): Python's text for None, True / False, 'strings' inside
+# lists and dicts and range(a, b), so a converted program prints what the Python one did; Apsi's own otherwise
+PY_TEXT = [False]
 
 
 def fmt_num(x, spec=None):
@@ -25,6 +28,8 @@ def fmt_num(x, spec=None):
             x = float(x)
         return format(x, spec)
     if isinstance(x, (bool, np.bool_)):
+        if PY_TEXT[0]:
+            return "True" if x else "False"
         return "true" if x else "false"
     if isinstance(x, (int, np.integer)):
         return str(int(x))
@@ -85,15 +90,17 @@ def fmt(v, top=True, spec=None):
     t = type(v)
     if spec is None:                                 # the most common cases first: exact type checks are cheap
         if t is str:
-            return v if top else '"' + v.replace('"', '\\"') + '"'
+            return v if top else (repr(v) if PY_TEXT[0] else '"' + v.replace('"', '\\"') + '"')
         if t is int:
             return str(v)
         if t is float:
             return fmt_num(v)
     if v is None:
-        return "none"
+        return "None" if PY_TEXT[0] else "none"
     if isinstance(v, str):
-        return (format(v, spec) if spec else v) if top else '"' + v.replace('"', '\\"') + '"'
+        if not top:
+            return repr(v) if PY_TEXT[0] else '"' + v.replace('"', '\\"') + '"'
+        return format(v, spec) if spec else v
     if isinstance(v, (bool, np.bool_, int, float, Fraction, np.number, complex)):
         return fmt_num(v, spec)
     if isinstance(v, Quantity):
@@ -132,6 +139,8 @@ def fmt(v, top=True, spec=None):
     if isinstance(v, StructType):
         return f"<struct {v.name}>"
     if isinstance(v, RangeVal):
+        if PY_TEXT[0] and not v.inclusive:
+            return f"range({fmt(v.start, False)}, {fmt(v.end, False)})"
         return f"{fmt(v.start, False)}{'..=' if v.inclusive else '..'}{fmt(v.end, False)}"
     if isinstance(v, Namespace):
         return f"<module {v.name}>"

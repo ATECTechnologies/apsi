@@ -6,8 +6,8 @@ Resource layout of a stage, the same for the Vulkan runner and the OpenGL (GLSL)
   push constants (kernels): the grid size (n0, n1, n2 as UInt) then the by-value parameters (std430 offsets)."""
 import struct
 
-from .lang import E, Stage, ShaderError, GLSL450
-from .types import T, VOID, BOOL, F32, F64, I32, U32, TEXTURE, vec, size_align_std430, field_offsets
+from .lang import Stage, ShaderError, GLSL450
+from .types import VOID, BOOL, F32, I32, U32, TEXTURE, vec, size_align_std430, field_offsets
 
 OP = {"SourceExtension": 4, "Name": 5, "MemberName": 6, "ExtInstImport": 11, "ExtInst": 12, "MemoryModel": 14, "EntryPoint": 15,
       "ExecutionMode": 16, "Capability": 17, "TypeVoid": 19, "TypeBool": 20, "TypeInt": 21, "TypeFloat": 22,
@@ -215,7 +215,7 @@ class Gen:
             self.bufvars[name] = (v, s, et, elem)
             binding += 1
         for name, st_t in st.uniforms:
-            s0 = self.layout_struct(st_t, True)
+            self.layout_struct(st_t, True)
             # the block itself: decorated Block (a copy of the struct type with Block)
             members, offs, mats = [], [], []
             for k, (fname, ft, off) in enumerate(field_offsets(st_t, True)):

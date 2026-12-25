@@ -690,7 +690,7 @@ class Parser:
             return False
         t = self.next()
         self.expect("(")
-        ok = self.eval(self.cond_expr(self.assign()) if False else self.assign())
+        ok = self.eval(self.assign())
         msg = ""
         if self.accept(","):
             msg = self.next()[1]
@@ -1191,7 +1191,6 @@ class Parser:
             self.err("not a constant", e.tok)
         if e.a is not None and e.b is not None:
             a, b = self.eval(e.a), self.eval(e.b)
-            u = e.a.ty is not None and e.a.ty.unsigned
             if op == "add":
                 return a + b
             if op == "sub":

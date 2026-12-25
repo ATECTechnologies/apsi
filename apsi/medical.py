@@ -601,7 +601,6 @@ def cox_ph(time, event, X, names=None, level=0.95, max_iter=50):
     pv = np.array([float(2 * st._phi_cdf(-abs(v))) for v in zv])
     zq = _z(level)
     lr = 2 * (ll - ll0)
-    risk = Z @ beta
     return Record(coef=Record(**{a: float(b) for a, b in zip(nm, beta)}), params=beta, se=se, z=zv, p=pv,
                   hazard_ratio=np.exp(beta), hr_ci=np.exp(np.column_stack([beta - zq * se, beta + zq * se])),
                   names=nm, loglik=float(ll), loglik_null=float(ll0), lr_statistic=float(lr),

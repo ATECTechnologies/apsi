@@ -1,0 +1,93 @@
+# Python's zlib for native programs: the system's zlib when there is one (the same bytes as Python), else Apsi's
+# own deflate and inflate (rt/apsi_zlib.c)
+let MAX_WBITS = 15
+let DEFLATED = 8
+let DEF_MEM_LEVEL = 8
+let DEF_BUF_SIZE = 16384
+let Z_NO_COMPRESSION = 0
+let Z_BEST_SPEED = 1
+let Z_BEST_COMPRESSION = 9
+let Z_DEFAULT_COMPRESSION = -1
+let Z_DEFAULT_STRATEGY = 0
+let Z_FILTERED = 1
+let Z_HUFFMAN_ONLY = 2
+let Z_RLE = 3
+let Z_FIXED = 4
+let Z_NO_FLUSH = 0
+let Z_PARTIAL_FLUSH = 1
+let Z_SYNC_FLUSH = 2
+let Z_FULL_FLUSH = 3
+let Z_FINISH = 4
+let Z_BLOCK = 5
+let ZLIB_VERSION = __zlib("version")
+let ZLIB_RUNTIME_VERSION = ZLIB_VERSION
+
+class error(Exception):
+    pass
+
+fn _call(*args):
+    try:
+        return __zlib(*args)
+    except ValueError as e:
+        let m = str(e)
+        raise error(m[6:] if m.startswith("zlib: ") else m)
+
+fn _data(d) = d if isinstance(d, bytes) else bytes(d)
+
+fn compress(data, level=-1, wbits=15) = _call("compress", _data(data), level, wbits)
+fn decompress(data, wbits=15, bufsize=16384) = _call("decompress", _data(data), wbits)
+fn crc32(data, value=0) = _call("crc32", _data(data), value & 0xFFFFFFFF)
+fn adler32(data, value=1) = _call("adler32", _data(data), value & 0xFFFFFFFF)
+
+class _Compress:
+    fn __init__(self, level, wbits, memLevel, strategy):
+        self._h = _call("copen", level, wbits, memLevel, strategy)
+        self._open = true
+    fn compress(self, data):
+        if not self._open:
+            raise error("Error -2 while compressing data: inconsistent stream state")
+        return _call("cfeed", self._h, _data(data), Z_NO_FLUSH)
+    fn flush(self, mode=Z_FINISH):
+        if mode == Z_NO_FLUSH:
+            return b""
+        if not self._open:
+            raise error("Error -2 while flushing: inconsistent stream state")
+        let out = _call("cfeed", self._h, b"", mode)
+        if mode == Z_FINISH:
+            _call("close", self._h)
+            self._open = false
+        return out
+
+class _Decompress:
+    fn __init__(self, wbits):
+        self._h = _call("dopen", wbits)
+        self.unused_data = b""
+        self.unconsumed_tail = b""
+        self.eof = false
+    fn decompress(self, data, max_length=0):
+        if self.eof:
+            self.unused_data = self.unused_data + _data(data)
+            return b""
+        let r = _call("dfeed", self._h, _data(data), max_length)
+        self.eof = r[1]
+        self.unused_data = r[2]
+        self.unconsumed_tail = r[3]
+        if self.eof:
+            _call("close", self._h)
+        return r[0]
+    fn flush(self, length=16384):
+        if self.eof or len(self.unconsumed_tail) == 0:
+            return b""
+        let tail = self.unconsumed_tail
+        self.unconsumed_tail = b""
+        return self.decompress(tail)
+
+fn compressobj(level=-1, method=8, wbits=15, memLevel=8, strategy=0, zdict=none):
+    if zdict != none:
+        raise error("a preset dictionary (zdict) is not supported in native programs")
+    return _Compress(level, wbits, memLevel, strategy)
+
+fn decompressobj(wbits=15, zdict=b""):
+    if len(zdict) > 0:
+        raise error("a preset dictionary (zdict) is not supported in native programs")
+    return _Decompress(wbits)

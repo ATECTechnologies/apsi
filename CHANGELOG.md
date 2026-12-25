@@ -342,6 +342,11 @@
   and `dict.fromkeys`; `list[int]`, `set[str]()` and `C[T]` as type hints; `sys.stdout.isatty()`, `sys.stdin`,
   `sys.path`; `__file__` of the main module is the running program's own file; `re.RegexFlag`.
 - Bytes that a Python library returns through the bridge stay bytes (they came back as text).
+- Native `zlib`, `gzip` and `atexit` for converted programs: the system's zlib when there is one (the same bytes as
+  Python), else Apsi's own deflate and inflate; godot's shader builders now run without Python at all and still
+  write their fixtures byte for byte.
+- `use pytext`: Python's text of values (None, True, 'strings' in lists, range(a, b)) with Apsi's semantics, on both
+  engines; `apsi convert --idiomatic` writes it for programs that print values.
 - godot-master's `tests/python_build/validate_builders.py` (its GLES3 and RD shader builders, with `methods.py`
   through the bridge for zlib) built natively writes the same headers as Python, byte for byte, and
   `validate_includes.py` fixes the same includes.
@@ -362,6 +367,14 @@
 - docs/PINN.md: low-precision training with float64 refinement (`precision="bf16"`, `refine`, `stages`).
 
 ### Fixed
+- ANX: LICM could move a value out of an outer loop when an inner loop's new preheader held it (an LZ77 match
+  finder with lazy matching built wrong). Tail duplication copied a loop header whose phi took a value made
+  around it, losing that value (Adler-32's `n -= k` crashed). Both cases are in `tests/test_anx_loops.py`.
+- `apsi convert --idiomatic`: `"%s" % x` became an error at run time; it is an f-string now. Printed values follow
+  Python's text through `use pytext`.
+- Undefined names in rarely used error paths (`CompileError` in GPU kernel errors, `LinkError` with
+  `APSI_ANX_LD`) are now the real error kinds; dead branches and unused imports removed.
+- Native `getattr` / `hasattr`, import cycles, `__file__`, files left open: as Python (see above).
 - Native `grad(f, wrt)` and `value_and_grad(f, wrt)` ignored `wrt` and always differentiated the first
   argument (`grad(loss, [0, 1])(w1, w2)` gave the gradient for w1, indexed by row). `wrt` is now an index or a
   list or tuple of them, as on the Python host.

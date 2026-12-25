@@ -1,0 +1,28 @@
+# Python's atexit for native programs: the functions run when the program ends, the last registered first
+var _fns = []
+var _hooked = [false]
+
+fn _run():
+    while len(_fns) > 0:
+        let e = _fns.pop()
+        e[0](*e[1], **e[2])
+
+fn register(func, *args, **kwargs):
+    _fns.append((func, args, kwargs))
+    if not _hooked[0]:
+        _hooked[0] = true
+        __at_exit(_run)
+    return func
+
+fn unregister(func):
+    var keep = [e for e in _fns if e[0] != func]
+    _fns.clear()
+    _fns.extend(keep)
+
+fn _clear():
+    _fns.clear()
+
+fn _ncallbacks() = len(_fns)
+
+fn _run_exitfuncs():
+    _run()

@@ -1023,7 +1023,6 @@ class Decoder:
         r.begin()
         H, nh, kvh, dh = self.H, self.nh, self.kvh, self.dh
         width = (nh + 2 * kvh) * dh
-        half = self.rot // 2
         eps, off = self.eps, (1.0 if self.gemma else 0.0)
         sc = self.cfg.get("query_pre_attn_scalar")
         scale = 1.0 / math.sqrt(sc) if sc else 1.0 / math.sqrt(dh)
@@ -1156,7 +1155,6 @@ class Decoder:
         ids = np.atleast_2d(np.asarray(ids, np.int64))
         T = ids.shape[1]
         pos = np.arange(start, start + T)
-        W = self.W
         if self.gpt2:
             x = self.g("wte.weight")[ids] + self.g("wpe.weight")[pos]
         else:

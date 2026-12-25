@@ -546,6 +546,14 @@ fn save_csv(path, data, header=""):
             out.append(repr(float(r)))
     write_text(path, "\n".join(out) + "\n")
 
+# files open for writing that the program never closed: written out when it ends (as Python does)
+var _open_files = {}
+var _files_hooked = [false]
+
+fn _close_open_files():
+    for f in list(_open_files.values()):
+        f.close()
+
 class File:
     fn __init__(self, path, mode, newline=none):
         self.path = path
@@ -574,6 +582,11 @@ class File:
         elif "a" in mode and self.binary:
             # appending bytes: keep what is there and write the whole file again on flush
             self.text = __fs("readb", path) if __fs("isfile", path) else b""
+        if not ("r" in mode) or "+" in mode:
+            _open_files[id(self)] = self
+            if not _files_hooked[0]:
+                _files_hooked[0] = true
+                __at_exit(_close_open_files, true)
 
     fn read(self, n=-1):
         if n < 0:
@@ -647,6 +660,8 @@ class File:
         if not self.closed:
             self.flush()
             self.closed = true
+            if id(self) in _open_files:
+                _open_files.pop(id(self))
 
     fn __iter__(self) = iter(self.readlines())
 

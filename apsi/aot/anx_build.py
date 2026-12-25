@@ -274,6 +274,7 @@ def _link_outside(tool, objects, out):
     import json
     import subprocess
     import tempfile
+    from ..anxld import LinkError
     fd, args = tempfile.mkstemp(suffix=".json", prefix="anx-ld-")
     try:
         with os.fdopen(fd, "w") as fh:

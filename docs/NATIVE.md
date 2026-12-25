@@ -125,6 +125,24 @@ the same numbers as Python for a seed), `heapq`, `bisect`, `string`, `operator`,
 `abc`, `statistics` and `re` (the runtime's regular-expression engine with Python's syntax and rules: groups, named
 groups, back-references, lazy quantifiers, look-ahead and look-behind, flags I M S X A, Unicode `\w \d \s` as Python).
 
+More of Python's library is written in Apsi for native programs, so a converted program needs no Python for it:
+`subprocess`, `shutil`, `glob`, `fnmatch`, `platform`, `shlex`, `tempfile`, `uuid`, `argparse`, `pathlib`, `signal`,
+`atexit`, `zlib` and `gzip`.
+
+- `zlib` and `gzip` use the system's zlib when the computer has one (`libz.so.1` on Linux, `libz.dylib` on macOS,
+  `zlib1.dll` on Windows): the compressed bytes are then those of a Python that uses the same zlib. Without it, Apsi's
+  own deflate and inflate do the work (`rt/apsi_zlib.c`); Python reads what they write, but the compressed bytes can
+  differ from zlib's. `compress`, `decompress`, `crc32`, `adler32`, `compressobj` / `decompressobj` (streaming,
+  `unused_data`, `eof`), every `wbits` form (zlib, raw, gzip, auto-detect), `gzip.compress` / `decompress` / `open`.
+  A preset dictionary (`zdict`) is not supported.
+- Files the program opened for writing and never closed are written out when it ends, as Python does.
+- `atexit.register` functions run when the program ends, the last registered first.
+
+`apsi convert --idiomatic` writes plain Apsi instead of `use pycompat` where it can. When the program turns values
+into text it writes `use pytext` at the top: only the text of values follows Python then (`None`, `True`,
+`'strings'` inside lists and dicts, `range(0, 3)`, sets in CPython's order), on both `apsi run` and native builds,
+and everything else is Apsi's own. `"%s: %.2f" % (a, b)` becomes `f"{a}: {b:.2f}"`.
+
 ### Numbers
 
 Ints have no size limit, as in `apsi run`: a result beyond 64 bits becomes an Int of any size (`2 ** 200`,

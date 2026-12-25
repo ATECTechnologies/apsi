@@ -1182,6 +1182,7 @@ static void py_str_repr(SB *b, AStr *s) {       /* Python's repr, for the messag
     sb_put(b, &q, 1);
 }
 int a_pymode = 0;                                   /* `use pycompat`: Python's text for None, True, 'strings', ranges */
+int a_pytext = 0;                                   /* `use pytext`: only that text (None, True, 'strings', range(a, b)) */
 /* CPython's iteration order of a set of Ints (use pycompat): the elements, added in order, into CPython's table
    (linear probes of 9, then perturbation; resized to 4 x used when two thirds full). NULL when not all are Ints. */
 static AV *py_set_order(ADict *d, int64_t *count) {
@@ -1224,14 +1225,14 @@ static AV *py_set_order(ADict *d, int64_t *count) {
 static void repr_into(SB *b, AV v, int repr) {
     char t[64];
     switch (v.t) {
-    case T_NONE: sb_puts(b, a_pymode ? "None" : "none"); return;
-    case T_BOOL: sb_puts(b, v.i ? (a_pymode ? "True" : "true") : (a_pymode ? "False" : "false")); return;
+    case T_NONE: sb_puts(b, a_pymode || a_pytext ? "None" : "none"); return;
+    case T_BOOL: sb_puts(b, v.i ? (a_pymode || a_pytext ? "True" : "true") : (a_pymode || a_pytext ? "False" : "false")); return;
     case T_INT: fmt_i64(t, v.i); sb_puts(b, t); return;
     case T_FLOAT: float_repr(v.f, t, sizeof t); sb_puts(b, t); return;
     default: break;
     }
     switch (v.o->kind) {
-    case O_STR: if (repr) { if (a_pymode) py_str_repr(b, STR(v)); else str_repr(b, STR(v)); } else sb_put(b, STR(v)->s, STR(v)->len); return;
+    case O_STR: if (repr) { if (a_pymode || a_pytext) py_str_repr(b, STR(v)); else str_repr(b, STR(v)); } else sb_put(b, STR(v)->s, STR(v)->len); return;
     case O_BYTES: {                                            /* b'...' as Python writes it */
         AStr *s = STR(v); int sq = 0, dq = 0;
         for (int64_t i = 0; i < s->len; i++) { if (s->s[i] == '\'') sq = 1; else if (s->s[i] == '"') dq = 1; }
@@ -1260,7 +1261,7 @@ static void repr_into(SB *b, AV v, int repr) {
     case O_DICT: case O_SET: {
         int set = v.o->kind == O_SET, first = 1;
         if (set && DICT(v)->len == 0) { sb_puts(b, "set()"); return; }
-        if (set && a_pymode) {
+        if (set && (a_pymode || a_pytext)) {
             int64_t cnt; AV *ord = py_set_order(DICT(v), &cnt);
             if (ord) { sb_puts(b, "{"); for (int64_t i = 0; i < cnt; i++) { if (i) sb_puts(b, ", "); repr_into(b, ord[i], 1); } sb_puts(b, "}"); free(ord); return; }
         }
@@ -1278,7 +1279,7 @@ static void repr_into(SB *b, AV v, int repr) {
     }
     case O_RANGE: {
         ARange *r = (ARange *)v.o;
-        if (a_pymode) snprintf(t, sizeof t, r->step == 1 ? "range(%lld, %lld)" : "range(%lld, %lld, %lld)", (long long)r->start, (long long)r->stop, (long long)r->step);
+        if (a_pymode || a_pytext) snprintf(t, sizeof t, r->step == 1 ? "range(%lld, %lld)" : "range(%lld, %lld, %lld)", (long long)r->start, (long long)r->stop, (long long)r->step);
         else if (r->step == 1) snprintf(t, sizeof t, "%lld..%lld", (long long)r->start, (long long)r->stop);
         else snprintf(t, sizeof t, "range(%lld, %lld, %lld)", (long long)r->start, (long long)r->stop, (long long)r->step);
         sb_puts(b, t); return;

@@ -1,0 +1,93 @@
+# Python's gzip for native programs: compress, decompress, open (whole files) and BadGzipFile, on zlib.apsi
+import "zlib.apsi" as _z
+
+class BadGzipFile(OSError):
+    pass
+
+fn compress(data, compresslevel=9, mtime=none):
+    # as Python's: zlib's gzip stream, with the time (now unless given) and OS byte 255 in its header
+    let body = _z.compress(data, compresslevel, 31)
+    let t = int(__time() if mtime == none else mtime)
+    return body[0:4] + bytes([t & 255, (t >> 8) & 255, (t >> 16) & 255, (t >> 24) & 255, body[8], 255]) + body[10:]
+
+fn decompress(data):
+    var out = b""
+    var rest = bytes(data)
+    while len(rest) > 0:
+        if len(rest) < 2 or rest[0] != 31 or rest[1] != 139:
+            raise BadGzipFile("Not a gzipped file")
+        let d = _z.decompressobj(31)
+        try:
+            out = out + d.decompress(rest)
+        except _z.error as e:
+            raise BadGzipFile(str(e))
+        if not d.eof:
+            raise EOFError("Compressed file ended before the end-of-stream marker was reached")
+        rest = d.unused_data
+    return out
+
+class GzipFile:
+    fn __init__(self, filename=none, mode="rb", compresslevel=9, fileobj=none, mtime=none):
+        self.name = str(filename)
+        self.mode = mode
+        self.level = compresslevel
+        self.mtime = mtime
+        self._buf = []
+        self._pos = 0
+        self._data = b""
+        self.closed = false
+        if "r" in mode:
+            self._data = decompress(__fs("readb", self.name))
+    fn read(self, size=-1):
+        let r = self._data[self._pos:] if size < 0 else self._data[self._pos:self._pos + size]
+        self._pos = self._pos + len(r)
+        return r
+    fn readline(self):
+        let rest = self._data[self._pos:]
+        let i = rest.find(b"\n")
+        let line = rest if i < 0 else rest[0:i + 1]
+        self._pos = self._pos + len(line)
+        return line
+    fn write(self, data):
+        self._buf.append(bytes(data))
+        return len(data)
+    fn close(self):
+        if self.closed:
+            return
+        self.closed = true
+        if "w" in self.mode or "a" in self.mode or "x" in self.mode:
+            let body = compress(b"".join(self._buf), self.level, self.mtime)
+            if "a" in self.mode and __fs("isfile", self.name):
+                __fs("writeb", self.name, __fs("readb", self.name) + body)
+            else:
+                __fs("writeb", self.name, body)
+    fn __enter__(self) = self
+    fn __exit__(self, *exc):
+        self.close()
+        return false
+
+class _TextGzip:
+    fn __init__(self, f):
+        self._f = f
+    fn read(self, size=-1) = self._f.read(size).decode("utf-8")
+    fn readline(self) = self._f.readline().decode("utf-8")
+    fn readlines(self):
+        var out = []
+        while true:
+            let l = self.readline()
+            if l == "":
+                break
+            out.append(l)
+        return out
+    fn __iter__(self) = iter(self.readlines())
+    fn write(self, s) = self._f.write(s.encode("utf-8"))
+    fn close(self):
+        self._f.close()
+    fn __enter__(self) = self
+    fn __exit__(self, *exc):
+        self.close()
+        return false
+
+fn open(filename, mode="rb", compresslevel=9, encoding=none, errors=none, newline=none):
+    let f = GzipFile(filename, mode.replace("t", "").replace("b", "") + "b", compresslevel)
+    return _TextGzip(f) if "t" in mode else f

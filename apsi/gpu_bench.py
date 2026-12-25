@@ -493,7 +493,6 @@ def cards(out=sys.stdout):
     if len(many) < 2:
         print(f"{len(many)} card(s): the split needs two or more", file=out)
         return 1
-    rng = np.random.default_rng(0)
     m = L.transformer_lm(256, d=512, heads=8, layers=8, context=128, kv_heads=2, rope=True, norm="rms",
                          ffn="swiglu")
     X, Y = _data(dict(vocab=256, context=128, batch=16), 8)

@@ -14,7 +14,7 @@ Values live across a call only take x19-x28 / d8-d15. Aggregates ({i64, i1}, lis
 """
 import struct
 
-from .x64 import Unsupported, size_align, field_offset, _slot, _tn, _is_int, _is_dbl, _is_ptr, _scalar_int
+from .x64 import Unsupported, size_align, field_offset, _slot, _tn, _is_int, _is_dbl, _scalar_int
 
 S0, S1, S2 = 16, 17, 15                  # integer scratch
 XI = 8                                   # scratch for big immediates and far frame offsets
@@ -283,7 +283,6 @@ class Asm:
 
     def ldr_idx(self, t, base, idx, size, fp=False):
         """t = [base + idx << log2(size)]"""
-        sh = {8: 3, 4: 2, 2: 1, 1: 0}[size]
         if fp:
             op = {8: 0xFC607800, 4: 0xBC607800}[size]
         else:
@@ -872,7 +871,7 @@ class FnGen:
                             lo[id(ins)] = min(lo[id(ins)], end[id(pb)])
                             hi[id(ins)] = max(hi[id(ins)], end[id(pb)])
         self.live_lo, self.live_hi = lo, hi
-        across = {k for k in cand if any(lo[k] < c < hi[k] or (lo[k] < c and c == hi[k] and False) for c in calls)}
+        across = {k for k in cand if any(lo[k] < c < hi[k] for c in calls)}
         # (a value read by the call itself is read before it: not across)
         depth = self.depths()
         blk_at = {}

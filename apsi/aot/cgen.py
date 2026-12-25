@@ -194,7 +194,7 @@ PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/colle
              "types": "_py/types", "contextlib": "_py/contextlib",
              "hashlib": "_py/hashlib", "subprocess": "_py/subprocess", "shutil": "_py/shutil", "glob": "_py/glob",
              "fnmatch": "_py/fnmatch", "platform": "_py/platform", "shlex": "_py/shlex", "tempfile": "_py/tempfile",
-             "uuid": "_py/uuid", "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge", "signal": "_py/signal"}
+             "uuid": "_py/uuid", "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge", "signal": "_py/signal", "zlib": "_py/zlib", "gzip": "_py/gzip", "atexit": "_py/atexit"}
 
 # C types in cload(...).fn(name, [types], result): C spelling, AV -> C, C -> AV
 FFI = {
@@ -1095,7 +1095,7 @@ class CGen:
     def local_module(self, path):
         if path in self.local_mods:
             return self.local_mods[path]
-        from ..parser import parse, static_public
+        from ..parser import static_public
         with open(path, encoding="utf-8-sig") as fh:
             text = fh.read()
             prog = exact_rewrite(ffi_rewrite(_own_parse(text)))
@@ -1765,7 +1765,6 @@ class CGen:
         for nm in (src, ait, item, done):
             self.fn.scope.bind(nm)
         self.store(src, self.hold(self.expr(s.iter)))
-        from ..parser import parse
         tmpl = _own_parse(f"""{ait} = {src}.__aiter__()
 {done} = false
 while true:
@@ -2037,13 +2036,13 @@ if {done}:
             if p.name in bufs:
                 e = bufs[p.name][1]
                 if e.kind not in ("f32", "i32"):
-                    raise CompileError(f"GPU kernel {s.name}: Buffer[{e!r}] is not passed from Apsi yet", s)
+                    raise NativeError(f"GPU kernel {s.name}: Buffer[{e!r}] is not passed from Apsi yet", s)
                 kinds.append("F" if e.kind == "f32" else "I")
                 offs.append(0)
                 continue
             t = dict(st.scalars).get(p.name)
             if t is None or t.kind not in ("f32", "i32"):
-                raise CompileError(f"GPU kernel {s.name}: parameter {p.name} cannot be passed from Apsi yet", s)
+                raise NativeError(f"GPU kernel {s.name}: parameter {p.name} cannot be passed from Apsi yet", s)
             sz, al = size_align_std430(t)
             off = (off + al - 1) // al * al
             kinds.append("f" if t.kind == "f32" else "i")
@@ -2592,7 +2591,6 @@ if {done}:
         self.emit(f"{val} = {f'a_await({call})' if s.is_async else call};")
         if target is not None:
             self.assign_pattern(target, val) if not isinstance(target, A.AST) else self.assign_target(target, val)
-        from ..parser import parse
         tmpl = _own_parse(f"""{ok} = true
 try:
     pass
@@ -3245,19 +3243,19 @@ def _gpu_shaders(prog):
         try:
             stages[id(fd)] = fr.stage(fd.name)
         except Exception as e:                       # noqa: BLE001 - the error, where the function is
-            raise CompileError(f"GPU function {fd.name}: {e}", fd)
+            raise NativeError(f"GPU function {fd.name}: {e}", fd)
     # drawing stages share one resource numbering across the program, so any @vertex goes with any @fragment
     # (gfx.draw pairs them at run time; the same name is the same resource)
     from ..shader.lang import link_numbering
     try:
         link_numbering([st for st in stages.values() if st.kind in ("vertex", "fragment")])
     except Exception as e:                           # noqa: BLE001
-        raise CompileError(f"GPU functions: {e}", fds[0])
+        raise NativeError(f"GPU functions: {e}", fds[0])
     for fd in fds:
         try:
             out[id(fd)] = (compile_stage(stages[id(fd)]), stages[id(fd)])
         except Exception as e:                       # noqa: BLE001 - the error, where the function is
-            raise CompileError(f"GPU function {fd.name}: {e}", fd)
+            raise NativeError(f"GPU function {fd.name}: {e}", fd)
     return out
 
 

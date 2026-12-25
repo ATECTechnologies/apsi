@@ -88,7 +88,7 @@ let PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/c
                  "contextlib": "_py/contextlib", "hashlib": "_py/hashlib",
                  "subprocess": "_py/subprocess", "shutil": "_py/shutil", "glob": "_py/glob", "fnmatch": "_py/fnmatch",
                  "platform": "_py/platform", "shlex": "_py/shlex", "tempfile": "_py/tempfile", "uuid": "_py/uuid",
-                 "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge", "signal": "_py/signal"}
+                 "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge", "signal": "_py/signal", "zlib": "_py/zlib", "gzip": "_py/gzip", "atexit": "_py/atexit"}
 
 let FFI = {
     "f64": ["double", "a_c_f64({})", "a_float({})"], "f32": ["float", "(float)a_c_f64({})", "a_float({})"],

@@ -2464,8 +2464,7 @@ class FnEmitter:
             else:
                 iv = ix
             i = iv.v
-            known = proven or (owner is not None and (id(owner), k) in self.proven) or \
-                (iv.const is not None and iv.const >= 0 and False)
+            known = proven or (owner is not None and (id(owner), k) in self.proven)
             if not known and not self.fast:
                 ilb = self.lb(iv)
                 if ilb is None or ilb < 0:                  # (known >= 0: no counting from the end)
@@ -3858,7 +3857,7 @@ class FnEmitter:
         elif name == "mean":
             rt, d = (F32 if st == F32 else F64), v.d
         elif name == "prod":
-            rt, d = (I64 if st in (I64, BOOL) else st), v.d ** lz.ndim if False else v.d
+            rt, d = (I64 if st in (I64, BOOL) else st), v.d
             if not v.d.dimensionless:
                 raise Unsupported("prod() of a tensor with a unit", node)
         else:

@@ -336,7 +336,6 @@ class Checker:
                 self.infer(f.default, sc)
         for m in s.methods:
             sig = self._sig(m, sc)
-            extra = {}
             self.deferred.append(lambda m=m, sig=sig: self.fn_body(m, sc, sig))
 
     # ---- the Python object model: classes, with, del, global

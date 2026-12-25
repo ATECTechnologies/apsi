@@ -11,7 +11,6 @@ ChaCha20-Poly1305), the same code compiled programs use."""
 import ctypes
 import hashlib
 import os
-import shutil
 import subprocess
 import sys
 

@@ -116,6 +116,14 @@ that matters can be rewritten on Apsi alone:
 for the compiled ones: those keep running through Python until that part uses Apsi's tools above. `--idiomatic`
 does that rewrite automatically for numeric and PyTorch model code; for the rest the notes say which tool to use.
 
+### `use pytext`: Python's text with Apsi's semantics
+
+A file `--idiomatic` writes as plain Apsi starts with `use pytext` when it prints or formats values. Only the text
+of values then follows Python: `None`, `True` / `False`, `'strings'` inside lists and dicts, `range(0, 3)`, sets in
+CPython's order. Arithmetic, objects and errors stay Apsi's own. `%`-formatting becomes an f-string
+(`"%5d|%-8s|%.2f" % (n, s, x)` → `f"{int(n):5d}|{str(s):<8}|{x:.2f}"`), so the program prints what the Python one did
+on `apsi run` and in a native build.
+
 ## How exact is exact?
 
 The converted file starts with `use pycompat`. That line gives the file Python's object model and built-ins while the

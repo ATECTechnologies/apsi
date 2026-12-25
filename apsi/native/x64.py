@@ -3427,7 +3427,6 @@ class FnGen:
     def op_store_atomic(self, ins, bb):
         t = ins.operands[0].type
         if _scalar_int(t) and size_align(t)[0] != 8:          # xchg of the value's own size
-            a = self.a
             s = size_align(t)[0]
             self.int_into(RCX, ins.operands[0])
             self.int_into(RDX, ins.operands[1])

@@ -216,7 +216,6 @@ def split_c(c, parts):
         used = [p for name, p in protos.items() if (name == p or re.search(r"\b" + name + r"\b", text))]
         return base + used + code_lines
 
-    common = base
     defs = [ln[len("static "):] for ln in glob]
     unit0 = with_protos(defs + main)
     size = sum(len(f) for f in funcs)

@@ -1089,7 +1089,6 @@ class CodeGen:
         for p in params:
             pb = self.declare(fscope, p.name, kind="param", is_param=True)
             pnames.append((p, pb.py))
-        defaults = []
         for p, py in pnames:
             if p.star == "*":
                 self.emit(f"{py} = list({py})")

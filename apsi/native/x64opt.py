@@ -406,7 +406,6 @@ def vectors_to_memory(f):
     llvm.anx.* operations on that memory (vaddpd ... on ymm registers), lane by lane the same IEEE operations as
     the scalar code. Anything else of a vector type: Unsupported, and the function is made without vectors."""
     from .._vendor.llvmlite_ir import types as T
-    from .._vendor import llvmlite_ir as ir
 
     def vec(t):
         return _tn(t) == "VectorType"
@@ -1238,7 +1237,6 @@ def simplify(f):
             reach.add(id(x))
             work.extend(succs(x))
         if len(reach) != len(f.blocks):
-            dead = [x for x in f.blocks if id(x) not in reach]
             for x in f.blocks:
                 for p in x.instructions:
                     if p.opname == "phi":
@@ -1246,7 +1244,6 @@ def simplify(f):
             f.blocks = [x for x in f.blocks if id(x) in reach]
             changed = True
             structural = True
-            del dead
         # dead code, mark and sweep: what a side effect, a branch or a return needs is live, the rest goes
         # (including cycles of phis that only feed each other, such as a variable reassigned in every iteration)
         live = set()
@@ -1538,6 +1535,11 @@ def licm(f):
                 len(outside[0].instructions[-1].operands) != 1:
             pre = make_preheader(f, header, outside)  # a block of its own in front of the loop
             changed = True
+            # the new block is inside every loop around this one: what moved into it is not invariant there
+            # (an inner loop's i + 1 hoisted into its preheader must not leave the outer loop that changes i)
+            for h2, body2 in loops:
+                if h2 is not header and id(header) in body2:
+                    body2.add(id(pre))
         else:
             pre = outside[0]
         defined_in = {}
@@ -2465,8 +2467,13 @@ def tail_dup(f, limit=10):
                         continue
                     ok = False
         bphis = [i for i in b.instructions if i.opname == "phi"]
+        made = {id(i) for x in region for i in x.instructions}
         for q in bphis:
             if sorted(id(blk) for _, blk in q.incomings) != sorted(id(p) for p in ps):
+                ok = False
+            # a value made in the region that comes back to B (around a loop through an exit): each copy makes its
+            # own, so which one comes back is no longer one value (zlib's adler32: n - k around the inner loop)
+            if any(id(v) in made for v, _ in q.incomings):
                 ok = False
         if not ok:
             continue
@@ -2918,7 +2925,6 @@ def scalarize_phis(f):
     """phis and selects of small structs whose fields are read (extractvalue) become one phi / select per field: the
     fields live in registers instead of the struct being copied through the frame at every join. The struct itself
     stays where it is still needed whole (a return, a call): what is no longer used goes in simplify"""
-    from .._vendor.llvmlite_ir import types as T
     users = users_map(f)
     cand = {}
     for b in f.blocks:

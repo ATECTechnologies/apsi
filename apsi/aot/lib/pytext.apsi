@@ -1,0 +1,3 @@
+# use pytext (what apsi convert --idiomatic writes when a program prints values): Python's text for None,
+# True / False, 'strings' inside lists and dicts, range(a, b) and sets, and Apsi's own semantics for the rest
+__pytext(true)

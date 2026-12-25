@@ -83,7 +83,7 @@ def serve(interp, env, host="127.0.0.1", port=8787, only=None, max_body=10 * 102
                 self._send(400, {"error": e.msg, "kind": e.kind})
             except (ValueError, TypeError) as e:
                 self._send(400, {"error": f"bad request: {e}"})
-            except Exception as e:
+            except Exception:
                 traceback.print_exc()
                 self._send(500, {"error": "internal error"})
 

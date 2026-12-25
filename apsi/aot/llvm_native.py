@@ -408,7 +408,7 @@ def _compile_function(fd, cache_dir, auto=False, table=None, guess=None, par=Non
     try:
         from ..native import compiler as C
         from ..native.lower import lower
-        from ..native import engine as E
+        from ..native import engine as E  # noqa: F401 - loads llvmlite into the compiler (C.ir)
         from ..units import DIMLESS
         if C.ir is None:
             return None

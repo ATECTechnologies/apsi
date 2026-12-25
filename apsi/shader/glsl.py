@@ -3,7 +3,6 @@
 The resource numbering is the SPIR-V writer's: bindings 0.. the Buffers, then the Uniforms, then the Textures;
 a kernel's by-value parameters are a push-constant block (Vulkan) or a uniform block after the others (OpenGL)."""
 from .lang import ShaderError
-from .types import F32, I32, U32, BOOL, F64, vec, field_offsets, size_align_std430
 
 GL_NAMES = {"fabs": "abs", "sabs": "abs", "fsign": "sign", "fmin": "min", "smin": "min", "fmax": "max",
             "smax": "max", "fclamp": "clamp", "sclamp": "clamp", "atan2": "atan"}

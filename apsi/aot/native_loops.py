@@ -11,7 +11,6 @@ and reports what it always reported.
 """
 import copy
 import hashlib
-import os
 
 from .. import ast as A
 
@@ -110,7 +109,7 @@ def compile_loop(loop, table, cache_dir):
     order, kinds, red = info
     try:
         from ..native import compiler as C
-        from ..native import engine as E
+        from ..native import engine as E  # noqa: F401 - loads llvmlite into the compiler (C.ir)
         from ..native import _unpack
         from ..units import DIMLESS
         from .llvm_native import _TopFn, _ALLOWED

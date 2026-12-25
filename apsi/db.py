@@ -215,8 +215,7 @@ def _pg_encode(v):
         return b"t" if v else b"f"
     if isinstance(v, (bytes, bytearray, memoryview)):
         return b"\\x" + bytes(v).hex().encode()
-    if isinstance(v, (dict, list)) and not (isinstance(v, list) and v and all(isinstance(x, (int, float, str))
-                                                                             for x in v) and False):
+    if isinstance(v, (dict, list)):
         if isinstance(v, list) and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v):
             return ("{" + ",".join(repr(x) for x in v) + "}").encode()
         return json.dumps(v, ensure_ascii=False).encode()
