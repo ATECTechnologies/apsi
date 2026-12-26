@@ -113,8 +113,9 @@ static void k_init(void) {
 static int16_t kmodq(int32_t x) {                      /* constant time: x in [-2^24, 2^24] -> [0, q) */
     /* Barrett: t = round(x / q) from one multiply by 2^26 / q (20159); x - t q is then within q/2 + 23 of 0, and
        one masked add of q puts it in [0, q) (checked for every x in the range: tests/test_pqc.py) */
-    int32_t t = (int32_t)(((int64_t)x * 20159 + (1 << 25)) >> 26);
-    int32_t r = x - t * KQ;
+    int64_t X = x;                                       /* (all in 64 bits: one value of x, not two widths) */
+    int64_t t = (X * 20159 + (1 << 25)) >> 26;
+    int32_t r = (int32_t)(X - t * KQ);
     r += (r >> 31) & KQ;
     return (int16_t)r;
 }
@@ -367,7 +368,11 @@ static int d_params(int set, DParams *p) {
     if (set == 87) { DParams q = {8, 7, 2, 60, 120, 1 << 19, (DQ - 1) / 32, 75, 256}; *p = q; return 1; }
     return 0;
 }
-static int32_t dmod(int64_t x) { int32_t r = (int32_t)(x % DQ); r += (r >> 31) & DQ; return r; }   /* [0, q) */
+static int32_t d_mont(int64_t a);
+/* x mod q in [0, q) for |x| < q 2^31 (a sum of up to 7 products of coefficients): two Montgomery steps, x 2^-32
+   and then times 2^64 mod q, so no division: as fast on every processor and the same time for every value
+   (a division's time can depend on the secret it divides) */
+static int32_t dmod(int64_t x) { int32_t r = d_mont((int64_t)d_mont(x) * 2365951); r += (r >> 31) & DQ; return r; }
 static int brv8(int i) { int r = 0; for (int k = 0; k < 8; k++) r |= ((i >> k) & 1) << (7 - k); return r; }
 static int32_t dzm[256], dzm_inv[256];          /* the zetas times 2^32 mod q (Montgomery form), and of q - zeta */
 static void d_init(void) {
@@ -387,17 +392,24 @@ static int32_t d_mont(int64_t a) {
 }
 static int32_t d_norm(int32_t r) { r += (r >> 31) & DQ; return r; }                 /* (-q, q) -> [0, q) */
 static void d_ntt(DPoly *w) {
+    /* lazy: no correction inside (a coefficient grows by under q a level: |c| < 9q after 8 levels, and z c stays
+       inside d_mont's range); one reduction at the end puts every coefficient back in [0, q) */
     int m = 0;
     for (int len = 128; len >= 1; len >>= 1)
         for (int st = 0; st < 256; st += 2 * len) {
             int64_t z = dzm[++m];
             int32_t *x = w->c + st, *y = x + len;
             for (int j = 0; j < len; j++) {
-                int32_t u = x[j], t = d_norm(d_mont(z * y[j]));
-                y[j] = d_norm(u - t);
-                x[j] = d_norm(u + t - DQ);
+                int32_t u = x[j], t = d_mont(z * y[j]);
+                y[j] = u - t;
+                x[j] = u + t;
             }
         }
+    for (int j = 0; j < 256; j++) {
+        int32_t a = w->c[j];
+        a -= ((a + (1 << 22)) >> 23) * DQ;              /* |a| < 9q -> (-q, q) */
+        w->c[j] = d_norm(a);
+    }
 }
 static void d_intt(DPoly *w) {
     int m = 256;
@@ -628,18 +640,19 @@ int apsi_mldsa_sign_mu(int set, const uint8_t *sk, const uint8_t mu[64], const u
         for (int r = 0; r < k && ok; r++) {
             d_pmul(&cs2, &c, &s2[r]); d_intt(&cs2);
             DPoly wcs; d_sub(&wcs, &w[r], &cs2);
+            int32_t hb[256];                                 /* HighBits(w - cs2) */
             for (int i = 0; i < 256; i++) {
-                int32_t r1, r0; d_decompose(&p, wcs.c[i], &r1, &r0);
+                int32_t r0; d_decompose(&p, wcs.c[i], &hb[i], &r0);
                 if (r0 >= p.gamma2 - p.beta || -r0 >= p.gamma2 - p.beta) ok = 0;
             }
+            if (!ok) break;
             d_pmul(&ct0, &c, &t0[r]); d_intt(&ct0);
             for (int i = 0; i < 256; i++) {
                 int32_t v = d_center(ct0.c[i]); if (v >= p.gamma2 || -v >= p.gamma2) ok = 0;
-                /* MakeHint(-ct0, w - cs2 + ct0) */
-                int32_t rr = dmod((int64_t)wcs.c[i] + ct0.c[i]), a1, a0, b1, b0;
+                /* MakeHint(-ct0, w - cs2 + ct0): HighBits(w - cs2 + ct0) != HighBits(w - cs2) */
+                int32_t rr = d_norm(wcs.c[i] + ct0.c[i] - DQ), a1, a0;
                 d_decompose(&p, rr, &a1, &a0);
-                d_decompose(&p, dmod((int64_t)rr - ct0.c[i]), &b1, &b0);
-                h[r].c[i] = a1 != b1; ones += h[r].c[i];
+                h[r].c[i] = a1 != hb[i]; ones += h[r].c[i];
             }
         }
         if (!ok || ones > p.omega) continue;

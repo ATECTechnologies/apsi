@@ -1,0 +1,123 @@
+# Attacks on use pqc: every tampered, truncated, extended, swapped or wrong-level input must be refused (never
+# accepted, never a crash), and keys must not decrypt each other's tokens. Prints one line per attack class with
+# the number of tries and how many were wrongly accepted (must be 0).
+use pqc
+
+var seed = 99
+fn rnd(n):
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return seed % n
+
+fn flip(b, i, bit) = b[0:i] + bytes([bxor(b[i], 1 << bit)]) + b[i + 1:]
+
+fn refused(f):
+    try:
+        let r = f()
+        return r == false or r == none
+    except Exception as e:
+        return true
+
+fn report(name, tries, wrong):
+    print(f"{name}: {tries} tries, {wrong} accepted")
+
+# ---- sealed tokens (X25519 + ML-KEM, Ascon inside ChaCha20-Poly1305)
+for level in [1, 3, 5]:
+    let k = pqc.keypair(level)
+    let other = pqc.keypair(level)
+    let msg = "attack at dawn: " + "x" * 200
+    let tok = pqc.seal(k[0], msg, aad="room 7")
+    assert pqc.open(k[1], tok, aad="room 7") == msg
+    var wrong = 0
+    var tries = 0
+    for t in 0..120:                                     # one bit flipped anywhere
+        let i = rnd(len(tok))
+        tries += 1
+        if not refused(fn() => pqc.open(k[1], flip(tok, i, rnd(8)), aad="room 7")):
+            wrong += 1
+    for cut in [0, 1, 16, 31, 32, 100, len(tok) - 17, len(tok) - 1]:     # truncated
+        tries += 1
+        if not refused(fn() => pqc.open(k[1], tok[0:cut], aad="room 7")):
+            wrong += 1
+    for extra in [b"\x00", b"A" * 64]:                   # extended
+        tries += 1
+        if not refused(fn() => pqc.open(k[1], tok + extra, aad="room 7")):
+            wrong += 1
+    for aad in ["", "room 8", "room 7 ", "ROOM 7"]:        # the wrong associated data
+        tries += 1
+        if not refused(fn() => pqc.open(k[1], tok, aad=aad)):
+            wrong += 1
+    tries += 1                                           # another key
+    if not refused(fn() => pqc.open(other[1], tok, aad="room 7")):
+        wrong += 1
+    report(f"seal level {level}", tries, wrong)
+
+# ---- ML-KEM: a tampered ciphertext gives a different shared secret (implicit rejection), never the real one
+for level in [1, 3, 5]:
+    let kk = pqc.kem_keypair(level)
+    let e = pqc.encapsulate(kk[0])
+    assert pqc.decapsulate(kk[1], e[1]) == e[0]
+    var wrong = 0
+    var tries = 0
+    for t in 0..60:
+        let i = rnd(len(e[1]))
+        tries += 1
+        let got = pqc.decapsulate(kk[1], flip(e[1], i, rnd(8)))
+        if got == e[0]:
+            wrong += 1
+    for cut in [0, 1, len(e[1]) - 1]:
+        tries += 1
+        if not refused(fn() => pqc.decapsulate(kk[1], e[1][0:cut])):
+            wrong += 1
+    report(f"ML-KEM level {level}", tries, wrong)
+
+# ---- ML-DSA: forged or tampered signatures, other messages, other contexts, other keys
+for level in [1, 3, 5]:
+    let s = pqc.sign_keypair(level)
+    let other = pqc.sign_keypair(level)
+    let sig = pqc.sign(s[1], "pay 10 to bob", context="bank")
+    assert pqc.verify(s[0], "pay 10 to bob", sig, context="bank")
+    var wrong = 0
+    var tries = 0
+    for t in 0..80:
+        tries += 1
+        if pqc.verify(s[0], "pay 10 to bob", flip(sig, rnd(len(sig)), rnd(8)), context="bank"):
+            wrong += 1
+    for m in ["pay 10 to bo", "pay 100 to bob", "pay 10 to bob ", ""]:
+        tries += 1
+        if pqc.verify(s[0], m, sig, context="bank"):
+            wrong += 1
+    for c in ["", "Bank", "bank2"]:
+        tries += 1
+        if pqc.verify(s[0], "pay 10 to bob", sig, context=c):
+            wrong += 1
+    tries += 1
+    if pqc.verify(other[0], "pay 10 to bob", sig, context="bank"):
+        wrong += 1
+    for cut in [0, 10, len(sig) - 1]:
+        tries += 1
+        if not refused(fn() => pqc.verify(s[0], "pay 10 to bob", sig[0:cut], context="bank")):
+            wrong += 1
+    tries += 1                                           # all zero / all one signatures
+    if not refused(fn() => pqc.verify(s[0], "pay 10 to bob", bytes([0] * len(sig)), context="bank")):
+        wrong += 1
+    tries += 1
+    if not refused(fn() => pqc.verify(s[0], "pay 10 to bob", bytes([255] * len(sig)), context="bank")):
+        wrong += 1
+    report(f"ML-DSA level {level}", tries, wrong)
+
+# ---- keys of the wrong kind or level, and garbage keys
+let k3 = pqc.keypair(3)
+let s3 = pqc.sign_keypair(3)
+let kk3 = pqc.kem_keypair(3)
+var wrong = 0
+var tries = 0
+for f in [fn() => pqc.seal(s3[0], "x"), fn() => pqc.seal(kk3[0], "x"), fn() => pqc.seal(b"", "x"),
+          fn() => pqc.seal(bytes([7] * 100), "x"), fn() => pqc.open(k3[0], pqc.seal(k3[0], "x")),
+          fn() => pqc.encapsulate(k3[0]), fn() => pqc.encapsulate(b"\x00" * 10),
+          fn() => pqc.decapsulate(kk3[0], pqc.encapsulate(kk3[0])[1]), fn() => pqc.sign(s3[0], "m"),
+          fn() => pqc.sign(b"", "m"), fn() => pqc.verify(b"\x01" * 50, "m", b"\x02" * 50),
+          fn() => pqc.keypair(2), fn() => pqc.keypair(0), fn() => pqc.sign_keypair(7)]:
+    tries += 1
+    if not refused(f):
+        wrong += 1
+report("wrong and broken keys", tries, wrong)
