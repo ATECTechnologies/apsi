@@ -43,12 +43,28 @@ let block = mix.render(1024)             # [1024, 2]: the next 1024 frames, mixe
 - `mix.render(frames)`: everything playing, mixed, clipped to -1..1. A change of gain (a voice moving) is ramped
   over the block, so it does not click.
 
+## The speakers
+
+```apsi
+let out = audio.output(48000, 2, latency=0.04)   # Linux: ALSA, Windows: waveOut
+while game_running:
+    out.feed(mix)                                 # as many frames as the device has room for now
+    ...
+out.close()
+```
+
+`out.ok()` is false when there is no sound device (then `feed` and `write` take nothing, and nothing fails).
+`out.write(block)` sends a block of samples itself. 16-bit samples; `APSI_AUDIO_DEVICE` names the ALSA device.
+
 ## Checked
 
 `tests/test_audio.py`: files written and read back (16 and 24 bits exact, float exact), markers, tags, sections,
 resampling, the 3D gains, the reach and looping: the same output in `apsi run` and a native build.
 
+The speakers were checked here on Linux with ALSA's null device and with no sound card (both engines). The
+Windows code (waveOut) compiles for Windows with ANX (`tests/test_native_aot.py`) but has not been heard on a
+Windows machine yet; macOS has no output yet.
+
 ## Not yet
 
-Sending the mixed blocks to the speakers (an output device) is not in the module yet: `mix.render` gives the
-blocks. Compressed files (OGG Vorbis, MP3, FLAC) are not read: convert them to WAV.
+Compressed files (OGG Vorbis, MP3, FLAC) are not read: convert them to WAV.

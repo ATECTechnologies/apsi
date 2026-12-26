@@ -1065,6 +1065,12 @@ class CGen:
             self.import_chain = [None]
         chain = ([os.path.abspath(self.filename)] if self.import_chain[:1] != [None] else []) + \
             [p for p in self.import_chain if p]
+        if path in chain and s.alias is None and s.names is None:
+            # `import "f"` (every public name) in a cycle: refused, as apsi run does (the names cannot all exist yet)
+            seq = chain[1:] + [path, chain[1]] if path == chain[0] and len(chain) > 1 else \
+                chain[chain.index(path):] + [path]
+            raise NativeError("circular import: " + " -> ".join(os.path.basename(p) for p in seq)
+                              + "; move the shared code into a third file that both import", s)
         if path in chain:
             # an import cycle, as Python allows: the module is the one still starting (its names bound so far);
             # its module object gets the rest once its body has run (below, where it was first imported)

@@ -1,0 +1,10 @@
+# the speakers: no device (or the ALSA null device in the tests) gives ok() false or frames taken, never an error
+use audio
+var mix = audio.Mixer(48000)
+mix.play(audio.tone(440.0, 0.2, 48000))
+let out = audio.output(48000, 2)
+var sent = 0
+for i in 0..20:
+    sent += out.feed(mix)
+print(out.ok() == (sent > 0))
+out.close()

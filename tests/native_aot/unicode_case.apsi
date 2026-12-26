@@ -1,0 +1,1 @@
+print("héllo".title(), "hÉllo".title(), "éa".title(), "aé b".title(), "ÉCOLE".lower().title(), "ß".upper(), "ß".title(), "x".capitalize(), "éLLO".capitalize(), "héllo".swapcase(), "it's é-x".title(), "É".isupper(), "é".islower(), "Éa".isupper(), "ÀB".isupper(), "Straße".swapcase(), "ǅ".lower())

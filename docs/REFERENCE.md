@@ -2004,9 +2004,9 @@ Every command takes `--help` (`apsi help run` works too).
 | `apsi unpublish` | delete a version of your library from the registry |
 | `apsi release` | upload, list or delete Apsi release files and benchmark results on the website |
 | `apsi editors` | install Apsi support into VS Code, Cursor, Windsurf, Sublime, Vim/Neovim, … |
-| `apsi convert` | translate Python files or folders into Apsi (numpy, math, torch, … mapped) |
+| `apsi convert` | translate Python files, notebooks or folders (numpy, math, torch, … mapped), or C files, into Apsi |
 | `apsi version` | print the version |
-| `apsi new` | create a new project folder (apsi new NAME --template app\|lib\|physics\|ai\|server) |
+| `apsi new` | create a new project folder (apsi new NAME --template app\|lib\|physics\|ai\|game\|server) |
 | `apsi init` | turn the current (or given) folder into an Apsi project |
 | `apsi task` | list or run the [tasks] of apsi.toml |
 | `apsi eval` | evaluate code from the command line and print the result |
@@ -2023,7 +2023,7 @@ Every command takes `--help` (`apsi help run` works too).
 
 | Area | What | Where |
 |---|---|---|
-| Native programs | `apsi build --native app.apsi`: Apsi → C → one executable, no Python inside; `apsi toolchain` shows the compiler | [NATIVE.md](NATIVE.md#native-programs) |
+| Native programs | `apsi build --native app.apsi`: Apsi → C → one executable built by ANX (Apsi's own compiler and linker), no Python inside | [NATIVE.md](NATIVE.md#native-programs) |
 | C and C++ | `cload("file.c")`, `cload("file.cpp")`, `use ffi` | [INTEROP.md](INTEROP.md) |
 | Python habits | `def`, `lambda`, `'…'` strings, Python type names, plain assignment declares, `import json` | [LANGUAGE.md §28](LANGUAGE.md#28-python-habits-that-work-in-apsi) |
 | Real time | `rt.background`, `rt.blobs`, `rt.tracker` (Kalman), `rt.stream`, `rt.camera` through ffmpeg; 3-D: `rt.intrinsics`, `rotation`, `transform`, `project`, `locate`, `backproject`, `stereo_depth` | [REALTIME.md](REALTIME.md) |

@@ -1,0 +1,25 @@
+# errors raised three and four calls deep in functions that become machine code: caught, with the right kind
+# (ANX once laid such a function out with its error block first, so its code started in the middle)
+fn x():
+    y()
+fn y():
+    z()
+fn z():
+    raise ValueError("deep")
+fn p():
+    q()
+fn q():
+    r()
+fn r():
+    s()
+fn s():
+    return 1 // 0
+try:
+    x()
+except ValueError as e:
+    print("caught", e)
+try:
+    p()
+except ZeroDivisionError as e:
+    print("caught", type(e).__name__)
+print("done")

@@ -840,7 +840,8 @@ static void print_trace(AFrame *from) {       /* as _format_trace: repeated fram
     const char *cur = NULL; long run = 0;
     for (AFrame *f = from; ; f = f->prev) {
         const char *nm = NULL;
-        if (f && f->name && strncmp(f->name, "<module", 7) && !frame_internal(f)) nm = f->name;
+        if (f && f->name && strncmp(f->name, "<module", 7) && strncmp(f->name, "__toplevel_loop_", 16) && !frame_internal(f))
+            nm = f->name;                                         /* (a loop the compiler made a function: not shown) */
         if (f && !nm) continue;
         if (nm) { const char *dot = strrchr(nm, '.'); if (dot && dot[1]) nm = dot + 1; }   /* A.m: m(), as apsi run */
         if (f && cur && !strcmp(nm, cur)) { run++; continue; }
@@ -1910,7 +1911,7 @@ nums:;
         case OP_MOD: return a_float(mod_f(x, y));
         case OP_POW:
             if (x == 0.0 && y < 0.0) a_error("ZeroDivisionError", "0.0 cannot be raised to a negative power");
-            if (x < 0.0 && isfinite(y) && y != floor(y)) {     /* as Python: a negative number to a fractional power is complex */
+            if (x < 0.0 && isfinite(x) && isfinite(y) && y != floor(y)) {     /* as Python: a negative number to a fractional power is complex (-inf: pow, inf) */
                 double m = pow(-x, y), t = y * 3.14159265358979323846;
                 return a_cplx(m * cos(t), m * sin(t));
             }
@@ -3948,7 +3949,37 @@ static AStr *sarg(int n, AV *a, int i, const char *what) { if (n <= i || !a_is(a
 static A_CC AV m_str_index(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t b = byte_find(s, sarg(n, a, 0, "index")); if (b < 0) a_error("ValueError", "substring not found"); return a_int(char_index(s, b)); }
 static A_CC AV m_str_rfind(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t b = byte_rfind(s, sarg(n, a, 0, "rfind")); return a_int(b < 0 ? -1 : char_index(s, b)); }
 static A_CC AV m_str_rindex(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t b = byte_rfind(s, sarg(n, a, 0, "rindex")); if (b < 0) a_error("ValueError", "substring not found"); return a_int(char_index(s, b)); }
+/* one code point upper / lower case (a mapping may be several: ß -> SS); first_only: just its first, the rest lower */
+static void cp_case(SB *b, uint32_t c, int up, int title) {
+    if (c < 0x80) { char ch = (char)c; if (up ? (ch >= 'a' && ch <= 'z') : (ch >= 'A' && ch <= 'Z')) ch = (char)(ch + (up ? -32 : 32)); sb_put(b, &ch, 1); return; }
+    const uint32_t *m = up ? case_find(case_upper, case_upper_n, c) : case_find(case_lower, case_lower_n, c);
+    if (!m) { utf8_put(b, c); return; }
+    for (int j = 1; j < 4 && m[j]; j++) {
+        if (title && j > 1) { cp_case(b, m[j], 0, 0); continue; }      /* ß.title(): Ss */
+        utf8_put(b, m[j]);
+    }
+}
+static int cp_upper(uint32_t c) { return c < 0x80 ? (c >= 'A' && c <= 'Z') : case_find(case_lower, case_lower_n, c) != NULL; }
+static int cp_lower(uint32_t c) { return c < 0x80 ? (c >= 'a' && c <= 'z') : case_find(case_upper, case_upper_n, c) != NULL; }
+static AV str_map_u(AV s, int mode) {        /* str_map for text with non-ASCII letters, as Python */
+    const unsigned char *p = (const unsigned char *)STR(s)->s; int64_t n = STR(s)->len, i = 0; SB b = {0};
+    int prev_cased = 0, first = 1;
+    while (i < n) {
+        uint32_t c; int k = utf8_dec(p + i, n - i, &c);
+        int up = cp_upper(c), lo = cp_lower(c);
+        if (mode == 0) { if (up) cp_case(&b, c, 0, 0); else if (lo) cp_case(&b, c, 1, 0); else sb_put(&b, (const char *)p + i, k); }
+        else if (mode == 1) { if (first) cp_case(&b, c, 1, 1); else cp_case(&b, c, 0, 0); }
+        else {
+            if (up || lo) { if (prev_cased) cp_case(&b, c, 0, 0); else cp_case(&b, c, 1, 1); }
+            else sb_put(&b, (const char *)p + i, k);
+            prev_cased = up || lo || (c >= 0x80 && cased_cp(c));
+        }
+        first = 0; i += k;
+    }
+    return sb_done(&b);
+}
 static AV str_map(AV s, int mode) {          /* 0 swapcase, 1 capitalize, 2 title */
+    for (int64_t j = 0; j < STR(s)->len; j++) if ((unsigned char)STR(s)->s[j] >= 0x80) return str_map_u(s, mode);
     AV r = a_strn(STR(s)->s, STR(s)->len); char *p = STR(r)->s; int start = 1;
     for (int64_t i = 0; i < STR(r)->len; i++) {
         char c = p[i]; int up = c >= 'A' && c <= 'Z', lo = c >= 'a' && c <= 'z';
@@ -3964,6 +3995,20 @@ static A_CC AV m_str_title(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (v
 static AV str_test(AV s, int mode) {
     AStr *x = STR(s); int any = 0, cased = 0;
     if (!x->len) return a_bool(0);
+    if (mode == 1 || mode == 2) {             /* isupper / islower: every cased letter, any alphabet */
+        for (int64_t j = 0; j < x->len; j++) if ((unsigned char)x->s[j] >= 0x80) {
+            const unsigned char *p = (const unsigned char *)x->s; int64_t i = 0;
+            while (i < x->len) {
+                uint32_t c; int k = utf8_dec(p + i, x->len - i, &c);
+                int up = cp_upper(c), lo = cp_lower(c);
+                if (mode == 1 && lo) return a_bool(0);
+                if (mode == 2 && up) return a_bool(0);
+                if (up || lo) cased = 1;
+                i += k;
+            }
+            return a_bool(cased);
+        }
+    }
     for (int64_t i = 0; i < x->len; i++) {
         unsigned char c = (unsigned char)x->s[i]; int up = c >= 'A' && c <= 'Z', lo = c >= 'a' && c <= 'z', dg = c >= '0' && c <= '9';
         if (mode == 0 && !(up || lo || dg || c >= 0x80)) return a_bool(0);
@@ -4963,7 +5008,7 @@ static int ncpu(void) { long n = sysconf(_SC_NPROCESSORS_ONLN); return n > 0 ? (
 #endif
 #include <time.h>
 #ifdef __APPLE__
-#include <mach-o/dyld.h>
+extern int _NSGetExecutablePath(char *buf, uint32_t *bufsize);     /* <mach-o/dyld.h> */
 #endif
 /* the running program's own file, as an absolute path: Python's __file__ of the main module in a native program */
 extern char **a_argv;
@@ -4979,7 +5024,11 @@ AV a_exe_path(void) {
 #else
         ssize_t k = readlink("/proc/self/exe", buf, sizeof buf - 1); buf[k > 0 ? k : 0] = 0;
 #endif
+#ifdef _WIN32
+        if (!buf[0] && a_argv && a_argv[0]) { if (!_fullpath(buf, a_argv[0], sizeof buf)) snprintf(buf, sizeof buf, "%s", a_argv[0]); }
+#else
         if (!buf[0] && a_argv && a_argv[0]) { if (!realpath(a_argv[0], buf)) snprintf(buf, sizeof buf, "%s", a_argv[0]); }
+#endif
     }
     return a_str(buf);
 }

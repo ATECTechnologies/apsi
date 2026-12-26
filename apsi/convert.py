@@ -2380,8 +2380,8 @@ def _plan(jobs, only, excl, reason="named"):
 
 
 def add_parser(sub):
-    p = sub.add_parser("convert", help="translate Python files, Jupyter notebooks or folders into Apsi (numpy, math, "
-                                       "torch, … mapped)")
+    p = sub.add_parser("convert", help="translate Python files, Jupyter notebooks or folders (numpy, math, torch, … "
+                                       "mapped), or C files, into Apsi")
     p.add_argument("paths", nargs="+", help=".py or .ipynb files, or folders; or .c files (C into Apsi)")
     p.add_argument("-o", "--output", help="output file or folder (default: a file next to it; a folder becomes a new "
                                           "folder NAME-apsi beside it, with its other files)")

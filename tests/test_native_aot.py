@@ -609,6 +609,21 @@ def test_windows_cross_build(tmp_path, monkeypatch):
         assert exe.endswith(".exe") and os.path.getsize(exe) > 100000
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the Windows build is checked on Windows itself")
+def test_windows_build_with_anx(tmp_path, monkeypatch):
+    """ANX builds the runtime and programs for Windows (PE) from here: Windows-only code (processes, the speakers,
+    the program's own path) compiles on every machine, with ANX's own headers."""
+    from apsi.aot.build import build
+    from apsi.aot import anx_build as AB
+    monkeypatch.setenv("APSI_BACKEND", "anx")
+    host = AB.TARGET
+    for prog in ("hello.apsi", "audio_device.apsi"):
+        exe = build(os.path.join(HERE, "native_aot", prog), str(tmp_path / prog[:-5]), target="x86_64-windows-gnu")
+        with open(exe, "rb") as fh:
+            assert exe.endswith(".exe") and fh.read(2) == b"MZ"
+    assert AB.TARGET == host and "APSI_TARGET" not in os.environ      # a cross build leaves the process as it was
+
+
 @pytest.mark.skipif(CC is None or not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="needs ffmpeg")
 def test_rt_stream_and_camera_native(tmp_path):
     """rt.stream (a file, every frame) and rt.camera (an ffmpeg test pattern, paced live) natively, as apsi run."""

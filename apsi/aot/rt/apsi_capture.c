@@ -398,6 +398,9 @@ BI(tb_os_kill) {
     a_need(A_PERM_FFI, "os.kill() of a process");
     if (a[0].t != T_INT || a[1].t != T_INT) a_error("TypeError", "os.kill(pid, sig) takes two ints");
 #ifdef _WIN32
+#ifndef PROCESS_TERMINATE
+#define PROCESS_TERMINATE 0x0001
+#endif
     if (a[0].i == (int64_t)GetCurrentProcessId()) { fflush(NULL); ExitProcess((UINT)(128 + a[1].i)); }
     HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)a[0].i);
     if (!h || !TerminateProcess(h, (UINT)(128 + a[1].i))) { if (h) CloseHandle(h); a_error("OSError", "cannot stop the process %lld", (long long)a[0].i); }

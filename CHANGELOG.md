@@ -308,17 +308,20 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `apsi new NAME --template game`: a player that walks and falls through a level with hit boxes, with 3D sound
+  and a test.
 - `use collide` (docs/COLLIDE.md): hit boxes fitted to each model (oriented box, sphere, capsule, convex hull,
   triangle mesh, compound); a scene in one call with one hit box per object; contacts (exact for sphere / box /
   capsule pairs, GJK + EPA otherwise), rays and box queries through a tree, sweeps that do not tunnel, sliding.
 - `use audio` (docs/AUDIO.md): WAV files (8/16/24/32-bit, float) with their markers, loops and tags; sections by
-  marker name; resampling; a mixer with 3D gains, reach (`max_distance`) and equal-power panning.
+  marker name; resampling; a mixer with 3D gains, reach (`max_distance`) and equal-power panning; the speakers
+  (`audio.output`: ALSA on Linux, waveOut on Windows).
 - `pcm_decode(bytes, bits, channels, float)` / `pcm_encode(tensor, bits, float)`: samples between bytes and
   Float32 tensors, both engines; a decoded sound encodes back to the same bytes.
 - `gfx.texture` mipmaps by default (trilinear and anisotropic: no shimmer far away); `gfx.window` anti-aliases by
   default (`aa=4`). `mipmaps=false` / `aa=1` give the old behaviour.
 - `tests/test_mass_diff.py`: 10,000 generated programs, `apsi run` against native builds (`APSI_MASS_TESTS=1`);
-  `tests/run_all_tests.bat` / `.sh` run every test with it.
+  `tools/test_all.bat` runs every test with it.
 - The self-hosted front-end (`--selfhost`) builds with machine code: `@native` and typed functions, `@gpu`
   kernels, `@kernel` shaders and `parallel for` loops get the same LLVM / PTX / SPIR-V code as with the Python
   front-end, and the C is byte-identical (see docs/SELFHOST.md, "Machine code").
@@ -397,8 +400,29 @@
 - docs/PINN.md: low-precision training with float64 refinement (`precision="bf16"`, `refine`, `stages`).
 
 ### Fixed
+- ANX: a function whose first block stores an error (a `raise` three calls deep, after inlining) was laid out
+  with that block moved to the end, so its code started in the middle and freed a stray pointer ("double free")
+  or returned without the error. The entry block now always comes first. Inlining a void function also no
+  longer takes its error return for its normal one. Test: `tests/native_aot/deep_raise.apsi`.
+- The macOS and Windows runtime builds with ANX failed (`<mach-o/dyld.h>` and `PROCESS_TERMINATE` missing from
+  ANX's headers, `realpath` on Windows), so ANX fell back to a C compiler there.
+- Native `(-inf) ** 0.5` gave `(inf+infj)` without machine code; it is `inf`, as Python.
+- A loop the compiler turns into a function no longer shows up in error traces (`in __toplevel_loop_1()`).
+- Native `import "f.apsi"` in a cycle is refused with the same "circular import" message as `apsi run`
+  (cycles of `import ... as m`, as in converted Python, still work).
+- Security: `apsi build` built into the executable files the program names even when your policy closes them to
+  programs (`[protect] read`) or they are secrets (keys, browser profiles), so the built program could read them.
+  Those files are never built in now.
+- `build(..., target=...)` left the process building for that target (and `APSI_TARGET` set): every later build
+  in the same process was a cross build. The process's own target comes back after the build.
+- The converted ANX C compiler (`anx_cc`) tried to start Python worker processes through the bridge; it uses one
+  process again.
 - Native: a comprehension inside another one that reuses its variable name (`[v * sum([v for v in xs]) for v in
   ys]`) read the outer variable inside the inner one. Found by the generated tests. Both front-ends.
+- The Windows build of the runtime did not compile (`realpath` in `__file__`'s code, `PROCESS_TERMINATE` missing
+  from ANX's headers for `os.kill`); a new test builds for Windows with ANX on every machine.
+- Native `str.title` / `capitalize` / `swapcase` / `isupper` / `islower` changed only ASCII letters
+  (`"héllo".upper().title()` gave "HÉllo"); they follow Unicode now, as `apsi run`. Found by the generated tests.
 - Native `band` / `bor` / `bxor` / `bnot` raised TypeError for Ints past 64 bits; they now give the exact result,
   as `apsi run`.
 - ANX: LICM could move a value out of an outer loop when an inner loop's new preheader held it (an LZ77 match

@@ -2115,7 +2115,7 @@ class FnGen:
             t = b.instructions[-1] if b.instructions else None
             return [o for o in (t.operands if t is not None and t.opname == "br" else []) if _tn(o) == "Block"]
         cold = set()
-        for b in blocks:
+        for b in blocks[1:]:                                  # (never the entry: the code starts there)
             for i in b.instructions:
                 if i.opname == "store atomic":
                     cold.add(id(b))
@@ -6183,9 +6183,18 @@ class _FnCache:
                                             "relocs": list(a.relocs), "cfix": list(getattr(a, "cfix", []))})
 
 
+def _cpython():
+    """running in Python itself, not converted to Apsi (anx_cc, apsi_native): worker processes and the function
+    cache (pickle, hashlib) need it"""
+    import sys
+    return getattr(getattr(sys, "implementation", None), "name", None) == "cpython"
+
+
 def _jobs(can_spawn=False):
     """worker processes for one module's functions: every processor (APSI_X64_JOBS), none inside a worker; without
     fork (Windows) only when the module can be made again from its C file"""
+    if not _cpython():
+        return 1                                              # converted to Apsi (anx_cc, apsi_native): one process
     try:
         import multiprocessing as mp
     except Exception:                                         # noqa: BLE001 - a program with no Python (apsi_native):
@@ -6323,7 +6332,7 @@ def compile_module(module, exported, fmt="elf", avx=False, fma=False, c_code=Fal
         if id(f) in addr_taken and f not in order and opt:
             order.append(f)
     try:
-        fc = _FnCache(fns, (fmt, avx, fma, c_code)) if (opt and c_code and _FNCACHE_DIR) else None
+        fc = _FnCache(fns, (fmt, avx, fma, c_code)) if (opt and c_code and _FNCACHE_DIR and _cpython()) else None
     except Exception:                                         # noqa: BLE001 - (a program with no Python, as
         fc = None                                             # apsi_native: no hashlib there) no cache
     idx = {id(f): k for k, f in enumerate(fns)}

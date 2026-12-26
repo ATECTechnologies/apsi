@@ -258,6 +258,7 @@ def embed_files(src, path):
     if os.environ.get("APSI_EMBED") == "0":
         return []
     here = os.path.dirname(os.path.abspath(path))
+    closed = _closed_to_reading(path)          # never built in what your policy closes to programs, nor secrets
     found, seen, total = [], set(), 0
     for m in re.finditer(r'"([^"\\\n{}]{1,400})"|\'([^\'\\\n{}]{1,400})\'', src):
         name = (m.group(1) or m.group(2) or "").strip()
@@ -266,6 +267,9 @@ def embed_files(src, path):
         full = os.path.normpath(os.path.join(here, name))
         if not full.startswith(here) or not os.path.isfile(full) or full == os.path.abspath(path):
             continue
+        real = os.path.realpath(full)
+        if any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in closed):
+            continue
         size = os.path.getsize(full)
         if total + size > EMBED_LIMIT:
             continue
@@ -273,6 +277,18 @@ def embed_files(src, path):
         total += size
         found.append((name.replace("\\", "/").lstrip("./") if name.startswith("./") else name.replace("\\", "/"), full))
     return found
+
+
+def _closed_to_reading(path):
+    """the folders no program may read: the secrets (keys, browser profiles, ...) and your policy's [protect] read"""
+    from .. import security as S
+    roots = [os.path.realpath(r) for r in S.secret_read_roots()]
+    try:
+        pol = S.apply_policy_files(S.Policy.profile("standard", os.path.dirname(os.path.abspath(path))), path)
+        roots += [os.path.realpath(r) for r, _src in getattr(pol, "no_read", [])]
+    except Exception:                             # noqa: BLE001 - a policy file with errors: the run reports it
+        pass
+    return roots
 
 
 def _embed_c(files):
@@ -295,6 +311,25 @@ def _embed_c(files):
 
 
 def build(path, out=None, opt="-O3", keep_c=False, target=None, perms=None):
+    """an executable of the program at path (its path); target: another system's (a cross build), for this build
+    only - the process builds for its own system again afterwards"""
+    if not target:
+        return _build(path, out, opt, keep_c, target, perms)
+    from . import anx_build as AB
+    keep_env = {k: os.environ.get(k) for k in ("APSI_TARGET", "APSI_ANX_TARGET", "APSI_ANX_ARCH")}
+    keep = (AB.TARGET, AB.ARCH)
+    try:
+        return _build(path, out, opt, keep_c, target, perms)
+    finally:
+        AB.set_target(keep[0], keep[1])
+        for k, v in keep_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _build(path, out, opt, keep_c, target, perms):
     import time as _t
     LAST_REPORT.clear()
     if target:

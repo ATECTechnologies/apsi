@@ -50,3 +50,156 @@ def pcm_encode(t, bits=16, float=False):
         u = s.astype(np.int32).view(np.uint32)
         return np.stack([u & 255, (u >> 8) & 255, (u >> 16) & 255], 1).astype(np.uint8).tobytes()
     return s.astype("<i4").tobytes()
+
+
+# ---------------------------------------------------------------- the speakers (audio.output), as apsi_pcm.c
+import ctypes as _ct
+import os as _os
+import sys as _sys
+
+_dev = {}
+
+
+class _Alsa:
+    def __init__(self):
+        L = _ct.CDLL("libasound.so.2")
+        self.L = L
+        L.snd_pcm_open.argtypes = [_ct.POINTER(_ct.c_void_p), _ct.c_char_p, _ct.c_int, _ct.c_int]
+        L.snd_pcm_set_params.argtypes = [_ct.c_void_p, _ct.c_int, _ct.c_int, _ct.c_uint, _ct.c_uint, _ct.c_int,
+                                         _ct.c_uint]
+        L.snd_pcm_avail_update.argtypes = [_ct.c_void_p]
+        L.snd_pcm_avail_update.restype = _ct.c_long
+        L.snd_pcm_writei.argtypes = [_ct.c_void_p, _ct.c_void_p, _ct.c_ulong]
+        L.snd_pcm_writei.restype = _ct.c_long
+        L.snd_pcm_recover.argtypes = [_ct.c_void_p, _ct.c_int, _ct.c_int]
+        L.snd_pcm_drain.argtypes = [_ct.c_void_p]
+        L.snd_pcm_close.argtypes = [_ct.c_void_p]
+
+    def open(self, rate, ch, latency):
+        h = _ct.c_void_p()
+        dev = (_os.environ.get("APSI_AUDIO_DEVICE") or "default").encode()
+        if self.L.snd_pcm_open(_ct.byref(h), dev, 0, 1) < 0:
+            return None
+        if self.L.snd_pcm_set_params(h, 2, 3, ch, rate, 1, int(latency * 1000000 // max(rate, 1))) < 0:
+            self.L.snd_pcm_close(h)
+            return None
+        return h
+
+    def space(self, h):
+        k = self.L.snd_pcm_avail_update(h)
+        if k < 0:
+            self.L.snd_pcm_recover(h, int(k), 1)
+            k = self.L.snd_pcm_avail_update(h)
+        return max(int(k), 0)
+
+    def write(self, h, data, ch):
+        frames, done = len(data) // (ch * 2), 0
+        buf = _ct.create_string_buffer(data, len(data))
+        while done < frames:
+            k = self.L.snd_pcm_writei(h, _ct.byref(buf, done * ch * 2), frames - done)
+            if k == -11:
+                break
+            if k < 0:
+                if self.L.snd_pcm_recover(h, int(k), 1) < 0:
+                    break
+                continue
+            done += k
+        return done
+
+    def close(self, h):
+        self.L.snd_pcm_drain(h)
+        self.L.snd_pcm_close(h)
+
+
+class _WaveOut:
+    NBUF = 8
+
+    class Fmt(_ct.Structure):
+        _fields_ = [("tag", _ct.c_uint16), ("ch", _ct.c_uint16), ("rate", _ct.c_uint32), ("bps", _ct.c_uint32),
+                    ("align", _ct.c_uint16), ("bits", _ct.c_uint16), ("extra", _ct.c_uint16)]
+
+    class Hdr(_ct.Structure):
+        pass
+
+    Hdr._fields_ = [("data", _ct.c_void_p), ("len", _ct.c_uint32), ("rec", _ct.c_uint32), ("user", _ct.c_size_t),
+                    ("flags", _ct.c_uint32), ("loops", _ct.c_uint32), ("next", _ct.c_void_p), ("res", _ct.c_size_t)]
+
+    def __init__(self):
+        self.L = _ct.WinDLL("winmm.dll")
+
+    def open(self, rate, ch, latency):
+        f = self.Fmt(1, ch, rate, rate * ch * 2, ch * 2, 16, 0)
+        h = _ct.c_void_p()
+        if self.L.waveOutOpen(_ct.byref(h), 0xFFFFFFFF, _ct.byref(f), None, None, 0) != 0:
+            return None
+        fpb = max(latency // self.NBUF, 64)
+        bufs = [_ct.create_string_buffer(fpb * ch * 2) for _ in range(self.NBUF)]
+        hdrs = [self.Hdr() for _ in range(self.NBUF)]
+        for b, x in zip(bufs, hdrs):
+            x.data = _ct.cast(b, _ct.c_void_p)
+            x.flags = 1
+        return {"h": h, "fpb": fpb, "bufs": bufs, "hdrs": hdrs, "next": 0}
+
+    def space(self, d):
+        return sum(d["fpb"] for x in d["hdrs"] if x.flags & 1)
+
+    def write(self, d, data, ch):
+        bpf, frames, done = ch * 2, len(data) // (ch * 2), 0
+        while done < frames:
+            i = d["next"]
+            x = d["hdrs"][i]
+            if not x.flags & 1:
+                break
+            if x.flags & 2:
+                self.L.waveOutUnprepareHeader(d["h"], _ct.byref(x), _ct.sizeof(x))
+            k = min(frames - done, d["fpb"])
+            _ct.memmove(d["bufs"][i], data[done * bpf:(done + k) * bpf], k * bpf)
+            x.len, x.flags = k * bpf, 0
+            self.L.waveOutPrepareHeader(d["h"], _ct.byref(x), _ct.sizeof(x))
+            self.L.waveOutWrite(d["h"], _ct.byref(x), _ct.sizeof(x))
+            d["next"] = (i + 1) % self.NBUF
+            done += k
+        return done
+
+    def close(self, d):
+        self.L.waveOutReset(d["h"])
+        for x in d["hdrs"]:
+            if x.flags & 2:
+                self.L.waveOutUnprepareHeader(d["h"], _ct.byref(x), _ct.sizeof(x))
+        self.L.waveOutClose(d["h"])
+
+
+_backend = []
+
+
+def audio_out(op, *a):
+    """audio_device("open", rate, channels, latency) -> handle (0: no device) / ("space", h) / ("write", h, bytes) /
+    ("close", h)"""
+    if not _backend:
+        try:
+            _backend.append(_WaveOut() if _sys.platform == "win32" else _Alsa() if _sys.platform.startswith("linux")
+                            else None)
+        except OSError:
+            _backend.append(None)
+    B = _backend[0]
+    if op == "open":
+        if B is None:
+            return 0
+        d = B.open(int(a[0]), int(a[1]), int(a[2]))
+        if d is None:
+            return 0
+        k = max(_dev) + 1 if _dev else 1
+        _dev[k] = (d, int(a[1]))
+        return k
+    if not a or a[0] not in _dev:
+        return 0
+    d, ch = _dev[a[0]]
+    if op == "space":
+        return B.space(d)
+    if op == "write":
+        return B.write(d, bytes(a[1]), ch)
+    if op == "close":
+        B.close(d)
+        del _dev[a[0]]
+        return 0
+    raise RuntimeErr(f"audio: unknown device operation {op}")

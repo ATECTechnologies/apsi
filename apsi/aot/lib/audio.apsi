@@ -335,3 +335,35 @@ class Mixer:
                 still.append(v)
         self.voices = still
         return clip(out, -1.0, 1.0)
+
+# ---------------------------------------------------------------- the speakers
+class Output:
+    fn __init__(self, rate=48000, channels=2, latency=0.04):
+        self.rate = int(rate)
+        self.channels = int(channels)
+        self.h = audio_device("open", self.rate, self.channels, int(latency * self.rate))
+
+    fn ok(self) = self.h > 0
+    fn space(self) = audio_device("space", self.h) if self.h > 0 else 0
+
+    fn write(self, block):
+        """samples [frames, channels] to the speakers: the frames taken (fewer when the device is full)"""
+        if self.h <= 0:
+            return 0
+        return audio_device("write", self.h, pcm_encode(block, 16))
+
+    fn feed(self, mixer):
+        """as many frames of the mixer as the device has room for now (call it every frame of a game): the frames sent"""
+        let k = self.space()
+        if k <= 0:
+            return 0
+        return self.write(mixer.render(k))
+
+    fn close(self):
+        if self.h > 0:
+            audio_device("close", self.h)
+        self.h = 0
+
+fn output(rate=48000, channels=2, latency=0.04):
+    """the speakers (Linux: ALSA, Windows: waveOut); out.ok() is false when there is no sound device"""
+    return Output(rate, channels, latency)

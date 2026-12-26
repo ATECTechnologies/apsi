@@ -1287,7 +1287,7 @@ def _parser(light=False):
                "  apsi -e \"CODE\"           evaluate code and print the result\n"
                "  apsi TASK                run a task from apsi.toml\n"
                "  apsi editors install     add Apsi to VS Code, Cursor, Windsurf, Sublime, Vim/Neovim, Notepad++\n"
-               "  apsi convert app.py      translate Python (numpy, math, torch, …) into Apsi\n\n"
+               "  apsi convert app.py      translate Python (numpy, math, torch, …) or C (apsi convert prog.c) into Apsi\n\n"
                "docs: docs/LANGUAGE.md — the complete language reference (chapter 24: every command)")
     ap.add_argument("-V", "--version", action="version", version=f"Apsi {__version__}" + (f" ({__label__})" if __label__ else ""))
     sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
@@ -1501,7 +1501,7 @@ def _parser(light=False):
     # ------------------------------------------------------------ project & developer commands
     from . import project as _project, tools as _tools
 
-    p = sub.add_parser("new", help="create a new project folder (apsi new NAME --template app|lib|physics|ai|server)")
+    p = sub.add_parser("new", help="create a new project folder (apsi new NAME --template app|lib|physics|ai|game|server)")
     p.add_argument("name")
     p.add_argument("-t", "--template", choices=list(_project.TEMPLATES), default="app")
     p.add_argument("--no-vscode", action="store_true", help="do not write .vscode/ tasks and settings")

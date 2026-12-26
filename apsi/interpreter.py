@@ -472,6 +472,7 @@ class Interpreter:
         from . import pcm as _pcm                          # sound samples <-> tensors (use audio)
         self.globals.vars.setdefault("pcm_decode", _pcm.pcm_decode)
         self.globals.vars.setdefault("pcm_encode", _pcm.pcm_encode)
+        self.globals.vars.setdefault("audio_device", _pcm.audio_out)
         self.modules["crypto"] = crypto.module()
         self.modules.lazy("pqc", lambda: __import__("apsi.pqc", fromlist=["module"]).module())
         self.modules.lazy("gfx", lambda: __import__("apsi.gfx", fromlist=["module"]).module())

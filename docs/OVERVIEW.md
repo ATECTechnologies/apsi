@@ -58,7 +58,7 @@ Full details: [`BUILD.md`](BUILD.md)
 ## Your first program
 
 ```bash
-apsi new hello          # create a project (templates: app, lib, physics, ai, server)
+apsi new hello          # create a project (templates: app, lib, physics, ai, game, server)
 cd hello
 apsi run                # runs src/main.apsi
 apsi test               # runs the tests in tests/

@@ -46,3 +46,109 @@ BI(tb_pcm_encode) {   /* pcm_encode(t, bits=16, float=false): x * 2^(bits-1) rou
     AV r = a_bytes(out, m * b); free(out); a_ntmp = sp;
     return r;
 }
+
+/* ------------------------------------------------------------------ the speakers (use audio: audio.output)
+   Linux: ALSA (libasound, opened when a program asks for sound); Windows: waveOut (winmm.dll). 16-bit samples.
+   APSI_AUDIO_DEVICE names the ALSA device ("null" in tests: no sound card needed). apsi/pcm.py: the same. */
+#define AO_MAX 8
+#ifdef _WIN32
+typedef struct { uint16_t tag, ch; uint32_t rate, bps; uint16_t align, bits, extra; } AoFmt;
+typedef struct AoHdr { char *data; uint32_t len, rec; uintptr_t user; uint32_t flags, loops; struct AoHdr *next; uintptr_t res; } AoHdr;
+#define AO_NBUF 8
+static struct { void *h; int ch; int64_t frames_per_buf; AoHdr hdr[AO_NBUF]; char *mem; int next; } ao_dev[AO_MAX];
+static struct { int tried; uint32_t (WINAPI *open)(void **, uint32_t, const AoFmt *, uintptr_t, uintptr_t, uint32_t);
+    uint32_t (WINAPI *prep)(void *, AoHdr *, uint32_t); uint32_t (WINAPI *unprep)(void *, AoHdr *, uint32_t);
+    uint32_t (WINAPI *write)(void *, AoHdr *, uint32_t); uint32_t (WINAPI *reset)(void *); uint32_t (WINAPI *close)(void *); } wo;
+static int wo_load(void) {
+    if (wo.tried) return wo.open != NULL;
+    wo.tried = 1; HMODULE lib = LoadLibraryA("winmm.dll"); if (!lib) return 0;
+    *(void **)&wo.open = (void *)GetProcAddress(lib, "waveOutOpen"); *(void **)&wo.prep = (void *)GetProcAddress(lib, "waveOutPrepareHeader");
+    *(void **)&wo.unprep = (void *)GetProcAddress(lib, "waveOutUnprepareHeader"); *(void **)&wo.write = (void *)GetProcAddress(lib, "waveOutWrite");
+    *(void **)&wo.reset = (void *)GetProcAddress(lib, "waveOutReset"); *(void **)&wo.close = (void *)GetProcAddress(lib, "waveOutClose");
+    return wo.open && wo.prep && wo.unprep && wo.write && wo.reset && wo.close;
+}
+static int ao_open(int64_t rate, int64_t ch, int64_t latency) {
+    if (!wo_load()) return 0;
+    int s = 1; while (s < AO_MAX && ao_dev[s].h) s++; if (s >= AO_MAX) return 0;
+    AoFmt f = {1, (uint16_t)ch, (uint32_t)rate, (uint32_t)(rate * ch * 2), (uint16_t)(ch * 2), 16, 0};
+    void *h = NULL; if (wo.open(&h, 0xFFFFFFFFu /* WAVE_MAPPER */, &f, 0, 0, 0) != 0) return 0;
+    int64_t fpb = latency / AO_NBUF; if (fpb < 64) fpb = 64;
+    ao_dev[s].h = h; ao_dev[s].ch = (int)ch; ao_dev[s].frames_per_buf = fpb; ao_dev[s].next = 0;
+    ao_dev[s].mem = calloc(AO_NBUF, (size_t)(fpb * ch * 2));
+    for (int i = 0; i < AO_NBUF; i++) { AoHdr *x = &ao_dev[s].hdr[i]; memset(x, 0, sizeof *x); x->data = ao_dev[s].mem + (size_t)i * (size_t)(fpb * ch * 2); x->flags = 1 /* WHDR_DONE */; }
+    return s;
+}
+static int64_t ao_space(int s) { int64_t k = 0; for (int i = 0; i < AO_NBUF; i++) if (ao_dev[s].hdr[i].flags & 1) k += ao_dev[s].frames_per_buf; return k; }
+static int64_t ao_write(int s, const char *p, int64_t frames) {
+    int64_t done = 0, bpf = ao_dev[s].ch * 2;
+    while (done < frames) {
+        AoHdr *x = &ao_dev[s].hdr[ao_dev[s].next];
+        if (!(x->flags & 1)) break;                                   /* that buffer still playing: full */
+        if (x->flags & 2 /* WHDR_PREPARED */) wo.unprep(ao_dev[s].h, x, sizeof *x);
+        int64_t k = frames - done; if (k > ao_dev[s].frames_per_buf) k = ao_dev[s].frames_per_buf;
+        memcpy(x->data, p + done * bpf, (size_t)(k * bpf)); x->len = (uint32_t)(k * bpf); x->flags = 0;
+        wo.prep(ao_dev[s].h, x, sizeof *x); wo.write(ao_dev[s].h, x, sizeof *x);
+        ao_dev[s].next = (ao_dev[s].next + 1) % AO_NBUF; done += k;
+    }
+    return done;
+}
+static void ao_close(int s) {
+    wo.reset(ao_dev[s].h);
+    for (int i = 0; i < AO_NBUF; i++) if (ao_dev[s].hdr[i].flags & 2) wo.unprep(ao_dev[s].h, &ao_dev[s].hdr[i], sizeof(AoHdr));
+    wo.close(ao_dev[s].h); free(ao_dev[s].mem); ao_dev[s].h = NULL;
+}
+#elif defined(__APPLE__)
+static int ao_open(int64_t rate, int64_t ch, int64_t latency) { (void)rate; (void)ch; (void)latency; return 0; }
+static int64_t ao_space(int s) { (void)s; return 0; }
+static int64_t ao_write(int s, const char *p, int64_t frames) { (void)s; (void)p; (void)frames; return 0; }
+static void ao_close(int s) { (void)s; }
+static struct { void *h; int ch; } ao_dev[AO_MAX];
+#else
+static struct { void *h; int ch; } ao_dev[AO_MAX];
+static struct { int tried; int (*open)(void **, const char *, int, int); int (*set)(void *, int, int, unsigned, unsigned, int, unsigned);
+    long (*avail)(void *); long (*writei)(void *, const void *, unsigned long); int (*recover)(void *, int, int);
+    int (*drain)(void *); int (*close)(void *); } al;
+static int al_load(void) {
+    if (al.tried) return al.open != NULL;
+    al.tried = 1; void *lib = dlopen("libasound.so.2", RTLD_NOW | RTLD_LOCAL); if (!lib) return 0;
+    *(void **)&al.open = dlsym(lib, "snd_pcm_open"); *(void **)&al.set = dlsym(lib, "snd_pcm_set_params");
+    *(void **)&al.avail = dlsym(lib, "snd_pcm_avail_update"); *(void **)&al.writei = dlsym(lib, "snd_pcm_writei");
+    *(void **)&al.recover = dlsym(lib, "snd_pcm_recover"); *(void **)&al.drain = dlsym(lib, "snd_pcm_drain");
+    *(void **)&al.close = dlsym(lib, "snd_pcm_close");
+    if (!(al.open && al.set && al.avail && al.writei && al.recover && al.close)) { al.open = NULL; return 0; }
+    return 1;
+}
+static int ao_open(int64_t rate, int64_t ch, int64_t latency) {
+    if (!al_load()) return 0;
+    int s = 1; while (s < AO_MAX && ao_dev[s].h) s++; if (s >= AO_MAX) return 0;
+    const char *dev = getenv("APSI_AUDIO_DEVICE"); void *h = NULL;
+    if (al.open(&h, dev && *dev ? dev : "default", 0 /* PLAYBACK */, 1 /* NONBLOCK */) < 0) return 0;
+    unsigned lat_us = (unsigned)(latency * 1000000 / (rate > 0 ? rate : 48000));
+    if (al.set(h, 2 /* S16_LE */, 3 /* RW_INTERLEAVED */, (unsigned)ch, (unsigned)rate, 1, lat_us) < 0) { al.close(h); return 0; }
+    ao_dev[s].h = h; ao_dev[s].ch = (int)ch; return s;
+}
+static int64_t ao_space(int s) { long k = al.avail(ao_dev[s].h); if (k < 0) { al.recover(ao_dev[s].h, (int)k, 1); k = al.avail(ao_dev[s].h); } return k < 0 ? 0 : k; }
+static int64_t ao_write(int s, const char *p, int64_t frames) {
+    int64_t done = 0;
+    while (done < frames) {
+        long k = al.writei(ao_dev[s].h, p + done * ao_dev[s].ch * 2, (unsigned long)(frames - done));
+        if (k == -11 /* EAGAIN: full */) break;
+        if (k < 0) { if (al.recover(ao_dev[s].h, (int)k, 1) < 0) break; continue; }
+        done += k;
+    }
+    return done;
+}
+static void ao_close(int s) { if (al.drain) al.drain(ao_dev[s].h); al.close(ao_dev[s].h); ao_dev[s].h = NULL; }
+#endif
+static int ao_ok(AV v) { return v.t == T_INT && v.i > 0 && v.i < AO_MAX && ao_dev[v.i].h; }
+BI(tb_audio_out) {   /* audio_device("open", rate, ch, latency) / ("space", h) / ("write", h, bytes) / ("close", h) */
+    (void)self; (void)kw;
+    const char *op = lib_str(a[0], "audio")->s;
+    if (!strcmp(op, "open")) return a_int(ao_open(n > 1 ? a[1].i : 48000, n > 2 ? a[2].i : 2, n > 3 ? a[3].i : 2048));
+    if (n < 2 || !ao_ok(a[1])) return a_int(0);
+    int s = (int)a[1].i;
+    if (!strcmp(op, "space")) return a_int(ao_space(s));
+    if (!strcmp(op, "write")) { AStr *d = lib_str(a[2], "audio"); return a_int(ao_write(s, d->s, d->len / (ao_dev[s].ch * 2))); }
+    if (!strcmp(op, "close")) { ao_close(s); return a_int(0); }
+    a_error("ValueError", "audio: unknown device operation %s", op);
+}

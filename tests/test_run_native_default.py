@@ -29,6 +29,7 @@ def run(d, *args, mode=None, **extra):
     env = dict(os.environ, PYTHONPATH=ROOT, HOME=d, USERPROFILE=d, APSI_NATIVE_QUIET="1", **extra)
     env.pop("APSI_RUN", None)
     env.pop("APSI_CACHE", None)
+    env.pop("APSI_HOME", None)             # (the cache goes under HOME, as on a fresh machine)
     if mode:
         env["APSI_RUN"] = mode
     return subprocess.run([sys.executable, "-m", "apsi", "run", *args], capture_output=True, text=True, cwd=d,

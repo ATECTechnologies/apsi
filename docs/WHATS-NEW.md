@@ -17,6 +17,7 @@ run unchanged. Every change, with its measurements: [CHANGELOG.md](../CHANGELOG.
   normal, rays, sweeps that do not pass through thin walls, and a slide-along-walls character move.
 - **`use audio`** ([AUDIO.md](AUDIO.md)): WAV files (8/16/24/32-bit and float) with the names inside them (markers,
   loops, tags), parts by marker name, resampling, and a mixer with 3D sound: distance, reach and direction.
+- `apsi new mygame --template game`: a project to start from (a player, a level with hit boxes, sound, a test).
 - `use gfx`: textures are mipmapped unless you say `mipmaps=false` (no shimmer far away or at a slant), and
   windows are anti-aliased (`aa=4`) unless you say `aa=1`.
 
@@ -42,5 +43,5 @@ objects with many fields, f-strings, `sorted()`, cached builds, `use pqc`, ANX's
 
 ## Tests
 
-`tests/run_all_tests.bat` (Windows) and `tests/run_all_tests.sh` run every test, including 10,000 generated
+`tools\test_all.bat` (Windows) runs every test, including 10,000 generated
 programs that must print the same with `apsi run` and with a native build ([tests/test_mass_diff.py](../tests/test_mass_diff.py)).

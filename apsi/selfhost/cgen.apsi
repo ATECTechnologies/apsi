@@ -1488,6 +1488,15 @@ fn s_import(s):
     var chain = [p for p in G_import_chain if p != none]
     if len(G_import_chain) == 0 or G_import_chain[0] != none:
         chain = [abspath(G_filename)] + chain
+    if path in chain and (F(s, 1) == none or F(s, 1) == "") and F(s, 2) == none:
+        # `import "f"` (every public name) in a cycle: refused, as apsi run does (the names cannot all exist yet)
+        var seq = []
+        if path == chain[0] and len(chain) > 1:
+            seq = chain[1:] + [path, chain[1]]
+        else:
+            seq = chain[chain.index(path):] + [path]
+        G_import_chain = saved
+        raise NativeError("circular import: " + " -> ".join([basename(p) for p in seq]) + "; move the shared code into a third file that both import", s)
     if path in chain:
         # an import cycle, as Python allows: the module is the one still starting (its names bound so far);
         # its module object gets the rest once its body has run (below, where it was first imported)

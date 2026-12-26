@@ -2161,7 +2161,9 @@ def inline(f, bodies, limit=400, rec_ok=None):
                 b.instructions = b.instructions[:k] + [jump]
                 chk = _err_check(cont)
                 normal = [(rb, r) for rb, r in rets if not _ret_undef(r)]
-                if chk is not None and len(normal) <= 1:
+                if chk is not None and len(normal) <= 1 and _tn(call.type) != "VoidType":
+                    # (a void callee's error returns are `ret void` too: they cannot be told from its normal one
+                    # here, so it takes the general way below and the caller's own test of apsi_err)
                     # the caller's "apsi_err set?" test after the call: the callee's error returns go straight to
                     # the caller's error path, its normal return straight on (apsi_err is 0 there)
                     err_b, ok_b = chk

@@ -308,6 +308,48 @@ test "the network learns":
     assert acc > 0.8
 ''',
     },
+    "game": {
+        "desc": "a game: a player that walks and falls through a level with hit boxes, and 3D sound",
+        "main": '''# {name} — a game's core: hit boxes (use collide) and sound (use audio). Run it with:  apsi run
+# Drawing: see docs/SHADERS.md (use gfx: gfx.window, draw, textures).
+use collide
+use audio
+
+var world = collide.World()
+let ground = world.add(collide.box([20.0, 0.5, 20.0]), [0.0, -0.5, 0.0], static=true)
+let wall = world.add(collide.box([0.25, 2.0, 5.0]), [4.0, 2.0, 0.0], static=true)
+let player = world.add(collide.capsule([0.0, -0.6, 0.0], [0.0, 0.6, 0.0], 0.3), [0.0, 3.0, 0.0])
+
+var mix = audio.Mixer(48000)
+let step = audio.tone(220.0, 0.05, 48000, 0.3)
+
+fn tick(dt, walk):
+    """one frame: gravity, walking, sliding along what is hit; true when the player stands on something"""
+    let fall = world.sweep(player, [0.0, -9.81 * dt, 0.0])
+    world.slide(player, [walk * dt, -9.81 * dt, 0.0])      # stops at the ground and the wall, slides along them
+    if fall != none and walk != 0.0:
+        mix.play(step, volume=0.2, position=world.position(player), max_distance=20.0)
+    return fall != none
+
+fn main():
+    var on_ground = false
+    for frame in 0..240:                         # 4 seconds at 60 frames a second
+        on_ground = tick(1.0 / 60.0, 2.0)
+        mix.render(800)                           # (audio.output(48000).feed(mix) sends it to the speakers)
+    let p = world.position(player)
+    print(f"player at x = {{p[0]:.2f}}, y = {{p[1]:.2f}}, on the ground: {{on_ground}}")
+
+if not testing():
+    main()
+''',
+        "test": '''import "../src/main.apsi"
+
+test "the wall stops the player":
+    for frame in 0..240:
+        tick(1.0 / 60.0, 2.0)
+    assert world.position(player)[0] < 4.0
+''',
+    },
     "server": {
         "desc": "a JSON HTTP API built with `use web`",
         "main": '''# {name} — HTTP API. Start it with:  apsi run --allow-net

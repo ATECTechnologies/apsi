@@ -1,7 +1,7 @@
 """10,000 generated programs (tests/mass_gen.py): each must print the same with `apsi run` and with a native build.
 
 Long (about 2 minutes a batch of 500 cases on a 2-core machine, 20 batches), so it runs only with APSI_MASS_TESTS=1
-(tests/run_all_tests.bat / .sh set it). APSI_MASS_CASES=N runs the first N cases. Each case is its own test: a
+(tools/test_all.bat sets it). APSI_MASS_CASES=N runs the first N cases. Each case is its own test: a
 failure names the case, and `python tests/mass_gen.py START 1` prints its program."""
 import os
 import subprocess
@@ -17,7 +17,7 @@ import mass_gen  # noqa: E402
 BATCH = 500
 N = int(os.environ.get("APSI_MASS_CASES", "10000"))
 pytestmark = pytest.mark.skipif(os.environ.get("APSI_MASS_TESTS") != "1",
-                                reason="set APSI_MASS_TESTS=1 (tests/run_all_tests.bat does)")
+                                reason="set APSI_MASS_TESTS=1 (tools/test_all.bat does)")
 
 _done = {}
 
