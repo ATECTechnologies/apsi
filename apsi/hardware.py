@@ -224,9 +224,59 @@ def _find_smi():
     return None
 
 
+# The newest release of each system at this Apsi's release, and how far back Apsi goes: Windows 11 and later;
+# a Linux distribution's newest release and the two before it; macOS's newest and the one before it.
+# (Bring these up to date for each Apsi release.)
+LINUX_NEWEST = {"ubuntu": ("26.10", ["26.10", "26.04", "25.10"]),   # (newest, the releases supported)
+                "debian": ("13", ["13", "12", "11"]),
+                "fedora": ("45", ["45", "44", "43"]),
+                "linuxmint": ("23", ["23", "22.3", "22.2"]),
+                "pop": ("26.04", ["26.04", "24.04"]),
+                "rhel": ("10", ["10", "9"]), "rocky": ("10", ["10", "9"]), "almalinux": ("10", ["10", "9"]),
+                "opensuse-leap": ("16.0", ["16.0", "15.6"])}
+ROLLING = ("arch", "manjaro", "endeavouros", "opensuse-tumbleweed", "gentoo", "void", "nixos")
+MACOS_SUPPORTED = (26, 27)                 # macOS 27 (newest) and macOS 26
+
+
+def _ver(v):
+    try:
+        return tuple(int(x) for x in str(v).split("."))
+    except ValueError:
+        return ()
+
+
+def linux_supported(distro_id, version_id, kernel=(0, 0), glibc=(0, 0)):
+    """(supported, why) for a Linux system by its /etc/os-release ID and VERSION_ID"""
+    d = (distro_id or "").lower()
+    if d in ROLLING:
+        return (True, f"{d} (rolling)") if kernel >= (6, 1) else (False, f"{d} with kernel {kernel}: kernel 6.1+")
+    if d in LINUX_NEWEST:
+        newest, ok_list = LINUX_NEWEST[d]
+        oldest = min(ok_list, key=_ver)
+        if _ver(version_id) >= _ver(oldest):
+            return True, f"{d} {version_id}"
+        return False, f"{d} {version_id}: Apsi supports {d} {oldest} or newer (the newest, {newest}, and the two before it)"
+    # other distributions: as new as those (kernel 6.1+ and glibc 2.41+)
+    if kernel >= (6, 1) and (glibc == (0, 0) or glibc >= (2, 41)):
+        return True, "kernel 6.1+ and glibc 2.41+"
+    return False, f"{d or 'this Linux'}: Apsi needs a current release (kernel 6.1+, glibc 2.41+)"
+
+
+def macos_supported(version):
+    v = _ver(version)
+    if not v:
+        return True, "macOS"
+    return (True, f"macOS {v[0]}") if v[0] >= min(MACOS_SUPPORTED) else \
+        (False, f"macOS {version}: Apsi supports macOS {MACOS_SUPPORTED[-1]} and {MACOS_SUPPORTED[0]}")
+
+
+def windows_supported(build):
+    return (True, "Windows 11") if build >= 22000 else (False, f"Windows build {build}: Apsi needs Windows 11 or newer")
+
+
 def os_info():
-    """(description, meets_target) — Windows 11 (build 22000+); Linux: Ubuntu 26.04 / Debian 13 class (kernel 6.1+,
-    glibc 2.41+); macOS 13+"""
+    """(description, meets_target): Windows 11 and newer; a Linux distribution's newest release and the two before
+    it; macOS's newest and the one before it"""
     system = platform.system()
     if system == "Windows":
         try:
@@ -234,35 +284,26 @@ def os_info():
         except Exception:
             build = 0
         name = "Windows 11" if build >= 22000 else ("Windows 10" if build >= 10240 else f"Windows ({platform.release()})")
-        return f"{name} (build {build})", build >= 22000
+        return f"{name} (build {build})", windows_supported(build)[0]
     if system == "Linux":
         rel = platform.release()
-        try:
-            major, minor = (int(x) for x in rel.split(".")[:2])
-        except ValueError:
-            major, minor = 0, 0
-        distro = ""
+        kernel = (_ver(rel.split("-")[0]) + (0, 0))[:2]
+        fields = {}
         try:
             with open("/etc/os-release", encoding="utf-8") as fh:
                 for line in fh:
-                    if line.startswith("PRETTY_NAME="):
-                        distro = line.split("=", 1)[1].strip().strip('"')
+                    if "=" in line:
+                        k, v = line.rstrip("\n").split("=", 1)
+                        fields[k] = v.strip().strip('"')
         except OSError:
             pass
         libc = " ".join(platform.libc_ver())
-        desc = f"{distro or 'Linux'} (kernel {rel}{', ' + libc if libc.strip() else ''})"
-        try:
-            gl = tuple(int(x) for x in platform.libc_ver()[1].split(".")[:2])
-        except ValueError:
-            gl = (0, 0)
-        return desc, (major, minor) >= (6, 1) and (gl == (0, 0) or gl >= (2, 41))
+        glibc = (_ver(platform.libc_ver()[1]) + (0, 0))[:2]
+        desc = f"{fields.get('PRETTY_NAME', 'Linux')} (kernel {rel}{', ' + libc if libc.strip() else ''})"
+        return desc, linux_supported(fields.get("ID", ""), fields.get("VERSION_ID", ""), kernel, glibc)[0]
     if system == "Darwin":
         v = platform.mac_ver()[0]
-        try:
-            ok = int(v.split(".")[0]) >= 13
-        except ValueError:
-            ok = True
-        return f"macOS {v}", ok
+        return f"macOS {v}", macos_supported(v)[0]
     return f"{system} {platform.release()}", False
 
 
@@ -350,7 +391,8 @@ def doctor(verbose=True):
     print("Apsi doctor — hardware check")
     print(f"  OS       : {i['os']}")
     print(f"  Python   : {i['python']}   numpy {i['numpy']}")
-    print(f"  {ok(i['os_meets_target'])} OS          : Windows 11, or Linux with kernel 6.1+ (Ubuntu 26.04, Debian 13), or macOS 13+")
+    print(f"  {ok(i['os_meets_target'])} OS          : Windows 11+; Linux: the newest release and the two before it"
+          f" (Ubuntu 25.10+, Debian 11+, Fedora 43+, ...); macOS {MACOS_SUPPORTED[-1]} and {MACOS_SUPPORTED[0]}")
     print(f"  CPU      : {i['cpu']}  ({i['arch']}, {i['threads']} threads)")
     if i["ram_gb"]:
         print(f"  RAM      : {i['ram_gb']:.1f} GB")

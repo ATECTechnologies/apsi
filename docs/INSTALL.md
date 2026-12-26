@@ -4,7 +4,7 @@
 
 | | Target |
 |---|---|
-| Operating system | **Windows 11** or newer (Windows 10 is not supported: the installer refuses it), **Linux**: Ubuntu 26.04 LTS, Debian 13, current Fedora and Arch, or newer |
+| Operating system | **Windows 11** or newer (Windows 10 is refused). **Linux**: a distribution's newest release and the two before it: Ubuntu 26.10 / 26.04 / 25.10, Debian 13 / 12 / 11, Fedora 45 / 44 / 43, RHEL / Rocky / Alma 10 and 9, rolling ones (Arch, Tumbleweed, ...); other distributions with kernel 6.1+ and glibc 2.41+. **macOS**: 27 and 26 (the newest and the one before it). |
 | CPU (64-bit only) | **Intel**: Core i3 12th gen, i5-9400, i7-8700, i9-10900 or newer, Core Ultra. **AMD**: Zen 3 or newer (Ryzen 3 5300G, Ryzen 5 5500, Ryzen 7 5700, Ryzen 9 5900X, Ryzen 7000 / 8000 / 9000, Ryzen AI; not the Zen 2 laptop chips 5300U / 5500U / 5700U and 7x20U). Servers and cloud machines (Xeon, EPYC Milan or newer, other names): AVX2 + FMA. Apple Silicon and ARM64. |
 | GPU (optional) | **NVIDIA**: GTX 1660 / RTX 2060 or newer (compute capability 7.5+), up to the newest data-center cards (H100, B200, B300, ...). **AMD**: RDNA 2 RX 6000 (not RX 6500 XT / RX 6400), RDNA 3 RX 7600 or newer, RDNA 4 RX 9060 / 9070, Instinct MI100 / MI200 / MI300 / MI350. RDNA 1 (RX 5000) and older are not supported. A machine with no supported GPU runs everything on the CPU. |
 | Python | 3.11 or newer (checked with 3.11, 3.12, 3.13 and 3.14; NumPy only for the Python host; the Windows installer and the portable Linux build bring their own 3.12) |

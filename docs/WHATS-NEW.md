@@ -6,7 +6,11 @@ run unchanged. Every change, with its measurements: [CHANGELOG.md](../CHANGELOG.
 ## Supported systems
 
 - Windows 11 or later (x64). Windows 10 is no longer supported; the installer refuses it with a message.
-- Linux: Ubuntu 26.04 LTS and later, Debian 13 and later, current Fedora and Arch. macOS as before.
+- Linux: each distribution's newest release and the two before it (Ubuntu 25.10+, Debian 11+, Fedora 43+, RHEL 9+,
+  rolling ones such as Arch). macOS: 27 and 26.
+- Processors: 64-bit only, Intel Core i3 12th gen / i5-9400 / i7-8700 / i9-10900 or newer, AMD Zen 3 or newer,
+  servers with AVX2 + FMA, Apple Silicon. Graphics: NVIDIA GTX 1660 / RTX 2060 or newer, AMD RDNA 2 (not RX 6500 XT /
+  6400), RX 7600+, RDNA 4, Instinct MI100+. The installer and `apsi` refuse other machines ([INSTALL.md](INSTALL.md)).
 - The Windows installer no longer brings a C toolchain: ANX, Apsi's own compiler and linker, builds every native
   program. A C compiler of your own is used only when you ask for it (`APSI_BACKEND=c`).
 

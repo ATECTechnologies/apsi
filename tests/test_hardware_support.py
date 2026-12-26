@@ -113,3 +113,25 @@ def test_this_machine_runs_and_doctor_reports():
     d = json.loads(r.stdout.strip().splitlines()[-1])
     assert {"cpu", "cpu_why", "cpu_meets_target", "bits", "gpus", "os_meets_target"} <= set(d)
     assert d["bits"] == 64
+
+
+@pytest.mark.parametrize("d,v,ok", [("ubuntu", "26.10", True), ("ubuntu", "26.04", True), ("ubuntu", "25.10", True),
+                                    ("ubuntu", "25.04", False), ("ubuntu", "24.04", False), ("debian", "13", True),
+                                    ("debian", "12", True), ("debian", "11", True), ("debian", "10", False),
+                                    ("fedora", "45", True), ("fedora", "43", True), ("fedora", "42", False),
+                                    ("rhel", "9.4", True), ("rhel", "8.10", False), ("arch", "", True)])
+def test_linux_releases(d, v, ok):
+    from apsi.hardware import linux_supported
+    assert linux_supported(d, v, (6, 12), (2, 41))[0] is ok
+
+
+@pytest.mark.parametrize("v,ok", [("27.2", True), ("26.7", True), ("15.6", False), ("14.0", False), ("28.0", True)])
+def test_macos_releases(v, ok):
+    from apsi.hardware import macos_supported
+    assert macos_supported(v)[0] is ok
+
+
+@pytest.mark.parametrize("build,ok", [(26100, True), (22000, True), (22631, True), (19045, False), (10240, False)])
+def test_windows_releases(build, ok):
+    from apsi.hardware import windows_supported
+    assert windows_supported(build)[0] is ok

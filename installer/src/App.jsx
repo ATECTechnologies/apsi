@@ -149,7 +149,9 @@ export default function App() {
   const blockers = useMemo(() => {
     const b = [];
     if (!sys) return b;
-    if (!sys.osOk) b.push(isWin ? "Apsi needs Windows 11 or newer (64-bit)." : "Apsi needs Linux with kernel 6.1 and glibc 2.41 or newer (Ubuntu 26.04, Debian 13).");
+    if (!sys.osOk) b.push(isWin ? "Apsi needs Windows 11 or newer (64-bit)."
+      : sys.platform === "darwin" ? "Apsi supports macOS 27 and macOS 26."
+      : "Apsi supports a Linux distribution's newest release and the two before it (Ubuntu 25.10 or newer, Debian 11 or newer, Fedora 43 or newer, Arch, ...).");
     if (sys.arch && !["x64", "arm64"].includes(sys.arch)) b.push("Apsi needs a 64-bit processor and a 64-bit system.");
     if (!sys.cpuOk) b.push(`This processor is not supported: ${sys.cpuWhy || sys.cpu}. Apsi needs an Intel Core i3 12th gen, i5-9400, i7-8700 or i9-10900 or newer, or AMD Zen 3 (Ryzen 5000) or newer.`);
     if (sys.diskFree != null && sys.diskFree < sys.requiredBytes * 1.2) b.push("Not enough free disk space.");
@@ -278,7 +280,7 @@ export default function App() {
           <ul>
             <li><b>Processor (64-bit):</b> Intel Core i3 12th gen, i5-9400, i7-8700, i9-10900 or newer, Core Ultra; AMD Zen 3 or newer (Ryzen 3 5300G, Ryzen 5 5500, Ryzen 7 5700, Ryzen 9 5900X, Ryzen 7000 / 8000 / 9000, Ryzen AI). Servers and cloud machines: AVX2 + FMA.</li>
             <li><b>Graphics (optional):</b> NVIDIA GTX 1660 / RTX 2060 or newer, up to the newest data-center cards; AMD RDNA 2 RX 6000 (not RX 6500 XT / 6400), RX 7600 or newer, RX 9060 / 9070, Instinct MI100 or newer.</li>
-            <li><b>System:</b> Windows 11; Linux with kernel 6.1 and glibc 2.41 (Ubuntu 26.04, Debian 13) or newer.</li>
+            <li><b>System:</b> Windows 11 or newer; Linux: the newest release of the distribution and the two before it (Ubuntu 25.10+, Debian 11+, Fedora 43+, RHEL 9+, rolling ones such as Arch); macOS 27 and macOS 26.</li>
           </ul>
         </details>
       </div>
