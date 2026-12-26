@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>content</key>
+	<string>match ${1:value}:
+	case ${2:1}:
+		${3:pass}
+	case _:
+		${4:pass}</string>
+	<key>name</key>
+	<string>Pattern matching</string>
+	<key>scope</key>
+	<string>source.apsi</string>
+	<key>tabTrigger</key>
+	<string>match</string>
+	<key>uuid</key>
+	<string>598DC7BC-3E5E-5CA4-A9BE-019F282236EB</string>
+</dict>
+</plist>

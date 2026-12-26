@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>content</key>
+	<string>class ${1:Name}:
+	fn __init__(self, ${2:x}):
+		self.${2:x} = ${2:x}
+
+	fn ${3:method}(self):
+		${4:return self.${2:x}}</string>
+	<key>name</key>
+	<string>A class with a constructor</string>
+	<key>scope</key>
+	<string>source.apsi</string>
+	<key>tabTrigger</key>
+	<string>class</string>
+	<key>uuid</key>
+	<string>1F4612FE-2B7A-54BB-B656-B2ABE58B1262</string>
+</dict>
+</plist>

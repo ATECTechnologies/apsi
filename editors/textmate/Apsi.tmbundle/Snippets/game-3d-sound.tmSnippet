@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>content</key>
+	<string>use audio
+
+var mix = audio.Mixer(48000)
+let ${1:sound} = audio.load("${2:step.wav}")
+mix.play(${1:sound}, position=[${3:2.0, 0.0, 0.0}], max_distance=${4:30.0})
+let out = audio.output(48000)
+out.feed(mix)</string>
+	<key>name</key>
+	<string>use audio: a sound placed in the world, sent to the speakers</string>
+	<key>scope</key>
+	<string>source.apsi</string>
+	<key>tabTrigger</key>
+	<string>audio</string>
+	<key>uuid</key>
+	<string>7F2CADB2-490F-54D6-A827-21B114A95511</string>
+</dict>
+</plist>

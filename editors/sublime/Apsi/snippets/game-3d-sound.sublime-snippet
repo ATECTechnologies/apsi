@@ -1,0 +1,14 @@
+<snippet>
+  <content><![CDATA[
+use audio
+
+var mix = audio.Mixer(48000)
+let ${1:sound} = audio.load("${2:step.wav}")
+mix.play(${1:sound}, position=[${3:2.0, 0.0, 0.0}], max_distance=${4:30.0})
+let out = audio.output(48000)
+out.feed(mix)
+]]></content>
+  <tabTrigger>audio</tabTrigger>
+  <scope>source.apsi</scope>
+  <description>use audio: a sound placed in the world, sent to the speakers</description>
+</snippet>

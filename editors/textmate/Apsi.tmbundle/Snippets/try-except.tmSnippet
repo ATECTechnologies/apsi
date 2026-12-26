@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>content</key>
+	<string>try:
+	${1:pass}
+except ${2:ValueError} as ${3:e}:
+	${4:print(e)}</string>
+	<key>name</key>
+	<string>Catch an error</string>
+	<key>scope</key>
+	<string>source.apsi</string>
+	<key>tabTrigger</key>
+	<string>try</string>
+	<key>uuid</key>
+	<string>ECE84E01-BADA-5394-99BF-BAE4676AA50B</string>
+</dict>
+</plist>

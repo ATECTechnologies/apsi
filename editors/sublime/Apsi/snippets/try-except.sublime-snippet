@@ -1,0 +1,11 @@
+<snippet>
+  <content><![CDATA[
+try:
+	${1:pass}
+except ${2:ValueError} as ${3:e}:
+	${4:print(e)}
+]]></content>
+  <tabTrigger>try</tabTrigger>
+  <scope>source.apsi</scope>
+  <description>Catch an error</description>
+</snippet>

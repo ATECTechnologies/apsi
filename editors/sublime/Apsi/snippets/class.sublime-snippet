@@ -1,0 +1,13 @@
+<snippet>
+  <content><![CDATA[
+class ${1:Name}:
+	fn __init__(self, ${2:x}):
+		self.${2:x} = ${2:x}
+
+	fn ${3:method}(self):
+		${4:return self.${2:x}}
+]]></content>
+  <tabTrigger>class</tabTrigger>
+  <scope>source.apsi</scope>
+  <description>A class with a constructor</description>
+</snippet>

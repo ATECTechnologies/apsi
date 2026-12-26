@@ -1,0 +1,9 @@
+<snippet>
+  <content><![CDATA[
+async fn ${1:fetch}(${2:url}):
+	${3:return await ${4:get(url)}}
+]]></content>
+  <tabTrigger>async</tabTrigger>
+  <scope>source.apsi</scope>
+  <description>An async function</description>
+</snippet>

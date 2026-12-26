@@ -652,7 +652,7 @@
       "patterns": [
         {
           "name": "keyword.control.flow.apsi",
-          "match": "\\b(if|elif|else|while|parallel(?=\\s+for\\b)|for|in|break|continue|return|pass|assert)\\b"
+          "match": "\\b(if|elif|else|while|parallel(?=\\s+for\\b)|for|in|break|continue|return|pass|assert|match(?=\\s+[^=\\n]+:\\s*$)|case(?=\\s)|try|except|finally|raise|with|yield|await|async(?=\\s+(?:fn|for|with)\\b)|test(?=\\s+\")|del(?=\\s)|nonlocal|global)\\b"
         },
         {
           "name": "keyword.control.evolve.apsi",
@@ -665,6 +665,10 @@
         {
           "name": "storage.type.function.apsi",
           "match": "\\bfn\\b"
+        },
+        {
+          "name": "storage.type.class.apsi",
+          "match": "\\b(class|enum|type(?=\\s+[\\p{L}_][\\w]*\\s*=))\\b"
         },
         {
           "name": "storage.type.struct.apsi",

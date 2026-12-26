@@ -190,5 +190,71 @@
       "\t\t${3:y}[i] = $0"
     ],
     "description": "Run a parallel for on the NVIDIA GPU(s); all CPU cores when there is none"
+  },
+  "Try / except": {
+    "prefix": "try",
+    "body": [
+      "try:",
+      "\t${1:pass}",
+      "except ${2:ValueError} as ${3:e}:",
+      "\t${4:print(e)}"
+    ],
+    "description": "Catch an error"
+  },
+  "Class": {
+    "prefix": "class",
+    "body": [
+      "class ${1:Name}:",
+      "\tfn __init__(self, ${2:x}):",
+      "\t\tself.${2:x} = ${2:x}",
+      "",
+      "\tfn ${3:method}(self):",
+      "\t\t${4:return self.${2:x}}"
+    ],
+    "description": "A class with a constructor"
+  },
+  "Match": {
+    "prefix": "match",
+    "body": [
+      "match ${1:value}:",
+      "\tcase ${2:1}:",
+      "\t\t${3:pass}",
+      "\tcase _:",
+      "\t\t${4:pass}"
+    ],
+    "description": "Pattern matching"
+  },
+  "Game: world and hit boxes": {
+    "prefix": "collide",
+    "body": [
+      "use collide",
+      "",
+      "var world = collide.World()",
+      "let ${1:floor} = world.add(collide.box([20.0, 0.5, 20.0]), [0.0, -0.5, 0.0], static=true)",
+      "let ${2:player} = world.add(collide.capsule([0.0, -0.6, 0.0], [0.0, 0.6, 0.0], 0.3), [0.0, 2.0, 0.0])",
+      "world.slide(${2:player}, [${3:0.1}, -0.1, 0.0])"
+    ],
+    "description": "use collide: a world, a floor and a player that slides along walls"
+  },
+  "Game: 3D sound": {
+    "prefix": "audio",
+    "body": [
+      "use audio",
+      "",
+      "var mix = audio.Mixer(48000)",
+      "let ${1:sound} = audio.load(\"${2:step.wav}\")",
+      "mix.play(${1:sound}, position=[${3:2.0, 0.0, 0.0}], max_distance=${4:30.0})",
+      "let out = audio.output(48000)",
+      "out.feed(mix)"
+    ],
+    "description": "use audio: a sound placed in the world, sent to the speakers"
+  },
+  "Async function": {
+    "prefix": "async",
+    "body": [
+      "async fn ${1:fetch}(${2:url}):",
+      "\t${3:return await ${4:get(url)}}"
+    ],
+    "description": "An async function"
   }
 }

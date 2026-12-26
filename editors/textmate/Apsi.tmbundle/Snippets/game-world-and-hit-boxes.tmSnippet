@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>content</key>
+	<string>use collide
+
+var world = collide.World()
+let ${1:floor} = world.add(collide.box([20.0, 0.5, 20.0]), [0.0, -0.5, 0.0], static=true)
+let ${2:player} = world.add(collide.capsule([0.0, -0.6, 0.0], [0.0, 0.6, 0.0], 0.3), [0.0, 2.0, 0.0])
+world.slide(${2:player}, [${3:0.1}, -0.1, 0.0])</string>
+	<key>name</key>
+	<string>use collide: a world, a floor and a player that slides along walls</string>
+	<key>scope</key>
+	<string>source.apsi</string>
+	<key>tabTrigger</key>
+	<string>collide</string>
+	<key>uuid</key>
+	<string>ABE48DB2-4A55-57EC-A67E-4AA4F900B0BC</string>
+</dict>
+</plist>

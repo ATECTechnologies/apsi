@@ -11,8 +11,11 @@ syn keyword apsiFunction    fn nextgroup=apsiFuncName skipwhite
 syn keyword apsiStructKw    struct enum nextgroup=apsiStructName skipwhite
 syn keyword apsiConditional if elif else
 syn keyword apsiRepeat      while for in break continue parallel
-syn keyword apsiStatement   return pass assert
-syn keyword apsiInclude     use import as
+syn keyword apsiStatement   return pass assert raise yield await del nonlocal global
+syn keyword apsiException   try except finally with
+syn keyword apsiConditional match case
+syn keyword apsiStructKw    class type async
+syn keyword apsiInclude     use import as from
 syn keyword apsiOperatorKw  and or not
 syn keyword apsiBoolean     true false
 syn keyword apsiNone        none
@@ -75,6 +78,7 @@ syn match   apsiComment  "#.*$" contains=apsiTodo,@Spell
 hi def link apsiStatement   Statement
 hi def link apsiFunction    Keyword
 hi def link apsiStructKw    Structure
+hi def link apsiException   Exception
 hi def link apsiConditional Conditional
 hi def link apsiRepeat      Repeat
 hi def link apsiInclude     Include

@@ -10,7 +10,8 @@
 (defconst apsi--keywords
   '("let" "var" "fn" "return" "if" "elif" "else" "while" "for" "in" "break" "continue" "struct"
     "and" "or" "not" "use" "import" "assert" "evolve" "as" "pass" "test" "parallel"
-    "over" "step" "using" "tol" "record" "every" "into"))
+    "over" "step" "using" "tol" "record" "every" "into" "try" "except" "finally" "raise" "with" "class"
+    "enum" "match" "case" "yield" "async" "await" "lambda" "from" "del" "nonlocal" "global"))
 
 (defconst apsi--types
   '("Float" "Int" "Bool" "Str" "List" "Tuple" "Dict" "Any" "Fn" "Record" "Tensor" "Vec" "Vec2" "Vec3" "Vec4"

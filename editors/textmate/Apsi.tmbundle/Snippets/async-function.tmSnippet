@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>content</key>
+	<string>async fn ${1:fetch}(${2:url}):
+	${3:return await ${4:get(url)}}</string>
+	<key>name</key>
+	<string>An async function</string>
+	<key>scope</key>
+	<string>source.apsi</string>
+	<key>tabTrigger</key>
+	<string>async</string>
+	<key>uuid</key>
+	<string>9298CECD-EF6F-5958-B25A-EE801EAC4BE8</string>
+</dict>
+</plist>

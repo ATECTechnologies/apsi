@@ -36,6 +36,28 @@ def _type_str(t):
     return f"{t.name}[{args}]" if args else t.name
 
 
+
+# words that are keywords only where they start a statement (parser.py)
+SOFT_KEYWORDS = {"test", "over", "step", "using", "record", "every", "into", "tol", "try", "except", "finally",
+                 "raise", "class", "enum", "type", "match", "case", "with", "yield", "async", "await", "lambda",
+                 "nonlocal", "global", "del", "from", "parallel"}
+
+
+def _shared_modules():
+    """the library modules written in Apsi that `use NAME` finds (apsi/aot/lib/*.apsi marked `# shared:`)"""
+    import os
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aot", "lib")
+    out = []
+    try:
+        for f in os.listdir(d):
+            if f.endswith(".apsi") and not f.startswith("_"):
+                with open(os.path.join(d, f), encoding="utf-8") as fh:
+                    if fh.readline().startswith("# shared:"):
+                        out.append(f[:-5])
+    except OSError:
+        pass
+    return out
+
 class Document:
     def __init__(self, uri, text):
         self.uri = uri
@@ -302,11 +324,11 @@ class Server:
             for (_, _, name, info) in doc.checker.decls:
                 add(name, 3 if info.sig else (22 if info.kind == "struct" else 6),
                     dim_name(info.dim) if info.dim is not None else "")
-        for k in sorted(KEYWORDS | {"test", "over", "step", "using", "record", "every", "into", "tol"}):
+        for k in sorted(KEYWORDS | SOFT_KEYWORDS):
             add(k, 14)
         for k, v in sorted(self.interp.globals.vars.items()):
             add(k, 3 if callable(v) else 21)
-        for m in sorted(self.interp.modules):
+        for m in sorted(set(self.interp.modules) | set(_shared_modules())):
             add(m, 9, "module")
         for t in sorted(DIM_NAMES):
             add(t, 7, dim_name(DIM_NAMES[t]))

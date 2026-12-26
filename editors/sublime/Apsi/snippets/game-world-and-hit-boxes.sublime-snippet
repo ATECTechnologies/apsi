@@ -1,0 +1,13 @@
+<snippet>
+  <content><![CDATA[
+use collide
+
+var world = collide.World()
+let ${1:floor} = world.add(collide.box([20.0, 0.5, 20.0]), [0.0, -0.5, 0.0], static=true)
+let ${2:player} = world.add(collide.capsule([0.0, -0.6, 0.0], [0.0, 0.6, 0.0], 0.3), [0.0, 2.0, 0.0])
+world.slide(${2:player}, [${3:0.1}, -0.1, 0.0])
+]]></content>
+  <tabTrigger>collide</tabTrigger>
+  <scope>source.apsi</scope>
+  <description>use collide: a world, a floor and a player that slides along walls</description>
+</snippet>
