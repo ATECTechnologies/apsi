@@ -313,7 +313,7 @@
   step works in one width. Measured on the 2-core VM, the same C compiled with gcc -O2, best of 5 x 400:
   ML-DSA-65 sign 548 -> 494 us; with ANX, encapsulation 220 -> 212 million instructions for 200. ANX's own code
   is still slower than gcc's here (ML-KEM-768 encapsulation 68 us against 39 us): register use in ANX.
-- `tests/test_pqc_attack.py`: 1,230 attacks on sealed tokens, ML-KEM and ML-DSA at every level (bit flips,
+- `tests/test_pqc_attack.py`: 887 attacks on sealed tokens, ML-KEM and ML-DSA at every level (bit flips,
   cuts, extensions, the wrong associated data, context, key, kind or level of key); none accepted, no crash.
 - `apsi new NAME --template game`: a player that walks and falls through a level with hit boxes, with 3D sound
   and a test.
