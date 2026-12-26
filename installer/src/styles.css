@@ -184,4 +184,14 @@ h1 { font-size: 24px; font-weight: 650; letter-spacing: -.01em; margin: 10px 0 8
 .stages li.current .stage-dot { border-color: var(--brand); box-shadow: 0 0 0 3px rgba(20, 184, 166, .18); }
 .last-line { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 8px; font-family: "Cascadia Code", Consolas, monospace; }
 .side-foot-sub { font-size: 11px; color: #334155; margin-top: 2px; }
+
+/* 3.12 look: softer surfaces, a progress rail in the sidebar, the supported-machines list */
+.check, .option, .profile, .card { box-shadow: 0 1px 2px rgba(15, 23, 42, .04); }
+.check:hover, .option:hover { box-shadow: 0 2px 8px rgba(15, 23, 42, .06); }
+h1 { font-size: 26px; font-weight: 680; letter-spacing: -.015em; }
+.welcome h1 { font-size: 30px; background: linear-gradient(90deg, var(--ink), var(--brand-700)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.supported { margin-top: 16px; border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; color: var(--ink-2); }
+.supported summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+.supported ul { margin: 10px 0 2px; padding-left: 18px; display: grid; gap: 6px; font-size: 12.5px; line-height: 1.5; }
+@media (prefers-color-scheme: dark) { .welcome h1 { background: linear-gradient(90deg, #e2e8f0, #5eead4); -webkit-background-clip: text; background-clip: text; } }
 @media (prefers-color-scheme: dark) { .stage-dot { border-color: #334155; } .side-foot-sub { color: #64748b; } }

@@ -5,11 +5,13 @@
 | | Target |
 |---|---|
 | Operating system | **Windows 11** or newer (Windows 10 is not supported: the installer refuses it), **Linux**: Ubuntu 26.04 LTS, Debian 13, current Fedora and Arch, or newer |
-| CPU | x86-64-v3 (AVX2 + FMA): Intel Core i5-7500 / i7-6700 or newer, any AMD Ryzen, or ARM64 |
-| GPU (optional) | NVIDIA compute capability 7.5+ (GTX 1660 / RTX 20xx or newer) + CuPy |
+| CPU (64-bit only) | **Intel**: Core i3 12th gen, i5-9400, i7-8700, i9-10900 or newer, Core Ultra. **AMD**: Zen 3 or newer (Ryzen 3 5300G, Ryzen 5 5500, Ryzen 7 5700, Ryzen 9 5900X, Ryzen 7000 / 8000 / 9000, Ryzen AI; not the Zen 2 laptop chips 5300U / 5500U / 5700U and 7x20U). Servers and cloud machines (Xeon, EPYC Milan or newer, other names): AVX2 + FMA. Apple Silicon and ARM64. |
+| GPU (optional) | **NVIDIA**: GTX 1660 / RTX 2060 or newer (compute capability 7.5+), up to the newest data-center cards (H100, B200, B300, ...). **AMD**: RDNA 2 RX 6000 (not RX 6500 XT / RX 6400), RDNA 3 RX 7600 or newer, RDNA 4 RX 9060 / 9070, Instinct MI100 / MI200 / MI300 / MI350. RDNA 1 (RX 5000) and older are not supported. A machine with no supported GPU runs everything on the CPU. |
 | Python | 3.11 or newer (checked with 3.11, 3.12, 3.13 and 3.14; NumPy only for the Python host; the Windows installer and the portable Linux build bring their own 3.12) |
 
-After installing, run `apsi doctor` to check your machine against these targets.
+The installer refuses a machine below these, and so does `apsi` itself (`apsi: this machine is not supported`);
+`APSI_ALLOW_UNSUPPORTED=1` lets it run anyway, at your own risk. `apsi doctor` shows how your machine compares,
+card by card.
 
 ---
 

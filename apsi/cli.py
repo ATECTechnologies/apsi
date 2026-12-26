@@ -1566,6 +1566,13 @@ def main(argv=None):
     _utf8()
     _sigpipe()
     argv = _glue_flag_values(list(sys.argv[1:] if argv is None else argv))
+    if argv[:1] not in (["doctor"], ["--version"], ["-V"], ["--help"], ["-h"], []) and not argv[0].startswith("_aot"):
+        from .hardware import require_supported       # (the machines Apsi supports: docs/INSTALL.md)
+        why = require_supported()
+        if why:
+            sys.stderr.write(f"apsi: this machine is not supported: {why}.\n"
+                             "  See `apsi doctor` and docs/INSTALL.md (supported processors and graphics cards).\n")
+            return 5
     if argv[:1] == ["_aot_full"]:                 # apsi run's background -O3 build
         return _aot_full(argv[1:])
     if argv[:1] == ["_aot_build"]:                # apsi run's background build (quick, then full)

@@ -69,7 +69,7 @@ export default function App() {
   const [sys, setSys] = useState(null);
   const [error, setError] = useState(null);
   const [opts, setOpts] = useState(null);
-  const [step, setStep] = useState("welcome");
+  const [step, setStep] = useState(window.__previewPage || "welcome");   // (the browser preview can open a page)
   const [maintenance, setMaintenance] = useState(null);   // null | "modify" | "repair" | "uninstall"
   const [installType, setInstallType] = useState("express"); // express | custom
   const [dirCheck, setDirCheck] = useState({ ok: true, problems: [], warnings: [] });
@@ -149,7 +149,9 @@ export default function App() {
   const blockers = useMemo(() => {
     const b = [];
     if (!sys) return b;
-    if (!sys.osOk) b.push(isWin ? "Apsi requires Windows 10 or newer (64-bit)." : "Apsi requires Linux kernel 4.15 or newer.");
+    if (!sys.osOk) b.push(isWin ? "Apsi needs Windows 11 or newer (64-bit)." : "Apsi needs Linux with kernel 6.1 and glibc 2.41 or newer (Ubuntu 26.04, Debian 13).");
+    if (sys.arch && !["x64", "arm64"].includes(sys.arch)) b.push("Apsi needs a 64-bit processor and a 64-bit system.");
+    if (!sys.cpuOk) b.push(`This processor is not supported: ${sys.cpuWhy || sys.cpu}. Apsi needs an Intel Core i3 12th gen, i5-9400, i7-8700 or i9-10900 or newer, or AMD Zen 3 (Ryzen 5000) or newer.`);
     if (sys.diskFree != null && sys.diskFree < sys.requiredBytes * 1.2) b.push("Not enough free disk space.");
     return b;
   }, [sys]);
@@ -215,11 +217,12 @@ export default function App() {
         <img className="hero-mark" src="./app-icon.png" alt="" />
         <h1>Welcome to Apsi {sys ? sys.version : ""}</h1>
         <p className="lead">
-          A programming language for AI, physics and servers — with physical units, tensor shape checking,
-          automatic differentiation, FP64 to FP4 numeric formats and a hardened web server built in.
+          One language for AI, physics, games and servers — physical units, tensor shape checking, automatic
+          differentiation, FP64 to FP4 numbers, hit boxes and 3D sound, and a hardened web server, all built in.
         </p>
         <ul className="bullets">
-          <li>Self-contained: Python 3.12 and numpy are bundled and private to Apsi. No administrator rights needed.</li>
+          <li>Self-contained: everything Apsi needs is inside, private to Apsi. No administrator rights needed.</li>
+          <li>Native programs from the first run: ANX, Apsi's own compiler and linker, is built in; no C toolchain to install.</li>
           <li>Every installer file is checked against its SHA-256 list before anything is copied.</li>
           <li>No telemetry. The uninstaller removes exactly what Setup lists on the Review page.</li>
           <li>Versions install side by side: <code>apsi</code> runs the newest, <code>apsi-{sys ? sys.version : "X.Y.Z"}</code> this
@@ -249,24 +252,35 @@ export default function App() {
   }
 
   function System() {
-    const gpu = sys.gpus && sys.gpus.length ? sys.gpus[0] : null;
+    const gpus = sys.gpus || [];
     return (
       <div className="page">
         <h1>System check</h1>
-        <p className="lead">Apsi targets modern hardware. Setup checked this computer.</p>
+        <p className="lead">Setup checked this computer against the machines Apsi supports.</p>
         <div className="checks">
           <Check ok={sys.osOk} label="Operating system" value={sys.osName} />
-          <Check ok={sys.cpuOk} warn={!sys.cpuOk} label="Processor"
-            value={`${sys.cpu} · ${sys.threads} threads${sys.cpuOk ? " · AVX2 + FMA" : " · below the AVX2 target (Apsi still runs)"}`} />
-          <Check ok={sys.ramGB >= 4} warn={sys.ramGB < 4} label="Memory" value={`${sys.ramGB.toFixed(1)} GB`} />
-          <Check ok={!!gpu && sys.gpuOk} warn label="Graphics"
-            value={gpu ? `${gpu.name} · compute capability ${gpu.compute_capability}${sys.gpuOk ? "" : " (below 7.5)"}` : "No NVIDIA GPU detected — the CPU backend will be used"} />
+          <Check ok={sys.cpuOk} label="Processor"
+            value={`${sys.cpu} · ${sys.threads} threads${sys.cpuWhy ? ` · ${sys.cpuWhy}` : ""}`} />
+          <Check ok={sys.ramGB >= 8} warn={sys.ramGB < 8} label="Memory" value={`${sys.ramGB.toFixed(1)} GB${sys.ramGB < 8 ? " · 8 GB or more is recommended" : ""}`} />
+          {gpus.length === 0 && <Check ok warn={false} label="Graphics" value="No supported GPU found: programs run on the CPU" />}
+          {gpus.map((g, i) => (
+            <Check key={i} ok={!!g.meets_target} warn={!g.meets_target} label={gpus.length > 1 ? `Graphics ${i + 1}` : "Graphics"}
+              value={`${g.name}${g.meets_target ? "" : ` · not used: ${g.why || "not supported"}`}`} />
+          ))}
           <Check ok={sys.diskFree == null || sys.diskFree > sys.requiredBytes * 1.2} label="Disk space"
             value={`${bytes(sys.requiredBytes)} required · ${bytes(sys.diskFree)} free`} />
           <Check ok={editorNames.length > 0} warn label="Code editors"
             value={editorNames.length ? `${editorNames.join(", ")} — Apsi support can be added` : "None of the supported editors found (optional)"} />
         </div>
         {blockers.map((b) => <div key={b} className="alert bad">{b}</div>)}
+        <details className="supported">
+          <summary>Which machines are supported</summary>
+          <ul>
+            <li><b>Processor (64-bit):</b> Intel Core i3 12th gen, i5-9400, i7-8700, i9-10900 or newer, Core Ultra; AMD Zen 3 or newer (Ryzen 3 5300G, Ryzen 5 5500, Ryzen 7 5700, Ryzen 9 5900X, Ryzen 7000 / 8000 / 9000, Ryzen AI). Servers and cloud machines: AVX2 + FMA.</li>
+            <li><b>Graphics (optional):</b> NVIDIA GTX 1660 / RTX 2060 or newer, up to the newest data-center cards; AMD RDNA 2 RX 6000 (not RX 6500 XT / 6400), RX 7600 or newer, RX 9060 / 9070, Instinct MI100 or newer.</li>
+            <li><b>System:</b> Windows 11; Linux with kernel 6.1 and glibc 2.41 (Ubuntu 26.04, Debian 13) or newer.</li>
+          </ul>
+        </details>
       </div>
     );
   }

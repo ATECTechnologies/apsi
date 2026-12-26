@@ -302,6 +302,7 @@ async function detectSystem(resourcesPath) {
     osOk: doctor ? !!doctor.os_meets_target : true,
     cpu: doctor ? doctor.cpu : (os.cpus()[0] || {}).model,
     cpuOk: doctor ? !!doctor.cpu_meets_target : true,
+    cpuWhy: doctor ? doctor.cpu_why || "" : "",
     threads: os.cpus().length,
     ramGB: os.totalmem() / 1e9,
     gpus: doctor ? doctor.gpus || [] : [],
