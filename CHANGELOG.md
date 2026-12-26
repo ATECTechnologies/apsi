@@ -308,6 +308,14 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `collide.Physics`: gravity, bounce, Coulomb friction, stacking (warm-started sequential impulses) and sleeping
+  for the bodies of a `World`, fast bodies swept; `tests/collide/physics.apsi` checks bounce height, sliding
+  distance, a stack of 8, a 400 m/s ball at a 4 cm wall, waking and energy. `World.contacts()` tests the shapes
+  inside its sweep: 2,000 bodies 12.4 -> 10.3 ms a frame (native, 2-core VM).
+- Measured on the 2-core VM, the same day: the own runtime (native build) against `apsi run --python` on
+  `benchmarks/versions/programs.apsi`: every row as fast or faster (matmul loops 3.4 / 4.0 ms, f-strings 13.0 /
+  19.3 ms, sort 18 / 106 ms, dict 13.6 / 50.8 ms); the web server (`benchmarks/web/srv.apsi`, one process)
+  against Node.js 22 with the same load generator: 72,215 / 53,665 req/s at 64 connections, 76,082 / 50,698 at 256.
 - `use pqc`: the forward NTT of ML-DSA reduces once at the end instead of after every butterfly, and signing
   takes the hint's high bits from the check before it (one decomposition fewer a coefficient); ML-KEM's Barrett
   step works in one width. Measured on the 2-core VM, the same C compiled with gcc -O2, best of 5 x 400:

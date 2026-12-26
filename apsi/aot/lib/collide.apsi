@@ -915,6 +915,11 @@ fn _overlap_box(a, b) = a.lo[0] <= b.hi[0] and a.hi[0] >= b.lo[0] and a.lo[1] <=
 
 fn _pair(a, b):
     """the deepest contact between two bodies, or none"""
+    let ka = a.shape.kind
+    let kb = b.shape.kind
+    if ka != "mesh" and ka != "compound" and kb != "mesh" and kb != "compound":     # one piece each
+        let e = _contact(a.parts()[0], b.parts()[0])
+        return none if e == none else Contact(a.id, b.id, e[1], e[0])
     var best = none
     let lo = [max(a.lo[0], b.lo[0]), max(a.lo[1], b.lo[1]), max(a.lo[2], b.lo[2])]
     let hi = [min(a.hi[0], b.hi[0]), min(a.hi[1], b.hi[1]), min(a.hi[2], b.hi[2])]
@@ -1085,10 +1090,25 @@ class World:
     fn contacts(self):
         """every contact now: normal and depth from the shapes themselves (not their boxes)"""
         var out = []
-        for p in self.pairs():
-            let c = _pair(self.bodies[p[0]], self.bodies[p[1]])
-            if c != none:
-                out.append(c)
+        let bs = self._sorted()
+        let n = len(bs)
+        for i in 0..n:                               # (the sweep of pairs(), the exact test straight away)
+            let a = bs[i]
+            let ahi = a.hi
+            let alo = a.lo
+            let ax = ahi[0]
+            var j = i + 1
+            while j < n:
+                let b = bs[j]
+                let blo = b.lo
+                if blo[0] > ax:
+                    break
+                let bhi = b.hi
+                if blo[1] <= ahi[1] and bhi[1] >= alo[1] and blo[2] <= ahi[2] and bhi[2] >= alo[2] and not (a.static and b.static) and band(a.layer, b.mask) != 0 and band(b.layer, a.mask) != 0:
+                    let c = _pair(a, b) if a.id < b.id else _pair(b, a)
+                    if c != none:
+                        out.append(c)
+                j += 1
         return out
 
     fn touching(self, a, b):
@@ -1221,3 +1241,222 @@ fn _cast(sb, sa, d, t0, t1):
         if t > t1:
             return none
     return none
+
+# ---------------------------------------------------------------- physics: bodies that move, fall, bounce and stack
+class Motion:
+    fn __init__(self, mass, restitution, friction, velocity, damping):
+        self.inv_mass = 0.0 if mass == none or mass <= 0.0 else 1.0 / float(mass)
+        self.restitution = float(restitution)
+        self.friction = float(friction)
+        self.v = _p3(velocity)
+        self.damping = float(damping)
+        self.still = 0                 # frames in a row it barely moved
+        self.asleep = false
+
+class Physics:
+    """gravity, collisions, friction, bounce and stacking for the bodies of a World (sequential impulses on the
+    exact contacts; bodies move without turning). Static bodies and bodies not given to physics.body() stay put."""
+    fn __init__(self, world, gravity=[0.0, -9.81, 0.0], iterations=12, sleep=true):
+        self.world = world
+        self.gravity = _p3(gravity)
+        self.iterations = int(iterations)
+        self.sleep = sleep
+        self.m = {}
+        self.slop = 0.001             # overlap left alone (stops jitter)
+        self.beta = 0.8               # the part of the remaining overlap closed a step
+        self.warm = {}                # (a, b) -> the impulses of the last step, applied first (stacks settle)
+
+    fn body(self, id, mass=1.0, restitution=0.0, friction=0.5, velocity=[0.0, 0.0, 0.0], damping=0.0):
+        """make body id move under physics; mass none or 0: it never moves (like static)"""
+        self.m[id] = Motion(mass, restitution, friction, velocity, damping)
+        return id
+
+    fn velocity(self, id) = self.m[id].v
+    fn set_velocity(self, id, v):
+        let mo = self.m[id]
+        mo.v = _p3(v)
+        mo.asleep = false
+        mo.still = 0
+
+    fn push(self, id, impulse):
+        """an instant push (kg m/s): the velocity changes by impulse / mass"""
+        let mo = self.m[id]
+        mo.v = vadd(mo.v, vmul(_p3(impulse), mo.inv_mass))
+        mo.asleep = false
+        mo.still = 0
+
+    fn asleep(self, id) = self.m[id].asleep
+
+    fn _inv(self, id):
+        let mo = self.m.get(id)
+        return 0.0 if mo == none or mo.asleep else mo.inv_mass
+
+    fn _vel(self, id):
+        let mo = self.m.get(id)
+        return [0.0, 0.0, 0.0] if mo == none else mo.v
+
+    fn step(self, dt):
+        """advance dt seconds"""
+        let h = float(dt)
+        for id in self.m:
+            let mo = self.m[id]
+            if mo.inv_mass > 0.0 and not mo.asleep:
+                mo.v = vadd(mo.v, vmul(self.gravity, h))
+                if mo.damping > 0.0:
+                    mo.v = vmul(mo.v, max(0.0, 1.0 - mo.damping * h))
+        # the contacts with a moving body in them (a sleeping body is woken by a moving one touching it)
+        var cs = []
+        for c in self.world.contacts():
+            let ma = self.m.get(c.a)
+            let mb = self.m.get(c.b)
+            let ia = ma != none and ma.inv_mass > 0.0
+            let ib = mb != none and mb.inv_mass > 0.0
+            if not ia and not ib:
+                continue
+            # something moving onto a sleeping body wakes it, before its push is worked out
+            let closing = -vdot(vsub(self._vel(c.a), self._vel(c.b)), c.normal)
+            if ia and ma.asleep and (closing > 0.1 or (ib and not mb.asleep and vlen2(mb.v) > 0.01)):
+                ma.asleep = false
+                ma.still = 0
+            if ib and mb.asleep and (closing > 0.1 or (ia and not ma.asleep and vlen2(ma.v) > 0.01)):
+                mb.asleep = false
+                mb.still = 0
+            let wa = self._inv(c.a)
+            let wb = self._inv(c.b)
+            if wa + wb <= 0.0:
+                continue
+            let e = max(ma.restitution if ma != none else 0.0, mb.restitution if mb != none else 0.0)
+            let mu = sqrt((ma.friction if ma != none else 0.5) * (mb.friction if mb != none else 0.5))
+            let vn0 = vdot(vsub(self._vel(c.a), self._vel(c.b)), c.normal)
+            # bounce: the closing speed reversed (below 0.5 m/s none: resting contact)
+            let target = -e * vn0 if vn0 < -0.5 else 0.0
+            let key = (c.a, c.b)
+            let w0 = self.warm.get(key)
+            var jn0 = 0.0
+            if w0 != none and vdot(w0[1], c.normal) > 0.99:
+                jn0 = w0[0]                              # (a resting contact's push of the last step, not an impact's)
+                self._apply(c.a, c.b, wa, wb, vmul(c.normal, jn0))
+            let n = c.normal
+            let t1 = vunit(vcross(n, [1.0, 0.0, 0.0] if abs(n[0]) < 0.9 else [0.0, 1.0, 0.0]))
+            let t2 = vcross(n, t1)
+            cs.append([c, wa, wb, mu, target, jn0, 0.0, vn0 < -0.5, t1, t2, 0.0])
+        # lowest first (along gravity): the weight of a stack is carried down in one pass
+        let gdir = vunit(self.gravity) if vlen2(self.gravity) > 0.0 else [0.0, -1.0, 0.0]
+        cs = sorted(cs, key=fn(k) => -min(vdot(self.world.position(k[0].a), gdir), vdot(self.world.position(k[0].b), gdir)))
+        for it in 0..self.iterations:
+            for k in cs:
+                let c = k[0]
+                let wa = k[1]
+                let wb = k[2]
+                let n = c.normal
+                let va = self._vel(c.a)
+                let vb = self._vel(c.b)
+                let rel = vsub(va, vb)
+                let vn = vdot(rel, n)
+                # normal impulse, accumulated and kept >= 0 (a contact pushes, never pulls)
+                var dj = (k[4] - vn) / (wa + wb)
+                let old = k[5]
+                k[5] = max(old + dj, 0.0)
+                dj = k[5] - old
+                self._apply(c.a, c.b, wa, wb, vmul(n, dj))
+                # friction: an impulse in the contact's plane (fixed axes t1, t2), at most mu times the normal one
+                let rel2 = vsub(self._vel(c.a), self._vel(c.b))
+                let t1 = k[8]
+                let t2 = k[9]
+                let inv = 1.0 / (wa + wb)
+                let lim = k[3] * k[5]
+                var f1 = k[6] - vdot(rel2, t1) * inv
+                var f2 = k[10] - vdot(rel2, t2) * inv
+                let fl = sqrt(f1 * f1 + f2 * f2)
+                if fl > lim:
+                    f1 = f1 * lim / fl
+                    f2 = f2 * lim / fl
+                let d1 = f1 - k[6]
+                let d2 = f2 - k[10]
+                k[6] = f1
+                k[10] = f2
+                self._apply(c.a, c.b, wa, wb, vadd(vmul(t1, d1), vmul(t2, d2)))
+        var warm = {}
+        for k in cs:
+            warm[(k[0].a, k[0].b)] = (k[5], k[0].normal, k[7])
+        self.warm = warm
+        # overlap is corrected by moving the bodies apart (not by speed: no bounce from it, nothing to wake them)
+        for k in cs:
+            let c = k[0]
+            let corr = min(self.beta * max(c.depth - self.slop, 0.0), 0.01) / (k[1] + k[2])
+            if corr > 0.0:
+                if k[1] > 0.0:
+                    self.world.move(c.a, vadd(self.world.body(c.a).pos, vmul(c.normal, corr * k[1])))
+                if k[2] > 0.0:
+                    self.world.move(c.b, vsub(self.world.body(c.b).pos, vmul(c.normal, corr * k[2])))
+        # move (a fast body sweeps, so it stops at what it would have passed through)
+        for id in self.m:
+            let mo = self.m[id]
+            if mo.inv_mass <= 0.0 or mo.asleep:
+                continue
+            let d = vmul(mo.v, h)
+            let b = self.world.body(id)
+            let size = min(b.hi[0] - b.lo[0], min(b.hi[1] - b.lo[1], b.hi[2] - b.lo[2]))
+            if vlen(d) > 0.5 * size:
+                let hit = self.world.sweep(id, d)
+                if hit != none:
+                    let go = max(hit.t - 1e-4, 0.0)
+                    self.world.move(id, vadd(b.pos, vmul(d, go)))
+                    let vn = vdot(mo.v, hit.normal)
+                    if vn < 0.0:
+                        mo.v = vsub(mo.v, vmul(hit.normal, (1.0 + mo.restitution) * vn))
+                    continue
+            self.world.move(id, vadd(b.pos, d))
+            if vlen2(mo.v) < 0.01:
+                mo.still += 1
+            else:
+                mo.still = 0
+        if self.sleep:
+            self._sleep_groups(cs)
+
+    fn _sleep_groups(self, cs):
+        """bodies touching each other sleep together, once every one of them has been still for 30 steps"""
+        var root = {}
+        fn find(x):
+            var r = x
+            while root.get(r, r) != r:
+                r = root[r]
+            return r
+        for k in cs:
+            let a = k[0].a
+            let b = k[0].b
+            let ma = self.m.get(a)
+            let mb = self.m.get(b)
+            if ma != none and mb != none and ma.inv_mass > 0.0 and mb.inv_mass > 0.0:
+                root[find(a)] = find(b)
+        var ready = {}
+        for id in self.m:
+            let mo = self.m[id]
+            if mo.inv_mass > 0.0 and not mo.asleep:
+                let r = find(id)
+                ready[r] = ready.get(r, true) and mo.still > 30
+        for id in self.m:
+            let mo = self.m[id]
+            if mo.inv_mass > 0.0 and not mo.asleep and ready.get(find(id), false):
+                mo.asleep = true
+                mo.v = [0.0, 0.0, 0.0]
+
+    fn _apply(self, a, b, wa, wb, j):
+        let ma = self.m.get(a)
+        let mb = self.m.get(b)
+        if ma != none and wa > 0.0:
+            ma.v = vadd(ma.v, vmul(j, wa))
+        if mb != none and wb > 0.0:
+            mb.v = vsub(mb.v, vmul(j, wb))
+
+    fn energy(self):
+        """kinetic + potential energy of the moving bodies (J), for checks"""
+        var e = 0.0
+        let g = vlen(self.gravity)
+        let up = vmul(self.gravity, -1.0 / g) if g > 0.0 else [0.0, 1.0, 0.0]
+        for id in self.m:
+            let mo = self.m[id]
+            if mo.inv_mass > 0.0:
+                let m = 1.0 / mo.inv_mass
+                e += 0.5 * m * vlen2(mo.v) + m * g * vdot(self.world.position(id), up)
+        return e

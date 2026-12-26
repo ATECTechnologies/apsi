@@ -63,18 +63,45 @@ per object**, never one box round all of it.
   `world.push_out(id)` moves a body out of what it overlaps.
 - `world.overlap(shape, position, rotation)`: the ids a shape there would touch.
 
+## Physics
+
+```apsi
+var world = collide.World()
+let floor = world.add(collide.box([20.0, 0.5, 20.0]), [0.0, -0.5, 0.0], static=true)
+let ball = world.add(collide.sphere([0.0, 0.0, 0.0], 0.25), [0.0, 3.0, 0.0])
+var physics = collide.Physics(world)                 # gravity 9.81 m/s^2 down unless you say
+physics.body(ball, mass=1.0, restitution=0.5, friction=0.4)
+for frame in 0..600:
+    physics.step(1.0 / 60.0)
+```
+
+- `physics.body(id, mass, restitution, friction, velocity, damping)` makes a body move; `set_velocity`, `push`
+  (an impulse), `velocity`, `asleep`, `energy()`.
+- `step(dt)`: gravity, then the exact contacts solved with sequential impulses (warm-started from the last
+  step, lowest contacts first, so stacks carry their weight), Coulomb friction in the contact plane, bounce from
+  the larger restitution of the two, overlap corrected by moving the bodies apart (not by speed: nothing bounces
+  from it), and a fast body sweeps so it stops at a thin wall. Bodies that touch fall asleep together after half
+  a second still; anything moving onto them wakes them.
+- Bodies move without turning (no spin yet). For characters, `world.slide` remains the simpler choice.
+
 ## Checked
 
 `tests/test_collide.py`: a scene with every shape, the same output in `apsi run` and a native build; 300 random
 bodies (all kinds, a third of them turned) whose pairs match testing every pair, whose 51 contacts each part
 their bodies, and 200 rays that match testing every body.
 
+`tests/collide/physics.apsi`: a ball dropped from 2 m with restitution 0.5 bounces to 0.5 m (e^2 h), a box at 4
+m/s with friction 0.5 stops after v^2 / (2 mu g) = 1.63 m, a stack of 8 boxes settles by under 2 cm and sleeps, a
+400 m/s ball stops at a 4 cm wall, a falling ball wakes the stack, and with no bounce the energy never rises by
+more than 1 % (the overlap correction); the same in `apsi run` and a native build.
+
 ## Speed
 
-Measured once in a native build on the 2-core test machine (`/tmp` benchmark, not in the repository): 2,000
-moving spheres and boxes on a static floor, about 5,700 contacts a frame: moving all of them 2.5 ms, finding the
-pairs 4.3 ms, pairs and exact contacts 13.5 ms a frame. 1,000 rays: 0.12 ms each.
+Measured in a native build on the 2-core test machine (a benchmark not in the repository): 2,000 moving spheres
+and boxes on a static floor, about 5,700 contacts a frame: moving all of them 2.2 ms, finding the pairs 4.2 ms,
+pairs and exact contacts together 10.3 ms a frame (13.5 ms before the exact test moved into the sweep).
+1,000 rays: 0.12 ms each. The generic value operations of compiled Apsi (list items, attributes) are most of it.
 
 ## Not yet
 
-Rigid-body dynamics (forces, stacking, friction), joints, and 2D-only shapes (use the 3D shapes with z = 0).
+Spin (angular velocity), joints, and 2D-only shapes (use the 3D shapes with z = 0).

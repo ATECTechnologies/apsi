@@ -1,0 +1,78 @@
+# use collide physics: bounce, friction, stacking and sleeping, fast bodies (tests/test_collide.py)
+use collide
+# 1. a ball dropped from 2 m with restitution 0.5 bounces to about 0.5^2 * 2 = 0.5 m
+var w = collide.World()
+let floor = w.add(collide.box([20.0, 0.5, 20.0]), [0.0, -0.5, 0.0], static=true)
+let ball = w.add(collide.sphere([0.0, 0.0, 0.0], 0.25), [0.0, 2.25, 0.0])
+var ph = collide.Physics(w)
+ph.body(ball, mass=1.0, restitution=0.5)
+var peak = 0.0
+var bounced = false
+var prev_vy = 0.0
+for i in 0..240:
+    ph.step(1.0 / 120.0)
+    let vy = ph.velocity(ball)[1]
+    if prev_vy < 0.0 and vy > 0.0:
+        bounced = true
+    if bounced:
+        peak = max(peak, w.position(ball)[1] - 0.25)
+    prev_vy = vy
+print("bounce to about e^2 h:", abs(peak - 0.5) < 0.05)
+# 2. a box sliding at 4 m/s on a floor with friction 0.5 stops after about v^2 / (2 mu g) = 1.63 m
+var w2 = collide.World()
+let f2 = w2.add(collide.box([50.0, 0.5, 50.0]), [0.0, -0.5, 0.0], static=true)
+let bx = w2.add(collide.box([0.5, 0.5, 0.5]), [0.0, 0.5, 0.0])
+var p2 = collide.Physics(w2)
+p2.body(bx, mass=2.0, friction=0.5, velocity=[4.0, 0.0, 0.0])
+p2.body(f2, mass=none, friction=0.5)
+for i in 0..240:
+    p2.step(1.0 / 120.0)
+print("slides about v^2 / (2 mu g) and stops:", abs(w2.position(bx)[0] - 1.63) < 0.05, abs(p2.velocity(bx)[0]) < 1e-3)
+# 3. a stack of 8 boxes stays put
+var w3 = collide.World()
+let f3 = w3.add(collide.box([50.0, 0.5, 50.0]), [0.0, -0.5, 0.0], static=true)
+var p3 = collide.Physics(w3)
+var ids = []
+for i in 0..8:
+    ids.append(p3.body(w3.add(collide.box([0.5, 0.5, 0.5]), [0.0, 0.5 + i * 1.0, 0.0]), mass=1.0))
+for i in 0..600:
+    p3.step(1.0 / 60.0)
+var drift = 0.0
+for i in 0..8:
+    drift = max(drift, abs(w3.position(ids[i])[1] - (0.5 + i * 1.0)))
+print("a stack of 8 stays and sleeps:", drift < 0.02, p3.asleep(ids[7]), p3.asleep(ids[0]))
+# 4. a fast ball does not pass through a thin wall
+var w4 = collide.World()
+let wall = w4.add(collide.box([0.02, 2.0, 2.0]), [5.0, 0.0, 0.0], static=true)
+let bullet = w4.add(collide.sphere([0.0, 0.0, 0.0], 0.05), [0.0, 0.0, 0.0])
+var p4 = collide.Physics(w4, gravity=[0.0, 0.0, 0.0])
+p4.body(bullet, mass=0.01, velocity=[400.0, 0.0, 0.0])
+for i in 0..10:
+    p4.step(1.0 / 60.0)
+print("a 400 m/s ball stops at a 4 cm wall:", w4.position(bullet)[0] < 5.0)
+# 5. a ball dropped on the sleeping stack wakes it
+let drop = w3.add(collide.sphere([0.0, 0.0, 0.0], 0.3), [0.0, 9.0, 0.0])
+p3.body(drop, mass=5.0)
+var woke = false
+for i in 0..120:
+    p3.step(1.0 / 60.0)
+    if not p3.asleep(ids[7]):
+        woke = true
+print("a falling ball wakes the stack:", woke)
+# 6. no energy from nothing: with no bounce the energy never rises
+var w6 = collide.World()
+let f6 = w6.add(collide.box([20.0, 0.5, 20.0]), [0.0, -0.5, 0.0], static=true)
+var p6 = collide.Physics(w6)
+var bodies = []
+for i in 0..6:
+    bodies.append(p6.body(w6.add(collide.sphere([0.0, 0.0, 0.0], 0.3), [i * 0.4, 1.0 + i * 0.7, 0.0]), mass=1.0 + i))
+let e_start = p6.energy()
+var e_low = e_start
+var worst = 0.0
+for i in 0..300:
+    p6.step(1.0 / 60.0)
+    let e = p6.energy()
+    worst = max(worst, (e - e_low) / e_start)
+    e_low = min(e_low, e)
+# (correcting an overlap can lift a body a little: under 1 % of the energy)
+print("energy never rises (no bounce):", p6.energy() < e_start, worst < 0.01)

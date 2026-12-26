@@ -30,6 +30,18 @@ def test_basic_native(tmp_path):
     assert r.returncode == 0 and r.stdout == want
 
 
+def test_physics_apsi_run_and_native(tmp_path):
+    """bounce height, sliding distance, a stack that stays and sleeps, a fast ball and a thin wall, waking, energy"""
+    from apsi.aot.build import build
+    with open(os.path.join(D, "physics.expected"), encoding="utf-8") as fh:
+        want = fh.read()
+    assert "false" not in want
+    r = _run(os.path.join(D, "physics.apsi"))
+    assert r.returncode == 0 and r.stdout == want, r.stderr
+    exe = build(os.path.join(D, "physics.apsi"), str(tmp_path / "physics"), perms=15)
+    assert subprocess.run([exe], capture_output=True, text=True, timeout=300).stdout == want
+
+
 def test_against_brute_force():
     r = _run(os.path.join(D, "brute.apsi"))
     assert r.returncode == 0, r.stderr
