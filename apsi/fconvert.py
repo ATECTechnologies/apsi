@@ -578,12 +578,21 @@ class Converter:
         self._cur = {"kind": kind, "name": name, "outs": info["outs"], "result": res}
         inner = []
         changed = set(info.get("assigned", ())) & set(args)        # (Apsi's parameters are constants)
-        sig = [(_ident(a) + "__in") if a in changed else _ident(a) for a in args]
-        out.append(f"fn {_ident(name)}({', '.join(sig)}):")
         for a in args:
             if a in changed:
                 inner.append(f"    var {_ident(a)} = {_ident(a)}__in")
         self._body(lines, inner, scope, 1, params=set(args))
+        ann = {"integer": "Int", "real": "Float", "logical": "Bool"}          # (typed: native machine code)
+
+        def _ann(n):
+            t = scope.get(n)
+            return f": {ann[t[0]]}" if t and t[1] == 0 and t[0] in ann else ""
+        sig = [((_ident(a) + "__in") if a in changed else _ident(a)) + _ann(a) for a in args]
+        rt = ""
+        if kind == "function":
+            t = scope.get(res)
+            rt = f" -> {ann[t[0]]}" if t and t[1] == 0 and t[0] in ann else ""
+        out.append(f"fn {_ident(name)}({', '.join(sig)}){rt}:")
         writes_globals = sorted(g for g in self.globals if any(
             re.match(rf"^\s*{re.escape(_ident(g))}\s*(\[.*\])?\s*=(?!=)", x) for x in inner))
         if writes_globals:
