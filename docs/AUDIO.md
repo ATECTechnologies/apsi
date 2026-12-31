@@ -20,8 +20,11 @@ let block = mix.render(1024)             # [1024, 2]: the next 1024 frames, mixe
 
 ## Files
 
-- `audio.load(path)`: PCM 8, 16, 24 and 32 bits and float 32 and 64 bits, any number of channels
-  (WAVE_FORMAT_EXTENSIBLE too).
+- `audio.load(path)`: WAV (PCM 8, 16, 24 and 32 bits and float 32 and 64 bits, any number of channels,
+  WAVE_FORMAT_EXTENSIBLE too) and FLAC (4 to 32 bits, 1 to 8 channels, every prediction and residual coding; its
+  Vorbis comments become `sound.tags`). Each FLAC frame's CRC is checked: a damaged or cut file is refused with a
+  ValueError, never played as noise. `tests/test_flac.py` compares the samples with ffmpeg's, and corrupts 200
+  files to show the decoder refuses without crashing.
 - `audio.info(path)`: what is in the file without reading its samples.
 - **Names inside the file**: cue points with their labels become `sound.markers` (name -> frame);
   `sound.section(name)` is the part from a marker to the next one. `smpl` loops become `sound.loops`. LIST INFO
@@ -67,4 +70,4 @@ Windows machine yet; macOS has no output yet.
 
 ## Not yet
 
-Compressed files (OGG Vorbis, MP3, FLAC) are not read: convert them to WAV.
+Lossy files (OGG Vorbis, MP3) are not read: convert them to WAV or FLAC.

@@ -152,3 +152,207 @@ BI(tb_audio_out) {   /* audio_device("open", rate, ch, latency) / ("space", h) /
     if (!strcmp(op, "close")) { ao_close(s); return a_int(0); }
     a_error("ValueError", "audio: unknown device operation %s", op);
 }
+
+/* flac_decode(data) -> [Float32 tensor [frames, channels] in -1..1, rate, bits, tags]: every part of FLAC (fixed and
+   LPC prediction, Rice / Rice2 / escaped residuals, wasted bits, the stereo decorrelations, 4..32 bits, 1..8
+   channels), each frame's CRC-16 checked. apsi/flac.py is the same for apsi run. */
+typedef struct { const uint8_t *b; int64_t n, pos; } FlBits;
+static void fl_fail(const char *why) { a_error("ValueError", "flac_decode: %s", why); }
+static uint64_t fl_read(FlBits *r, int k) {
+    if (k == 0) return 0;
+    if (r->pos + k > r->n * 8) fl_fail("the file ends inside a frame");
+    uint64_t v = 0;
+    for (int i = 0; i < k; i++) { int64_t p = r->pos + i; v = (v << 1) | ((r->b[p >> 3] >> (7 - (p & 7))) & 1); }
+    r->pos += k;
+    return v;
+}
+static int64_t fl_signed(FlBits *r, int k) {
+    if (k == 0) return 0;
+    uint64_t v = fl_read(r, k);
+    return (v >> (k - 1)) & 1 ? (int64_t)v - ((int64_t)1 << k) : (int64_t)v;
+}
+static uint64_t fl_unary(FlBits *r) {
+    uint64_t n = 0;
+    for (;;) {
+        int64_t byte = r->pos >> 3;
+        if (byte >= r->n) fl_fail("the file ends inside a frame");
+        unsigned cur = ((unsigned)r->b[byte] << (r->pos & 7)) & 0xFF;
+        if (cur) {
+            int z = 0; while (!(cur & 0x80)) { cur <<= 1; z++; }
+            r->pos += z + 1;
+            return n + (uint64_t)z;
+        }
+        int step = 8 - (int)(r->pos & 7);
+        n += (uint64_t)step; r->pos += step;
+    }
+}
+static void fl_residual(FlBits *r, int64_t *s, int order, int64_t bs) {
+    int method = (int)fl_read(r, 2);
+    if (method > 1) fl_fail("an unknown residual coding");
+    int pbits = method == 0 ? 4 : 5, esc = method == 0 ? 15 : 31;
+    int po = (int)fl_read(r, 4);
+    int64_t parts = (int64_t)1 << po;
+    if (((bs >> po) < order && parts > 1) || bs % parts) fl_fail("a bad residual partition");
+    int64_t i = order;
+    for (int64_t part = 0; part < parts; part++) {
+        int64_t n = (bs >> po) - (part == 0 ? order : 0);
+        int k = (int)fl_read(r, pbits);
+        if (k == esc) { int w = (int)fl_read(r, 5); for (int64_t j = 0; j < n; j++) s[i++] = fl_signed(r, w); }
+        else for (int64_t j = 0; j < n; j++) {
+            uint64_t u = (fl_unary(r) << k) | fl_read(r, k);
+            s[i++] = (int64_t)(u >> 1) ^ -(int64_t)(u & 1);
+        }
+    }
+}
+static void fl_subframe(FlBits *r, int64_t *s, int64_t bs, int bps) {
+    if (fl_read(r, 1)) fl_fail("a bad subframe");
+    int t = (int)fl_read(r, 6), wasted = 0;
+    if (fl_read(r, 1)) { wasted = (int)fl_unary(r) + 1; bps -= wasted; }
+    if (bps < 1 || bps > 33) fl_fail("a bad sample size");
+    if (t == 0) { int64_t v = fl_signed(r, bps); for (int64_t i = 0; i < bs; i++) s[i] = v; }
+    else if (t == 1) { for (int64_t i = 0; i < bs; i++) s[i] = fl_signed(r, bps); }
+    else if ((t >= 8 && t <= 12) || t >= 32) {
+        int order = t <= 12 ? t - 8 : t - 31;
+        if (order > bs) fl_fail("a predictor longer than its block");
+        for (int i = 0; i < order; i++) s[i] = fl_signed(r, bps);
+        int64_t coef[32]; int shift = 0;
+        if (t >= 32) {
+            int prec = (int)fl_read(r, 4) + 1;
+            if (prec == 16) fl_fail("a bad LPC precision");
+            shift = (int)fl_signed(r, 5);
+            for (int j = 0; j < order; j++) coef[j] = fl_signed(r, prec);
+            if (shift < 0) fl_fail("a negative LPC shift");
+        }
+        fl_residual(r, s, order, bs);
+        if (t <= 12) {
+            if (order == 1) for (int64_t i = 1; i < bs; i++) s[i] += s[i - 1];
+            else if (order == 2) for (int64_t i = 2; i < bs; i++) s[i] += 2 * s[i - 1] - s[i - 2];
+            else if (order == 3) for (int64_t i = 3; i < bs; i++) s[i] += 3 * s[i - 1] - 3 * s[i - 2] + s[i - 3];
+            else if (order == 4) for (int64_t i = 4; i < bs; i++) s[i] += 4 * s[i - 1] - 6 * s[i - 2] + 4 * s[i - 3] - s[i - 4];
+        } else for (int64_t i = order; i < bs; i++) {
+            int64_t acc = 0;
+            for (int j = 0; j < order; j++) acc += coef[j] * s[i - j - 1];
+            s[i] += acc >> shift;
+        }
+    } else fl_fail("a reserved subframe type");
+    if (wasted) for (int64_t i = 0; i < bs; i++) s[i] = (int64_t)((uint64_t)s[i] << wasted);
+}
+static unsigned fl_crc16(const uint8_t *p, int64_t n) {
+    static unsigned tab[256]; static int made = 0;
+    if (!made) { for (unsigned i = 0; i < 256; i++) { unsigned c = i << 8; for (int k = 0; k < 8; k++) c = c & 0x8000 ? ((c << 1) ^ 0x8005) & 0xFFFF : (c << 1) & 0xFFFF; tab[i] = c; } made = 1; }
+    unsigned c = 0;
+    for (int64_t i = 0; i < n; i++) c = ((c << 8) & 0xFFFF) ^ tab[(c >> 8) ^ p[i]];
+    return c;
+}
+BI(tb_flac_decode) {
+    (void)self; (void)kw;
+    if (n < 1) a_error("TypeError", "flac_decode(data)");
+    AStr *d = lib_str(a[0], "flac_decode");
+    const uint8_t *b = (const uint8_t *)d->s; int64_t len = d->len;
+    if (len < 4 || memcmp(b, "fLaC", 4)) fl_fail("not a FLAC file (no fLaC at its start)");
+    int64_t p = 4; int last = 0; int64_t rate = 0, ch = 0, bps = 0, total = 0;
+    int sp = a_ntmp;
+    AV tags = a_dict(); A_PUSH(tags);
+    while (!last) {
+        if (p + 4 > len) fl_fail("the file ends inside its metadata");
+        last = b[p] & 0x80; int kind = b[p] & 0x7F; int64_t m = ((int64_t)b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3];
+        if (p + 4 + m > len) fl_fail("the file ends inside its metadata");
+        const uint8_t *body = b + p + 4;
+        if (kind == 0 && m >= 34) {
+            uint64_t v = 0; for (int i = 10; i < 18; i++) v = (v << 8) | body[i];
+            rate = (int64_t)(v >> 44); ch = (int64_t)((v >> 41) & 7) + 1; bps = (int64_t)((v >> 36) & 31) + 1;
+            total = (int64_t)(v & (((uint64_t)1 << 36) - 1));
+        } else if (kind == 4 && m >= 8) {
+            int64_t q = 0;
+            #define LE32(x) ((int64_t)body[x] | ((int64_t)body[x + 1] << 8) | ((int64_t)body[x + 2] << 16) | ((int64_t)body[x + 3] << 24))
+            q = 4 + LE32(0);
+            if (q + 4 <= m) {
+                int64_t cnt = LE32(q); q += 4;
+                for (int64_t k = 0; k < cnt && q + 4 <= m; k++) {
+                    int64_t ln = LE32(q); q += 4;
+                    if (ln < 0 || q + ln > m) break;
+                    const char *kv = (const char *)body + q; const char *eq = memchr(kv, '=', (size_t)ln);
+                    if (eq) {
+                        char key[256]; size_t kl = (size_t)(eq - kv) < 255 ? (size_t)(eq - kv) : 255;
+                        for (size_t z = 0; z < kl; z++) key[z] = kv[z] >= 'A' && kv[z] <= 'Z' ? (char)(kv[z] + 32) : kv[z];
+                        key[kl] = 0;
+                        AV val = a_strn(eq + 1, (int64_t)(ln - (eq - kv) - 1)); A_PUSH(val);
+                        a_dict_set((ADict *)tags.o, a_str(key), val);
+                    }
+                    q += ln;
+                }
+            }
+            #undef LE32
+        }
+        p += 4 + m;
+    }
+    if (!rate) fl_fail("no STREAMINFO block");
+    int64_t cap = total > 0 ? total : 4096, got = 0;
+    int64_t *out = (int64_t *)malloc((size_t)(cap * ch) * sizeof(int64_t));
+    int64_t *sub[8] = {0};
+    int64_t subcap = 0;
+    if (!out) a_error("MemoryError", "flac_decode");
+    while (p + 2 <= len && (!total || got < total)) {
+        if (b[p] != 0xFF || (b[p + 1] & 0xFE) != 0xF8) { free(out); for (int c = 0; c < 8; c++) free(sub[c]); fl_fail("a frame does not start where it should (damaged file)"); }
+        int64_t start = p;
+        FlBits r = {b, len, (p + 2) * 8};
+        int bsc = (int)fl_read(&r, 4), rc = (int)fl_read(&r, 4), ca = (int)fl_read(&r, 4), sc = (int)fl_read(&r, 3);
+        fl_read(&r, 1);
+        unsigned first = (unsigned)fl_read(&r, 8); int nb = 0;
+        while (nb < 8 && (first & (0x80u >> nb))) nb++;
+        if (nb == 1 || nb > 7) fl_fail("a bad frame number");
+        for (int i = 0; i < nb - 1; i++) fl_read(&r, 8);
+        int64_t bs;
+        if (bsc == 1) bs = 192;
+        else if (bsc >= 2 && bsc <= 5) bs = (int64_t)576 << (bsc - 2);
+        else if (bsc == 6) bs = (int64_t)fl_read(&r, 8) + 1;
+        else if (bsc == 7) bs = (int64_t)fl_read(&r, 16) + 1;
+        else if (bsc >= 8) bs = (int64_t)256 << (bsc - 8);
+        else fl_fail("a reserved block size");
+        if (rc == 12) fl_read(&r, 8); else if (rc == 13 || rc == 14) fl_read(&r, 16); else if (rc == 15) fl_fail("a bad sample rate code");
+        static const int sizes[8] = {0, 8, 12, 0, 16, 20, 24, 32};
+        int fbps = sc == 0 ? (int)bps : sizes[sc];
+        if (!fbps) fl_fail("a reserved sample size");
+        fl_read(&r, 8);
+        if (ca > 10) fl_fail("a reserved channel assignment");
+        int nch = ca < 8 ? ca + 1 : 2;
+        if (nch != ch) fl_fail("a frame with another channel count");
+        if (bs > subcap) { for (int c = 0; c < nch; c++) { free(sub[c]); sub[c] = (int64_t *)malloc((size_t)bs * sizeof(int64_t)); if (!sub[c]) a_error("MemoryError", "flac_decode"); } subcap = bs; }
+        for (int c = 0; c < nch; c++) {
+            int side = (ca == 8 && c == 1) || (ca == 9 && c == 0) || (ca == 10 && c == 1);
+            fl_subframe(&r, sub[c], bs, fbps + side);
+        }
+        r.pos = (r.pos + 7) & ~(int64_t)7;
+        int64_t end = r.pos >> 3;
+        if (end + 2 > len) fl_fail("the file ends inside a frame");
+        if (fl_crc16(b + start, end - start) != (unsigned)((b[end] << 8) | b[end + 1])) fl_fail("a frame's CRC does not match (damaged file)");
+        if (ca == 8) for (int64_t i = 0; i < bs; i++) sub[1][i] = sub[0][i] - sub[1][i];
+        else if (ca == 9) for (int64_t i = 0; i < bs; i++) sub[0][i] = sub[0][i] + sub[1][i];
+        else if (ca == 10) for (int64_t i = 0; i < bs; i++) {
+            int64_t s = sub[1][i], m = (int64_t)((uint64_t)sub[0][i] << 1) | (s & 1);
+            sub[0][i] = (m + s) >> 1; sub[1][i] = (m - s) >> 1;
+        }
+        if (got + bs > cap) {
+            while (got + bs > cap) cap *= 2;
+            int64_t *o2 = (int64_t *)realloc(out, (size_t)(cap * ch) * sizeof(int64_t));
+            if (!o2) a_error("MemoryError", "flac_decode");
+            out = o2;
+        }
+        for (int64_t i = 0; i < bs; i++) for (int c = 0; c < ch; c++) out[(got + i) * ch + c] = sub[c][i];
+        got += bs;
+        p = end + 2;
+    }
+    for (int c = 0; c < 8; c++) free(sub[c]);
+    if (total && got < total) { free(out); a_error("ValueError", "flac_decode: the file ends after %lld of its %lld samples (cut short)", (long long)got, (long long)total); }
+    if (total && got > total) got = total;
+    int64_t sh[2] = {got, ch};
+    ATensor *t = t_new(DT_F32, 2, sh);
+    double scale = (double)((int64_t)1 << (bps - 1));
+    for (int64_t i = 0; i < got * ch; i++) ((float *)t->p)[i] = (float)((double)out[i] / scale);
+    free(out);
+    AV tv = a_obj(t); A_PUSH(tv);
+    AV items[4] = {tv, a_int(rate), a_int(bps), tags};
+    AV res = a_list(4, items);
+    a_ntmp = sp;
+    return res;
+}

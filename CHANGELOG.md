@@ -308,6 +308,10 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- FLAC: `audio.load("music.flac")` and the builtin `flac_decode(bytes)` (Python and C, the same numbers): every
+  prediction, residual coding and stereo mode, 4 to 32 bits, 1 to 8 channels, Vorbis comments as tags, each
+  frame's CRC-16 checked. Samples identical to ffmpeg's on the test files in `apsi run` and native; 200 corrupted
+  files are refused cleanly.
 - `geometry.gltf(path)`: glTF 2.0 models (.gltf with .bin files or data: URIs, and .glb): interleaved and strided
   buffers, integer and normalized components, sparse accessors, the node tree, materials (color, metal, roughness,
   texture file or built-in image), and animation (step, linear, slerp for rotations, cubic spline) with skinning

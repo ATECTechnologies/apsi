@@ -1,4 +1,4 @@
-# shared: use audio - game sound: WAV files with their names inside, a mixer with 3D sound and its reach (docs/AUDIO.md)
+# shared: use audio - game sound: WAV and FLAC files with their names inside, a mixer with 3D sound and its reach (docs/AUDIO.md)
 #
 #   let s = audio.load("door.wav")            # samples as a Float32 tensor [frames, channels], -1..1
 #   print(audio.info("music.wav"))            # format, length, and the names in the file: markers, loops, tags
@@ -156,14 +156,24 @@ fn _decode(b, fmt, data):
     return pcm_decode(b[data[0]:data[0] + data[1]], fmt[3], fmt[1], code == 3)
 
 fn load(path):
-    """a WAV file as a Sound (PCM 8, 16, 24 or 32 bits, float 32 or 64; any number of channels)"""
+    """a WAV or FLAC file as a Sound (WAV: PCM 8, 16, 24 or 32 bits, float 32 or 64; FLAC: 4 to 32 bits, its
+    Vorbis comments as tags; any number of channels)"""
     let b = read_bytes(path)
+    if len(b) >= 4 and b[0] == 102 and b[1] == 76 and b[2] == 97 and b[3] == 67:      # "fLaC"
+        let f = flac_decode(b)
+        return Sound(f[0], f[1], none, none, f[3], str(path))
     let p = _parse(b, true)
     return Sound(_decode(b, p[0], p[1]), p[0][2], p[2], p[3], p[4], str(path))
 
 fn info(path):
-    """what is in a WAV file without reading its samples: format, length, and the names inside it"""
+    """what is in a WAV file without reading its samples: format, length, and the names inside it (a FLAC file:
+    decoded to know its length)"""
     let b = read_bytes(path)
+    if len(b) >= 4 and b[0] == 102 and b[1] == 76 and b[2] == 97 and b[3] == 67:
+        let f = flac_decode(b)
+        let frames = f[0].shape[0]
+        return {"format": "flac", "bits": f[2], "rate": f[1], "channels": f[0].shape[1], "frames": frames,
+                "seconds": frames / float(f[1]), "markers": {}, "loops": [], "tags": f[3]}
     let p = _parse(b, false)
     let f = p[0]
     let frames = p[1][1] // max(1, f[1] * f[3] // 8)
