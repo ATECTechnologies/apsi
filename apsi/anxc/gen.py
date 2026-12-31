@@ -1630,7 +1630,8 @@ class Gen:
                             self.b.bitcast(self.expr(a[3]), P8), self.int_cast(self.expr(a[4]), I64, True),
                             self.b.bitcast(self.expr(a[5]), P8), self.b.bitcast(self.expr(a[6]), P8)])
             return ir.Constant(I32, 0)
-        if name in ("__builtin_anx_gemmk", "__builtin_anx_vdot", "__builtin_anx_axpy"):   # (ANX x64 with AVX:
+        if name in ("__builtin_anx_gemmk", "__builtin_anx_vdot", "__builtin_anx_axpy", "__builtin_anx_dq8",
+                    "__builtin_anx_dq8x4"):   # (ANX x64 with AVX:
                                                                                          # GEMM kernel, dot, axpy)
             kind = self._gemm_kind(a[0])
             f = intr(f"llvm.anx.{name[14:]}.{kind}", VOID, [I64, P8, P8, P8, P8])

@@ -670,6 +670,54 @@ void a_gemm_avx_run_f(const GemmP *g, int parallel) { run_f(g, parallel); }
 void a_gemm_avx1_run_d(const GemmP *g, int parallel) { run_d(g, parallel); }
 void a_gemm_avx1_run_f(const GemmP *g, int parallel) { run_f(g, parallel); }
 #endif
+/* the row update of a product with int8 weights (precision.qmatmul): y[0..n) += x * b[0..n), the bytes widened
+   to floats in the vector registers, so the weights cross memory at one byte a number (AVX2: ANX's dq8 kernel) */
+#if defined(APSI_GEMM_AVX_COPY) && APSI_GEMM_AVX_COPY == 1 && ANX_KERNEL
+void a_gemm_avx_qaxpy8(int64_t n, float *y, const int8_t *b, float x) {
+    int64_t it = n / 16; float xs = x;
+    if (it > 0) __builtin_anx_dq8(4, it, y, b, &xs, 0);
+    for (int64_t j = it * 16; j < n; j++) y[j] += x * (float)b[j];
+}
+#elif !defined(APSI_GEMM_AVX_COPY)
+void a_gemm_avx_qaxpy8(int64_t n, float *y, const int8_t *b, float x);
+#if defined(__ANXC__) && defined(__AVX__) && ANX_KERNEL
+static int qax_avx2 = -1;                       /* (the runtime built for this processor: AVX2 itself, checked once) */
+#endif
+void a_qaxpy8(int64_t n, float *y, const int8_t *b, float x) {
+#if GEMM_DISPATCH
+    if (gemm_avx() >= 2) { a_gemm_avx_qaxpy8(n, y, b, x); return; }
+#elif defined(__ANXC__) && defined(__AVX__) && ANX_KERNEL
+    if (qax_avx2 < 0) {
+        uint32_t r1[4] = {0}, r7[4] = {0};
+        __builtin_anx_cpuid(0, 0, r1);
+        int top = (int)r1[0];
+        __builtin_anx_cpuid(1, 0, r1);
+        if (top >= 7) __builtin_anx_cpuid(7, 0, r7);
+        qax_avx2 = ((r7[1] >> 5) & 1) && ((r1[2] >> 12) & 1) && ((r1[2] >> 27) & 1);   /* AVX2, FMA, OSXSAVE */
+    }
+    if (qax_avx2) {
+        int64_t it = n / 16; float xs = x;
+        if (it > 0) __builtin_anx_dq8(4, it, y, b, &xs, 0);
+        for (int64_t j = it * 16; j < n; j++) y[j] += x * (float)b[j];
+        return;
+    }
+#endif
+    for (int64_t j = 0; j < n; j++) y[j] += x * (float)b[j];
+}
+/* four rows at once: y += x[0] b[0..n) + x[1] b[ldb..] + x[2] b[2 ldb..] + x[3] b[3 ldb..] (y crosses once) */
+int a_qaxpy8x4(int64_t n, float *y, const int8_t *b, int64_t ldb, const float *x) {
+#if defined(__ANXC__) && defined(__AVX__) && ANX_KERNEL && !GEMM_DISPATCH
+    if (qax_avx2 > 0) {
+        int64_t it = n / 16;
+        if (it > 0) __builtin_anx_dq8x4(4, it, y, b, x, (void *)(intptr_t)ldb);
+        for (int64_t j = it * 16; j < n; j++) y[j] += x[0] * b[j] + x[1] * b[ldb + j] + x[2] * b[2 * ldb + j] + x[3] * b[3 * ldb + j];
+        return 1;
+    }
+#endif
+    (void)n; (void)y; (void)b; (void)ldb; (void)x;
+    return 0;                                   /* (not here: four single rows instead) */
+}
+#endif
 #if ANX_KERNEL
 #undef VB
 #undef MR

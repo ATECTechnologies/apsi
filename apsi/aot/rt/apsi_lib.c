@@ -2031,7 +2031,7 @@ BI(lb_qfmt) {
         }
     } else if (f.kind == 3) {
         for (int64_t i = 0; i < cnt; i++) {
-            if (dec) { y[i] = (float)x[i]; continue; }
+            if (dec) { double c = x[i]; y[i] = (float)(c > 127.0 ? c - 256.0 : c); continue; }   /* (1-byte codes: two's complement) */
             double r = rint(x[i]); if (r > f.qmax) r = f.qmax; if (r < -f.qmax) r = -f.qmax; if (r != r) r = 0; y[i] = r + 0.0;   /* an int8 code has no -0 */
         }
     } else {
@@ -2055,8 +2055,111 @@ BI(lb_qfmt) {
             y[i] = (double)((pick ? ord[idx] : ord[idx - 1]) | (sg << nm));
         }
     }
+    if (!dec && (f.kind == 2 || f.kind == 3) && X->nd > 0) {          /* 8-bit codes kept as one byte each */
+        ATensor *U = t_new(DT_U8, X->nd, X->sh); uint8_t *u = (uint8_t *)U->p;
+        for (int64_t i = 0; i < cnt; i++) u[i] = (uint8_t)((int64_t)y[i] & 255);
+        a_ntmp = sp;
+        return a_obj(U);
+    }
     a_ntmp = sp;
     return X->nd == 0 ? a_float(y[0]) : a_obj(Y);
+}
+void a_qaxpy8(int64_t n, float *y, const int8_t *b, float x);
+int a_qaxpy8x4(int64_t n, float *y, const int8_t *b, int64_t ldb, const float *x);
+typedef void (*PoolFnQ)(void *, int64_t);
+void a_parallel(PoolFnQ fn, void *ctx, int64_t ntasks);
+typedef struct { ATensor *X; const uint8_t *c; float *o; int64_t M, K, N; float s0; const float *cs; int64_t part; } QaxJob;
+static void qax_task(void *p, int64_t id) {
+    QaxJob *j = (QaxJob *)p;
+    int64_t j0 = id * j->part, j1 = j0 + j->part < j->N ? j0 + j->part : j->N;
+    if (j0 >= j1) return;
+    const float *x = (const float *)j->X->p;
+    for (int64_t i = 0; i < j->M; i++) {
+        float *y = j->o + i * j->N + j0;
+        int64_t k = 0;
+        for (; k + 4 <= j->K; k += 4)
+            if (!a_qaxpy8x4(j1 - j0, y, (const int8_t *)(j->c + k * j->N + j0), j->N, x + i * j->K + k)) break;
+        for (; k < j->K; k++) {
+            float a = x[i * j->K + k];
+            if (a != 0.0f) a_qaxpy8(j1 - j0, y, (const int8_t *)(j->c + k * j->N + j0), a);
+        }
+        for (int64_t q = 0; q < j1 - j0; q++) y[q] *= j->cs ? j->cs[j0 + q] : j->s0;
+    }
+}
+/* __qmm(x, codes, fmt, scale): x @ (the 8-bit codes decoded) * scale, never the whole decoded matrix: blocks of
+   rows of the codes are decoded into a small FP32 buffer that the FP32 product reads at once (FP8 / FP6 / FP4 /
+   INT8 / INT4 weights stay one byte a number). scale: a number, a [1, n] tensor (per column) or [k, 1] (per row). */
+BI(lb_qmm) {
+    (void)self; (void)kw; if (n < 4) a_error("TypeError", "__qmm(x, codes, fmt, scale)");
+    QFmt f; if (!qfmt_get(lib_str(a[2], "precision")->s, &f) || (f.kind != 2 && f.kind != 3))
+        a_error("ValueError", "qmatmul: %s codes are not one byte", lib_str(a[2], "precision")->s);
+    int sp = a_ntmp;
+    AV xv = a[0]; if (!is_t(xv)) { xv = as_tensor(xv); A_PUSH(xv); }
+    if (TT(xv)->dev) { xv = to_host(xv); A_PUSH(xv); }
+    if (TT(xv)->dt != DT_F32) { xv = tcopy(TT(xv), DT_F32); A_PUSH(xv); }
+    ATensor *X = TT(xv), *Cd = is_t(a[1]) ? TT(a[1]) : NULL;
+    if (!Cd || Cd->nd != 2) a_error("ValueError", "qmatmul: the codes are a matrix");
+    int64_t K = Cd->sh[0], N = Cd->sh[1], M = X->nd == 1 ? 1 : X->sh[0], XK = X->nd == 1 ? X->sh[0] : X->sh[1];
+    if (X->nd > 2 || XK != K) a_error("ValueError", "qmatmul: shapes (%lld, %lld) and (%lld, %lld) do not chain", (long long)M, (long long)XK, (long long)K, (long long)N);
+    float lut[256];
+    if (f.kind == 3) for (int c = 0; c < 256; c++) lut[c] = (float)(int8_t)(uint8_t)c;
+    else {
+        int nm = f.e + f.m, ncode = 1 << nm;
+        for (int c = 0; c < 256; c++) { double mag = qmf_value(&f, c & (ncode - 1)); lut[c] = (float)(((c >> nm) & 1) ? -mag : mag); }
+    }
+    const float *rs = NULL, *cs = NULL; float s0 = 1.0f; AV sv = a[3];
+    if (is_t(sv)) {
+        if (TT(sv)->dt != DT_F32) { sv = tcopy(TT(sv), DT_F32); A_PUSH(sv); }
+        ATensor *S = TT(sv);
+        if (S->n == 1) s0 = ((float *)S->p)[0];
+        else if (S->nd == 2 && S->sh[0] == 1 && S->sh[1] == N) cs = (const float *)S->p;
+        else if (S->nd == 2 && S->sh[0] == K && S->sh[1] == 1) rs = (const float *)S->p;
+        else a_error("ValueError", "qmatmul: a scale of %lld numbers does not fit codes (%lld, %lld)", (long long)S->n, (long long)K, (long long)N);
+    } else s0 = (float)a_c_f64(sv);
+    int64_t osh[2] = {M, N};
+    ATensor *O = t_new(DT_F32, X->nd == 1 ? 1 : 2, X->nd == 1 ? &N : osh); A_PUSH(a_obj(O));
+    if (K == 0 || N == 0 || M == 0) { memset(O->p, 0, (size_t)O->n * 4); a_ntmp = sp; return a_obj(O); }
+    /* a few rows of x (a vector, a short batch): blocks of 64 K of decoded weights, the product reads each while
+       it is in the cache; many rows: the weights decoded once, then one product */
+    int64_t kb = M >= 16 ? K : (int64_t)(65536 / (N > 0 ? N : 1));
+    if (kb < 16) kb = 16;
+    if (kb > K) kb = K;
+    static float *qbuf = NULL; static int64_t qcap = 0;      /* kept: no new pages (and their faults) per call */
+    if (kb * N > qcap) {
+        free(qbuf); qcap = kb * N; qbuf = (float *)malloc((size_t)qcap * 4);
+        if (!qbuf) { qcap = 0; a_error("MemoryError", "qmatmul"); }
+    }
+    float *buf = qbuf;
+    const uint8_t *c8 = Cd->dt == DT_U8 ? (const uint8_t *)Cd->p : NULL;
+    int64_t qt0 = mono_ns(), qdec = 0;
+    if (f.kind == 3 && c8 && M < 16 && !rs) {                   /* int8 / int4 weights, a vector or a few rows: */
+        QaxJob j = {X, c8, (float *)O->p, M, K, N, s0, cs};     /* row updates that widen the bytes as they go */
+        int64_t parts = N >= 2048 ? (N + 1023) / 1024 : 1;
+        memset(O->p, 0, (size_t)O->n * 4);
+        j.part = (N + parts - 1) / parts;
+        a_parallel(qax_task, &j, parts);
+        if (getenv("APSI_QMM_PROF")) fprintf(stderr, "qmm %lldx%lldx%lld: int8 rows %.1f us\n", (long long)M, (long long)K, (long long)N, (mono_ns() - qt0) / 1e3);
+        a_ntmp = sp;
+        return a_obj(O);
+    }
+    for (int64_t k0 = 0; k0 < K; k0 += kb) {
+        int64_t kk = K - k0 < kb ? K - k0 : kb;
+        int64_t qd0 = mono_ns();
+        for (int64_t r = 0; r < kk; r++) {
+            float rsc = rs ? rs[k0 + r] : 1.0f; float *d = buf + r * N; int64_t base = (k0 + r) * N;
+            if (c8) { const uint8_t *src = c8 + base; for (int64_t j = 0; j < N; j++) d[j] = lut[src[j]] * rsc; }
+            else for (int64_t j = 0; j < N; j++) d[j] = lut[(int64_t)t_get(Cd, base + j) & 255] * rsc;
+        }
+        qdec += mono_ns() - qd0;
+        a_gemm_ex_f(0, 0, M, N, kk, (const float *)X->p + k0, K, buf, N, (float *)O->p, N, k0 > 0, 1);
+    }
+    if (getenv("APSI_QMM_PROF")) fprintf(stderr, "qmm %lldx%lldx%lld: decode %.1f us, all %.1f us\n", (long long)M, (long long)K, (long long)N, qdec / 1e3, (mono_ns() - qt0) / 1e3);
+    if (qcap > 4194304) { free(qbuf); qbuf = NULL; qcap = 0; }   /* (a big one-off buffer is not kept) */
+    float *o = (float *)O->p;
+    if (cs) for (int64_t i = 0; i < M; i++) for (int64_t j = 0; j < N; j++) o[i * N + j] *= cs[j];
+    else if (s0 != 1.0f) for (int64_t i = 0; i < M * N; i++) o[i] *= s0;
+    a_ntmp = sp;
+    return a_obj(O);
 }
 BI(lb_is_traced) { (void)kw; (void)self; return a_bool(n && is_n(a[0])); }   /* recorded by grad() */
 /* __frombuffer(bytes, offset, count, size, signed, little): integers packed in bytes as a float64 tensor */
@@ -2248,5 +2351,5 @@ static const TEnt lib_builtins[] = {
     {"__password_hash", lb_password_hash}, {"__password_verify", lb_password_verify},
     {"__la", lb_la}, {"__fft", lb_fft}, {"__special", lb_special}, {"__conv2d", lb_conv2d}, {"__maxpool2d", lb_maxpool2d},
     {"__time", lb_time}, {"__sleep", lb_sleep}, {"__fs", lb_fs}, {"__st_load", lb_st_load}, {"__st_save", lb_st_save},
-    {"__npy_load", lb_npy_load}, {"__gguf_save", lb_gguf_save}, {"__gguf_read", lb_gguf_read}, {"__gguf_tensor", lb_gguf_tensor}, {"__user_key", lb_user_key}, {"__st_header", lb_st_header}, {"__npy_map", lb_npy_map}, {"__npy_flush", lb_npy_flush}, {"__npy_save", lb_npy_save}, {"__npz_save", lb_npz_save}, {"__npz_load", lb_npz_load}, {"__http_serve", lb_http_serve}, {"__is_dev", lb_is_dev}, {"__frombuffer", lb_frombuffer}, {"__pk", lb_pk}, {"__dec", lb_dec}, {"__re", lb_re}, {"__mt", lb_mt}, {"__pymode", lb_pymode}, {"__pytext", lb_pytext}, {"__subclass", lb_subclass}, {"__task", lb_task}, {"__in_task", lb_in_task}, {"__suspend", lb_suspend}, {"__cpu_count", lb_cpu_count}, {"__set_threads", lb_set_threads}, {"__setraw", lb_setraw}, {"__upk", lb_upk}, {"__frame", lb_frame}, {"__sqlite", lb_sqlite}, {"__net", lb_net}, {"__ct", lb_ct}, {"__is_cplx", lb_is_cplx}, {"__ckron", lb_ckron}, {"__is_traced", lb_is_traced}, {"__qfmt", lb_qfmt}, {"__apsi_version", lb_apsi_version}, {"__arity", lb_arity}, {"__localtime", lb_localtime}, {"__isatty", lb_isatty}, {"__hex08", lb_hex08}, {"__at_exit", lb_at_exit}, {"__rec_dict", lb_rec_dict}, {"__is_rec", lb_is_rec}, {"__argv", lb_argv}, {"__environ_names", lb_environ_names}, {"__builtin", lb_builtin}, {"__setenv", lb_setenv}, {"__gen_step", lb_gen_step}, {"__is_coro", lb_is_coro}, {"__meminfo", lb_meminfo}, {"__mono_ns", lb_mono_ns}, {"__wait_until_ns", lb_wait_until_ns}, {"__rt_mode", lb_rt_mode}, {"__ws_send", lb_ws_send}, {"__ws_close", lb_ws_close}, {"__disk_free", lb_disk_free},
+    {"__npy_load", lb_npy_load}, {"__gguf_save", lb_gguf_save}, {"__gguf_read", lb_gguf_read}, {"__gguf_tensor", lb_gguf_tensor}, {"__user_key", lb_user_key}, {"__st_header", lb_st_header}, {"__npy_map", lb_npy_map}, {"__npy_flush", lb_npy_flush}, {"__npy_save", lb_npy_save}, {"__npz_save", lb_npz_save}, {"__npz_load", lb_npz_load}, {"__http_serve", lb_http_serve}, {"__is_dev", lb_is_dev}, {"__frombuffer", lb_frombuffer}, {"__pk", lb_pk}, {"__dec", lb_dec}, {"__re", lb_re}, {"__mt", lb_mt}, {"__pymode", lb_pymode}, {"__pytext", lb_pytext}, {"__subclass", lb_subclass}, {"__task", lb_task}, {"__in_task", lb_in_task}, {"__suspend", lb_suspend}, {"__cpu_count", lb_cpu_count}, {"__set_threads", lb_set_threads}, {"__setraw", lb_setraw}, {"__upk", lb_upk}, {"__frame", lb_frame}, {"__sqlite", lb_sqlite}, {"__net", lb_net}, {"__ct", lb_ct}, {"__is_cplx", lb_is_cplx}, {"__ckron", lb_ckron}, {"__is_traced", lb_is_traced}, {"__qfmt", lb_qfmt}, {"__qmm", lb_qmm}, {"__apsi_version", lb_apsi_version}, {"__arity", lb_arity}, {"__localtime", lb_localtime}, {"__isatty", lb_isatty}, {"__hex08", lb_hex08}, {"__at_exit", lb_at_exit}, {"__rec_dict", lb_rec_dict}, {"__is_rec", lb_is_rec}, {"__argv", lb_argv}, {"__environ_names", lb_environ_names}, {"__builtin", lb_builtin}, {"__setenv", lb_setenv}, {"__gen_step", lb_gen_step}, {"__is_coro", lb_is_coro}, {"__meminfo", lb_meminfo}, {"__mono_ns", lb_mono_ns}, {"__wait_until_ns", lb_wait_until_ns}, {"__rt_mode", lb_rt_mode}, {"__ws_send", lb_ws_send}, {"__ws_close", lb_ws_close}, {"__disk_free", lb_disk_free},
     {NULL, NULL}};

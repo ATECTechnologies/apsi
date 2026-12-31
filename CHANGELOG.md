@@ -308,6 +308,12 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- Quantised products: native builds keep 8-bit and smaller codes one byte a number (they were 8-byte floats), and
+  `qmatmul(x, w)` never decodes the whole matrix: INT8 / INT4 weights go through ANX's new AVX2 kernels
+  (`dq8`, `dq8x4`: bytes widened and multiplied-added in the vector registers, four rows a pass), FP8 / FP6 / FP4
+  through a table, a block of rows at a time. Measured on the 2-core VM, native, 1 x 4096 by 4096 x 4096: 56 ms
+  -> 0.89 ms (FP32 weights: 1.93 ms). `tests/test_qmatmul.py`: 144 products of six formats, every scale layout and
+  odd sizes equal x @ dequantize(w), and print the same in `apsi run` and native.
 - Fixed: `use log`, `use precision` and `use gpu` (modules named as builtin functions) gave "Fn has no attribute"
   for `log.info(...)`, `precision.quantize(...)`; now the module is bound where the file writes `name.something`,
   and calling it is still the function (`log(x)`, `@precision(f32)`). The same in both engines of `apsi run`, the

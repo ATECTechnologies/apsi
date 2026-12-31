@@ -22,9 +22,9 @@
 #include <unistd.h>
 #endif
 
-enum { DT_F64 = 0, DT_F32, DT_I64, DT_BOOL };
-static const char *dt_name[] = {"float64", "float32", "int64", "bool"};
-static const int dt_size[] = {8, 4, 8, 1};
+enum { DT_F64 = 0, DT_F32, DT_I64, DT_BOOL, DT_U8 };   /* DT_U8: the codes of a quantised tensor (1 byte each); any other use sees int64 (as_tensor) */
+static const char *dt_name[] = {"float64", "float32", "int64", "bool", "uint8"};
+static const int dt_size[] = {8, 4, 8, 1, 1};
 #define MAXD 8
 typedef struct ATensor { AObj h; uint8_t dt, nd, dev, pad; int64_t sh[MAXD]; int64_t n; void *p; AObj *base; } ATensor;   /* base: the tensor whose buffer this one shares (a reshape) */
 typedef struct ANode { AObj h; AV val; int op; AV a, b, x; AV grad; int64_t id; int seen; int lvl; } ANode;   /* lvl: the grad() call that recorded it */
@@ -116,6 +116,7 @@ static inline void t_set(ATensor *t, int64_t i, double v) {
     case DT_F64: ((double *)t->p)[i] = v; break;
     case DT_F32: ((float *)t->p)[i] = (float)v; break;
     case DT_I64: ((int64_t *)t->p)[i] = (int64_t)v; break;
+    case DT_U8: ((uint8_t *)t->p)[i] = (uint8_t)((int64_t)v & 255); break;
     default: ((uint8_t *)t->p)[i] = v != 0; break;
     }
 }
@@ -123,6 +124,7 @@ static AV t_scalar(ATensor *t, int64_t i) {
     switch (t->dt) {
     case DT_I64: return a_int(((int64_t *)t->p)[i]);
     case DT_BOOL: return a_bool(((uint8_t *)t->p)[i]);
+    case DT_U8: return a_int(((uint8_t *)t->p)[i]);
     default: return a_float(t_get(t, i));
     }
 }
@@ -196,7 +198,7 @@ static AV tcopy(ATensor *a, int dt) {
 }
 static AV as_tensor(AV v) {
     while (v.t == T_OBJ && v.o->kind == O_NODE) v = ((ANode *)v.o)->val;   /* a value nested grad() calls recorded */
-    if (is_t(v)) return v;
+    if (is_t(v)) return TT(v)->dt == DT_U8 ? tcopy(TT(v), DT_I64) : v;   /* (codes: every other operation sees int64) */
     if (is_num(v)) { ATensor *t = t_new(v.t == T_FLOAT ? DT_F64 : v.t == T_INT ? DT_I64 : DT_BOOL, 0, NULL); t_set(t, 0, v.t == T_FLOAT ? v.f : (double)v.i); return a_obj(t); }
     return t_from(v, -1);
 }
@@ -222,6 +224,7 @@ static void elem_text(ATensor *t, int64_t i, char *out, int width) {
     char s[64];
     if (t->dt == DT_BOOL) snprintf(s, sizeof s, "%s", t_get(t, i) != 0 ? "true" : "false");
     else if (t->dt == DT_I64) snprintf(s, sizeof s, "%lld", (long long)((int64_t *)t->p)[i]);
+    else if (t->dt == DT_U8) snprintf(s, sizeof s, "%d", (int)((uint8_t *)t->p)[i]);
     else {
         double v = t_get(t, i);
         if (isnan(v)) snprintf(s, sizeof s, "nan");
@@ -279,7 +282,7 @@ char *t_text(AV v, int top) {
     }
     if (t->nd == 0) { char s[64]; elem_text(t, 0, s, 0); tb_put(&b, s); return b.p; }
     int width = 0, sum = summarize(t);
-    if (t->dt == DT_I64) for (int64_t i = 0; i < t->n; i++) { char s[64]; elem_text(t, i, s, 0); int k = (int)strlen(s); if (k > width) width = k; }
+    if (t->dt == DT_I64 || t->dt == DT_U8) for (int64_t i = 0; i < t->n; i++) { char s[64]; elem_text(t, i, s, 0); int k = (int)strlen(s); if (k > width) width = k; }
     if (t->n == 0) { tb_put(&b, "[]"); return b.p; }
     print_rec(&b, t, 0, 0, t->n, width, 0, sum);
     return b.p;

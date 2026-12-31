@@ -256,7 +256,7 @@ fn dequantize(q):
     if info[1] == "uint":
         v = tensor(codes, f32) * sc + tensor(q.zero, f32)
     elif info[1] == "int":
-        v = tensor(codes, f32) * sc
+        v = tensor(__qfmt(codes, q.fmt, "dec"), f32) * sc          # (codes are one byte, two's complement)
     else:
         v = tensor(__qfmt(codes, q.fmt, "dec"), f32) * sc
     if scalar:
@@ -295,6 +295,9 @@ fn round_to(x, fmt, scale="auto", axis=none):
 
 fn qmatmul(a, b):
     let av = dequantize(a) if isinstance(a, QTensor) or isinstance(a, BlockQ) else tensor(_plain(a), f32)
+    if isinstance(b, QTensor) and b.unit == none and b.ndim == 2 and _FORMATS[b.fmt][1] in ["int", "minifloat"] and \
+            _FORMATS[b.fmt][0] <= 8 and ndim(av) <= 2:
+        return __qmm(av, b.codes, b.fmt, b.scale)       # the weights decoded a block at a time, one byte a number
     let bv = dequantize(b) if isinstance(b, QTensor) or isinstance(b, BlockQ) else tensor(_plain(b), f32)
     return av @ bv
 

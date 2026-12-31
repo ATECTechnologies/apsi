@@ -932,7 +932,10 @@ sum(A, axis=0)  mean(A)  max(A, axis=1, keepdims=true)  argmax(A)
 
 - `@precision(fmt)` on a function (chapter 8.4); `Tensor[N, bf16]` in annotations.
 - `quantize(x, fmt)` stores real-size codes, `dequantize(q)` decodes, `round_to(x, fmt)` rounds with a straight-through
-  gradient (quantization-aware training), `qmatmul(a, b)` multiplies quantized operands accumulating in FP32.
+  gradient (quantization-aware training), `qmatmul(a, b)` multiplies quantized operands accumulating in FP32. In a
+  native build 8-bit and smaller codes stay one byte a number, and `qmatmul(x, w)` with INT8 / INT4 weights widens
+  them inside the vector registers (no decoded copy): on the 2-core test machine a 1 x 4096 by 4096 x 4096 product
+  took 0.89 ms against 1.93 ms for FP32 weights and 56 ms before (measured once, native build).
 - `exact("1/3")` creates an exact fraction; `to_float(x)` converts back.
 - Details and measurements: [`PERFORMANCE.md`](PERFORMANCE.md).
 

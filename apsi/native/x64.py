@@ -711,7 +711,7 @@ def _is_vsqrt(v):
 # ANX's vector operations: they use rax, rcx, rdx and xmm0-1 (the kernels save what else they use)
 _VEC_INTR = ("llvm.anx.vop.", "llvm.anx.vsplat.", "llvm.anx.vcopy.", "llvm.anx.vzero.", "llvm.anx.vsqrt.", "llvm.anx.gemmk.", "llvm.anx.gemms.",
              "llvm.anx.gemmd.",
-             "llvm.anx.vmuladd.", "llvm.anx.vdot.", "llvm.anx.axpy.", "llvm.anx.vbin.", "llvm.anx.vun.")
+             "llvm.anx.vmuladd.", "llvm.anx.vdot.", "llvm.anx.axpy.", "llvm.anx.dq8.", "llvm.anx.dq8x4.", "llvm.anx.vbin.", "llvm.anx.vun.")
 
 # condition codes
 CC = {"o": 0, "no": 1, "b": 2, "ae": 3, "e": 4, "ne": 5, "be": 6, "a": 7, "s": 8, "ns": 9, "p": 10, "np": 11,
@@ -1976,6 +1976,8 @@ class FnGen:
                                                                                          "llvm.anx.gemmd.",
                                                                                          "llvm.anx.vdot.",
                                                                                          "llvm.anx.axpy.",
+                                                                                         "llvm.anx.dq8.",
+                                                                                         "llvm.anx.dq8x4.",
                                                                                          "llvm.anx.vbin.")):
                     self.slots[("tmp", id(ins))] = self.alloc(16 * 22, 16)
                 if ins.opname == "call" and getattr(ins.callee, "name", "").startswith("llvm.anx.vun."):
@@ -5234,6 +5236,90 @@ class FnGen:
         a.label(done)
         a.vzeroupper()
 
+    def dq8_kernel(self, ins, name, args):
+        """y[0 .. 16 * it) += x * float(b[...]) for b signed bytes (int8 weights): 8 bytes widened to 8 int32
+        (vpmovsxbd), made floats (vcvtdq2ps) and added in with one multiply-add, two vectors a step. AVX2."""
+        a = self.a
+        it, py, pb, px, _unused = args
+        fma = os.environ.get("APSI_X64_FMA") != "0" and (getattr(self.mod, "anx_fma", False) if getattr(self.mod, "anx_avx", False) else cpu_fma())
+        t = self.slots[("tmp", id(ins))]
+        for k in (2, 3, 4):                                   # (the function's own values in xmm2-4 are kept)
+            a.raw_rm([0x0F, 0x11], k, RBP, t + 16 * (k - 2), w=False)
+        self.int_into(RAX, px)
+        a.vex(0x18, 2, 0, 0, L=1, mmmmm=2, pp=1, mem=(RAX, 0))  # vbroadcastss ymm2, [x]
+        self.int_into(RCX, it)
+        self.int_into(RAX, py)
+        self.int_into(RDX, pb)
+        a.alu("test", RCX, RCX)
+        done, top = self.newlab(), self.newlab()
+        a.jcc(CC["le"], done)
+        a.align16()
+        a.label(top)
+        for acc, oy, ob in ((0, 0, 0), (1, 32, 8)):
+            a.vex(0x21, 3, 0, 0, L=1, mmmmm=2, pp=1, mem=(RDX, ob))   # vpmovsxbd ymm3, [b + ob]
+            a.vex(0x5B, 3, 0, 3, L=1, mmmmm=1, pp=0)                  # vcvtdq2ps ymm3, ymm3
+            a.vex(0x10, acc, 0, 0, L=1, pp=0, mem=(RAX, oy))          # vmovups ymm, [y + oy]
+            if fma:
+                a.vex(0xB8, acc, 2, 3, L=1, mmmmm=2, pp=1, W=0)       # vfmadd231ps ymm, ymm2, ymm3
+            else:
+                a.vex(0x59, 4, 2, 3, L=1, pp=0)                       # vmulps ymm4, ymm2, ymm3
+                a.vex(0x58, acc, acc, 4, L=1, pp=0)                   # vaddps
+            a.vex(0x11, acc, 0, 0, L=1, pp=0, mem=(RAX, oy))          # vmovups [y + oy], ymm
+        a.alu_imm("add", RAX, 64)
+        a.alu_imm("add", RDX, 16)
+        a.alu_imm("sub", RCX, 1)
+        a.jcc(CC["ne"], top)
+        a.label(done)
+        a.vzeroupper()
+        for k in (2, 3, 4):
+            a.raw_rm([0x0F, 0x10], k, RBP, t + 16 * (k - 2), w=False)
+
+    def dq8x4_kernel(self, ins, name, args):
+        """y[0 .. 16 * it) += x0 * b[0] + x1 * b[ldb] + x2 * b[2 ldb] + x3 * b[3 ldb] (four rows of int8 weights
+        a pass: y read and written once for four rows). x: four floats; the last argument is ldb. AVX2 + FMA."""
+        a = self.a
+        it, py, pb, px, pld = args
+        t = self.slots[("tmp", id(ins))]
+        for k in range(2, 9):                                 # (xmm2-8 kept)
+            a.raw_rm([0x0F, 0x11], k, RBP, t + 16 * (k - 2), w=False)
+        a.store(RBP, t + 16 * 7, 8)                            # (r8, r9 kept)
+        a.store(RBP, t + 16 * 7 + 8, 9)
+        for k, v in enumerate((it, py, pb, pld)):              # (every argument read before r8 / r9 change)
+            self.int_into(RAX, v)
+            a.store(RBP, t + 160 + 8 * k, RAX)
+        self.int_into(RAX, px)
+        for r, reg in enumerate((2, 5, 6, 7)):
+            a.vex(0x18, reg, 0, 0, L=1, mmmmm=2, pp=1, mem=(RAX, 4 * r))   # vbroadcastss ymm, [x + 4 r]
+        a.load(8, RBP, t + 184)
+        a.lea(9, 8, 0)
+        a.alu("add", 9, 8)
+        a.alu("add", 9, 8)                                     # r9 = 3 ldb
+        a.load(RCX, RBP, t + 160)
+        a.load(RAX, RBP, t + 168)
+        a.load(RDX, RBP, t + 176)
+        a.alu("test", RCX, RCX)
+        done, top = self.newlab(), self.newlab()
+        a.jcc(CC["le"], done)
+        a.align16()
+        a.label(top)
+        for acc, oy, ob in ((0, 0, 0), (1, 32, 8)):
+            a.vex(0x10, acc, 0, 0, L=1, pp=0, mem=(RAX, oy))                       # vmovups ymm, [y + oy]
+            for xr, mem in ((2, (RDX, ob)), (5, (RDX, 8, 1, ob)), (6, (RDX, 8, 2, ob)), (7, (RDX, 9, 1, ob))):
+                a.vex(0x21, 3, 0, 0, L=1, mmmmm=2, pp=1, mem=mem)                   # vpmovsxbd ymm3, [row + ob]
+                a.vex(0x5B, 3, 0, 3, L=1, mmmmm=1, pp=0)                            # vcvtdq2ps ymm3, ymm3
+                a.vex(0xB8, acc, xr, 3, L=1, mmmmm=2, pp=1, W=0)                    # vfmadd231ps ymm, x, ymm3
+            a.vex(0x11, acc, 0, 0, L=1, pp=0, mem=(RAX, oy))                       # vmovups [y + oy], ymm
+        a.alu_imm("add", RAX, 64)
+        a.alu_imm("add", RDX, 16)
+        a.alu_imm("sub", RCX, 1)
+        a.jcc(CC["ne"], top)
+        a.label(done)
+        a.vzeroupper()
+        for k in range(2, 9):
+            a.raw_rm([0x0F, 0x10], k, RBP, t + 16 * (k - 2), w=False)
+        a.load(8, RBP, t + 16 * 7)
+        a.load(9, RBP, t + 16 * 7 + 8)
+
     def vbin_kernel_sse(self, ins, f32, op, mode, args):
         """vbin_kernel for processors without AVX: SSE2, 16 bytes a step (xmm0-2; xmm2 kept in the slot)"""
         a = self.a
@@ -5798,6 +5884,10 @@ class FnGen:
             return self.dot_kernel(ins, name, args)
         if base == "anx" and name.startswith("llvm.anx.axpy."):
             return self.axpy_kernel(ins, name, args)
+        if base == "anx" and name.startswith("llvm.anx.dq8x4."):
+            return self.dq8x4_kernel(ins, name, args)
+        if base == "anx" and name.startswith("llvm.anx.dq8."):
+            return self.dq8_kernel(ins, name, args)
         if base == "anx" and name.startswith("llvm.anx.vbin."):
             return self.vbin_kernel(ins, name, args)
         if base == "anx" and name.startswith("llvm.anx.vun."):
