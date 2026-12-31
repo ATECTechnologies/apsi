@@ -195,6 +195,8 @@ class _T:
         props, spreads, order = [], [], []
         while True:
             self.ws()
+            if self.i >= len(s):
+                raise IndexError(tag)
             if s.startswith("/>", self.i):
                 self.i += 2
                 return self._make(tag, order, [])
@@ -292,4 +294,9 @@ def transform(src):
     pragma = m.group(1) if m else "React.createElement"
     m = re.search(r"@jsxFrag\s+([\w.$]+)", src[:2000])
     frag = m.group(1) if m else ("React.Fragment" if pragma == "React.createElement" else "Fragment")
-    return _T(src, pragma, frag).run()
+    t = _T(src, pragma, frag)
+    try:
+        return t.run()
+    except (IndexError, ValueError, AssertionError):    # the text ended inside a tag or an attribute
+        line = src.count("\n", 0, min(t.i, len(src))) + 1
+        raise JSXError(f"line {line}: the JSX is not complete (a tag, attribute or {{...}} is not closed)") from None

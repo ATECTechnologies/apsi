@@ -308,6 +308,10 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- Soak, leak and fuzz tests (tests/test_soak_fuzz.py): a native program churning objects, dicts, strings,
+  tensors and closures 160,000 times grows by 0.2 MB (measured here); valgrind finds no invalid read, write or
+  free; 600 mutated programs never crash the parser or checker; mutated JSX, Fortran and C++ get a clean error
+  (two crashes found and fixed: a Fortran line with no name before `=`, JSX that ends inside a tag).
 - `apsi web` turns JSX into JavaScript itself as it serves .jsx / .tsx (apsi/jsx.py: elements, fragments,
   spreads, member tags, entities, the `@jsx` pragma; strings, comments and regular expressions left alone), and a
   page written for Babel standalone runs without it (its CDN script is dropped, inline text/babel scripts are

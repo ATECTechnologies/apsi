@@ -899,7 +899,10 @@ class Converter:
         if eq is None:
             raise FortranError(f"{s!r} is not converted", ln)
         lhs, rhs = s[:eq].strip(), s[eq + 1:].strip()
-        name = re.match(r"^(\w+)", lhs).group(1).lower()
+        m = re.match(r"^(\w+)", lhs)
+        if m is None:
+            raise FortranError(f"{s!r} is not converted", ln)
+        name = m.group(1).lower()
         if name not in scope and name not in self.globals:
             if not self._implicit:
                 raise FortranError(f"'{name}' is not declared (implicit none)", ln)
