@@ -156,6 +156,13 @@ def _prelude_names():
 _PRELUDE_NAMES = None
 
 
+def _dotted(prog):
+    """names written as `name.attr` in a program: `use log` binds the module log (callable as log()) only where the
+    program writes log.something, so log(x) stays the plain builtin elsewhere"""
+    from .hoist import _walk
+    return {n.obj.id for n in _walk(prog) if type(n).__name__ == "Attr" and type(n.obj).__name__ == "Name"}
+
+
 def prelude_names():
     global _PRELUDE_NAMES
     if _PRELUDE_NAMES is None:
@@ -916,6 +923,7 @@ class CGen:
         self.mod_info = {}           # module id -> (file, source or None, part of Apsi's own library)
         self.base_dir = os.path.dirname(os.path.abspath(filename)) if filename else "."
         self.local_mods = {}         # path -> (id, init function, public names)
+        self.dotted = set()          # names written as name.attr in the file being compiled (_dotted)
         self.compiling = set()       # module files being compiled now
         self.c_sources = []          # C / C++ files cload() builds into the program
         self.thunks = []             # C code: one caller per C function signature
@@ -1030,8 +1038,8 @@ class CGen:
         from ..parser import parse, static_public
         with open(r[1], encoding="utf-8-sig") as fh:
             names = list(static_public(parse(fh.read())))
-        return names + ([s.path] if "." not in s.path and s.path not in names and s.path not in BUILTINS
-                        and s.path not in prelude_names() else [])
+        return names + ([s.path] if "." not in s.path and s.path not in names and (s.path in self.dotted or (
+            s.path not in BUILTINS and s.path not in prelude_names())) else [])
 
     def import_path(self, s):
         """the file of `import "file.apsi"`: relative to the importing file, one module however it is spelled"""
@@ -1129,10 +1137,11 @@ class CGen:
             os.path.abspath(path) == os.path.abspath(PRELUDE)
         self.mod_info[mid] = (path, None if internal else text, internal)
         self.compiling.add(path)
-        saved = (self.fn, self.mod_scope, self.analyzer, self.mod_id, self.base_dir)
+        saved = (self.fn, self.mod_scope, self.analyzer, self.mod_id, self.base_dir, self.dotted)
         self.fn = None
         self.mod_id = mid
         self.base_dir = os.path.dirname(path)
+        self.dotted = _dotted(prog)
         try:
             self.analyzer = Analyzer(self.use_names)
             self.mod_scope = self.analyzer.run(prog)
@@ -1142,7 +1151,7 @@ class CGen:
                 e.file = path
                 e.args = (f"{path}: {e.args[0]}",)
             raise
-        self.fn, self.mod_scope, self.analyzer, self.mod_id, self.base_dir = saved
+        self.fn, self.mod_scope, self.analyzer, self.mod_id, self.base_dir, self.dotted = saved
         self.compiling.discard(path)
         return self.local_mods[path]
 
@@ -1190,6 +1199,15 @@ class CGen:
             self.store(n, v)
         if "." not in s.path and s.path not in pub and s.path not in BUILTINS and s.path not in prelude_names():
             self.store(s.path, self.module_obj(s.path, vals))      # (`use log` keeps log() the logarithm, as apsi run)
+        elif "." not in s.path and s.path not in pub and s.path in self.dotted:
+            # a module named as a function, and the program writes log.info(...): the module, called as the function
+            if s.path in BUILTINS:
+                f = self.k_builtin(s.path)
+            else:
+                pm = self.local_module(os.path.abspath(PRELUDE))[0]
+                self.emit(f"if (!M[{pm}]) {{ M[{pm}] = 1; mod{pm}_body(NULL, 0, NULL, NULL); }}")
+                f = f"G[{self.gslot(s.path, pm)}]"
+            self.store(s.path, self.module_obj(s.path, vals + [("__call__", f)]))
 
     def module_obj(self, name, items):
         base = self.block_of([v for _, v in items]) if items else "S[0]"
@@ -1258,6 +1276,7 @@ class CGen:
     # ---- program
     def program(self, prog):
         prog = exact_rewrite(ffi_rewrite(prog))
+        self.dotted = _dotted(prog)
         self.analyzer = Analyzer(self.use_names)
         self.mod_scope = self.analyzer.run(prog)
         main = self.function_body("apsi_main", self.mod_scope, "<module>", None, prog.body, None)

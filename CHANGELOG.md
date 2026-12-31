@@ -308,6 +308,10 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- Fixed: `use log`, `use precision` and `use gpu` (modules named as builtin functions) gave "Fn has no attribute"
+  for `log.info(...)`, `precision.quantize(...)`; now the module is bound where the file writes `name.something`,
+  and calling it is still the function (`log(x)`, `@precision(f32)`). The same in both engines of `apsi run`, the
+  native compiler and the self-hosted one.
 - FLAC: `audio.load("music.flac")` and the builtin `flac_decode(bytes)` (Python and C, the same numbers): every
   prediction, residual coding and stereo mode, 4 to 32 bits, 1 to 8 channels, Vorbis comments as tags, each
   frame's CRC-16 checked. Samples identical to ffmpeg's on the test files in `apsi run` and native; 200 corrupted

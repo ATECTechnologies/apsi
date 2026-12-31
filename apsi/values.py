@@ -257,6 +257,20 @@ class Namespace:
         return f"<module '{self.name}'>"
 
 
+class CallableNamespace(Namespace):
+    """a module whose name is also a function (`use log`: log.info(...) and still log(x)): called, it is the
+    function"""
+    def __init__(self, name, members, fn):
+        super().__init__(name, members)
+        self.__dict__["_fn"] = fn
+
+    def __call__(self, *a, **kw):
+        return self.__dict__["_fn"](*a, **kw)
+
+    def __repr__(self):
+        return f"<module '{self.name}' (also the function {self.name}())>"
+
+
 class Dtype:
     def __init__(self, name, np_dtype):
         self.name = name

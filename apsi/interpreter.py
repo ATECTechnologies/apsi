@@ -1485,6 +1485,12 @@ class Interpreter:
         if "." not in s.path and s.path not in members and s.path not in env.vars and (
                 kind == "local" or s.path not in self.globals.vars):
             env.define(s.path, ns)                             # `use rl` also allows rl.ppo(...)
+        elif "." not in s.path and s.path not in members and kind != "local" and \
+                callable(self.globals.vars.get(s.path)) and (s.path not in env.vars or env.vars.get(s.path) is
+                                                             self.globals.vars.get(s.path)):
+            # `use log` / `use precision` / `use gpu`: a module named as a function - log.info(...) and log(x) both
+            from .values import CallableNamespace
+            env.define(s.path, CallableNamespace(s.path, members, self.globals.vars[s.path]))
 
     def _bind_names(self, s, members, what, env):
         """`from M import a, b as c`: only the named public members."""

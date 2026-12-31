@@ -991,6 +991,10 @@ class CodeGen:
         if "." not in s.path and s.path not in mods[s.path] and scope.lookup(s.path) is None and s.path not in interp.globals.vars:
             b = self.declare(scope, s.path)                            # `use rl` also allows rl.ppo(...)
             self.emit(f"{b.py} = {H}namespace({s.path!r})")
+        elif "." not in s.path and s.path not in mods[s.path] and scope.lookup(s.path) is None and \
+                callable(interp.globals.vars.get(s.path)):
+            b = self.declare(scope, s.path)                            # `use log`: log.info(...) and log(x) both
+            self.emit(f"{b.py} = {H}callable_namespace({s.path!r})")
 
     def s_Import(self, s, scope):
         path = s.path if os.path.isabs(s.path) else os.path.join(self.rt.base_dir, s.path)
@@ -2271,6 +2275,8 @@ class Compiled:
             f"{HELPER_PREFIX}exm": _exm, f"{HELPER_PREFIX}Exception": Exception, f"{HELPER_PREFIX}exv": _exv, f"{HELPER_PREFIX}raise_": _raise,
             f"{HELPER_PREFIX}mods": interp.modules,
             f"{HELPER_PREFIX}namespace": lambda p: Namespace(p, interp.modules[p]),
+            f"{HELPER_PREFIX}callable_namespace": lambda p: __import__("apsi.values", fromlist=["x"]).CallableNamespace(
+                p, interp.modules[p], interp.globals.vars[p]),
             f"{HELPER_PREFIX}Namespace": Namespace,
             f"{HELPER_PREFIX}import_file": lambda p: interp.import_compiled(p),
             f"{HELPER_PREFIX}module_vars": lambda p: interp.module_vars(p),

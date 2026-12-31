@@ -1187,6 +1187,14 @@ var G_mod_id = 0
 var G_mod_info = {}
 var G_base_dir = "."
 var G_local_mods = {}
+var G_dotted = set()                     # names written as name.attr in the file being compiled (as _dotted)
+
+fn dotted_names(prog):
+    var out = set()
+    for n in hz_walk(prog, []):
+        if K(n, "Attr") and K(F(n, 0), "Name"):
+            out.add(F(F(n, 0), 0))
+    return out
 var G_compiling = set()
 var G_c_sources = []
 var G_thunks = []
@@ -1298,7 +1306,7 @@ fn use_names(s):
     if r[0] == "native":
         return list(r[2].keys()) + ([path] if not ("." in path) else [])
     let pub = list(static_public(parse(read_text(r[1]))).keys())
-    let extra = [path] if not ("." in path) and not (path in pub) and not (path in CG_BUILTINS) and not (path in prelude_names()) else []
+    let extra = [path] if not ("." in path) and not (path in pub) and (path in G_dotted or (not (path in CG_BUILTINS) and not (path in prelude_names()))) else []
     return pub + extra
 
 fn local_module(path):
@@ -1315,10 +1323,11 @@ fn local_module(path):
     let internal = ap.startswith(abspath(lib_dir()) + SEP) or ap == prelude_path()
     G_mod_info[mid] = [path, none if internal else text, internal]
     G_compiling.add(path)
-    let saved = [G_fn, G_mod_scope, G_mod_id, G_base_dir, AN_scopes, AN_comp_n, AN_unbound, AN_pyc]   # (per module, as the reference's analyzers)
+    let saved = [G_fn, G_mod_scope, G_mod_id, G_base_dir, AN_scopes, AN_comp_n, AN_unbound, AN_pyc, G_dotted]   # (per module, as the reference's analyzers)
     G_fn = none
     G_mod_id = mid
     G_base_dir = dirname(path)
+    G_dotted = dotted_names(prog)
     try:
         G_mod_scope = analyze(prog)
         function_body(cname, G_mod_scope, f"<module {basename(path)}>", none, F(prog, 0), none)
@@ -1333,6 +1342,7 @@ fn local_module(path):
     G_base_dir = saved[3]
     AN_scopes = saved[4]
     AN_comp_n = saved[5]
+    G_dotted = saved[8]
     AN_unbound = saved[6]
     AN_pyc = saved[7]
     if path in G_compiling:
@@ -1395,6 +1405,15 @@ fn s_use(s):
         store(nv[0], nv[1])
     if not ("." in path) and not (path in pub) and not (path in CG_BUILTINS) and not (path in prelude_names()):
         store(path, module_obj(path, vals))
+    elif not ("." in path) and not (path in pub) and path in G_dotted:
+        var f = none
+        if path in CG_BUILTINS:
+            f = k_builtin(path)
+        else:
+            let pm = local_module(prelude_path())[0]
+            emit(f"if (!M[{pm}]) {{ M[{pm}] = 1; mod{pm}_body(NULL, 0, NULL, NULL); }}")
+            f = f"G[{gslot(path, pm)}]"
+        store(path, module_obj(path, vals + [["__call__", f]]))
 
 # ---------------------------------------------------------------- import "file.apsi" [as m] (as apsi/aot/cgen.py)
 fn static_names(prog):
@@ -1613,6 +1632,7 @@ fn dim_c(dim):
 
 fn program(prog0):
     let prog = exact_rewrite(ffi_rewrite(prog0))
+    G_dotted = dotted_names(prog)
     G_mod_scope = analyze(prog)
     if G_typed_on:
         tc_begin(prog, G_mod_scope["bound_set"])
