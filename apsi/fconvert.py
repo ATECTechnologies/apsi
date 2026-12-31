@@ -34,16 +34,16 @@ HELPERS = {
     "cdiv": "# Fortran's integer division: toward zero\nfn cdiv(a: Int, b: Int) -> Int:\n    let q = a // b\n"
             "    return q + 1 if q < 0 and q * b != a else q\n",
     "fdiv": "# Fortran's /: whole numbers divide toward zero, others exactly\n"
-            "fn fdiv(a, b) = cdiv(a, b) if isinstance(a, int) and isinstance(b, int) else a / b\n",
+            "fn fdiv(a, b) = quot(a, b) if isinstance(a, int) and isinstance(b, int) else a / b\n",
     "fmod": "# Fortran's mod: the sign of the dividend\n"
-            "fn fmod(a, b) = a - b * cdiv(a, b) if isinstance(a, int) and isinstance(b, int) else a - b * trunc(a / b)\n",
+            "fn fmod(a, b) = rem(a, b)\n",
     "trunc": "fn trunc(x) = floor(x) if x >= 0 else ceil(x)\n",
     "fsign": "# Fortran's sign(a, b): |a| with the sign of b\nfn fsign(a, b) = abs(a) if b >= 0 else -abs(a)\n",
     "nint": "# Fortran's nint: the nearest whole number, halves away from zero\n"
             "fn nint(x) -> Int = int(floor(x + 0.5)) if x >= 0 else -int(floor(-x + 0.5))\n",
     "fint": "fn fint(x) -> Int = int(trunc(x))\n",
 }
-_NEEDS = {"fdiv": ["cdiv"], "fmod": ["cdiv", "trunc"], "fint": ["trunc"]}
+_NEEDS = {"fdiv": [], "fmod": [], "fint": ["trunc"]}
 
 _INTR = {"sqrt": "sqrt", "exp": "exp", "log": "log", "log10": "log10", "sin": "sin", "cos": "cos", "tan": "tan",
          "asin": "asin", "acos": "acos", "atan": "atan", "atan2": "atan2", "sinh": "sinh", "cosh": "cosh",
@@ -157,6 +157,8 @@ class Converter:
         self.notes = []
         self.out = []
         self.globals = {}               # module and program variables: name -> (type, rank)
+        self._lb_vars = set()
+        self.lbs = {}                   # array name -> the lower bound of each dimension (Apsi text; "1" default)
         self.procs = {}                 # name -> info (kind, args, outs, result)
 
     # ---------------------------------------------------------------- expressions
@@ -243,6 +245,10 @@ class Converter:
             r = self._pow()
             if op == "*":
                 e = f"({e} * {r})"
+            elif self._is_int(e) and self._is_int(r):
+                e = f"quot({e}, {r})"                      # whole numbers: toward zero, one instruction
+            elif self._is_real(e) or self._is_real(r):
+                e = f"({e} / {r})"
             else:
                 self.need("fdiv")
                 e = f"fdiv({e}, {r})"
@@ -357,16 +363,49 @@ class Converter:
             j += 1
         return False
 
+    _INT_FNS = {"quot", "rem", "fint", "nint", "len", "size", "int", "ord", "abs", "min", "max"}
+
+    def _names_of(self, e):
+        e = re.sub(r"\d+\.\d*(e[+-]?\d+)?|\.\d+(e[+-]?\d+)?|\d+e[+-]?\d+", " 1.0 ", e)
+        return re.findall(r"[A-Za-z_]\w*(?=\s*[\[(]?)", e), e
+
+    def _is_int(self, e):
+        """the Apsi text e is surely a whole number: integer variables and literals, + - * quot rem"""
+        names, e2 = self._names_of(e)
+        if "1.0" in e2 or "/" in e2.replace("//", "") or "**" in e2 or '"' in e2:
+            return False
+        for nm in names:
+            if nm in self._INT_FNS:
+                if nm in ("abs", "min", "max"):
+                    continue
+                continue
+            info = (self._sc or {}).get(nm) or self.globals.get(nm) or (self._sc or {}).get(nm.rstrip("_"))
+            if not info or info[0] != "integer":
+                return False
+        return True
+
+    def _is_real(self, e):
+        names, e2 = self._names_of(e)
+        if re.search(r"\b1\.0\b", e2) or "float(" in e:
+            return True
+        for nm in names:
+            info = (self._sc or {}).get(nm) or self.globals.get(nm)
+            if info and info[0] == "real":
+                return True
+        return False
+
     def _call_or_index(self, name, args):
         info = self._sc.get(name) or self.globals.get(name)
-        if info and info[1] > 0:                             # an array: from 1 to from 0
+        if info and info[1] > 0:                             # an array: from its lower bound (1) to from 0
             idx = []
-            for a in args:
+            lbs = self.lbs.get(name) or []
+            for k, a in enumerate(args):
+                lb = lbs[k] if k < len(lbs) else "1"
                 if a[0] == "expr":
-                    idx.append(f"{_minus1(a[1])}")
+                    idx.append(_minus_lb(a[1], lb))
                 elif a[0] == "slice":
-                    lo = _minus1(a[1]) if a[1] is not None else ""
-                    hi = a[2] if a[2] is not None else ""
+                    lo = _minus_lb(a[1], lb) if a[1] is not None else ""
+                    hi = (a[2] if lb == "1" else _minus_lb(f"({a[2]} + 1)", lb)) if a[2] is not None else ""
                     idx.append(f"{lo}:{hi}" + (f":{a[3]}" if a[3] is not None else ""))
                 else:
                     raise FortranError(f"{name}(...) has a keyword in an index", self._ln)
@@ -389,8 +428,7 @@ class Converter:
         if name in self.procs:
             return f"{_ident(name)}({', '.join(pos)})"
         if name == "mod":
-            self.need("fmod")
-            return f"fmod({pos[0]}, {pos[1]})"
+            return f"rem({pos[0]}, {pos[1]})"           # Fortran's mod: the sign of the dividend
         if name == "modulo":
             return f"({pos[0]} % {pos[1]})"
         if name in ("min", "max", "amin1", "amax1", "dmin1", "dmax1", "min0", "max0"):
@@ -399,6 +437,8 @@ class Converter:
         if name == "sign" or name == "dsign" or name == "isign":
             self.need("fsign")
             return f"fsign({pos[0]}, {pos[1]})"
+        if name in ("int", "ifix", "idint", "int8") and self._is_int(pos[0]):
+            return pos[0]                                  # (a whole number already)
         if name in ("int", "ifix", "idint"):
             self.need("fint")
             return f"fint({pos[0]})"
@@ -436,7 +476,7 @@ class Converter:
         if name in ("ichar", "iachar"):
             return f"ord({pos[0]})"
         if name == "allocated":
-            return f"({pos[0]} != none)"
+            return f"({pos[0]} != none and len({pos[0]}) > 0)"
         if name == "present":
             return f"({pos[0]} != none)"
         return f"{_ident(name)}({', '.join(pos)})"                 # a procedure defined later in the file
@@ -573,7 +613,19 @@ class Converter:
                 depth -= 1
             lines.append(self.lines[j])
             j += 1
+        pt = _proc_type(s.lower()) if kind == "function" else None
+        if pt:
+            rn = result or name
+            declared = any((_decl(x[1].lower()) or (None, None, []))[2] and
+                           any(nm == rn for nm, *_r in _decl(x[1].lower())[2]) for x in lines)
+            if not declared:
+                k = 0
+                while k < len(lines) and re.match(r"^(use|implicit)\b", lines[k][1].lower()):
+                    k += 1
+                lines.insert(k, (ln, f"{pt} :: {rn}"))
         scope = {}
+        saved_lbs, saved_lbv = dict(self.lbs), set(self._lb_vars)
+        self._lb_vars = set()
         res = (result or name) if kind == "function" else None
         self._cur = {"kind": kind, "name": name, "outs": info["outs"], "result": res}
         inner = []
@@ -601,6 +653,7 @@ class Converter:
         out.append("    " + self._return_value())
         out.append("")
         self._cur = None
+        self.lbs, self._lb_vars = saved_lbs, saved_lbv
         return j + 1
 
     def _return_value(self):
@@ -621,19 +674,24 @@ class Converter:
             r = len(dims) if dims else rank
             scope[nm] = (typ, r)
             if nm in params:
+                if dims:
+                    self._extent(nm, dims, scope, ln, out, pad, only_bounds=True)
                 continue                                 # (an argument: its value comes from the call)
             value = None
             if init is not None:
                 value = self.expr(init, scope, ln) if not init.startswith("[") and not init.startswith("(/") \
                     else self._array_ctor(init, scope, ln)
             elif dims and not any(dd in (":", "*") for dd in dims):
-                sizes = ", ".join(self.expr(dd.split(":")[1] if ":" in dd else dd, scope, ln) for dd in dims)
+                sizes = ", ".join(self._extent(nm, dims, scope, ln, out, pad))
                 if typ == "integer":
-                    value = f"zeros({sizes}, dtype=\"int64\")"
+                    value = f"zeros({sizes}, dtype=int)"
                 elif typ == "logical":
-                    value = f"zeros({sizes}, dtype=\"bool\")"
+                    value = f"zeros({sizes}, dtype=bool)"
                 else:
                     value = f"zeros({sizes})"
+            elif dims and typ in ("integer", "real", "logical") and len(dims) == 1:
+                # (allocatable: allocate() makes it; until then an empty tensor, so the variable has one type)
+                value = {"integer": "zeros(0, dtype=int)", "logical": "zeros(0, dtype=bool)"}.get(typ, "zeros(0)")
             elif dims:
                 value = "none"                           # (allocatable: allocate() makes it)
             else:
@@ -641,6 +699,39 @@ class Converter:
                          "complex": "complex(0.0, 0.0)"}.get(typ, "0.0")
             kw = "let" if "parameter" in attrs else "var"
             out.append(f"{pad}{kw} {_ident(nm)} = {value}")
+
+    def _extent(self, nm, dims, scope, ln, out, pad, only_bounds=False):
+        """the size of each dimension (lo:hi has hi - lo + 1 items); the lower bounds are kept for indexing"""
+        sizes, lbs = [], []
+        for dd in dims:
+            dd = dd.strip()
+            if ":" in dd:
+                lo, hi = (x.strip() for x in dd.split(":", 1))
+                lo_e = self.expr(lo, scope, ln) if lo else "1"
+                if not re.match(r"^-?\d+$", lo_e):
+                    k = len(lbs)
+                    lb_name = f"{_ident(nm)}__lb{k}"
+                    if not only_bounds:
+                        out.append(f"{pad}var {lb_name} = {lo_e}" if lb_name not in self._lb_vars
+                                   else f"{pad}{lb_name} = {lo_e}")
+                    else:
+                        out.append(f"{pad}let {lb_name} = {lo_e}")
+                    self._lb_vars.add(lb_name)
+                    lo_e = lb_name
+                lbs.append(lo_e)
+                if hi and hi != "*":
+                    hi_e = self.expr(hi, scope, ln)
+                    sizes.append(hi_e if lo_e == "1" else f"({hi_e}) - ({lo_e}) + 1" if lo_e != "0" else f"({hi_e}) + 1")
+                else:
+                    sizes.append(None)
+            else:
+                lbs.append("1")
+                sizes.append(self.expr(dd, scope, ln) if dd not in ("*",) else None)
+        if any(lb != "1" for lb in lbs):
+            self.lbs[nm] = lbs
+        else:
+            self.lbs.pop(nm, None)
+        return sizes
 
     def _array_ctor(self, init, scope, ln):
         inner = init[2:-2] if init.startswith("(/") else init[1:-1]
@@ -884,9 +975,9 @@ class Converter:
                     continue                             # (stat=)
                 nm = item[: item.index("(")].strip().lower()
                 dims = _split_top(item[item.index("(") + 1: item.rindex(")")])
-                sizes = ", ".join(self.expr(d.split(":")[-1], scope, ln) for d in dims)
+                sizes = ", ".join(self._extent(nm, dims, scope, ln, out, pad))
                 t = (scope.get(nm) or self.globals.get(nm) or ("real", 0))[0]
-                dt = ', dtype="int64"' if t == "integer" else ', dtype="bool"' if t == "logical" else ""
+                dt = ', dtype=int' if t == "integer" else ', dtype=bool' if t == "logical" else ""
                 out.append(f"{pad}{_ident(nm)} = zeros({sizes}{dt})")
             return
         m = re.match(r"^deallocate\s*\((.*)\)$", s, re.I)
@@ -931,13 +1022,20 @@ class Converter:
 
 # ---------------------------------------------------------------- small parsers
 def _proc_head(low):
-    m = re.match(r"^(?:(?:pure|elemental|recursive|module)\s+)*(?:(integer|real(?:\s*\(\s*\w+\s*\))?|double\s+precision|logical|"
-                 r"character(?:\s*\([^)]*\))?|complex)\s+)?(?:(?:pure|elemental|recursive)\s+)*(subroutine|function)\s+(\w+)\s*"
+    m = re.match(r"^(?:(?:pure|elemental|recursive|module)\s+)*(?:((?:integer|real|logical|complex)(?:\s*\(\s*[\w=]+\s*\)|\s*\*\s*\d+)?|double\s+precision|"
+                 r"character(?:\s*\([^)]*\))?)\s+)?(?:(?:pure|elemental|recursive)\s+)*(subroutine|function)\s+(\w+)\s*"
                  r"(?:\(([^)]*)\))?\s*(?:result\s*\(\s*(\w+)\s*\))?\s*$", low)
     if not m:
         return None
     args = [a.strip() for a in (m.group(4) or "").split(",") if a.strip()]
     return m.group(2), m.group(3), args, m.group(5)
+
+
+def _proc_type(low):
+    """the type written before `function` (integer function f(x)): a declaration line for its result"""
+    m = re.match(r"^(?:(?:pure|elemental|recursive|module)\s+)*((?:integer|real|logical|complex)(?:\s*\(\s*[\w=]+\s*\)|\s*\*\s*\d+)?"
+                 r"|double\s+precision|character(?:\s*\([^)]*\))?)\s+(?:(?:pure|elemental|recursive)\s+)*function\b", low)
+    return m.group(1) if m else None
 
 
 _TYPES = r"(integer|real|double\s+precision|logical|character|complex|double\s+complex)"
@@ -1069,6 +1167,18 @@ _RESERVED = {"fn", "let", "var", "in", "is", "not", "and", "or", "true", "false"
 
 def _ident(n):
     return n + "_" if n in _RESERVED else n
+
+
+def _minus_lb(e, lb):
+    """a Fortran index from the lower bound lb to an index from 0"""
+    if lb == "1":
+        return _minus1(e)
+    if lb == "0":
+        return e
+    m = re.match(r"^-?\d+$", lb)
+    if m and re.match(r"^\(?(-?\d+)\)?$", e):
+        return str(int(re.match(r"^\(?(-?\d+)\)?$", e).group(1)) - int(lb))
+    return f"{e} - {lb}" if m and int(lb) > 0 else f"{e} - ({lb})"
 
 
 def _minus1(e):

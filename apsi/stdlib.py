@@ -1712,6 +1712,31 @@ def _native_info():
 
 
 # =============================================================== registry
+def _quot(a, b):
+    """C's division: whole numbers rounded toward zero (-7 quot 2 == -3); floats: trunc(a / b)"""
+    if isinstance(a, bool) or isinstance(b, bool):
+        a, b = int(a), int(b)
+    if isinstance(a, int) and isinstance(b, int):
+        if b == 0:
+            raise ZeroDivisionError("quot by zero")
+        q = abs(a) // abs(b)
+        return q if (a < 0) == (b < 0) else -q
+    if b == 0:
+        raise ZeroDivisionError("quot by zero")
+    return float(math.trunc(a / b))
+
+
+def _rem(a, b):
+    """C's remainder: the sign of the dividend (-7 rem 2 == -1); floats: fmod"""
+    if isinstance(a, bool) or isinstance(b, bool):
+        a, b = int(a), int(b)
+    if isinstance(a, int) and isinstance(b, int):
+        return a - b * _quot(a, b)
+    if b == 0:
+        raise ZeroDivisionError("rem by zero")
+    return math.fmod(a, b)
+
+
 def _bitop(op):
     import operator as _o
     f = {"or": _o.or_, "and": _o.and_, "xor": _o.xor, "shl": _o.lshift, "shr": _o.rshift}[op]
@@ -1747,7 +1772,7 @@ def core_builtins():
         "chain_lists": lambda xss: [x for xs in xss for x in xs],
         "write_out": _write_out, "write_err": _write_err, "flush_out": _flush_out,
         "set_recursion_limit": _set_recursion_limit, "platform": _platform,
-        "bor": _bitop("or"), "band": _bitop("and"), "bxor": _bitop("xor"), "shl": _bitop("shl"),
+        "bor": _bitop("or"), "band": _bitop("and"), "bxor": _bitop("xor"), "quot": _quot, "rem": _rem, "shl": _bitop("shl"),
         "shr": _bitop("shr"), "bnot": _bnot, "set": set, "frozenset": frozenset,
         # io & conversion
         "print": _print, "str": _str, "int": _int, "float": _float, "bool": bool,

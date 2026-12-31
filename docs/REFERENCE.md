@@ -221,6 +221,8 @@ Available everywhere without `use`. Grouped by first letter; the signature shows
 | `bool(/, *args, **kwargs)` | true/false of a value |
 | `bor(a, b)` | `a | b` of Python: bits, set union, dict merge, element-wise or |
 | `bxor(a, b)` | `a ^ b` of Python |
+| `quot(a, b)` | C's division: whole numbers rounded toward zero (`quot(-7, 2) == -3`), floats `trunc(a / b)`; one machine instruction in `@native` code |
+| `rem(a, b)` | C's remainder: the sign of the dividend (`rem(-7, 2) == -1`), floats `fmod` |
 | `bytearray(/, *args, **kwargs)` | bytearray(iterable_of_ints) -> bytearray bytearray(string, encoding[, errors]) -> bytearray bytearray(bytes_or_buffer) -> mutable copy of bytes_or_buffer bytearray(int) -> bytes array of size given by the parameter initi |
 | `bytes(/, *args, **kwargs)` | bytes(iterable_of_ints) -> bytes bytes(string, encoding[, errors]) -> bytes bytes(bytes_or_buffer) -> immutable copy of bytes_or_buffer bytes(int) -> bytes object of size given by the parameter initialized with null byte |
 

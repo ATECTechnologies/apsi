@@ -646,21 +646,13 @@ class CToApsi:
                 return f"{self.paren(a, ap, _PREC['/'])} / {self.paren(b, bp, _PREC['/'] + 1)}", _PREC["/"]
             if t is not None and t.unsigned:
                 return f"{self.paren(a, ap, _PREC['//'])} // {self.paren(b, bp, _PREC['//'] + 1)}", _PREC["//"]
-            k = _num(n.b)
-            if k is not None and k > 0 and n.a.op in ("var", "member", "deref"):   # (a plain value: no helper call)
-                return f"{a} // {k} if {a} >= 0 else -(-{a} // {k})", 0
-            self.helpers.add("cdiv")
-            return f"cdiv({a}, {b})", _PREC["atom"]
+            return f"quot({a}, {b})", _PREC["atom"]           # C's division: one machine instruction
         if op == "mod":
             a, ap = self.ex(n.a)
             b, bp = self.ex(n.b)
             if t is not None and t.unsigned:
                 return f"{self.paren(a, ap, _PREC['%'])} % {self.paren(b, bp, _PREC['%'] + 1)}", _PREC["%"]
-            k = _num(n.b)
-            if k is not None and k > 0 and n.a.op in ("var", "member", "deref"):
-                return f"{a} % {k} if {a} >= 0 else -(-{a} % {k})", 0
-            self.helpers.update(("cdiv", "cmod"))
-            return f"cmod({a}, {b})", _PREC["atom"]
+            return f"rem({a}, {b})", _PREC["atom"]            # C's %: the sign of the dividend
         if op == "neg":
             a, ap = self.ex(n.a)
             s = f"-{self.paren(a, ap, _PREC['unary'])}"

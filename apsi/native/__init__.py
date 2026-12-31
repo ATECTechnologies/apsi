@@ -4,6 +4,7 @@
     fn energy(x: Tensor) -> Float: ...
 
     @native("fast")              # checks off, fast-math (reassociation, FMA) - like C with -O3 -ffast-math
+    @native("unchecked")         # checks off, strict IEEE floats - like C with -O2 (converted C/C++/Fortran)
     @native("fma")               # checks on; a * b + c may become one fused multiply-add (like gcc -O3's default)
     @native("strict")            # fail instead of falling back to the bytecode engine
 
@@ -29,7 +30,7 @@ from . import engine as _eng
 from .types import type_of_value as _type_of_value
 
 _compile_lock = threading.RLock()
-OPTION_NAMES = {"fastfp", "fast", "strict", "quiet", "auto", "fma"}
+OPTION_NAMES = {"fastfp", "fast", "unchecked", "strict", "quiet", "auto", "fma"}
 STATS = {"compiled": 0, "fallbacks": 0, "calls": 0}
 _REPORTS = []          # (function name, message) for `apsi native explain`
 REGISTRY = []          # every NativeFunction made in this process (for explain/ir)

@@ -5171,7 +5171,8 @@ static A_CC AV b_next(int n, AV *a, ADict *kw, AV self) {
     a_error("StopIteration", "");
 }
 static A_CC AV b_set_recursion_limit(int n, AV *a, ADict *kw, AV self) { (void)n; (void)a; (void)kw; (void)self; return A_NONE; }
-static A_CC AV b_identity(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; if (n == 1 && !kw) return a[0]; return a_builtin("decorator", b_identity, A_NONE); }
+static A_CC AV b_identity(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; if (n == 1 && !kw && !(a[0].t == T_OBJ && a[0].o->kind == O_STR)) return a[0];
+    return a_builtin("decorator", b_identity, A_NONE); }   /* @native("fast"): the decorator itself */
 static A_CC AV b_cload_dyn(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return a_cload(STR(a_to_str(a[0]))->s); }
 static A_CC AV b_si_magnitude(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; return qval(a[0]); }
 static A_CC AV b_to_plain(int n, AV *a, ADict *kw, AV self) {     /* a dimensionless value (or a quantity's SI magnitude) as a number */

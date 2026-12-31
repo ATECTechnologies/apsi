@@ -140,7 +140,11 @@ class Spec:
         self.globals = {}         # array globals referenced: name -> slot index
         self.callees = set()      # specs this one calls (for the may-fail fixed point)
         self.ret_np = None        # (must, may): are returned scalars NumPy scalars on every / some path
-        self.fast = resolver.options.get("fast", False)
+        # "unchecked": C's rules (no overflow, index or zero-division checks) with strict IEEE floats, like
+        # gcc -O2 - what converted C, C++ and Fortran use; "fast" is that plus fast-math
+        self.unchecked = resolver.options.get("unchecked", False)
+        self.fast = resolver.options.get("fast", False) or self.unchecked
+        self.fmath = resolver.options.get("fast", False)
         self.fma = resolver.options.get("fma", False)       # contract a * b + c into fused multiply-adds only
         # "fastfp": floats may be reassociated and fused (sums with several accumulators, SIMD), the last bits can
         # change; Int checks, NaN and infinity stay exactly as without it
@@ -460,7 +464,7 @@ NATIVE_BUILTINS = {"sqrt", "cbrt", "exp", "log", "log10", "log2", "sin", "cos", 
                    "atan2", "sinh", "cosh", "tanh", "abs", "floor", "ceil", "round", "min", "max", "sum", "mean",
                    "prod", "len", "float", "int", "bool", "pow", "zeros", "ones", "full", "zeros_like",
                    "ones_like", "range", "print", "dot", "norm", "clip", "where", "relu", "sigmoid", "shape",
-                   "ndim", "argmin", "argmax", "enumerate", "pi", "e", "tau", "inf", "nan", "magnitude"}
+                   "ndim", "argmin", "argmax", "enumerate", "pi", "e", "tau", "inf", "nan", "magnitude", "quot", "rem"}
 
 
 class Resolver:
@@ -590,6 +594,7 @@ class FnEmitter:
         self.mc, self.spec, self.dry = mc, spec, dry
         self.r = spec.resolver
         self.fast = spec.fast
+        self.fmath = getattr(spec, "fmath", spec.fast)
         self.fma = spec.fma
         self.fastfp = getattr(spec, "fastfp", False)
         self.pyelems = getattr(spec, "pyelems", False)
@@ -1465,7 +1470,7 @@ class FnEmitter:
         VT = ir.VectorType(dt, L)
         zero32 = ir.Constant(ir.IntType(32), 0)
         splat_mask = ir.Constant(ir.VectorType(ir.IntType(32), L), [0] * L)
-        fast, fma = self.fast, self.fma
+        fast, fma = self.fmath, self.fma
 
         fastfp = self.fastfp
 
@@ -2794,7 +2799,7 @@ class FnEmitter:
         bd = self.f.b
         f = {"+": bd.fadd, "-": bd.fsub, "*": bd.fmul, "/": bd.fdiv}[op]
         r = f(a.v, b.v)
-        if self.fast:
+        if self.fmath:
             r.flags.append("fast")
         elif self.fastfp and op != "/":
             r.flags.extend(["reassoc", "contract", "nsz"])
@@ -2971,11 +2976,11 @@ class FnEmitter:
                 return self.fop("*", av, av, t, d)
             if c == 1:
                 return Val(t, av.v, d)
-            if self.fast and isinstance(c, (int, float)) and float(c).is_integer() and 0 <= c <= 16:
+            if self.fmath and isinstance(c, (int, float)) and float(c).is_integer() and 0 <= c <= 16:
                 return self.ipow_float(av, int(c), t, d)
             if c == 0.5:
                 sq = self.f.b.call(self.mc.decl(f"llvm.sqrt.{_sfx(t)}", lltype(t), [lltype(t)]), [av.v])
-                if self.fast:
+                if self.fmath:
                     return Val(t, sq, d)
                 # pow(x, 0.5) as IEEE 754 defines it: sqrt (one rounding: never less exact than pow), with
                 # pow(-0.0, 0.5) == +0.0 and pow(-inf, 0.5) == +inf
@@ -3004,7 +3009,7 @@ class FnEmitter:
 
     def _fmul(self, a, b):
         r = self.f.b.fmul(a, b)
-        if self.fast:
+        if self.fmath:
             r.flags.append("fast")
         elif self.fastfp:
             r.flags.extend(["reassoc", "contract", "nsz"])
@@ -3400,7 +3405,42 @@ class FnEmitter:
             return self.alloc_builtin(name, e)
         if name == "print":
             raise Unsupported("print() used as a value", e)
+        if name in ("quot", "rem") and len(args) == 2 and not kw:
+            return self.quot_rem(name, self.expr(args[0]), self.expr(args[1]), e)
         raise Unsupported(f"the built-in '{name}()'", e)
+
+    def quot_rem(self, name, a, b, e):
+        """C's division (toward zero) and remainder (the sign of the dividend): one machine instruction"""
+        if a.t not in SCALARS or b.t not in SCALARS:
+            raise Unsupported(f"{name}() of {tname(a.t)} and {tname(b.t)}", e)
+        d = a.d
+        if a.t in (I64, BOOL) and b.t in (I64, BOOL):
+            a, b = self.as_int(a), self.as_int(b)
+            if self.dry:
+                if not self.fast:
+                    self.spec.may_fail = True
+                return Val(I64, None, d)
+            bd = self.f.b
+            if not self.fast:
+                self.check(bd.icmp_signed("!=", b.v, ir.Constant(i64t(), 0)), E_ZERODIV, e)
+                imin = ir.Constant(i64t(), -(1 << 63))
+                self.check(bd.not_(bd.and_(bd.icmp_signed("==", a.v, imin),
+                                           bd.icmp_signed("==", b.v, ir.Constant(i64t(), -1)))), E_OVERFLOW, e,
+                           a.v, b.v)
+            r = bd.srem(a.v, b.v) if name == "rem" else bd.sdiv(a.v, b.v)
+            return Val(I64, r, d)
+        a, b = self.convert(a, F64, e), self.convert(b, F64, e)
+        if self.dry:
+            if not self.fast:
+                self.spec.may_fail = True
+            return Val(F64, None, d)
+        bd = self.f.b
+        if not self.fast:
+            self.check(bd.fcmp_unordered("!=", b.v, ir.Constant(lltype(F64), 0.0)), E_ZERODIV, e)
+        if name == "rem":
+            return Val(F64, bd.frem(a.v, b.v), d)
+        tr = self.mc.decl("llvm.trunc.f64", lltype(F64), [lltype(F64)])
+        return Val(F64, bd.call(tr, [bd.fdiv(a.v, b.v)]), d)
 
     def math1(self, name, v, e, elementwise=False):
         if v.t not in SCALARS:
@@ -3981,7 +4021,7 @@ class FnEmitter:
             return None
         lt = lltype(rt)
         fl = rt != I64
-        fast = self.fast
+        fast = self.fmath
         if name in ("sum", "mean"):
             def comb(b, x, y):
                 r = b.fadd(x, y) if fl else b.add(x, y)

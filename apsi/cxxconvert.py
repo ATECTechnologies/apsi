@@ -32,16 +32,16 @@ class CxxError(Exception):
 
 
 HELPERS = {
-    "cdiv": "# C++'s integer division: toward zero\n@native\nfn cdiv(a: Int, b: Int) -> Int:\n    let q = a // b\n"
+    "cdiv": "# C++'s integer division: toward zero\n@native(\"unchecked\")\nfn cdiv(a: Int, b: Int) -> Int:\n    let q = a // b\n"
             "    return q + 1 if q < 0 and q * b != a else q\n",
-    "cmod": "# C++'s %: the sign of the dividend\n@native\nfn cmod(a: Int, b: Int) -> Int = a - b * cdiv(a, b)\n",
+    "cmod": "# C++'s %: the sign of the dividend\n@native(\"unchecked\")\nfn cmod(a: Int, b: Int) -> Int = a - b * cdiv(a, b)\n",
     "xdiv": "# C++'s /: whole numbers toward zero, others exactly\n"
-            "fn xdiv(a, b) = cdiv(a, b) if isinstance(a, int) and isinstance(b, int) else a / b\n",
+            "fn xdiv(a, b) = quot(a, b) if isinstance(a, int) and isinstance(b, int) else a / b\n",
     "fmtnum": "# a number as std::cout writes it (6 significant digits)\nfn fmtnum(x):\n"
               "    if isinstance(x, float):\n        let s = f\"{x:.6g}\"\n        return s\n"
               "    if isinstance(x, bool):\n        return \"1\" if x else \"0\"\n    return str(x)\n",
 }
-_NEEDS = {"cmod": ["cdiv"], "xdiv": ["cdiv"]}
+_NEEDS = {"cmod": ["cdiv"], "xdiv": []}
 _INT_T = {"int", "long", "short", "unsigned", "size_t", "int64_t", "int32_t", "uint64_t", "uint32_t", "char",
           "long long", "unsigned int", "unsigned long", "ptrdiff_t", "uint8_t", "int8_t", "int16_t", "uint16_t"}
 _FLT_T = {"float", "double", "long double"}
@@ -407,7 +407,7 @@ class Conv:
         pre = [f"{pad}    var {_id(r)} = {_id(r)}__in" for r in refs]
         lines = [head] + pre + (body or [f"{pad}    pass"])
         if not member_of and not ctor and name != "main" and self._numeric(params, ret, refs, body):
-            lines.insert(0, f"{pad}@native")                 # numbers and tensors only: machine code
+            lines.insert(0, f"{pad}@native(\"unchecked\")")                 # numbers and tensors only: machine code
         if refs:                                         # (the references it changes go back to the caller)
             lines.append(f"{pad}    " + self._ret_refs(None, refs))
             if ret.kind != "void":
@@ -864,14 +864,12 @@ class Conv:
             self.next()
             val = self.braced(self.last_type or Type("auto")) if self.at("{") else self.expr(scope)
             if tt.v == "/=" and self._int_like(target, scope) and self._last_int:
-                self.need("cdiv")
-                return [f"{pad}{target} = cdiv({target}, {val})"]
+                return [f"{pad}{target} = quot({target}, {val})"]
             if tt.v == "/=":
                 self.need("xdiv")
                 return [f"{pad}{target} = xdiv({target}, {val})"]
             if tt.v == "%=":
-                self.need("cmod")
-                return [f"{pad}{target} = cmod({target}, {val})"]
+                return [f"{pad}{target} = rem({target}, {val})"]
             op = {"&=": "band", "|=": "bor", "^=": "bxor", "<<=": "shl", ">>=": "shr"}.get(tt.v)
             if op:
                 return [f"{pad}{target} = {op}({target}, {val})"]
@@ -1018,7 +1016,7 @@ class Conv:
         while self.peek().v in ("==", "!="):
             op = self.next().v
             r = self.rel()
-            m = re.match(r"^cmod\((\w+|\([^()]*\)), (\w+|\([^()]*\))\)$", e)
+            m = re.match(r"^rem\((\w+|\([^()]*\)), (\w+|\([^()]*\))\)$", e)
             if m and r == "0":                       # x % n == 0: the sign rule does not matter
                 e = f"(({m.group(1)} % {m.group(2)}) {op} 0)"
             else:
@@ -1079,19 +1077,15 @@ class Conv:
             elif op in ("/", "%") and ints and e in self.nonneg and re.match(r"^[1-9]\d*$", r):
                 e = f"({e} {'//' if op == '/' else '%'} {r})"     # (a counter that never goes below 0)
             elif op == "/":
-                if ints and re.match(r"^\w+$", e) and re.match(r"^[1-9]\d*$", r):
-                    e = f"({e} // {r} if {e} >= 0 else -(-{e} // {r}))"    # toward zero, with no call
-                elif ints:
-                    self.need("cdiv")
-                    e = f"cdiv({e}, {r})"
+                if ints:
+                    e = f"quot({e}, {r})"                 # C++'s division: one machine instruction
                 elif floats:
                     e = f"({e} / {r})"
                 else:
                     self.need("xdiv")
                     e = f"xdiv({e}, {r})"
             else:
-                self.need("cmod")
-                e = f"cmod({e}, {r})" if not floats else f"fmod_({e}, {r})"
+                e = f"rem({e}, {r})"                      # the sign of the dividend (fmod for floats)
             self.last_type = _join(lt, rt)
             self._last_int = ints
         return e
@@ -1282,9 +1276,7 @@ class Conv:
             return self.printf(args, line)
         if name in _MATH:
             self.last_type = Type("float") if name not in ("abs",) else self.last_type
-            f = {"fabs": "abs", "pow": "pow", "fmod": "fmod_"}.get(name, name)
-            if f == "fmod_":
-                self.need("cmod")
+            f = {"fabs": "abs", "pow": "pow", "fmod": "rem"}.get(name, name)
             return f"{f}({', '.join(args)})"
         if name == "exit":
             return f"exit({args[0] if args else 0})"
@@ -1476,7 +1468,8 @@ def convert_cxx(path):
         text = fh.read()
     c = Conv(text, os.path.basename(path))
     src = c.run()
-    lines = _post(src.splitlines())
+    from .convert_tune import tune
+    lines = _post(tune(src).splitlines())
     if "__word" in c.helpers:
         lines.insert(1, HELPERS["__word"])
     if "fmod_(" in "\n".join(lines):

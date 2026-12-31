@@ -54,6 +54,8 @@ def _np_dtype(dtype):
         return dtype.np
     if isinstance(dtype, str) and dtype in _ML:
         return ml_dtype(dtype)
+    if callable(dtype) and getattr(dtype, "__name__", "") in ("_int", "_float", "_bool", "int", "float", "bool"):
+        return np.dtype({"int": np.int64, "float": np.float64, "bool": np.bool_}[dtype.__name__.lstrip("_")])
     return np.dtype(dtype)
 
 

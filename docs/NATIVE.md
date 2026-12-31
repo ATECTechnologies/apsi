@@ -536,6 +536,11 @@ Native code means the same thing as the bytecode engine. Default `@native` keeps
 index checks are removed, and floating-point reassociation and FMA are allowed, so sums may differ in the last
 digits (like C with `-O3 -ffast-math`). Use it after the program works with `@native`.
 
+`@native("unchecked")` removes the same checks as `"fast"` (integer overflow, index range, division by zero) but
+keeps strict IEEE floats: no reassociation, no contraction, every sum in the order written. These are C's own rules
+(like gcc `-O2`), so `apsi convert` marks the number functions of converted C, C++ and Fortran with it: the
+original had no such checks either, and its results stay bit for bit those of the original's float operations.
+
 `@native("fma")` keeps every check and the order of every operation, and only allows `a * b + c` to become one
 fused multiply-add instruction (one rounding instead of two). That is what gcc and clang do for C by default, so it
 is the like-for-like setting against C. Results differ from strict IEEE in the last bits (usually they are slightly

@@ -1840,6 +1840,30 @@ static int bigish(AV v) { return a_is(v, O_BIG); }
 BITOP(lg_band, OP_AND, &)
 BITOP(lg_bor, OP_OR, |)
 BITOP(lg_bxor, OP_XOR, ^)
+/* quot / rem: C's division (toward zero) and remainder (the sign of the dividend) */
+static AV quot_rem(AV x, AV y, int want_rem) {
+    if ((x.t == T_INT || x.t == T_BOOL) && (y.t == T_INT || y.t == T_BOOL)) {
+        if (y.i == 0) a_error("ZeroDivisionError", want_rem ? "rem by zero" : "quot by zero");
+        if (y.i == -1) return want_rem ? a_int(0) : a_binop(OP_SUB, a_int(0), x);
+        return a_int(want_rem ? x.i % y.i : x.i / y.i);
+    }
+    if (bigish(x) || bigish(y)) {                       /* big numbers: floor division, then toward zero */
+        AV q = a_binop(OP_FLOORDIV, x, y), r = a_binop(OP_MOD, x, y);
+        if (a_test(r) && (a_lt(x, a_int(0)) != a_lt(y, a_int(0)))) {
+            q = a_binop(OP_ADD, q, a_int(1));
+            r = a_binop(OP_SUB, r, y);
+        }
+        return want_rem ? r : q;
+    }
+    double fx = x.t == T_FLOAT ? x.f : x.t == T_INT || x.t == T_BOOL ? (double)x.i : 0, fy;
+    fy = y.t == T_FLOAT ? y.f : y.t == T_INT || y.t == T_BOOL ? (double)y.i : 0;
+    if (!((x.t == T_FLOAT || x.t == T_INT || x.t == T_BOOL) && (y.t == T_FLOAT || y.t == T_INT || y.t == T_BOOL)))
+        a_error("TypeError", "quot / rem take numbers");
+    if (fy == 0) a_error("ZeroDivisionError", want_rem ? "rem by zero" : "quot by zero");
+    return a_float(want_rem ? fmod(fx, fy) : trunc(fx / fy));
+}
+BI(lg_quot) { (void)self; (void)kw; (void)n; return quot_rem(a[0], a[1], 0); }
+BI(lg_rem) { (void)self; (void)kw; (void)n; return quot_rem(a[0], a[1], 1); }
 BI(lg_bnot) { (void)self; (void)kw; (void)n; if (bigish(a[0])) return a_binop(OP_SUB, a_big_neg(a[0]), a_int(1)); return a_int(~ival(a[0], "bnot")); }
 BI(lg_shl) { (void)self; (void)kw; (void)n; int64_t k = ival(a[1], "shl"); if (k < 0 || k > 63) a_error("ValueError", "shl: the shift is 0 to 63"); return a_int((int64_t)((uint64_t)ival(a[0], "shl") << k)); }
 BI(lg_shr) { (void)self; (void)kw; (void)n; int64_t k = ival(a[1], "shr"); if (k < 0 || k > 63) a_error("ValueError", "shr: the shift is 0 to 63"); return a_int(ival(a[0], "shr") >> k); }
@@ -1904,7 +1928,7 @@ BI(lg_native_info) {
     a_ntmp = sp; return d;
 }
 static const TEnt lib_globals[] = {
-    {"band", lg_band}, {"bor", lg_bor}, {"bxor", lg_bxor}, {"bnot", lg_bnot}, {"shl", lg_shl}, {"shr", lg_shr},
+    {"band", lg_band}, {"bor", lg_bor}, {"bxor", lg_bxor}, {"quot", lg_quot}, {"rem", lg_rem}, {"bnot", lg_bnot}, {"shl", lg_shl}, {"shr", lg_shr},
     {"platform", lg_platform}, {"id", lg_id}, {"nbytes", lg_nbytes}, {"format", lg_format},
     {"native_threads", lg_native_threads}, {"_native_info", lg_native_info},
     {NULL, NULL}};

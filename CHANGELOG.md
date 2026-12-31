@@ -308,6 +308,19 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `apsi convert` output for C, C++ and Fortran runs at machine speed, on every core where that is provably
+  safe: number functions get `@native("unchecked")` (C's rules: no overflow / index / zero-division checks,
+  strict IEEE floats), fixed-size arrays become tensors (0/1 flags one byte each), C's `/` and `%` become the new
+  built-ins `quot` / `rem`, exact divisions become shifts, and an outermost loop whose iterations are independent
+  becomes `parallel for` (own items, own variables, whole-number sums / maxima / minima only). Measured here
+  (2 cores): sieve 24 ms (gcc 26–28), matmul 1.2–2.1 ms (gcc 4.8–5.0), collatz 32–35 ms (gcc 76–77).
+  docs/C.md has the table and the rules; tests/test_convert_speed.py checks them.
+- Fortran conversion: lower bounds (`a(0:n)`, `b(-2:2)`), typed function results (`integer function f`,
+  `real(8) function g`, `integer(8) function h`), whole-number `/` as `quot`, `mod` as `rem`.
+- `@native("unchecked")`: the checks of `"fast"` removed without fast-math.
+- `@native("fast")` and other options on a function the native compiler cannot take now run (the decorator
+  returned the string before: "'str' object is not callable").
+- `zeros(n, dtype=int)` works in `apsi run --python` too.
 - Soak, leak and fuzz tests (tests/test_soak_fuzz.py): a native program churning objects, dicts, strings,
   tensors and closures 160,000 times grows by 0.2 MB (measured here); valgrind finds no invalid read, write or
   free; 600 mutated programs never crash the parser or checker; mutated JSX, Fortran and C++ get a clean error
