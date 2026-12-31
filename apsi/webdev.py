@@ -8,8 +8,9 @@ and an Apsi program's functions as its API on the same port, so the browser need
 
 What it does for each kind of front-end:
 - a built app (Vite, Next export, CRA, Angular): point it at the build folder (dist/, out/, build/) with --spa;
-- JSX without a build step: write <script type="text/babel" src="app.jsx"> in index.html (Babel standalone from a
-  CDN turns it into JavaScript in the browser); .jsx, .tsx, .mjs, .ts are served as JavaScript;
+- JSX without a build step: <script src="app.jsx"> (or type="text/babel" as for Babel standalone): Apsi turns
+  the JSX into JavaScript as it serves it (apsi/jsx.py: no Babel, no CDN, works offline); inline text/babel
+  scripts too; .mjs and .ts are served as JavaScript;
 - a page that calls Apsi: fetch("/api/total", {method: "POST", body: JSON.stringify({args: [2, 3]})}).
 
 The same safety as the rest of Apsi's server: no path leaves the folder, the API program runs under the permissions
@@ -81,6 +82,36 @@ class Site:
         return None, 404
 
 
+_JSX = {}
+
+
+def _jsx_cached(path, data):
+    from .jsx import transform
+    key = (path, os.path.getmtime(path), len(data))
+    if key not in _JSX:
+        _JSX[key] = transform(data.decode("utf-8")).encode("utf-8")
+    return _JSX[key]
+
+
+def _no_babel(html):
+    """a page written for Babel standalone (type="text/babel") runs without it: the .jsx it loads comes turned
+    into JavaScript, inline JSX is turned here, and the Babel script from a CDN is not needed"""
+    import re
+    if b"text/babel" not in html:
+        return html
+    from .jsx import transform
+    text = html.decode("utf-8", "replace")
+    text = re.sub(r'<script[^>]*src="[^"]*babel(?:\.min)?\.js"[^>]*>\s*</script>\s*', "", text, flags=re.I)
+
+    def inline(m):
+        attrs, body = m.group(1), m.group(2)
+        kind = "module" if 'data-type="module"' in attrs else "text/javascript"
+        attrs = re.sub(r'type="text/babel"', f'type="{kind}"', attrs)
+        return f"<script{attrs}>{transform(body) if body.strip() else body}</script>"
+    text = re.sub(r"<script([^>]*type=\"text/babel\"[^>]*)>(.*?)</script>", inline, text, flags=re.S | re.I)
+    return text.encode("utf-8")
+
+
 def make_handler(site):
     class Handler(BaseHTTPRequestHandler):
         server_version = "Apsi-web"
@@ -118,6 +149,15 @@ def make_handler(site):
             with open(full, "rb") as fh:
                 data = fh.read()
             ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+            low = full.lower()
+            if low.endswith((".jsx", ".tsx")):                  # JSX turned into JavaScript here (no Babel)
+                try:
+                    data = _jsx_cached(full, data)
+                except Exception as e:                           # noqa: BLE001 - shown in the browser's console
+                    msg = f"console.error({json.dumps(f'{os.path.basename(full)}: {e}')});"
+                    return self._send(200, msg.encode(), "text/javascript; charset=utf-8")
+            if ctype == "text/html":
+                data = _no_babel(data)
             if site.reload and ctype == "text/html":            # the page reloads when a file changes
                 i = data.lower().rfind(b"</body>")
                 data = data[:i] + RELOAD_JS + data[i:] if i >= 0 else data + RELOAD_JS

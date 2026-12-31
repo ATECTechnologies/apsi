@@ -308,6 +308,10 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `apsi web` turns JSX into JavaScript itself as it serves .jsx / .tsx (apsi/jsx.py: elements, fragments,
+  spreads, member tags, entities, the `@jsx` pragma; strings, comments and regular expressions left alone), and a
+  page written for Babel standalone runs without it (its CDN script is dropped, inline text/babel scripts are
+  turned): no build step, no CDN, works offline. The output runs under Node and builds the expected tree.
 - `apsi convert program.cpp`: C++ into Apsi: functions (typed, so native builds make machine code of them),
   structs and classes with constructors, initializer lists and methods, std::vector / map / pair / string,
   references a function changes (given back and assigned at the call), range-for, for loops over a range as
