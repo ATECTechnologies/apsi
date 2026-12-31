@@ -308,6 +308,12 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `apsi convert program.cpp`: C++ into Apsi: functions (typed, so native builds make machine code of them),
+  structs and classes with constructors, initializer lists and methods, std::vector / map / pair / string,
+  references a function changes (given back and assigned at the call), range-for, for loops over a range as
+  `for i in range`, switch, ternaries, casts, cout / cerr / cin / printf, <cmath> and <algorithm>'s common
+  functions; `%` and `/` of a counter that never goes negative stay plain operators. Templates, pointers,
+  inheritance, operator overloading and goto are refused with the line (`cload("lib.cpp")` calls such code instead).
 - `apsi convert solver.f90` (and fixed-form `.f` / `.for`): Fortran into Apsi: programs, modules, functions and
   subroutines (arguments they change are given back and assigned at the call), arrays of any rank from 1, sections,
   do / do while / exit / cycle, if chains, select case, Fortran's integer division and mod, about forty intrinsics.

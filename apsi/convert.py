@@ -2176,8 +2176,48 @@ def cmd_convert_fortran(args, paths):
     return rc
 
 
+_CXX = (".cpp", ".cc", ".cxx", ".c++")
+
+
+def cmd_convert_cxx(args, paths):
+    """apsi convert program.cpp: C++ into Apsi (cxxconvert.py)"""
+    from .cxxconvert import convert_cxx, CxxError
+    rc = 0
+    for p in paths:
+        out = args.output if args.output and len(paths) == 1 else os.path.splitext(p)[0] + ".apsi"
+        try:
+            text = convert_cxx(p)
+        except CxxError as e:
+            print(f"✗ {p}: {e}", file=sys.stderr)
+            print("  (code that must stay C++ can be called instead: cload(\"lib.cpp\") with extern \"C\" "
+                  "functions, in apsi run)", file=sys.stderr)
+            rc = 1
+            continue
+        if args.stdout:
+            sys.stdout.write(text)
+            continue
+        if os.path.exists(out) and not args.force and not _made_by_convert(out):
+            print(f"✗ {out} exists and was not made by apsi convert (--force to overwrite)", file=sys.stderr)
+            rc = 1
+            continue
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        print(f"✓ {p} → {out}")
+        if not args.no_check:
+            for msg in _check(text, out):
+                print("  " + msg.replace("\n", "\n  "), file=sys.stderr)
+                rc = 1
+    return rc
+
+
 def cmd_convert(args):
     paths = list(args.paths)
+    xs = [p for p in paths if p.lower().endswith(_CXX)]
+    if xs:
+        if len(xs) != len(paths):
+            print("convert C++ files and other files in separate commands", file=sys.stderr)
+            return 2
+        return cmd_convert_cxx(args, xs)
     fs = [p for p in paths if p.lower().endswith(_FORTRAN)]
     if fs:
         if len(fs) != len(paths):

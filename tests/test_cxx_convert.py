@@ -1,0 +1,45 @@
+"""apsi convert for C++: functions, structs with constructors and methods, vectors, maps, references a function
+changes (given back), range-for, switch, printf and cout; the programs of tests/cxx_corpus give their .expected
+output in apsi run and a native build. What it cannot say is refused with the line."""
+import glob
+import os
+import subprocess
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CORPUS = sorted(glob.glob(os.path.join(ROOT, "tests", "cxx_corpus", "*.cpp")))
+
+
+def _apsi(*a, cwd=None):
+    return subprocess.run([sys.executable, "-m", "apsi", *a], cwd=cwd or ROOT, capture_output=True, text=True,
+                          timeout=900, env=dict(os.environ, PYTHONPATH=ROOT))
+
+
+@pytest.mark.parametrize("src", CORPUS, ids=[os.path.basename(p) for p in CORPUS])
+def test_corpus(src, tmp_path):
+    want = open(os.path.splitext(src)[0] + ".expected").read()
+    dst = tmp_path / (os.path.splitext(os.path.basename(src))[0] + ".apsi")
+    c = _apsi("convert", src, "-o", str(dst), "--force")
+    assert c.returncode == 0, c.stdout + c.stderr
+    r = _apsi("run", "--python", str(dst))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == want
+    b = _apsi("build", "--native", str(dst), "-o", str(tmp_path / "out"))
+    assert b.returncode == 0, b.stderr[-2000:]
+    n = subprocess.run([str(tmp_path / "out" / dst.stem)], capture_output=True, text=True, timeout=120)
+    assert n.stdout == want, n.stderr
+
+
+@pytest.mark.parametrize("body,why", [
+    ("template <typename T> T id(T x) { return x; }\n", "templates"),
+    ("int main() { int* p = 0; return 0; }\n", "pointers"),
+    ("struct A {}; struct B : A {};\n", "inheritance"),
+    ("int main() { goto end; end: return 0; }\n", "goto"),
+])
+def test_refused_with_the_line(body, why, tmp_path):
+    f = tmp_path / "x.cpp"
+    f.write_text(body)
+    r = _apsi("convert", str(f), "--stdout")
+    assert r.returncode != 0 and why in r.stderr and "line" in r.stderr, r.stderr
