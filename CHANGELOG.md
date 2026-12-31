@@ -308,6 +308,12 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `apsi convert solver.f90` (and fixed-form `.f` / `.for`): Fortran into Apsi: programs, modules, functions and
+  subroutines (arguments they change are given back and assigned at the call), arrays of any rank from 1, sections,
+  do / do while / exit / cycle, if chains, select case, Fortran's integer division and mod, about forty intrinsics.
+  goto, common, equivalence, pointers, derived types and I/O units other than the screen are refused with the line.
+  `tests/fortran_corpus`: four programs, the same output in `apsi run` and native. `cload("lib.f90")` in `apsi run`
+  builds a Fortran file with gfortran / flang / ifx when one is installed (procedures with `bind(C)`).
 - `apsi build` with no file builds the project's programs (`[project] main` and `[build] programs`) into
   `dist/NAME/`; `apsi build FOLDER` builds every program of the folder (the files nothing else in it uses) into
   `FOLDER-build/`: one new folder, nothing written among the sources. (`apsi convert FOLDER` already writes a new

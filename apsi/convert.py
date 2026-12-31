@@ -2144,8 +2144,46 @@ def cmd_convert_c(args, paths):
     return rc
 
 
+_FORTRAN = (".f90", ".f95", ".f03", ".f08", ".f", ".for", ".f77", ".ftn")
+
+
+def cmd_convert_fortran(args, paths):
+    """apsi convert solver.f90: Fortran into Apsi (fconvert.py)"""
+    from .fconvert import convert_fortran, FortranError
+    rc = 0
+    for p in paths:
+        out = args.output if args.output and len(paths) == 1 else os.path.splitext(p)[0] + ".apsi"
+        try:
+            text = convert_fortran(p)
+        except FortranError as e:
+            print(f"✗ {p}: {e}", file=sys.stderr)
+            rc = 1
+            continue
+        if args.stdout:
+            sys.stdout.write(text)
+            continue
+        if os.path.exists(out) and not args.force and not _made_by_convert(out):
+            print(f"✗ {out} exists and was not made by apsi convert (--force to overwrite)", file=sys.stderr)
+            rc = 1
+            continue
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        print(f"✓ {p} → {out}")
+        if not args.no_check:
+            for msg in _check(text, out):
+                print("  " + msg.replace("\n", "\n  "), file=sys.stderr)
+                rc = 1
+    return rc
+
+
 def cmd_convert(args):
     paths = list(args.paths)
+    fs = [p for p in paths if p.lower().endswith(_FORTRAN)]
+    if fs:
+        if len(fs) != len(paths):
+            print("convert Fortran files and other files in separate commands", file=sys.stderr)
+            return 2
+        return cmd_convert_fortran(args, fs)
     cs = [p for p in paths if p.lower().endswith(".c")]
     if cs:
         if len(cs) != len(paths):
@@ -2382,7 +2420,8 @@ def _plan(jobs, only, excl, reason="named"):
 def add_parser(sub):
     p = sub.add_parser("convert", help="translate Python files, Jupyter notebooks or folders (numpy, math, torch, … "
                                        "mapped), or C files, into Apsi")
-    p.add_argument("paths", nargs="+", help=".py or .ipynb files, or folders; or .c files (C into Apsi)")
+    p.add_argument("paths", nargs="+", help=".py or .ipynb files, or folders; or .c files (C into Apsi), or Fortran "
+                                            "(.f90, .f95, .f03, .f, .for)")
     p.add_argument("-o", "--output", help="output file or folder (default: a file next to it; a folder becomes a new "
                                           "folder NAME-apsi beside it, with its other files)")
     p.add_argument("--in-place", action="store_true", help="a folder: write the .apsi files next to the .py files")

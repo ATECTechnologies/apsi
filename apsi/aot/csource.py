@@ -11,6 +11,7 @@ import sys
 
 C_SUFFIXES = (".c",)
 CXX_SUFFIXES = (".cc", ".cpp", ".cxx", ".c++")
+FORTRAN_SUFFIXES = (".f90", ".f95", ".f03", ".f08", ".f", ".for")   # (cload in apsi run: a Fortran compiler)
 SOURCE_SUFFIXES = C_SUFFIXES + CXX_SUFFIXES
 
 
@@ -64,6 +65,24 @@ def compile_shared(src, cache_dir=None):
     src = os.path.abspath(src)
     if not os.path.isfile(src):
         raise FileNotFoundError(src)
+    if src.lower().endswith(FORTRAN_SUFFIXES):              # Fortran: the procedures with bind(C) names
+        fc = shutil.which("gfortran") or shutil.which("flang-new") or shutil.which("flang") or shutil.which("ifx")
+        if not fc:
+            raise RuntimeError("cload of a Fortran file needs a Fortran compiler (gfortran, flang or ifx); or "
+                               "apsi convert it into Apsi")
+        with open(src, "rb") as fh:
+            key = hashlib.sha256(fh.read() + fc.encode() + b"v1").hexdigest()[:24]
+        cache_dir = cache_dir or os.path.join(os.path.expanduser("~"), ".apsi", "cache", "c")
+        os.makedirs(cache_dir, exist_ok=True)
+        out = os.path.join(cache_dir, f"{os.path.splitext(os.path.basename(src))[0]}-{key}{lib_suffix()}")
+        if os.path.isfile(out):
+            return out
+        cmd = [fc, "-O3", "-shared", src, "-o", out + ".part"] + ([] if os.name == "nt" else ["-fPIC"])
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"compiling {os.path.basename(src)} failed:\n{r.stderr[-3000:]}")
+        os.replace(out + ".part", out)
+        return out
     cc = find()
     cxx = src.lower().endswith(CXX_SUFFIXES)
     tool = cxx_of(cc) if cxx else cc

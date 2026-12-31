@@ -335,8 +335,8 @@ def install(interp):
 
     def cload(path):
         _need(interp, "ffi", f"cload(\"{path}\")")
-        from .aot.csource import is_source, compile_shared
-        if is_source(path):                    # a C / C++ source file: built once with Apsi's toolchain
+        from .aot.csource import is_source, compile_shared, FORTRAN_SUFFIXES
+        if is_source(path) or str(path).lower().endswith(FORTRAN_SUFFIXES):   # a C / C++ / Fortran source: built once
             src = path if os.path.isabs(path) else os.path.join(interp.dir_stack[-1], path)
             from .anxld.inproc import usable
             if src.lower().endswith(".c") and usable():
