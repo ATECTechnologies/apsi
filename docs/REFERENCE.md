@@ -2010,6 +2010,7 @@ Every command takes `--help` (`apsi help run` works too).
 | `apsi init` | turn the current (or given) folder into an Apsi project |
 | `apsi task` | list or run the [tasks] of apsi.toml |
 | `apsi eval` | evaluate code from the command line and print the result |
+| `apsi play` | run a game and start it again when its code or assets change (hot reload; window, borderless or full screen) |
 | `apsi watch` | re-run a program, tests or the checker whenever files change |
 | `apsi bench` | time a program over several runs (output suppressed) |
 | `apsi doc` | documentation for built-ins and modules (apsi doc nn, apsi doc sqrt) |

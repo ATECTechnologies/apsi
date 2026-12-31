@@ -115,6 +115,7 @@ apsi run [FILE] [ARGS]        check, then run (default: the project's main file)
 apsi check [PATHS]            check files or folders without running them
 apsi test [PATHS]             run every test "..." block
 apsi fmt [PATHS]              format code (--check for CI)
+apsi play GAME [--fullscreen] a game that restarts when its code or assets change
 apsi watch [PATHS]            re-run, re-test or re-check on every save
 apsi bench FILE               time a program over several runs
 apsi build FILE               make an executable: app.exe (Windows) / app (Linux); --standalone, --allow-…

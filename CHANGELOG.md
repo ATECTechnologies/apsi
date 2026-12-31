@@ -308,6 +308,10 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `apsi play GAME`: the game starts again when its code or assets (images, sounds, models) change; a change that
+  fails the checker leaves it running and prints why; `--window`, `--borderless`, `--fullscreen` (APSI_WINDOW,
+  read by every window). `gfx.window(borderless=true)`; full screen and frameless windows on Linux (X11) too, as on
+  Windows. VS Code: Play Game, Play Game in a Borderless Window, Play Game Full Screen. `sys.sleep(seconds)`.
 - `use canvas`: 2D drawing without writing a shader (boxes with round corners, circles, ellipses, lines, polylines,
   polygons of any shape, images with a source part, tint and turn, text, transforms), smooth edges, one draw call a
   frame (more than three images: passes); its stages come compiled (`tools/build_canvas.py`, checked in sync).

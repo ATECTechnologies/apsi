@@ -563,6 +563,13 @@ function activate(context) {
     const f = await activeFile(uri);
     if (f) runInTerminal(["watch", f, ...(extraArgs().length ? ["--", ...extraArgs()] : [])], { name: "Apsi Watch", cwd: folderOf(f), keep: true });
   });
+  for (const [id, mode] of [["apsi.play", null], ["apsi.playBorderless", "--borderless"], ["apsi.playFullscreen", "--fullscreen"]]) {
+    reg(id, async (uri) => {
+      const f = await activeFile(uri);
+      if (f) runInTerminal(["play", f, ...(mode ? [mode] : []), ...(extraArgs().length ? ["--", ...extraArgs()] : [])],
+                           { name: "Apsi Play", cwd: folderOf(f), keep: true });
+    });
+  }
   reg("apsi.bench", async (uri) => {
     const f = await activeFile(uri);
     if (f) runInTerminal(["bench", f, ...extraArgs()], { cwd: folderOf(f) });

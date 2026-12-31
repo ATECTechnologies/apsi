@@ -108,6 +108,88 @@ def cmd_watch(args):
         return 0
 
 
+# ---------------------------------------------------------------------------- play
+PLAY_EXTS = (".apsi", ".toml", ".json", ".csv", ".png", ".jpg", ".jpeg", ".bmp", ".wav", ".ogg", ".flac", ".mp3",
+             ".obj", ".gltf", ".glb", ".bin", ".glsl")
+
+
+def _stop(proc, wait=2.0):
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(wait)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def cmd_play(args):
+    """Run a game and start it again whenever its code or assets change. A change that does not pass the checker
+    leaves the running game alone and prints why; the window keeps its mode (--window, --borderless,
+    --fullscreen, read by gfx windows through APSI_WINDOW)."""
+    f = args.file
+    if not f:
+        from .project import project_main
+        _, f = project_main()
+    if not f or not os.path.isfile(f):
+        print("apsi play: give the game's file (apsi play game.apsi)", file=sys.stderr)
+        return 2
+    folder = os.path.dirname(os.path.abspath(f))
+    env = dict(os.environ)
+    if args.mode:
+        env["APSI_WINDOW"] = args.mode
+    extra = list(args.extra or [])
+    if extra[:1] == ["--"]:
+        extra = extra[1:]
+    run = [sys.executable, "-m", "apsi", "run"] + list(args.flags or []) + [f] + extra
+    check = [sys.executable, "-m", "apsi", "check", f]
+    stamp = lambda: time.strftime("%H:%M:%S")                    # noqa: E731
+
+    def start(reason):
+        print(f"[{stamp()}] {reason}: apsi run {os.path.relpath(f)}" + (f" ({args.mode})" if args.mode else ""),
+              flush=True)
+        return subprocess.Popen(run, env=env)
+
+    proc = start("start")
+    before = _snapshot([folder], PLAY_EXTS)
+    ended = False
+    restarts = 0
+    try:
+        while True:
+            time.sleep(args.interval)
+            if proc.poll() is not None and not ended:
+                ended = True
+                print(f"[{stamp()}] the game ended (exit {proc.returncode}); it starts again when a file changes "
+                      f"(Ctrl+C to stop)", flush=True)
+                if args.once:
+                    return proc.returncode
+            now = _snapshot([folder], PLAY_EXTS)
+            if now == before:
+                continue
+            time.sleep(0.05)                                     # (an editor still writing)
+            now = _snapshot([folder], PLAY_EXTS)
+            changed = sorted({os.path.relpath(p) for p, _ in set(now.items()) ^ set(before.items())})
+            before = now
+            if any(c.endswith(".apsi") for c in changed):
+                r = subprocess.run(check, env=env, capture_output=True, text=True)
+                if r.returncode != 0:
+                    print(f"[{stamp()}] not reloaded, the change does not pass the checker:\n" +
+                          (r.stdout + r.stderr).strip(), flush=True)
+                    continue
+            _stop(proc)
+            restarts += 1
+            proc = start("changed " + ", ".join(changed[:3]) + (" …" if len(changed) > 3 else ""))
+            ended = False
+            if args.max_restarts and restarts >= args.max_restarts:
+                proc.wait()
+                return proc.returncode
+    except KeyboardInterrupt:
+        _stop(proc)
+        print()
+        return 0
+
+
 # ---------------------------------------------------------------------------- bench
 def _fmt_t(s):
     if s < 1e-3:

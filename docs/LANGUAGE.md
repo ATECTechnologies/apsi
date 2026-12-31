@@ -1544,6 +1544,7 @@ A mistyped command prints suggestions ("did you mean: test").
 | `apsi run [FILE] [ARGS…]` | check, then run. Without FILE: the project's `main`. `-` reads the program from stdin. Options: `--no-check`, `--time`, `-w/--watch`, `--native` (machine code for every function that allows it), `--threads N`, `--engine compile\|interp`, security flags |
 | `apsi eval CODE…` | evaluate code; the value of a final expression is printed. `;` or `\n` separate statements |
 | `apsi repl` | interactive REPL (chapter 23) |
+| `apsi play [FILE] [--window\|--borderless\|--fullscreen] [--flag F] [-- ARGS]` | run a game and start it again when its code or assets change; a change that fails the checker leaves the game running and prints why; the window mode reaches every `gfx.window` (APSI_WINDOW) |
 | `apsi watch [PATHS…] [--do run\|test\|check] [--ext .apsi,.csv] [--interval S] [--no-clear] [-- FLAGS]` | re-run whenever a watched file changes |
 | `apsi bench FILE [-n RUNS] [--warmup N]` | best / median / mean ± sd / worst over several runs (output suppressed) |
 | `apsi build FILE [-o DIR] [--name N] [--allow-…] [--standalone] [--include PKG] [--add PATH] [--windowed]` | make an executable — see *Executables and the compile cache* below |

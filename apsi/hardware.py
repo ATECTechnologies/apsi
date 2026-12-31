@@ -522,4 +522,12 @@ def module():
         return Record(**i)
     return {"hardware": hardware, "gpu_available": gpu_available, "to_gpu": to_gpu,
             "to_cpu": to_cpu, "cpu_threads": lambda: os.cpu_count(), "device": device,
-            "to_device": to_device, "gpu_info": gpu_info}
+            "to_device": to_device, "gpu_info": gpu_info, "sleep": _sleep}
+
+
+def _sleep(seconds):
+    import time
+    s = float(seconds)
+    if s > 0:
+        time.sleep(s)
+

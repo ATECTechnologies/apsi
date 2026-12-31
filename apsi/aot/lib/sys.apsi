@@ -12,3 +12,6 @@ let gpu_available = __builtin("gpu_available")
 let gpu_info = __builtin("__gpu_info")
 let to_gpu = __builtin("to_gpu")
 let to_cpu = __builtin("to_cpu")
+fn sleep(seconds):
+    if float(seconds) > 0.0:
+        __sleep(float(seconds))

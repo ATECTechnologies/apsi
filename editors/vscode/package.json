@@ -183,6 +183,22 @@
         "icon": "$(eye)"
       },
       {
+        "command": "apsi.play",
+        "title": "Play Game (restarts on save)",
+        "category": "Apsi",
+        "icon": "$(game)"
+      },
+      {
+        "command": "apsi.playBorderless",
+        "title": "Play Game in a Borderless Window",
+        "category": "Apsi"
+      },
+      {
+        "command": "apsi.playFullscreen",
+        "title": "Play Game Full Screen",
+        "category": "Apsi"
+      },
+      {
         "command": "apsi.bench",
         "title": "Benchmark File",
         "category": "Apsi"

@@ -46,7 +46,7 @@ static const GKey gkeys[] = {
 #define GKEYS (sizeof gkeys / sizeof gkeys[0])
 
 typedef struct {
-    int used, closed, w, h, vsync, fullscreen;
+    int used, closed, w, h, vsync, fullscreen, borderless;
     int saved[4];                                         /* the window's place and size before full screen */
     unsigned char down[GKEYS], pressed[GKEYS], released[GKEYS];
     double mx, my, wheel;
@@ -188,6 +188,16 @@ static int gwin_create(GWin *g, const char *title, int w, int h) {
     MultiByteToWideChar(CP_UTF8, 0, title, -1, wt, 256);
     DWORD style = WS_OVERLAPPEDWINDOW;
     int x = CW_USEDEFAULT, y = CW_USEDEFAULT, ww = r.right - r.left, wh = r.bottom - r.top;
+    if (g->borderless && !g->fullscreen) {            /* a window with no frame, centred on the primary screen */
+        HMODULE u = LoadLibraryA("user32.dll");
+        typedef int (*Metric)(int);
+        Metric gsm = u ? (Metric)GetProcAddress(u, "GetSystemMetrics") : NULL;
+        style = 0x80000000L;                           /* WS_POPUP */
+        ww = w; wh = h;
+        x = gsm ? (gsm(0) - w) / 2 : 0; y = gsm ? (gsm(1) - h) / 2 : 0;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+    }
     if (g->fullscreen) {                               /* borderless over the whole primary screen: every pixel of it
                                                           (1920 x 1080 on a 1080p screen), no frame, no taskbar */
         HMODULE u = LoadLibraryA("user32.dll");
@@ -263,6 +273,7 @@ static struct {
     int (*DestroyWindow)(void *, unsigned long);
     int (*CloseDisplay)(void *);
     int (*Flush)(void *);
+    int (*ChangeProperty)(void *, unsigned long, unsigned long, unsigned long, int, int, const unsigned char *, int);
 } X;
 
 static int x11_load(void) {
@@ -275,6 +286,7 @@ static int x11_load(void) {
     XL(MapWindow) XL(StoreName) XL(InternAtom) XL(SetWMProtocols) XL(Pending) XL(EventsQueued) XL(NextEvent) XL(LookupKeysym)
     XL(DestroyWindow) XL(CloseDisplay) XL(Flush)
 #undef XL
+    *(void **)&X.ChangeProperty = dlsym(X.lib, "XChangeProperty");     /* (optional: frameless / full screen) */
     return 1;
 }
 
@@ -289,6 +301,15 @@ static int gwin_create(GWin *g, const char *title, int w, int h) {
     X.StoreName(d, win, title);
     g->wm_delete = X.InternAtom(d, "WM_DELETE_WINDOW", 0);
     X.SetWMProtocols(d, win, &g->wm_delete, 1);
+    if (X.ChangeProperty && g->borderless) {           /* no frame: the Motif hints every window manager reads */
+        long hints[5] = {2 /* decorations given */, 0, 0 /* none */, 0, 0};
+        unsigned long a = X.InternAtom(d, "_MOTIF_WM_HINTS", 0);
+        X.ChangeProperty(d, win, a, a, 32, 0 /* PropModeReplace */, (const unsigned char *)hints, 5);
+    }
+    if (X.ChangeProperty && g->fullscreen) {           /* the whole screen (EWMH), asked for before the window shows */
+        unsigned long st = X.InternAtom(d, "_NET_WM_STATE", 0), fs = X.InternAtom(d, "_NET_WM_STATE_FULLSCREEN", 0);
+        X.ChangeProperty(d, win, st, 4 /* XA_ATOM */, 32, 0, (const unsigned char *)&fs, 1);
+    }
     X.MapWindow(d, win);
     X.Flush(d);
     g->dpy = d; g->xwin = win; g->w = w; g->h = h;
@@ -481,6 +502,11 @@ int apsi_win_open(const char *title, int w, int h, int vsync) {
     memset(g, 0, sizeof *g);
     g->vsync = vsync & 1;
     g->fullscreen = (vsync & 2) != 0;                  /* (bit 1: the whole screen, borderless, at its own pixels) */
+    g->borderless = (vsync & 4) != 0;                  /* (bit 2: a window with no frame) */
+    const char *mode = getenv("APSI_WINDOW");          /* apsi play --window / --borderless / --fullscreen */
+    if (mode && !strcmp(mode, "fullscreen")) { g->fullscreen = 1; g->borderless = 0; }
+    else if (mode && !strcmp(mode, "borderless")) { g->fullscreen = 0; g->borderless = 1; }
+    else if (mode && !strcmp(mode, "window")) { g->fullscreen = 0; g->borderless = 0; }
     if (!gwin_create(g, title, w, h)) { gwin_destroy(g); return -1; }
     VkBool32 ok = 0;
     vkGetPhysicalDeviceSurfaceSupportKHR(vk_phys, (uint32_t)vk_gfam, g->surface, &ok);
