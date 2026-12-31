@@ -290,6 +290,8 @@ fn _bytes_of_codes(q):
     if info[0] == 8 and str(q.codes.dtype) == "uint8":
         return (q.codes, false)                       # (one byte a code already: written as it is, in its shape)
     var c = reshape(tensor(q.codes, "float64"), -1)
+    if str(q.codes.dtype) == "uint8" and info[1] == "int":
+        c = where(c >= 128.0, c - 256.0, c)          # (one-byte codes: two's complement, -3 is 253)
     if info[1] == "int":
         let m = 2.0 ** info[0]
         c = where(c < 0, c + m, c)
