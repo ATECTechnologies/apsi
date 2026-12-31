@@ -120,7 +120,17 @@ def test_2d_light_with_soft_shadows_from_a_distance_field():
                                      "open side lit true", "soft penumbra true"]
 
 
-@pytest.mark.parametrize("prog", ["triangle", "shadow", "texture", "zfight", "m3d", "light2d", "aa", "fxaa", "mesh"])
+def test_fog_tone_mapping_post_effects_and_particles():
+    """height fog against a numeric integral, filmic tone mapping, motion blur, god rays, TAA, bloom, particles"""
+    r = run(os.path.join(HERE, "effects.apsi"))
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.splitlines()
+    assert len(lines) == 11 and not any("false" in ln for ln in lines), r.stdout
+    assert "height 4.95 100" in lines and "expired 0" in lines and "quads (3000, 10)" in lines
+
+
+@pytest.mark.parametrize("prog", ["triangle", "shadow", "texture", "zfight", "m3d", "light2d", "aa", "fxaa", "mesh",
+                                  "effects"])
 def test_compiled_programs_draw_the_same(tmp_path, prog):
     """apsi build --native: the C runtime reads each binding from Apsi's SPIR-V; same output as apsi run"""
     want = run(os.path.join(HERE, f"{prog}.apsi"))

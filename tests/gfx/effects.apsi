@@ -1,0 +1,117 @@
+use gfx
+use geometry
+# the post effects and fog of the shader library, each checked against what it should give
+
+@vertex
+fn vs_full(pos: Vec2):
+    return (vec4(pos, 0.5, 1.0), pos * 0.5 + vec2(0.5))
+
+@fragment
+fn fs_fog(uv: Vec2) -> Vec4:
+    let low = height_fog(vec3(1.0), vec3(0.0), vec3(0.0, 1.0, 0.0), vec3(10.0, 0.0, 0.0), 0.1, 0.5)
+    let high = height_fog(vec3(1.0), vec3(0.0), vec3(0.0, 1.0, 0.0), vec3(10.0, 4.0, 0.0), 0.1, 0.5)
+    let flat = height_fog(vec3(1.0), vec3(0.0), vec3(0.0, 2.0, 0.0), vec3(10.0, 2.0, 0.0), 0.1, 0.5)
+    return vec4(low.x, high.x, flat.x, fog(vec3(1.0), vec3(0.0), 10.0, 0.1).x)
+
+@fragment
+fn fs_tone(uv: Vec2) -> Vec4:
+    return vec4(filmic(vec3(0.0)).x, filmic(vec3(0.18)).x, filmic(vec3(1.0)).x, filmic(vec3(100.0)).x)
+
+@fragment
+fn fs_blur(uv: Vec2, picture: Texture) -> Vec4:
+    return vec4(motion_blur(picture, uv, vec2(0.25, 0.0)), 1.0)
+
+@fragment
+fn fs_rays(uv: Vec2, picture: Texture) -> Vec4:
+    return vec4(god_rays(picture, uv, vec2(0.5, 0.5), 0.5, 0.95, 0.05), 1.0)
+
+@fragment
+fn fs_taa(uv: Vec2, current: Texture, history: Texture) -> Vec4:
+    return vec4(taa(current, history, uv, uv, vec2(1.0 / 32.0), 0.9), 1.0)
+
+@fragment
+fn fs_glow(uv: Vec2, picture: Texture) -> Vec4:
+    let c = sample_lod(picture, uv, 0.0).xyz
+    let g = blur9(picture, uv, vec2(1.0 / 32.0, 0.0))
+    return vec4(bloom(c, bright_pass(g, 0.05), 1.0), particle_fade(uv.x, 1.0))
+
+let full = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+fn near(a, b, tol) = abs(float(a) - float(b)) < tol
+
+# fog: the exact integral of density * exp(-falloff * y) along the ray, against a sum of 20,000 small steps
+let f = gfx.draw(vs_full, fs_fog, full, {}, 4, 4)
+fn fog_sum(y0, y1, dist):
+    var s = 0.0
+    for i in range(20000):
+        let y = y0 + (y1 - y0) * (i + 0.5) / 20000.0
+        s += 0.1 * exp(-0.5 * y) * dist / 20000.0
+    return exp(-s)
+print("fog low", near(f[1, 1, 0], fog_sum(1.0, 0.0, sqrt(101.0)), 0.001), "high", near(f[1, 1, 1], fog_sum(1.0, 4.0, sqrt(109.0)), 0.001),
+      "level", near(f[1, 1, 2], exp(-0.1 * exp(-1.0) * 10.0), 0.001), "thinner up high", f[1, 1, 1] > f[1, 1, 0],
+      "plain", near(f[1, 1, 3], exp(-1.0), 0.001))
+
+let t = gfx.draw(vs_full, fs_tone, full, {}, 4, 4)
+print("filmic black", near(t[1, 1, 0], 0.0, 0.001), "rising", t[1, 1, 1] < t[1, 1, 2] and t[1, 1, 2] < t[1, 1, 3],
+      "white", near(t[1, 1, 3], 1.0, 0.001))
+
+# motion blur: one bright column, moved a quarter of the picture this frame: spread over 8 columns, light kept
+var col = zeros(32, 32, 4)
+for y in range(32):
+    col[y, 16, 0] = 1.0
+    col[y, 16, 3] = 1.0
+let pic = gfx.texture(col, mipmaps=false)
+let mb = gfx.draw(vs_full, fs_blur, full, {"picture": pic}, 32, 32)
+var total = 0.0
+var lit = 0
+for x in range(32):
+    total += float(mb[8, x, 0])
+    if mb[8, x, 0] > 0.01:
+        lit += 1
+print("motion blur spread", lit >= 6 and lit <= 10, "light kept", near(total, 1.0, 0.05), "peak lower", mb[8, 16, 0] < 0.5)
+
+# god rays on an all-bright picture: weight * (1 + decay + ... + decay^31)
+let white = gfx.texture(ones(32, 32, 4), mipmaps=false)
+let gr = gfx.draw(vs_full, fs_rays, full, {"picture": white}, 32, 32)
+print("god rays", near(gr[3, 3, 0], 0.05 * (1.0 - 0.95 ^ 32) / 0.05, 0.002))
+
+# TAA: a flat frame clamps a brighter history to itself (no ghost); a busy neighbourhood keeps the history
+let grey = gfx.texture(ones(32, 32, 4) * 0.5, mipmaps=false)
+let hist = gfx.texture(ones(32, 32, 4), mipmaps=false)
+let a1 = gfx.draw(vs_full, fs_taa, full, {"current": grey, "history": hist}, 32, 32)
+var chk = zeros(32, 32, 4)
+for y in range(32):
+    for x in range(32):
+        chk[y, x, 0] = float((x + y) % 2)
+        chk[y, x, 3] = 1.0
+let h7 = gfx.texture(ones(32, 32, 4) * 0.7, mipmaps=false)
+let a2 = gfx.draw(vs_full, fs_taa, full, {"current": gfx.texture(chk, mipmaps=false), "history": h7}, 32, 32)
+let lo2 = min(float(a2[10, 10, 0]), float(a2[11, 10, 0]))
+let hi2 = max(float(a2[10, 10, 0]), float(a2[11, 10, 0]))
+print("taa no ghost", near(a1[10, 10, 0], 0.5, 0.002), "history kept", near(lo2, 0.63, 0.01) and near(hi2, 0.73, 0.01))
+
+# bloom: a bright spot lights its neighbours, a dark picture stays dark
+var spot = zeros(32, 32, 4)
+spot[16, 16, 0] = 8.0
+let bl = gfx.draw(vs_full, fs_glow, full, {"picture": gfx.texture(spot, mipmaps=false)}, 32, 32)
+print("bloom glow", bl[16, 18, 0] > 0.05, "far dark", bl[16, 2, 0] < 0.001, "fade", bl[3, 0, 3] < 0.1, bl[3, 16, 3] > 0.9)
+
+# particles: thrown up at 10 m/s under 10 m/s^2, a second later 4.95 m up (the step's own integration), gone at 1.5 s
+var ps = geometry.Particles(100, gravity=[0.0, -10.0, 0.0], seed=7)
+print("particles", ps.emit(150, [0.0, 0.0, 0.0], velocity=[0.0, 10.0, 0.0], spread=0.0, life=1.5))
+for i in range(100):
+    ps.step(0.01)
+print("height", round(ps.positions()[0][1], 3), ps.count())
+for i in range(60):
+    ps.step(0.01)
+print("expired", ps.count())
+var sp = geometry.Particles(1000, gravity=[0.0, 0.0, 0.0], seed=3)
+sp.emit(500, [1.0, 2.0, 3.0], velocity=[0.0, 0.0, 0.0], spread=2.0, life=10.0)
+sp.step(1.0)
+var far = 0.0
+var mean = [0.0, 0.0, 0.0]
+for p in sp.positions():
+    far = max(far, sqrt((p[0] - 1.0) ^ 2 + (p[1] - 2.0) ^ 2 + (p[2] - 3.0) ^ 2))
+    for k in range(3):
+        mean[k] = mean[k] + p[k] / 500.0
+print("round spread", far <= 2.0 + 1e-9 and far > 1.8, near(mean[0], 1.0, 0.15) and near(mean[1], 2.0, 0.15) and near(mean[2], 3.0, 0.15))
+print("quads", sp.quads([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).shape)

@@ -18,6 +18,9 @@
 #   geometry.tag(vertices, [values])                more columns on every vertex (a material, an object id)
 #   geometry.checker(size, cells), geometry.noise(size, scale, seed), geometry.bricks(size) -> (color, height),
 #   geometry.sky(width, height, sun)                procedural images (a panorama for gfx.surface + environment())
+#   geometry.Particles(capacity, gravity, drag, seed)   sparks, smoke, rain: emit(count, at, velocity, spread,
+#                                                   life, size, color), step(dt), quads(right, up) -> camera-facing
+#                                                   squares, rows of 10: position (3), uv (2), color (4), age / life
 
 fn _min(a, b) = where(a < b, a, b)
 fn _max(a, b) = where(a > b, a, b)
@@ -311,3 +314,89 @@ fn normal_map(height, strength=4.0):
     let dy = (hh[up] - hh[down]) * (float(strength) * 0.5)      # (rows run down the image; v runs up)
     let l = sqrt(dx * dx + dy * dy + 1.0)
     return stack([(-dx / l) * 0.5 + 0.5, (-dy / l) * 0.5 + 0.5, (1.0 / l) * 0.5 + 0.5, ones(H, W)], axis=2)
+
+
+# ---- particles: kept as plain lists (fast to add and remove), drawn as squares that face the camera
+class Particles:
+    fn __init__(self, capacity=10000, gravity=[0.0, -9.81, 0.0], drag=0.0, seed=1):
+        self.capacity = int(capacity)
+        self.gravity = _v3(gravity)
+        self.drag = float(drag)
+        self.seed = int(seed) & 4294967295
+        if self.seed == 0:
+            self.seed = 1
+        self.p = []                                  # [x, y, z, vx, vy, vz, age, life, size, r, g, b, a] each
+        self.emitted = 0
+
+    fn _rand(self):
+        # xorshift32: the same numbers in apsi run and a native build, 0 <= r < 1
+        var x = self.seed
+        x = bxor(x, x << 13) & 4294967295
+        x = bxor(x, x >> 17)
+        x = bxor(x, x << 5) & 4294967295
+        self.seed = x
+        return float(x) / 4294967296.0
+
+    fn emit(self, count, at, velocity=[0.0, 1.0, 0.0], spread=0.5, life=2.0, size=0.1, color=[1.0, 1.0, 1.0, 1.0], life_spread=0.0):
+        """count new particles at `at`, moving at `velocity` give or take `spread` in every direction"""
+        let a = _v3(at)
+        let v = _v3(velocity)
+        let sp = float(spread)
+        let c = [float(color[0]), float(color[1]), float(color[2]), float(color[3]) if len(color) > 3 else 1.0]
+        var made = 0
+        for i in range(int(count)):
+            if len(self.p) >= self.capacity:
+                break
+            # a direction inside the unit ball (rejection), so the spread is round, not a cube
+            var dx = 1.0
+            var dy = 1.0
+            var dz = 1.0
+            while dx * dx + dy * dy + dz * dz > 1.0:
+                dx = self._rand() * 2.0 - 1.0
+                dy = self._rand() * 2.0 - 1.0
+                dz = self._rand() * 2.0 - 1.0
+            let l = float(life) * (1.0 + float(life_spread) * (self._rand() * 2.0 - 1.0))
+            self.p.append([a[0], a[1], a[2], v[0] + dx * sp, v[1] + dy * sp, v[2] + dz * sp, 0.0, max(l, 0.0001),
+                           float(size), c[0], c[1], c[2], c[3]])
+            made += 1
+        self.emitted += made
+        return made
+
+    fn step(self, dt):
+        """move every particle on by dt seconds (gravity, drag), and forget the ones whose life is over"""
+        let t = float(dt)
+        let g = self.gravity
+        let k = max(0.0, 1.0 - self.drag * t)
+        var keep = []
+        for q in self.p:
+            let age = q[6] + t
+            if age < q[7]:
+                let vx = (q[3] + g[0] * t) * k
+                let vy = (q[4] + g[1] * t) * k
+                let vz = (q[5] + g[2] * t) * k
+                keep.append([q[0] + vx * t, q[1] + vy * t, q[2] + vz * t, vx, vy, vz, age, q[7], q[8], q[9], q[10], q[11], q[12]])
+        self.p = keep
+
+    fn count(self) = len(self.p)
+
+    fn positions(self):
+        return [[q[0], q[1], q[2]] for q in self.p]
+
+    fn quads(self, right=[1.0, 0.0, 0.0], up=[0.0, 1.0, 0.0]):
+        """two triangles per particle facing the camera (right and up: the camera's axes, e.g. the first two rows
+        of the view matrix); rows of 10 floats: position, uv, color, age / life (for particle_fade)"""
+        let r = _v3(right)
+        let u = _v3(up)
+        var rows = []
+        for q in self.p:
+            let h = q[8] * 0.5
+            let f = q[6] / q[7]
+            var corners = []
+            for c in [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]:
+                corners.append([q[0] + (r[0] * c[0] + u[0] * c[1]) * h, q[1] + (r[1] * c[0] + u[1] * c[1]) * h,
+                                q[2] + (r[2] * c[0] + u[2] * c[1]) * h, c[0] * 0.5 + 0.5, c[1] * 0.5 + 0.5,
+                                q[9], q[10], q[11], q[12], f])
+            rows = rows + [corners[0], corners[1], corners[2], corners[0], corners[2], corners[3]]
+        if len(rows) == 0:
+            return zeros(0, 10)
+        return tensor(rows)

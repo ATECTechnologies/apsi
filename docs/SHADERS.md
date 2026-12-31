@@ -87,13 +87,14 @@ written by Apsi but not yet run through dxc, Metal or a browser here.
 
 | Area | Functions |
 |---|---|
-| Simple lighting | `lambert`, `blinn_phong`, `attenuation`, `spot`, `rim`, `fog` |
+| Simple lighting | `lambert`, `blinn_phong`, `attenuation`, `spot`, `rim`, `fog`, `height_fog` (thinner up high, integrated exactly along the ray) |
 | PBR (Cook-Torrance) | `pbr`, `distribution_ggx`, `geometry_smith`, `fresnel_schlick`, `fresnel_schlick_roughness`, `ambient_ibl` |
 | Shadows | `shadow_hard`, `shadow_pcf` (5 x 5 filtered, soft edges), `shadow_pcss` (penumbra by blocker distance) |
-| HDR and color | `exposure`, `reinhard`, `aces`, `linear_to_srgb`, `srgb_to_linear`, `luminance` |
+| HDR and color | `exposure`, `reinhard`, `aces`, `filmic` (Hable), `linear_to_srgb`, `srgb_to_linear`, `luminance` |
 | Surfaces | `normal_from_map`, `surface_normal` (normal map + tangent), `to_tangent`, `parallax` (occlusion mapping), `triplanar` |
 | Environment | `equirect_uv`, `environment` (image-based light from a panorama: blurry reflections by roughness) |
-| Post passes | `fxaa`, `bright_pass`, `blur9` (separable Gaussian), `vignette`, `chromatic` |
+| Post passes | `fxaa`, `bright_pass`, `blur9` (separable Gaussian), `bloom`, `vignette`, `chromatic`, `god_rays` (light shafts towards the sun on screen), `motion_blur` (8 samples along the pixel's velocity), `taa` (temporal anti-aliasing: the history clamped to this frame's 3 x 3 neighbourhood, no ghosts) |
+| Particles | `particle_fade(age, life)`; the particles themselves: `geometry.Particles` (emit, step, camera-facing quads of 10 floats: position, uv, color, age / life) |
 
 A function of the same name in your program replaces the library's.
 

@@ -138,6 +138,31 @@ fn normal_from_map(tangent_normal: Vec3, n: Vec3, t: Vec3) -> Vec3:
 fn fog(color: Vec3, fog_color: Vec3, dist: Float, density: Float) -> Vec3:
     return mix(fog_color, color, exp(-density * dist))
 
+fn height_fog(color: Vec3, fog_color: Vec3, camera: Vec3, world: Vec3, density: Float, falloff: Float) -> Vec3:
+    # fog that thins with height (density * exp(-falloff * y)), integrated exactly along the ray from the camera
+    let d = world - camera
+    let dist = length(d)
+    let k = falloff * d.y
+    var along = 1.0
+    if abs(k) > 0.00001:
+        along = (1.0 - exp(-k)) / k
+    let amount = density * exp(-falloff * camera.y) * along * dist
+    return mix(fog_color, color, exp(-amount))
+
+fn hable_curve(x: Vec3) -> Vec3:
+    # John Hable's filmic curve (Uncharted 2)
+    let a = 0.15
+    let b = 0.50
+    let c = 0.10
+    let d = 0.20
+    let e = 0.02
+    let f = 0.30
+    return (x * (x * a + vec3(c * b)) + vec3(d * e)) / (x * (x * a + vec3(b)) + vec3(d * f)) - vec3(e / f)
+
+fn filmic(color: Vec3) -> Vec3:
+    # filmic tone mapping: white at 11.2 times middle grey maps to 1, soft toe and shoulder
+    return clamp(hable_curve(color * 2.0) / hable_curve(vec3(11.2)), vec3(0.0), vec3(1.0))
+
 fn rim(n: Vec3, v: Vec3, power: Float) -> Float:
     return pow(1.0 - max(dot(normalize(n), normalize(v)), 0.0), power)
 
@@ -514,3 +539,48 @@ fn chromatic(picture: Texture, uv: Vec2, amount: Float) -> Vec3:
     # colour fringes towards the edges, as a real lens has
     let d = (uv - vec2(0.5)) * amount
     return vec3(sample_lod(picture, uv + d, 0.0).x, sample_lod(picture, uv, 0.0).y, sample_lod(picture, uv - d, 0.0).z)
+
+fn bloom(color: Vec3, glow: Vec3, strength: Float) -> Vec3:
+    # add the blurred bright parts back (bright_pass, then blur9 across and down, often at half size)
+    return color + glow * strength
+
+fn god_rays(occlusion: Texture, uv: Vec2, light_uv: Vec2, density: Float, decay: Float, weight: Float) -> Vec3:
+    # light shafts: 32 steps from the pixel towards the light on screen through a picture of what lets light
+    # through (the sky bright, everything in front of it black); each step farther counts for less (decay)
+    let step = (uv - light_uv) * (density / 32.0)
+    var p = uv
+    var fall = 1.0
+    var c = vec3(0.0)
+    for i in 0..32:
+        p -= step
+        c += sample_lod(occlusion, p, 0.0).xyz * (fall * weight)
+        fall *= decay
+    return c
+
+fn motion_blur(picture: Texture, uv: Vec2, velocity: Vec2) -> Vec3:
+    # 8 samples along how far the pixel moved this frame (velocity in uv), centred on it
+    var c = vec3(0.0)
+    for i in 0..8:
+        let t = (i + 0.5) / 8.0 - 0.5
+        c += sample_lod(picture, uv + velocity * t, 0.0).xyz
+    return c / 8.0
+
+fn taa(current: Texture, history: Texture, uv: Vec2, prev_uv: Vec2, texel: Vec2, blend: Float) -> Vec3:
+    # temporal anti-aliasing: this frame mixed with the last result where the pixel was then (prev_uv; jitter the
+    # projection by under a pixel each frame), the history clamped to this frame's 3 x 3 neighbourhood so moving
+    # edges leave no ghost
+    let c = sample_lod(current, uv, 0.0).xyz
+    var lo = c
+    var hi = c
+    for y in -1..2:
+        for x in -1..2:
+            let s = sample_lod(current, uv + vec2(x * texel.x, y * texel.y), 0.0).xyz
+            lo = min(lo, s)
+            hi = max(hi, s)
+    let h = clamp(sample_lod(history, prev_uv, 0.0).xyz, lo, hi)
+    return mix(c, h, blend)
+
+fn particle_fade(age: Float, life: Float) -> Float:
+    # a particle's opacity over its life: in quickly, out slowly
+    let t = clamp(age / life, 0.0, 1.0)
+    return smoothstep(0.0, 0.1, t) * (1.0 - smoothstep(0.6, 1.0, t))

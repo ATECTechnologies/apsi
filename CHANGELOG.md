@@ -308,6 +308,10 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- Shader library: `height_fog`, `filmic` tone mapping, `bloom`, `god_rays`, `motion_blur`, `taa` and
+  `particle_fade`; `geometry.Particles` (emit with a round spread, gravity and drag, expiry, camera-facing quads).
+  `tests/gfx/effects.apsi` checks each on lavapipe (fog against a 20,000-step integral, light kept by motion blur,
+  no TAA ghost) in `apsi run` and a native build.
 - Supported processors widened: Intel Core i5-8400 / i5-8500 / i7-8700 and newer (8th gen on), i3 and i9 from the
   12th gen, laptop chips of the same generations (i5-8250U, i7-8550U); the Ryzen 5 3600 beside Zen 3 and newer;
   EPYC Rome (7002) and newer, Xeon Scalable 2nd gen (Cascade Lake) and newer, Xeon 6, Xeon W-2200 / W-3400, AWS
