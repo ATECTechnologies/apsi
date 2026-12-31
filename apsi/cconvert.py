@@ -824,6 +824,23 @@ class CToApsi:
         """malloc(n * sizeof(T)): n"""
         if e.op == "cast":
             return self.count_of(e.a, size)
+        factors = []
+
+        def flat(x):
+            while x.op == "cast":
+                x = x.a
+            if x.op == "mul":
+                flat(x.a)
+                flat(x.b)
+            else:
+                factors.append(x)
+        flat(e)
+        if len(factors) > 2:                              # sizeof(T) * n * m: n * m (a count, never wrapped)
+            for k, f in enumerate(factors):
+                if _num(f) == size:
+                    rest = factors[:k] + factors[k + 1:]
+                    parts = [self.paren(*self.ex(f2), _PREC["*"]) for f2 in rest]
+                    return " * ".join(parts)
         if e.op == "mul":
             if _num(e.b) == size:
                 return self.ex(e.a)[0]
@@ -1214,4 +1231,5 @@ def convert_c(path, include_dirs=(), defines=None):
     objs = p.program()
     conv = CToApsi(path)
     conv._own = {o.name for o in objs if o.ty is not None and o.ty.kind == "func" and o.is_def}
-    return conv.program(objs, path)
+    from .convert_tune import tune
+    return tune(conv.program(objs, path))

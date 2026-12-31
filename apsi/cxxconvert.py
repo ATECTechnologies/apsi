@@ -32,9 +32,9 @@ class CxxError(Exception):
 
 
 HELPERS = {
-    "cdiv": "# C++'s integer division: toward zero\nfn cdiv(a: Int, b: Int) -> Int:\n    let q = a // b\n"
+    "cdiv": "# C++'s integer division: toward zero\n@native\nfn cdiv(a: Int, b: Int) -> Int:\n    let q = a // b\n"
             "    return q + 1 if q < 0 and q * b != a else q\n",
-    "cmod": "# C++'s %: the sign of the dividend\nfn cmod(a: Int, b: Int) -> Int = a - b * cdiv(a, b)\n",
+    "cmod": "# C++'s %: the sign of the dividend\n@native\nfn cmod(a: Int, b: Int) -> Int = a - b * cdiv(a, b)\n",
     "xdiv": "# C++'s /: whole numbers toward zero, others exactly\n"
             "fn xdiv(a, b) = cdiv(a, b) if isinstance(a, int) and isinstance(b, int) else a / b\n",
     "fmtnum": "# a number as std::cout writes it (6 significant digits)\nfn fmtnum(x):\n"
@@ -406,6 +406,8 @@ class Conv:
             head = f"{pad}fn {_id(name)}({'self, ' if member_of else ''}{', '.join(ps)}){rt}:"
         pre = [f"{pad}    var {_id(r)} = {_id(r)}__in" for r in refs]
         lines = [head] + pre + (body or [f"{pad}    pass"])
+        if not member_of and not ctor and name != "main" and self._numeric(params, ret, refs, body):
+            lines.insert(0, f"{pad}@native")                 # numbers and tensors only: machine code
         if refs:                                         # (the references it changes go back to the caller)
             lines.append(f"{pad}    " + self._ret_refs(None, refs))
             if ret.kind != "void":
@@ -416,6 +418,28 @@ class Conv:
         lines.append("")
         self.ctx = None
         return lines, params
+
+    def _numeric(self, params, ret, refs, body):
+        """a function of numbers, flags and number vectors with a loop in it, and no text, output, maps or
+        objects: it is marked @native (the native compiler gives every variable a machine type)"""
+        num = ("int", "float", "bool")
+        if refs or ret.kind not in num + ("void",):
+            return False
+        for _p, ty, _d in params:
+            if ty.kind in num:
+                continue
+            if ty.kind == "vec" and ty.of and ty.of[0].kind in num:
+                continue
+            return False
+        text = "\n".join(body)
+        if not re.search(r"^\s*(for|while) ", text, re.M):
+            return False
+        if re.search(r"[\"']|write_out|print\(|fmtnum|\{|\.append\(|\.pop\(|\.get\(|\bstr\(|\bsorted\(|\.sort\(", text):
+            return False
+        for st in self.structs:
+            if re.search(rf"\b{re.escape(st)}\(", text):
+                return False
+        return True
 
     def _ret_refs(self, val, refs):
         vals = [_id(r) for r in refs]
@@ -544,12 +568,68 @@ class Conv:
                 kind = ty
                 if ty.kind == "auto":
                     kind = self.last_type or Type("auto")
+                if ty.kind == "float" and init is not None:
+                    init = self._as_float(init)
+                if ty.kind == "vec" and init is not None and init.startswith("[") and self._fixed_size(nm):
+                    init = self._tensor(ty, init)
                 scope[nm] = kind
                 out.append(f"{pad}{'let' if ty.const else 'var'} {_id(nm)} = {init if init is not None else self.default(ty)}")
             if not self.accept(","):
                 break
         self.expect(";")
         return out
+
+    def _as_float(self, v):
+        """an expression made a Float, as C++ converts it on assignment to a double"""
+        if re.match(r"^-?\d+$", v):
+            return v + ".0"
+        if re.match(r"^-?(\d+\.\d*|\d*\.\d+)([eE][+-]?\d+)?$", v) or re.match(r"^-?\d+[eE][+-]?\d+$", v):
+            return v
+        if self.last_type is not None and self.last_type.kind == "float":
+            return v
+        return f"float({v})"
+
+    def _fixed_size(self, nm):
+        """a vector that is only indexed and sized after it is made (no push_back, resize, reassignment or
+        passing it on): it becomes a tensor, one block of machine numbers the native compiler works on directly"""
+        depth, k = 0, self.p
+        toks = self.t
+        while k < len(toks) and toks[k].k != "eof":
+            v = toks[k].v
+            if v == "{":
+                depth += 1
+            elif v == "}":
+                depth -= 1
+                if depth < 0:
+                    return True
+            elif v == nm and toks[k].k == "id":
+                nx = toks[k + 1].v
+                if nx == "[":
+                    pass
+                elif nx == "." and toks[k + 2].v in ("size", "empty") and toks[k + 3].v == "(":
+                    pass
+                else:
+                    return False
+            k += 1
+        return True
+
+    def _tensor(self, ty, init):
+        el = ty.of[0].kind if ty.of else None
+        dt = {"int": "int", "char": None, "float": "", "bool": "bool"}.get(el)
+        if dt is None:
+            return init
+        m = re.match(r"^\[(.*)\] \* \((.*)\)$", init)
+        if not m:
+            return init
+        fill, n = m.group(1), m.group(2)
+        d = f", dtype={dt}" if dt else ""
+        if fill in ("0", "0.0", "false"):
+            return f"zeros({n}{d})"
+        if fill == "true":
+            return f"ones({n}{d})"
+        if dt == "":
+            return f"zeros({n}) + {self._as_float(fill)}"
+        return init
 
     def construct(self, ty, args):
         if ty.kind == "vec":
@@ -765,6 +845,7 @@ class Conv:
             return [f"{pad}{target} {'+' if t.v == '++' else '-'}= 1"]
         save = self.p
         target = self.postfix(scope)
+        target_t = self.last_type
         tt = self.peek()
         if tt.v in ("++", "--") and not re.match(r"^(.*)\.get\(", target):
             self.next()
@@ -796,6 +877,8 @@ class Conv:
                 return [f"{pad}{target} = {op}({target}, {val})"]
             if tt.v == "=" and self._is_ref_call_target(target):
                 return [f"{pad}{target} = {val}"]
+            if tt.v == "=" and target_t is not None and target_t.kind == "float":
+                val = self._as_float(val)
             return [f"{pad}{target} {tt.v} {val}"]
         if target.startswith("__REFCALL__"):
             return [pad + target[len("__REFCALL__"):]]
@@ -934,7 +1017,12 @@ class Conv:
         e = self.rel()
         while self.peek().v in ("==", "!="):
             op = self.next().v
-            e = f"({e} {op} {self.rel()})"
+            r = self.rel()
+            m = re.match(r"^cmod\((\w+|\([^()]*\)), (\w+|\([^()]*\))\)$", e)
+            if m and r == "0":                       # x % n == 0: the sign rule does not matter
+                e = f"(({m.group(1)} % {m.group(2)}) {op} 0)"
+            else:
+                e = f"({e} {op} {r})"
             self.last_type = Type("bool")
         return e
 
@@ -991,7 +1079,9 @@ class Conv:
             elif op in ("/", "%") and ints and e in self.nonneg and re.match(r"^[1-9]\d*$", r):
                 e = f"({e} {'//' if op == '/' else '%'} {r})"     # (a counter that never goes below 0)
             elif op == "/":
-                if ints:
+                if ints and re.match(r"^\w+$", e) and re.match(r"^[1-9]\d*$", r):
+                    e = f"({e} // {r} if {e} >= 0 else -(-{e} // {r}))"    # toward zero, with no call
+                elif ints:
                     self.need("cdiv")
                     e = f"cdiv({e}, {r})"
                 elif floats:

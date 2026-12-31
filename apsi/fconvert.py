@@ -1085,4 +1085,5 @@ def convert_fortran(path):
     with open(path, encoding="utf-8", errors="replace") as fh:
         text = fh.read()
     fixed = os.path.splitext(path)[1].lower() in (".f", ".for", ".f77", ".ftn")
-    return Converter(text, fixed, os.path.basename(path)).run()
+    from .convert_tune import tune
+    return tune(Converter(text, fixed, os.path.basename(path)).run())
