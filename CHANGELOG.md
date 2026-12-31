@@ -308,6 +308,11 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- Supported processors widened: Intel Core i5-8400 / i5-8500 / i7-8700 and newer (8th gen on), i3 and i9 from the
+  12th gen, laptop chips of the same generations (i5-8250U, i7-8550U); the Ryzen 5 3600 beside Zen 3 and newer;
+  EPYC Rome (7002) and newer, Xeon Scalable 2nd gen (Cascade Lake) and newer, Xeon 6, Xeon W-2200 / W-3400, AWS
+  Graviton5; Google TPU and AWS Trainium as accelerators. No GPU is needed to install; GPU features refuse a card
+  below the list and say that the processor runs the work (`device="cpu"`).
 - `collide.Physics`: gravity, bounce, Coulomb friction, stacking (warm-started sequential impulses) and sleeping
   for the bodies of a `World`, fast bodies swept; `tests/collide/physics.apsi` checks bounce height, sliding
   distance, a stack of 8, a 400 m/s ball at a 4 cm wall, waking and energy. `World.contacts()` tests the shapes

@@ -1,13 +1,15 @@
 """Hardware detection and the machines Apsi supports (`apsi doctor`, the installer, `use sys`).
 
 Supported (64-bit only; anything older is refused by the installer and by `apsi`):
-  CPU  Intel: Core i3 12th gen or newer, i5-9400 or newer, i7-8700 or newer, i9-10900 or newer, Core Ultra.
-       AMD: Zen 3 or newer (Ryzen 3 5300G, Ryzen 5 5500, Ryzen 7 5700, Ryzen 9 5900X, ..., Ryzen 7000/8000/9000,
-       Ryzen AI). Servers and cloud machines (Xeon, EPYC, unknown names): x86-64-v3 (AVX2 + FMA). Apple Silicon.
+  CPU  Intel: Core i5-8400 / i5-8500 / i7-8700 or newer (8th gen on), i3 and i9 from the 12th gen, laptop chips of
+       the same generations, Core Ultra. AMD: Zen 3 or newer (Ryzen 3 5300G, Ryzen 5 5500, ...) and the Ryzen 5
+       3600. Servers: EPYC Rome (7002) or newer, Xeon Scalable 2nd gen (Cascade Lake) or newer, Xeon 6, AWS
+       Graviton5; other server and cloud chips: x86-64-v3 (AVX2 + FMA). Apple Silicon. Google TPU / AWS Trainium
+       as accelerators.
   GPU  NVIDIA: GTX 1660 or newer (compute capability 7.5+: RTX 20 to RTX 50, data-center cards to B300 and later).
        AMD: RDNA 2 RX 6000 (not RX 6500 XT / RX 6400), RDNA 3 RX 7600 or newer, RDNA 4 RX 9060 / 9070, Instinct
        MI100 or newer. RDNA 1 (RX 5000) and older are not supported.
-  A machine with no supported GPU is supported: it runs on the CPU (an older GPU is not used).
+  A machine with no GPU installs and runs (on the CPU); GPU features need a card of this list.
 """
 import re
 import os
@@ -26,28 +28,47 @@ def cpu_supported(name, arch="x86_64", features=()):
     n = " ".join((name or "").replace("(R)", " ").replace("(TM)", " ").replace("®", " ").replace("™", " ").split())
     low = n.lower()
     if arch in ("arm64", "aarch64"):
-        return True, "ARM 64-bit (Apple Silicon, ARMv8)"
+        m = re.search(r"graviton\s*(\d+)", low)
+        if m and int(m.group(1)) < 5:
+            return False, f"AWS Graviton{m.group(1)}: Apsi needs Graviton5 or newer"
+        return True, "ARM 64-bit (Apple Silicon, Graviton5, ARMv8.2+)"
     if arch not in ("x86_64", "amd64", "x64"):
         return False, f"a {arch or 'unknown'} processor: Apsi needs a 64-bit x86-64 or ARM64 processor"
     feats = {f.upper() for f in features}
-    m = re.search(r"core\s*ultra", low)
-    if m:
+    if re.search(r"core\s*ultra", low):
         return True, "Intel Core Ultra"
-    m = re.search(r"\bi([3579])[- ](\d{4,5})([a-z]*)", low)
+    m = re.search(r"\bi([3579])[- ](\d{4,5})([a-z]*\d*)", low)
     if m:
-        tier, num = int(m.group(1)), m.group(2)
+        tier, num, suf = int(m.group(1)), m.group(2), m.group(3)
+        laptop = bool(re.match(r"(u|h|hq|hk|hs|hx|g\d|y|p)", suf))
         if len(num) == 5:                                  # i5-12400, i9-10900K
             gen, model = int(num[:2]), int(num[2:])
         elif num[0] == "1" and num[1] in "01234":          # laptops: i3-1215U, i7-1165G7 (10th to 14th gen)
-            gen, model = int(num[:2]), 999
-        else:                                              # i5-9400, i7-8700
+            gen, model, laptop = int(num[:2]), 999, True
+        else:                                              # i5-8400, i7-8700, i5-8250U
             gen, model = int(num[0]), int(num[1:])
-        need = {3: (12, 0), 5: (9, 400), 7: (8, 700), 9: (10, 900)}[tier]
+        # desktop: i5-8400 and i7-8700 or newer, i3 and i9 from the 12th gen; laptops: the same generations
+        need = {3: (12, 0), 5: (8, 400), 7: (8, 700), 9: (12, 0)}[tier]
+        if laptop and tier in (5, 7):
+            need = (8, 0)                                  # i5-8250U, i7-8550U: four cores, as the desktop parts
         ok = (gen, model) >= need if gen == need[0] else gen > need[0]
-        lowest = {3: "i3 12th gen", 5: "i5-9400", 7: "i7-8700", 9: "i9-10900"}[tier]
-        return (True, f"Intel Core i{tier}") if ok else (False, f"Intel Core i{tier}-{num}: Apsi needs {lowest} or newer")
+        lowest = {3: "i3 12th gen", 5: "i5-8400", 7: "i7-8700", 9: "i9 12th gen"}[tier]
+        return (True, f"Intel Core i{tier}") if ok else (False, f"Intel Core i{tier}-{num}{suf.upper()}: Apsi needs {lowest} or newer")
+    if "xeon" in low:
+        m = re.search(r"xeon\s+(?:platinum|gold|silver|bronze)\s+(\d)(\d)(\d\d)", low)
+        if m:                                              # Scalable: the second digit is the generation
+            g = int(m.group(2))
+            return (True, f"Intel Xeon Scalable gen {g}") if g >= 2 else \
+                (False, f"{n}: Apsi needs Xeon Scalable 2nd gen (Cascade Lake) or newer")
+        if re.search(r"xeon\s*6\b|xeon\s+6\d{3}[a-z]", low):
+            return True, "Intel Xeon 6"
+        if re.search(r"xeon\s+(e3|e5|e7|x\d{4}|l\d{4}|w\d{4}|e\d{4})|xeon\s+(phi|d-1)", low) or re.search(r"\bv[1-4]\b", low):
+            return False, f"{n}: Apsi needs Xeon Scalable 2nd gen (Cascade Lake), Xeon W-2200 / W-3200 or newer"
+        m = re.search(r"xeon\s+w\d?-(\d)(\d)", low)
+        if m:
+            return (True, "Intel Xeon W") if int(m.group(2)) >= 2 or int(m.group(1)) >= 3 else (False, f"{n}: Apsi needs Xeon W-2200 or newer")
     if re.search(r"\b(pentium|celeron|atom|core 2|core\(tm\)2|athlon|phenom|fx-\d|a\d+-\d{4})", low):
-        return False, f"{n}: Apsi needs an Intel Core i3 12th gen / i5-9400 / i7-8700 / i9-10900 or AMD Zen 3 or newer"
+        return False, f"{n}: Apsi needs an Intel Core i5-8400 / i7-8700 (i3 and i9: 12th gen) or AMD Zen 3 / Ryzen 5 3600 or newer"
     if "ryzen" in low:
         if re.search(r"ryzen\s+ai", low):
             return True, "AMD Ryzen AI (Zen 5)"
@@ -60,6 +81,8 @@ def cpu_supported(name, arch="x86_64", features=()):
         thr = "threadripper" in low
         if thr:
             ok = series >= 5                               # 3000 / 2000 / 1000: Zen 2 and older
+        elif num == 3600:
+            ok = suf in ("", "x", "xt")                    # the Ryzen 5 3600 (X, XT): the one Zen 2 part taken
         elif series >= 8:
             ok = True
         elif series == 7:
@@ -70,13 +93,14 @@ def cpu_supported(name, arch="x86_64", features=()):
             ok = not (suf.startswith("u") and num in (5300, 5500, 5700))    # Lucienne: Zen 2
         else:
             ok = False                                     # 4000 and older: Zen 2 and older
-        return (True, "AMD Zen 3 or newer") if ok else (False, f"AMD Ryzen {num}{suf.upper()}: Apsi needs Zen 3 or newer")
+        return (True, "AMD Zen 3 or newer" if num != 3600 else "AMD Ryzen 5 3600") if ok else \
+            (False, f"AMD Ryzen {num}{suf.upper()}: Apsi needs Zen 3 or newer (or the Ryzen 5 3600)")
     if "epyc" in low:
         m = re.search(r"epyc\s+(\d{4})", low)
         if m:
             num = m.group(1)
-            ok = num[0] in "489" or (num[0] == "7" and num[3] >= "3")
-            return (True, "AMD EPYC (Zen 3 or newer)") if ok else (False, f"AMD EPYC {num}: Apsi needs Zen 3 or newer")
+            ok = num[0] in "489" or (num[0] == "7" and num[3] >= "2")          # 7xx2 Rome (Zen 2) and newer
+            return (True, "AMD EPYC (Rome or newer)") if ok else (False, f"AMD EPYC {num}: Apsi needs EPYC Rome (7002) or newer")
     # servers, cloud machines and names not known: by the instructions the processor has
     if {"AVX2"} <= feats and ({"FMA3"} <= feats or {"FMA"} <= feats):
         return True, "x86-64-v3 (AVX2 + FMA)"
@@ -97,6 +121,8 @@ def gpu_supported(name, vendor=None, compute_capability=None):
         if compute_capability is not None and float(compute_capability or 0) < GPU_MIN_CC:
             return False, f"{name} (compute capability {compute_capability}): Apsi needs 7.5 or newer (GTX 1660 / RTX 20)"
         return True, "NVIDIA, compute capability 7.5 or newer"
+    if re.search(r"\btpu\b|trainium|inferentia", low):
+        return True, "an accelerator (Google TPU / AWS Trainium)"
     if "amd" in low or "radeon" in low or "instinct" in low or v in ("amd", "ati"):
         m = re.search(r"\bmi\s*(\d{2,3})", low)
         if m:

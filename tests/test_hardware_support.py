@@ -14,26 +14,49 @@ CPUS = [
     ("12th Gen Intel(R) Core(TM) i3-12100F", True), ("12th Gen Intel(R) Core(TM) i3-1215U", True),
     ("13th Gen Intel(R) Core(TM) i3-1315U", True), ("Intel(R) Core(TM) i3-10100 CPU @ 3.60GHz", False),
     ("Intel(R) Core(TM) i3-1115G4", False), ("Intel(R) Core(TM) i5-9400F CPU @ 2.90GHz", True),
-    ("Intel(R) Core(TM) i5-9600K", True), ("Intel(R) Core(TM) i5-9300H", False), ("Intel(R) Core(TM) i5-8400", False),
+    ("Intel(R) Core(TM) i5-9600K", True), ("Intel(R) Core(TM) i5-9300H", True), ("Intel(R) Core(TM) i5-8400", True),
     ("Intel(R) Core(TM) i5-1035G1", True), ("Intel(R) Core(TM) i5-12400F", True), ("Intel(R) Core(TM) i5-7500", False),
     ("Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz", True), ("Intel(R) Core(TM) i7-8700", True),
-    ("Intel(R) Core(TM) i7-8650U", False), ("Intel(R) Core(TM) i7-7700HQ", False), ("Intel(R) Core(TM) i7-1165G7", True),
-    ("Intel(R) Core(TM) i7-14700K", True), ("Intel(R) Core(TM) i9-9900K", False), ("Intel(R) Core(TM) i9-10900K", True),
-    ("Intel(R) Core(TM) i9-10850K", False), ("Intel(R) Core(TM) i9-10980HK", True), ("Intel(R) Core(TM) i9-14900K", True),
+    ("Intel(R) Core(TM) i7-8650U", True), ("Intel(R) Core(TM) i7-7700HQ", False), ("Intel(R) Core(TM) i7-1165G7", True),
+    ("Intel(R) Core(TM) i7-14700K", True), ("Intel(R) Core(TM) i9-9900K", False), ("Intel(R) Core(TM) i9-10900K", False),
+    ("Intel(R) Core(TM) i9-10850K", False), ("Intel(R) Core(TM) i9-10980HK", False), ("Intel(R) Core(TM) i9-14900K", True),
     ("Intel(R) Core(TM) Ultra 7 155H", True), ("Intel(R) Core(TM) Ultra 9 285K", True),
     ("Intel(R) Pentium(R) Gold G6400", False), ("Intel(R) Celeron(R) N4020", False), ("Intel(R) Atom(TM) x5-Z8350", False),
     ("AMD Ryzen 3 5300G with Radeon Graphics", True), ("AMD Ryzen 5 5500", True), ("AMD Ryzen 5 5600X", True),
     ("AMD Ryzen 5 5500U with Radeon Graphics", False), ("AMD Ryzen 7 5700U", False), ("AMD Ryzen 3 5300U", False),
     ("AMD Ryzen 7 5800U", True), ("AMD Ryzen 5 5625U", True), ("AMD Ryzen 7 5700", True),
     ("AMD Ryzen 9 5900X 12-Core Processor", True), ("AMD Ryzen 9 5950X", True), ("AMD Ryzen 7 6800H", True),
-    ("AMD Ryzen 5 3600 6-Core Processor", False), ("AMD Ryzen 7 2700X", False), ("AMD Ryzen 7 4800H", False),
+    ("AMD Ryzen 5 3600 6-Core Processor", True), ("AMD Ryzen 7 2700X", False), ("AMD Ryzen 7 4800H", False),
     ("AMD Ryzen 5 7520U", False), ("AMD Ryzen 3 7320U", False), ("AMD Ryzen 5 7530U", True), ("AMD Ryzen 7 7840HS", True),
     ("AMD Ryzen 5 7600X", True), ("AMD Ryzen 7 8700G", True), ("AMD Ryzen 9 9950X", True),
     ("AMD Ryzen AI 9 HX 370 w/ Radeon 890M", True), ("AMD Ryzen Threadripper 3990X", False),
     ("AMD Ryzen Threadripper PRO 5995WX", True), ("AMD Ryzen Threadripper 7980X", True),
-    ("AMD EPYC 7763 64-Core Processor", True), ("AMD EPYC 7742 64-Core Processor", False),
+    ("AMD EPYC 7763 64-Core Processor", True), ("AMD EPYC 7742 64-Core Processor", True),
     ("AMD EPYC 7601 32-Core Processor", False), ("AMD EPYC 9654 96-Core Processor", True),
     ("AMD Athlon Silver 3050U", False), ("AMD FX-8350", False), ("AMD A10-7850K", False),
+    # the 2027 rules: Intel 8th gen i5 / i7, i3 and i9 from the 12th gen, laptops alike, the Ryzen 5 3600, servers
+    ("Intel(R) Core(TM) i5-8500", True), ("Intel(R) Core(TM) i5-8600K", True), ("Intel(R) Core(TM) i5-8250U", True),
+    ("Intel(R) Core(TM) i5-8350U CPU @ 1.70GHz", True), ("Intel(R) Core(TM) i7-8550U", True),
+    ("Intel(R) Core(TM) i7-8750H", True), ("Intel(R) Core(TM) i5-8300H", True), ("Intel(R) Core(TM) i5-7300HQ", False),
+    ("Intel(R) Core(TM) i5-8100", False), ("Intel(R) Core(TM) i7-8086K", False), ("Intel(R) Core(TM) i3-8100", False),
+    ("Intel(R) Core(TM) i3-9100F", False), ("Intel(R) Core(TM) i3-1005G1", False), ("Intel(R) Core(TM) i3-12100", True),
+    ("Intel(R) Core(TM) i3-N305", False), ("Intel(R) Core(TM) i9-11900K", False), ("Intel(R) Core(TM) i9-12900K", True),
+    ("12th Gen Intel(R) Core(TM) i9-12900H", True), ("Intel(R) Core(TM) i9-13980HX", True),
+    ("Intel(R) Core(TM) i5-10400F", True), ("Intel(R) Core(TM) i7-9750H", True), ("Intel(R) Core(TM) i7-10700K", True),
+    ("AMD Ryzen 5 3600X 6-Core Processor", True), ("AMD Ryzen 5 3600XT", True), ("AMD Ryzen 5 3500X", False),
+    ("AMD Ryzen 7 3700X 8-Core Processor", False), ("AMD Ryzen 5 3600U", False),
+    ("AMD EPYC 7702P 64-Core Processor", True), ("AMD EPYC 7543 32-Core Processor", True),
+    ("AMD EPYC 9754 128-Core Processor", True), ("AMD EPYC 9965 192-Core Processor", True),
+    ("AMD EPYC 4564P 16-Core Processor", True), ("AMD EPYC 8534P 64-Core Processor", True),
+    ("AMD EPYC 7551 32-Core Processor", False),
+    ("Intel(R) Xeon(R) Gold 6248R CPU @ 3.00GHz", True), ("Intel(R) Xeon(R) Platinum 8280", True),
+    ("Intel(R) Xeon(R) Silver 4210R", True), ("Intel(R) Xeon(R) Platinum 8380 CPU @ 2.30GHz", True),
+    ("Intel(R) Xeon(R) Gold 6338", True), ("Intel(R) Xeon(R) Platinum 8480+", True),
+    ("Intel(R) Xeon(R) Platinum 8592+", True), ("Intel(R) Xeon(R) 6980P", True), ("Intel(R) Xeon(R) 6780E", True),
+    ("Intel(R) Xeon(R) Gold 6148 CPU @ 2.40GHz", False), ("Intel(R) Xeon(R) Platinum 8180", False),
+    ("Intel(R) Xeon(R) Silver 4114", False), ("Intel(R) Xeon(R) CPU E5-2690 v4 @ 2.60GHz", False),
+    ("Intel(R) Xeon(R) CPU E3-1230 v6", False), ("Intel(R) Xeon(R) W-2295", True), ("Intel(R) Xeon(R) w9-3495X", True),
+    ("Intel(R) Xeon(R) W-2145", False),
 ]
 
 
@@ -53,6 +76,33 @@ def test_servers_by_their_instructions(feats, ok):
 @pytest.mark.parametrize("arch", ["i686", "i386", "x86", "armv7l", "riscv64", ""])
 def test_32_bit_and_other_processors_are_refused(arch):
     assert cpu_supported("Intel(R) Core(TM) i7-8700K", arch, ["AVX2", "FMA3"])[0] is False
+
+
+@pytest.mark.parametrize("name,ok", [("AWS Graviton5", True), ("Graviton5 X9gdz", True), ("AWS Graviton4", False),
+                                     ("AWS Graviton3", False), ("Graviton2", False)])
+def test_graviton(name, ok):
+    assert cpu_supported(name, "aarch64")[0] is ok
+
+
+@pytest.mark.parametrize("name", ["Google TPU v5p", "Google Cloud TPU v6e", "AWS Trainium2", "AWS Inferentia2"])
+def test_accelerators(name):
+    assert gpu_supported(name)[0]
+
+
+def test_unsupported_gpu_is_not_used_but_the_machine_is(monkeypatch):
+    """no GPU or an old one: apsi installs and runs on the processor; GPU features refuse that card and say why"""
+    import apsi.gpu_train as GT
+    from apsi.native import cuda
+
+    class D:
+        index, name, cc = 0, "NVIDIA GeForce GTX 1060 6GB", (6, 1)
+
+    class Drv:
+        devices = [D()]
+    monkeypatch.setattr(cuda, "driver", lambda: Drv())
+    monkeypatch.delenv("APSI_ALLOW_UNSUPPORTED", raising=False)
+    ops, why = GT.device("cuda")
+    assert ops is None and "GTX 1660" in why and 'device="cpu"' in why
 
 
 @pytest.mark.parametrize("name", ["Apple M1", "Apple M4 Max", "Neoverse-V2", ""])
@@ -101,7 +151,7 @@ def test_apsi_refuses_an_unsupported_machine(monkeypatch):
     monkeypatch.setattr(H, "_cpu_name", lambda: "Intel(R) Core(TM) i5-7500")
     monkeypatch.setattr(H, "_flags_fast", lambda: {"AVX2", "FMA3"})
     monkeypatch.delenv("APSI_ALLOW_UNSUPPORTED", raising=False)
-    assert "i5-9400" in H.require_supported()
+    assert "i5-8400" in H.require_supported()
     monkeypatch.setenv("APSI_ALLOW_UNSUPPORTED", "1")
     assert H.require_supported() is None
 

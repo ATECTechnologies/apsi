@@ -2272,6 +2272,11 @@ def device(name="cuda"):
     pick = [x for x in drv.devices if x.index == idx]
     if not pick:
         return None, f"no GPU {idx}"
+    if os.environ.get("APSI_ALLOW_UNSUPPORTED") != "1":      # GPU features need a card of the supported list
+        from .hardware import gpu_supported
+        ok, why = gpu_supported(pick[0].name, "nvidia", "%d.%d" % tuple(pick[0].cc))
+        if not ok:
+            return None, why + " (the processor still runs everything: device=\"cpu\")"
     try:
         return Gpu(pick[0]), ""
     except Exception as e:                                   # noqa: BLE001

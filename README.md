@@ -230,7 +230,7 @@ these ways:
 | | |
 |---|---|
 | Operating systems | Windows 11 or later (x64); Linux x86-64 and ARM64: each distribution's newest release and the two before it (Ubuntu 25.10+, Debian 11+, Fedora 43+, RHEL 9+, Arch, WSL); macOS 27 and 26 |
-| Processors | 64-bit only: Intel Core i3 12th gen, i5-9400, i7-8700, i9-10900 or newer; AMD Zen 3 or newer; servers with AVX2 + FMA; Apple Silicon ([details](docs/INSTALL.md)) |
+| Processors | 64-bit only: Intel Core i5-8400 / i7-8700 or newer (i3, i9: 12th gen+); AMD Zen 3 or newer and Ryzen 5 3600; EPYC Rome+, Xeon Scalable 2nd gen+, Graviton5; Apple Silicon; no GPU needed ([details](docs/INSTALL.md)) |
 | Python (host runtime) | 3.12, 3.13, 3.14 |
 | Native programs | `apsi build --native` with ANX on Windows x64, Linux and macOS (no C compiler needed); x86-64 with AVX2 / AVX-512, ARM64 with NEON |
 | `@native` functions | inside `apsi run`, through LLVM (`llvmlite`) |
