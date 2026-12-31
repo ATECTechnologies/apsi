@@ -22,6 +22,18 @@ apsi lib info NAME                  # versions, sizes and dates
 
 Inside a project (a folder with `apsi.toml`), libraries go into `apsi_packages/` and a lock file, `apsi-packages.lock`, records the exact versions and file hashes. Outside a project, or with `-g`, they go into your user folder (`~/.apsi/packages`, or `%USERPROFILE%\.apsi\packages` on Windows). Project libraries take precedence.
 
+`apsi add NAME` installs the newest version, writes `NAME = "^VERSION"` into `apsi.toml`'s `[dependencies]` and
+updates the lock; `apsi remove NAME` takes it out of both. A project with a `.venv` folder keeps its libraries in
+`.venv/apsi_packages` (an environment switched on with `VIRTUAL_ENV` or `APSI_ENV` wins).
+
+The lock file pins three things for every library: the version, the SHA-256 of the file, and the registry it came
+from. An install that would take a locked library from another registry (a dependency taken over somewhere else),
+or that gets other bytes for the same version (a registry or mirror that was tampered with), is refused. A
+registry that gives no SHA-256, or points a download at a plain `http://` address, is refused too.
+`apsi install --frozen` installs exactly the lock (CI, deploys): nothing resolved anew, a library missing from the
+lock is an error, and the lock is never rewritten. Names that look like a known library's (`unit-math` for
+`unit-maths`) are stopped as possible typosquats; `--exact` or `[security] allow` says you mean it.
+
 Dependencies of a library are installed automatically. If two libraries need incompatible versions of the same dependency, installation stops with a clear message instead of picking one silently.
 
 Pre-release versions (`2.0.0-rc.1`) are installed only when a requirement names a pre-release.

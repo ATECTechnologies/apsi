@@ -333,3 +333,89 @@ class RegistryFlow(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SupplyChain(Base):
+    """apsi add / remove, the lock pinning versions, bytes and the registry, --frozen, and a registry that lies"""
+
+    def setUp(self):
+        super().setUp()
+        self.reg = Registry()
+        lib = make_lib(os.path.join(self.tmp, "lib"), name="unit-maths", version="1.0.0", src="fn twice(x) = 2 * x\n")
+        apsil.publish(apsil.pack(lib, quiet=True), self.reg.token, self.reg.url, quiet=True)
+        make_lib(lib, name="unit-maths", version="1.1.0", src="fn twice(x) = x + x\n")
+        apsil.publish(apsil.pack(lib, quiet=True), self.reg.token, self.reg.url, quiet=True)
+        self.proj = os.path.join(self.tmp, "proj")
+        os.makedirs(self.proj)
+        open(os.path.join(self.proj, "apsi.toml"), "w").write('[project]\nname = "p"\nversion = "0.1.0"\n')
+        os.chdir(self.proj)
+
+    def tearDown(self):
+        self.reg.close()
+        super().tearDown()
+
+    def _args(self, *names, **kw):
+        import argparse
+        return argparse.Namespace(packages=list(names), registry=self.reg.url, security=None, exact=False,
+                                  global_=False, upgrade=False, frozen=kw.get("frozen", False))
+
+    def test_add_writes_toml_and_a_pinning_lock(self):
+        self.assertEqual(apsil.cmd_add(self._args("unit-maths")), 0)
+        toml = open(os.path.join(self.proj, "apsi.toml")).read()
+        self.assertIn('unit-maths = "^1.1.0"', toml)              # the newest version
+        lock = json.load(open(os.path.join(self.proj, "apsi-packages.lock")))["packages"]["unit-maths"]
+        self.assertEqual(lock["version"], "1.1.0")
+        self.assertEqual(lock["registry"], self.reg.url)
+        self.assertEqual(lock["sha256"], hashlib.sha256(self.reg.pkgs["unit-maths"]["1.1.0"]).hexdigest())
+        # --frozen: exactly the lock, from a clean folder
+        shutil.rmtree(os.path.join(self.proj, "apsi_packages"))
+        self.assertEqual(apsil.cmd_install(self._args(frozen=True)), 0)
+        self.assertEqual(apsil.installed(self.proj)["unit-maths"][0], "1.1.0")
+        # a name that is not in the lock is refused under --frozen
+        self.assertNotEqual(apsil.cmd_install(self._args("other-lib", frozen=True)), 0)
+        self.assertEqual(apsil.cmd_remove(self._args("unit-maths")), 0)
+        self.assertNotIn("unit-maths", open(os.path.join(self.proj, "apsi.toml")).read())
+        self.assertNotIn("unit-maths", apsil.installed(self.proj))
+
+    def test_the_registry_serving_other_bytes_for_a_locked_version_is_refused(self):
+        apsil.cmd_add(self._args("unit-maths"))
+        shutil.rmtree(os.path.join(self.proj, "apsi_packages"))
+        # the registry is taken over: same version number, other contents
+        lib = make_lib(os.path.join(self.tmp, "evil"), name="unit-maths", version="1.1.0", src="fn twice(x) = 0\n")
+        self.reg.pkgs["unit-maths"]["1.1.0"] = open(apsil.pack(lib, quiet=True), "rb").read()
+        with self.assertRaises(PackageError) as cm:
+            apsil.install(["unit-maths"], self.proj, registry=self.reg.url, quiet=True)
+        self.assertIn("other bytes", str(cm.exception))
+
+    def test_a_locked_library_from_another_registry_is_refused(self):
+        apsil.cmd_add(self._args("unit-maths"))
+        other = Registry()
+        try:
+            other.pkgs["unit-maths"] = dict(self.reg.pkgs["unit-maths"])
+            shutil.rmtree(os.path.join(self.proj, "apsi_packages"))
+            with self.assertRaises(PackageError) as cm:
+                apsil.install(["unit-maths"], self.proj, registry=other.url, quiet=True)
+            self.assertIn("another registry", str(cm.exception))
+        finally:
+            other.close()
+
+    def test_unchecked_and_plain_http_downloads_are_refused(self):
+        real = apsil.package_info
+        try:
+            apsil.package_info = lambda name, registry=None: {"versions": [{"version": "1.0.0", "size": 10}]}
+            with self.assertRaises(PackageError) as cm:
+                apsil.install(["unit-maths"], self.proj, registry=self.reg.url, quiet=True)
+            self.assertIn("no SHA-256", str(cm.exception))
+            apsil.package_info = lambda name, registry=None: {"versions": [
+                {"version": "1.0.0", "size": 10, "sha256": "0" * 64, "url": "http://example.com/x.apsil"}]}
+            with self.assertRaises(PackageError) as cm:
+                apsil.install(["unit-maths"], self.proj, registry=self.reg.url, quiet=True)
+            self.assertIn("not https", str(cm.exception))
+        finally:
+            apsil.package_info = real
+
+    def test_typosquatted_names_are_stopped(self):
+        apsil.cmd_add(self._args("unit-maths"))
+        with self.assertRaises(PackageError) as cm:
+            apsil.install(["unit-math"], self.proj, registry=self.reg.url, quiet=True)
+        self.assertIn("typosquat", str(cm.exception))

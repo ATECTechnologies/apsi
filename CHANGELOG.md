@@ -308,6 +308,11 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- Libraries: `apsi add NAME` (newest version, into apsi.toml and the lock) and `apsi remove NAME`; the lock pins
+  each library's file SHA-256 and registry, so a locked version served with other bytes, or the same name from
+  another registry, is refused; downloads without a SHA-256 or over plain http are refused; `apsi install
+  --frozen` installs exactly the lock; a project's `.venv` holds its libraries. Five new tests (a registry that
+  is taken over, a second registry, unchecked downloads, typosquats, add / frozen / remove).
 - Model files, native: a checkpoint of 1 MB or more is mapped copy-on-write (2 GB or more on Windows, which cannot
   save over a mapped file): its tensors are views, nothing is copied, and a change stays in memory. Quantised
   codes are written and read as their bytes, in their shape (as `apsi run` does), so files cross both ways. On the

@@ -183,7 +183,9 @@ def _venv():
 def package_roots(project_dir=None, include_global=True):
     roots = []
     venv = _venv()
-    if venv:                                       # an environment switched on: its own folder of libraries first
+    if not venv and project_dir and os.path.isdir(os.path.join(project_dir, ".venv")):
+        venv = os.path.join(project_dir, ".venv")  # (the project's own .venv, switched on or not)
+    if venv:                                       # an environment: its own folder of libraries first
         roots.append(os.path.join(venv, "apsi_packages"))
     if project_dir:
         roots.append(os.path.join(project_dir, "apsi_packages"))
@@ -724,9 +726,14 @@ def _download(url, dest, size=None, quiet=False):
             sys.stderr.write("\n")
 
 
+def _source_path(folder):
+    return os.path.join(folder, ".source.json")
+
+
 def install(requirements, project_dir=None, global_=False, registry=None, upgrade=False, quiet=False, _seen=None,
-            level=None, exact=False):
-    """Install requirements ('name', 'name@^1.2', local .apsil paths) and their dependencies."""
+            level=None, exact=False, frozen=False):
+    """Install requirements ('name', 'name@^1.2', local .apsil paths) and their dependencies. frozen: exactly the
+    versions and bytes of apsi-packages.lock, nothing resolved anew (CI, deploys)."""
     seen = {} if _seen is None else _seen
     lv, min_age, allow = security_settings(project_dir, level)
     lock = {}
@@ -735,6 +742,8 @@ def install(requirements, project_dir=None, global_=False, registry=None, upgrad
             lock = json.load(open(os.path.join(project_dir, "apsi-packages.lock"), encoding="utf-8")).get("packages", {})
         except (OSError, ValueError):
             lock = {}
+    if frozen and not lock:
+        raise PackageError("--frozen needs apsi-packages.lock (run apsi install once, and keep the lock file)")
     have = installed(None if global_ else project_dir, include_global=global_ or not project_dir)
     done = []
     for req in requirements:
@@ -746,6 +755,14 @@ def install(requirements, project_dir=None, global_=False, registry=None, upgrad
                             registry, False, quiet, seen, lv)
             continue
         name, spec = split_requirement(req)
+        if frozen:
+            if name not in lock:
+                raise PackageError(f"--frozen: {name} is not in apsi-packages.lock (add it with apsi add {name}, "
+                                   f"then commit the lock)")
+            if not satisfies(lock[name]["version"], spec):
+                raise PackageError(f"--frozen: apsi-packages.lock has {name} {lock[name]['version']}, apsi.toml asks "
+                                   f"{spec}")
+            spec = "=" + lock[name]["version"]
         if name in seen:
             if not satisfies(seen[name], spec):
                 raise PackageError(f"version conflict: {name} {seen[name]} is already chosen but {spec} is required")
@@ -760,8 +777,15 @@ def install(requirements, project_dir=None, global_=False, registry=None, upgrad
             if twin:
                 raise PackageError(f"'{name}' looks like '{twin}' (a typosquatted name?). If you really mean {name}: "
                                    f"apsi install --exact {name}, or [security] allow = [\"{name}\"]")
+        base = registry_url(registry)
+        pinned = lock.get(name, {}).get("registry")
+        if pinned and pinned.rstrip("/") != base and lv != "off" and (frozen or not upgrade):
+            raise PackageError(f"{name} was locked from {pinned}, and this install would take it from {base}: refused "
+                               f"(a dependency taken over by another registry). Same registry, or apsi install -U "
+                               f"{name} to move it on purpose")
         info = package_info(name, registry)
-        versions = {v["version"]: v for v in info.get("versions", []) if not v.get("yanked")}
+        versions = {v["version"]: v for v in info.get("versions", []) if not v.get("yanked") or
+                    (frozen and v["version"] == lock.get(name, {}).get("version"))}
         locked = lock.get(name, {}).get("version")
         if locked and not upgrade and lv != "off" and locked in versions and satisfies(locked, spec):
             spec = "=" + locked                    # the lock file decides when it fits: same version, same contents
@@ -777,16 +801,33 @@ def install(requirements, project_dir=None, global_=False, registry=None, upgrad
             raise PackageError(f"no version of {name} matches {spec} (available: "
                                f"{', '.join(sorted(versions, key=_key)[-8:]) or 'none'})")
         meta = versions[v]
-        base = registry_url(registry)
         dl = meta.get("url") or f"/api/v1/packages/{name}/{v}/download"
         if dl.startswith("/"):
             dl = base + dl
+        u = urllib.parse.urlparse(dl)
+        if u.scheme != "https" and not (u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1", "::1")):
+            raise PackageError(f"{name} {v}: the registry points the download at {dl}, not https: refused")
+        want_sha = meta.get("sha256")
+        if lv != "off" and not want_sha:
+            raise PackageError(f"{name} {v}: the registry gives no SHA-256 for the file, so it cannot be checked: refused")
+        lsha = lock.get(name, {}).get("sha256") if lock.get(name, {}).get("version") == v else None
+        if lsha and lv != "off" and want_sha and lsha != want_sha:
+            raise PackageError(f"{name} {v}: the registry now serves other bytes than the ones in apsi-packages.lock "
+                               f"(same version, another SHA-256): refused")
+        want_sha = lsha or want_sha
         with tempfile.TemporaryDirectory() as td:
             f = os.path.join(td, f"{name}-{v}.apsil")
             if not quiet:
                 print(f"downloading {name} {v} ({_human(int(meta.get('size') or 0))})")
             _download(dl, f, meta.get("size"), quiet)
-            man = install_file(f, project_dir, global_, quiet, expected_sha=meta.get("sha256"), level=lv)
+            man = install_file(f, project_dir, global_, quiet, expected_sha=want_sha, level=lv)
+            src_sha = _sha256_file(f)
+        for root in package_roots(None if global_ else project_dir, include_global=True)[:1]:
+            try:                                   # (where it came from, for the lock file)
+                with open(_source_path(os.path.join(root, name, v)), "w", encoding="utf-8") as fh:
+                    json.dump({"registry": base, "sha256": src_sha}, fh)
+            except OSError:
+                pass
         if name in lock and lv != "off" and lock[name].get("version") == v and lock[name].get("files_sha256"):
             got = hashlib.sha256(json.dumps(man["files"], sort_keys=True).encode()).hexdigest()
             if got != lock[name]["files_sha256"]:
@@ -796,7 +837,7 @@ def install(requirements, project_dir=None, global_=False, registry=None, upgrad
         seen[name] = v
         done.append(man)
         done += install([f"{k}@{s}" for k, s in man.get("dependencies", {}).items()], project_dir, global_,
-                        registry, False, quiet, seen, lv)
+                        registry, False, quiet, seen, lv, frozen=frozen)
     return done
 
 
@@ -821,6 +862,12 @@ def write_lock(project_dir):
         data["packages"][name] = {"version": v, "dependencies": man.get("dependencies", {}),
                                   "files_sha256": hashlib.sha256(json.dumps(man["files"], sort_keys=True)
                                                                  .encode()).hexdigest()}
+        try:
+            with open(_source_path(folder), encoding="utf-8") as fh:
+                src = json.load(fh)
+            data["packages"][name].update({k: src[k] for k in ("registry", "sha256") if src.get(k)})
+        except (OSError, ValueError):
+            pass                                   # (installed from a file: no registry to pin)
     path = os.path.join(project_dir, "apsi-packages.lock")
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=1, sort_keys=True)
@@ -965,10 +1012,77 @@ def cmd_install(args):
             if not reqs:
                 print("apsi.toml has no [dependencies]")
                 return 0
+        frozen = getattr(args, "frozen", False)
         install(reqs, proj, args.global_, args.registry, args.upgrade, level=args.security,
-                exact=getattr(args, "exact", False))
-        if proj and not args.global_:
+                exact=getattr(args, "exact", False), frozen=frozen)
+        if proj and not args.global_ and not frozen:
             write_lock(proj)
+        return 0
+    except PackageError as e:
+        return _err(e)
+
+
+def _toml_deps_edit(proj, name, spec):
+    """set (spec) or remove (None) a line of apsi.toml's [dependencies], the rest of the file as it was"""
+    path = os.path.join(proj, "apsi.toml")
+    lines = open(path, encoding="utf-8").read().splitlines() if os.path.isfile(path) else []
+    start = next((i for i, ln in enumerate(lines) if ln.strip() == "[dependencies]"), None)
+    if start is None:
+        if spec is None:
+            return False
+        lines += ["", "[dependencies]"]
+        start = len(lines) - 1
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("[")), len(lines))
+    key = re.compile(r'^\s*"?' + re.escape(name) + r'"?\s*=')
+    at = next((i for i in range(start + 1, end) if key.match(lines[i])), None)
+    if spec is None:
+        if at is None:
+            return False
+        del lines[at]
+    elif at is not None:
+        lines[at] = f'{name} = "{spec}"'
+    else:
+        lines.insert(end, f'{name} = "{spec}"')
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines).rstrip("\n") + "\n")
+    return True
+
+
+def cmd_add(args):
+    """apsi add NAME[@SPEC]...: the newest version (or SPEC), installed, written to apsi.toml as ^VERSION, locked"""
+    try:
+        proj = _project_dir()
+        if not proj:
+            return _err("apsi add works in a project (apsi init makes one); apsi install -g NAME for your user")
+        for req in args.packages:
+            name, spec = split_requirement(req)
+            got = install([req], proj, False, args.registry, True, level=args.security,
+                          exact=getattr(args, "exact", False))
+            ver = next((m["version"] for m in got if m["name"] == name), None)
+            if ver is None:
+                continue
+            _toml_deps_edit(proj, name, spec if spec not in ("*", "") else "^" + ver)
+            print(f"added {name} {ver} to apsi.toml")
+        write_lock(proj)
+        return 0
+    except PackageError as e:
+        return _err(e)
+
+
+def cmd_remove(args):
+    try:
+        proj = _project_dir()
+        if not proj:
+            return _err("apsi remove works in a project")
+        for name in args.packages:
+            in_toml = _toml_deps_edit(proj, name.lower(), None)
+            try:
+                uninstall(name.lower(), proj)
+            except PackageError:
+                if not in_toml:
+                    raise
+            print(f"removed {name}")
+        write_lock(proj)
         return 0
     except PackageError as e:
         return _err(e)
@@ -1082,7 +1196,18 @@ def add_parser(sub):
     p.add_argument("--registry", help="registry address (default: https://apsi.dev, or `apsi lib registry`)")
     p.add_argument("--security", choices=LEVELS, help="off, standard (default) or strict (apsi.toml [security] level)")
     p.add_argument("--exact", action="store_true", help="the name as given, even if it looks like a known library's")
+    p.add_argument("--frozen", action="store_true", help="exactly apsi-packages.lock: no new versions, the same bytes "
+                                                          "from the same registry (CI, deploys)")
     p.set_defaults(fn=cmd_install)
+    p = sub.add_parser("add", help="add a library to the project: the newest version, into apsi.toml and the lock")
+    p.add_argument("packages", nargs="+", help="NAME or NAME@SPEC")
+    p.add_argument("--registry")
+    p.add_argument("--security", choices=LEVELS)
+    p.add_argument("--exact", action="store_true")
+    p.set_defaults(fn=cmd_add)
+    p = sub.add_parser("remove", help="remove a library from the project (apsi.toml, the lock and its files)")
+    p.add_argument("packages", nargs="+")
+    p.set_defaults(fn=cmd_remove)
     p = sub.add_parser("uninstall", help="remove installed Apsi libraries")
     p.add_argument("packages", nargs="+")
     p.add_argument("-g", "--global", dest="global_", action="store_true")
