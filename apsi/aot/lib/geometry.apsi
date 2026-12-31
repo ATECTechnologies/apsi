@@ -11,8 +11,12 @@
 #   geometry.sphere(radius=1.0, segments=48, rings=24)
 #   geometry.cylinder(radius=1.0, height=2.0, segments=48)
 #   geometry.torus(radius=1.0, tube=0.3, segments=64, sides=24)
-#   geometry.obj(path)                              a Wavefront .obj model (triangles, quads and polygons;
-#                                                   normals and tangents made when the file has none)
+#   geometry.obj(path, by_material=false)          a Wavefront .obj model (triangles, quads and polygons;
+#                                                   normals and tangents made when the file has none); by_material:
+#                                                   its parts by usemtl, with the .mtl materials (geometry.mtl)
+#   geometry.gltf(path)                             a glTF 2.0 model (.gltf + .bin, data: URIs, .glb): .vertices(
+#                                                   animation, time) the scene posed (node tree, skinning), .pose,
+#                                                   .duration, .animations, .materials, .accessor
 #   geometry.tangents(vertices)                     tangents worked out again from positions and uvs
 #   geometry.normal_map(height, strength=4.0)       a normal map (rgb 0..1) from a height map (0..1)
 #   geometry.tag(vertices, [values])                more columns on every vertex (a material, an object id)
@@ -215,19 +219,37 @@ fn tangents(vertices):
         i = i + 3
     return tensor(rows)
 
-fn obj(path):
+fn obj(path, by_material=false):
     # a Wavefront .obj file: v, vt, vn and f lines (polygons are fanned into triangles; negative indices count
     # from the end). Faces without normals get their face's normal; tangents always come from the uvs.
+    # by_material=true: {"parts": {material: vertices}, "materials": {name: {color, texture, ...}}} from usemtl
+    # and the .mtl files of mtllib
     var P = []
     var T = []
     var N = []
     var rows = []
+    var parts = {}
+    var mtls = {}
+    var mat = ""
     for raw in read_text(path).splitlines():
         let line = raw.strip()
         if line == "" or line.startswith("#"):
             continue
-        let parts = line.split()
-        let tag = parts[0]
+        let parts_ = line.split()
+        let tag = parts_[0]
+        if tag == "usemtl":
+            if len(rows) > 0:
+                parts[mat] = (parts[mat] if mat in parts else []) + rows
+            rows = []
+            mat = line[6:].strip()
+            continue
+        if tag == "mtllib" and by_material:
+            for name in line[6:].strip().split():
+                let more = mtl(_dirname(path) + name)
+                for k in more:
+                    mtls[k] = more[k]
+            continue
+        let parts = parts_
         if tag == "v":
             P.append([float(parts[1]), float(parts[2]), float(parts[3])])
         elif tag == "vt":
@@ -258,9 +280,52 @@ fn obj(path):
                     let n = q[2] if q[2] is not none else fn_
                     let uv = q[1] if q[1] is not none else [0.0, 0.0]
                     rows.append(_row(q[0], n, uv, [1.0, 0.0, 0.0, 1.0]))
+    if by_material:
+        if len(rows) > 0:
+            parts[mat] = (parts[mat] if mat in parts else []) + rows
+        if len(parts) == 0:
+            raise ValueError(f"geometry.obj: no faces in {path}")
+        var out = {}
+        for k in parts:
+            out[k] = tangents(tensor(parts[k]))
+        return {"parts": out, "materials": mtls}
+    for k in parts:
+        rows = parts[k] + rows
     if len(rows) == 0:
         raise ValueError(f"geometry.obj: no faces in {path}")
     return tangents(tensor(rows))
+
+fn mtl(path):
+    """the materials of a Wavefront .mtl file: {name: {"color", "specular", "shininess", "opacity", "emissive",
+    "texture"}} (texture: the image's path beside the file, or none)"""
+    var out = {}
+    var cur = none
+    for raw in read_text(path).splitlines():
+        let line = raw.strip()
+        if line == "" or line.startswith("#"):
+            continue
+        let p = line.split()
+        if p[0] == "newmtl":
+            cur = {"color": [1.0, 1.0, 1.0], "specular": [0.0, 0.0, 0.0], "shininess": 0.0, "opacity": 1.0,
+                   "emissive": [0.0, 0.0, 0.0], "texture": none}
+            out[line[6:].strip()] = cur
+        elif cur == none:
+            continue
+        elif p[0] == "Kd" and len(p) >= 4:
+            cur["color"] = [float(p[1]), float(p[2]), float(p[3])]
+        elif p[0] == "Ks" and len(p) >= 4:
+            cur["specular"] = [float(p[1]), float(p[2]), float(p[3])]
+        elif p[0] == "Ke" and len(p) >= 4:
+            cur["emissive"] = [float(p[1]), float(p[2]), float(p[3])]
+        elif p[0] == "Ns":
+            cur["shininess"] = float(p[1])
+        elif p[0] == "d":
+            cur["opacity"] = float(p[1])
+        elif p[0] == "Tr":
+            cur["opacity"] = 1.0 - float(p[1])
+        elif p[0] == "map_Kd":
+            cur["texture"] = _dirname(path) + p[len(p) - 1]
+    return out
 
 # ---- images to texture surfaces with (values 0..1, height x width x channels)
 fn checker(size=256, cells=8, a=[0.85, 0.85, 0.85], b=[0.25, 0.25, 0.28]):
@@ -400,3 +465,419 @@ class Particles:
         if len(rows) == 0:
             return zeros(0, 10)
         return tensor(rows)
+
+
+# ---- glTF 2.0 models (.gltf with .bin files or data: URIs, and .glb): meshes, materials, the node tree, skins
+# and animations. geometry.gltf(path) -> a Model; model.vertices(animation, time) gives the whole scene posed at that
+# time (node transforms, skinning by up to four joints a vertex), rows of 12 floats as every shape here.
+let _B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn _b64(text):
+    var table = {}
+    for i in range(64):
+        table[_B64[i]] = i
+    var out = []
+    var acc = 0
+    var bits = 0
+    for ch in text:
+        if ch in table:
+            acc = (acc << 6) | table[ch]
+            bits += 6
+            if bits >= 8:
+                bits -= 8
+                out.append((acc >> bits) & 255)
+    return bytes(out)
+
+fn _u32(b, at) = b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)
+
+fn _dirname(path):
+    let p = str(path).replace("\\", "/")
+    let k = p.rfind("/")
+    return p[:k + 1] if k >= 0 else ""
+
+let _NCOMP = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16}
+let _CSIZE = {5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4}
+
+fn _int_at(b, at, ct):
+    if ct == 5121:
+        return b[at]
+    if ct == 5120:
+        return b[at] - 256 if b[at] > 127 else b[at]
+    if ct == 5123:
+        return b[at] | (b[at + 1] << 8)
+    if ct == 5122:
+        let v = b[at] | (b[at + 1] << 8)
+        return v - 65536 if v > 32767 else v
+    return _u32(b, at)
+
+class Model:
+    fn __init__(self, doc, bins, path):
+        self.doc = doc
+        self.bins = bins
+        self.path = path
+        self.nodes = doc.get("nodes", [])
+        self.meshes = doc.get("meshes", [])
+        self.skins = doc.get("skins", [])
+        self.animations = [a.get("name", f"animation {i}") for i, a in enumerate(doc.get("animations", []))]
+        self.materials = []
+        for m in doc.get("materials", []):
+            let pbr = m.get("pbrMetallicRoughness", {})
+            var tex = none
+            if "baseColorTexture" in pbr:
+                tex = self._image_of(pbr["baseColorTexture"]["index"])
+            self.materials.append({"name": m.get("name", ""), "color": [float(x) for x in pbr.get("baseColorFactor", [1.0, 1.0, 1.0, 1.0])],
+                                   "metallic": float(pbr.get("metallicFactor", 1.0)),
+                                   "roughness": float(pbr.get("roughnessFactor", 1.0)), "texture": tex,
+                                   "emissive": [float(x) for x in m.get("emissiveFactor", [0.0, 0.0, 0.0])]})
+        self._cache = {}
+
+    fn _image_of(self, tex_index):
+        # a texture's image: its file path (beside the model), or its bytes (PNG / JPEG) when it is built in
+        let t = self.doc["textures"][tex_index]
+        if "source" not in t:
+            return none
+        let im = self.doc["images"][t["source"]]
+        if "uri" in im:
+            let u = im["uri"]
+            if u.startswith("data:"):
+                return _b64(u[u.find(",") + 1:])
+            return _dirname(self.path) + u
+        let bv = self.doc["bufferViews"][im["bufferView"]]
+        let b = self.bins[bv.get("buffer", 0)]
+        let at = bv.get("byteOffset", 0)
+        return b[at:at + bv["byteLength"]]
+
+    fn accessor(self, index):
+        """the values of an accessor: a list of numbers (SCALAR) or of lists (VEC2..MAT4), normalized integers as 0..1"""
+        if index in self._cache:
+            return self._cache[index]
+        let a = self.doc["accessors"][index]
+        let n = _NCOMP[a["type"]]
+        let ct = a["componentType"]
+        let count = a["count"]
+        var flat = []
+        if "bufferView" in a:
+            let bv = self.doc["bufferViews"][a["bufferView"]]
+            let b = self.bins[bv.get("buffer", 0)]
+            let at = bv.get("byteOffset", 0) + a.get("byteOffset", 0)
+            let size = _CSIZE[ct]
+            let stride = bv.get("byteStride", n * size)
+            if ct == 5126 and stride == n * 4:
+                flat = pcm_decode(b[at:at + count * n * 4], 32, 1, true).reshape(-1).tolist()
+            else:
+                for i in range(count):
+                    for k in range(n):
+                        let p = at + i * stride + k * size
+                        if ct == 5126:
+                            flat.append(float(pcm_decode(b[p:p + 4], 32, 1, true)[0, 0]))
+                        else:
+                            flat.append(_int_at(b, p, ct))
+        else:
+            flat = [0.0] * (count * n)
+        if "sparse" in a:                                 # a few values changed: indices and values of their own
+            let sp = a["sparse"]
+            let ix = sp["indices"]
+            let vs = sp["values"]
+            let ib = self.doc["bufferViews"][ix["bufferView"]]
+            let vb = self.doc["bufferViews"][vs["bufferView"]]
+            let bi = self.bins[ib.get("buffer", 0)]
+            let bvv = self.bins[vb.get("buffer", 0)]
+            for j in range(sp["count"]):
+                let i = _int_at(bi, ib.get("byteOffset", 0) + ix.get("byteOffset", 0) + j * _CSIZE[ix["componentType"]], ix["componentType"])
+                for k in range(n):
+                    let p = vb.get("byteOffset", 0) + vs.get("byteOffset", 0) + (j * n + k) * _CSIZE[ct]
+                    flat[i * n + k] = float(pcm_decode(bvv[p:p + 4], 32, 1, true)[0, 0]) if ct == 5126 else _int_at(bvv, p, ct)
+        if a.get("normalized", false) and ct != 5126:
+            let top = {5121: 255.0, 5120: 127.0, 5123: 65535.0, 5122: 32767.0, 5125: 4294967295.0}[ct]
+            flat = [max(float(v) / top, -1.0) for v in flat]
+        var out = flat
+        if n > 1:
+            out = [flat[i * n:i * n + n] for i in range(count)]
+        self._cache[index] = out
+        return out
+
+    # ---- the node tree
+    fn _local(self, i, pose):
+        let nd = self.nodes[i]
+        if pose != none and i in pose:
+            let p = pose[i]
+            return _trs(p[0], p[1], p[2])
+        if "matrix" in nd:
+            let m = [float(x) for x in nd["matrix"]]      # (column-major in the file)
+            return [m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], m[3], m[7], m[11], m[15]]
+        return _trs(nd.get("translation", [0.0, 0.0, 0.0]), nd.get("rotation", [0.0, 0.0, 0.0, 1.0]), nd.get("scale", [1.0, 1.0, 1.0]))
+
+    fn world(self, pose=none):
+        """every node's matrix in the scene (row-major 4 x 4 as 16 numbers), by node index"""
+        var out = {}
+        var roots = []
+        let scenes = self.doc.get("scenes", [])
+        if len(scenes) > 0:
+            roots = scenes[self.doc.get("scene", 0)].get("nodes", [])
+        else:
+            var child = {}
+            for nd in self.nodes:
+                for c in nd.get("children", []):
+                    child[c] = true
+            roots = [i for i in range(len(self.nodes)) if i not in child]
+        var stack = [[r, _IDENT] for r in roots]
+        while len(stack) > 0:
+            let it = stack.pop()
+            let m = _mat_mul(it[1], self._local(it[0], pose))
+            out[it[0]] = m
+            for c in self.nodes[it[0]].get("children", []):
+                stack.append([c, m])
+        return out
+
+    # ---- animation
+    fn duration(self, animation=0):
+        let an = self.doc["animations"][self._anim(animation)]
+        var t = 0.0
+        for s in an["samplers"]:
+            let times = self.accessor(s["input"])
+            if len(times) > 0:
+                t = max(t, float(times[len(times) - 1]))
+        return t
+
+    fn _anim(self, animation):
+        if type(animation) == type(""):
+            for i in range(len(self.animations)):
+                if self.animations[i] == animation:
+                    return i
+            raise ValueError(f"geometry.gltf: no animation called {animation} (there are {self.animations})")
+        return int(animation)
+
+    fn pose(self, animation=0, time=0.0, loop=true):
+        """each animated node's [translation, rotation (quaternion x y z w), scale] at `time` seconds"""
+        let an = self.doc["animations"][self._anim(animation)]
+        var t = float(time)
+        let d = self.duration(animation)
+        if loop and d > 0.0:
+            t = t - floor(t / d) * d
+        var pose = {}
+        for ch in an["channels"]:
+            let tg = ch["target"]
+            if "node" not in tg:
+                continue
+            let node = tg["node"]
+            let path = tg["path"]
+            if path == "weights":
+                continue
+            if node not in pose:
+                let nd = self.nodes[node]
+                pose[node] = [nd.get("translation", [0.0, 0.0, 0.0]), nd.get("rotation", [0.0, 0.0, 0.0, 1.0]), nd.get("scale", [1.0, 1.0, 1.0])]
+            let s = an["samplers"][ch["sampler"]]
+            let v = _sample(self.accessor(s["input"]), self.accessor(s["output"]), t, s.get("interpolation", "LINEAR"), path == "rotation")
+            pose[node][{"translation": 0, "rotation": 1, "scale": 2}[path]] = v
+        return pose
+
+    # ---- the scene as triangles
+    fn vertices(self, animation=none, time=0.0, loop=true):
+        """the whole scene as rows of 12 floats (position, normal, uv, tangent), each mesh placed by its node; with
+        an animation, posed at `time` (skinned meshes follow their joints)"""
+        let pose = none if animation == none or len(self.animations) == 0 else self.pose(animation, time, loop)
+        let w = self.world(pose)
+        var rows = []
+        for i in range(len(self.nodes)):
+            let nd = self.nodes[i]
+            if "mesh" not in nd or i not in w:
+                continue
+            var joints = none
+            if "skin" in nd:
+                let sk = self.skins[nd["skin"]]
+                let inv = self.accessor(sk["inverseBindMatrices"]) if "inverseBindMatrices" in sk else none
+                joints = []
+                for j in range(len(sk["joints"])):
+                    let ib = _col(inv[j]) if inv != none else _IDENT
+                    joints.append(_mat_mul(w.get(sk["joints"][j], _IDENT), ib))
+            for prim in self.meshes[nd["mesh"]]["primitives"]:
+                if prim.get("mode", 4) != 4:
+                    continue                             # (points and lines are not triangles)
+                rows = rows + self._primitive(prim, w[i], joints)
+        if len(rows) == 0:
+            return zeros(0, 12)
+        return tensor(rows)
+
+    fn _primitive(self, prim, m, joints):
+        let at = prim["attributes"]
+        let P = self.accessor(at["POSITION"])
+        let N = self.accessor(at["NORMAL"]) if "NORMAL" in at else none
+        let T = self.accessor(at["TEXCOORD_0"]) if "TEXCOORD_0" in at else none
+        let G = self.accessor(at["TANGENT"]) if "TANGENT" in at else none
+        let J = self.accessor(at["JOINTS_0"]) if joints != none and "JOINTS_0" in at else none
+        let W = self.accessor(at["WEIGHTS_0"]) if J != none and "WEIGHTS_0" in at else none
+        let idx = self.accessor(prim["indices"]) if "indices" in prim else list(range(len(P)))
+        var placed = []
+        for v in range(len(P)):
+            var mm = m
+            if W != none:                                # a skinned vertex: its joints' matrices, weighted
+                var s = [0.0] * 16
+                for k in range(4):
+                    let wk = float(W[v][k])
+                    if wk != 0.0:
+                        let jm = joints[int(J[v][k])]
+                        for e in range(16):
+                            s[e] = s[e] + jm[e] * wk
+                mm = s
+            let p = _apply(mm, P[v], 1.0)
+            var n = _apply(mm, N[v], 0.0) if N != none else [0.0, 1.0, 0.0]
+            let l = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+            n = [n[0] / l, n[1] / l, n[2] / l] if l > 0.0 else [0.0, 1.0, 0.0]
+            var g = [1.0, 0.0, 0.0, 1.0]
+            if G != none:
+                let gg = _apply(mm, G[v], 0.0)
+                g = [gg[0], gg[1], gg[2], float(G[v][3])]
+            let uv = T[v] if T != none else [0.0, 0.0]
+            placed.append(_row(p, n, [float(uv[0]), 1.0 - float(uv[1])], g))     # (glTF's v runs down the image)
+        var rows = []
+        for k in range(len(idx) // 3 * 3):
+            rows.append(placed[int(idx[k])])
+        if N == none:                                    # flat normals from each triangle
+            for k in range(len(rows) // 3):
+                let a = rows[3 * k]
+                let b = rows[3 * k + 1]
+                let c = rows[3 * k + 2]
+                let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+                let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+                var f = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]]
+                let l = sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2])
+                f = [f[0] / l, f[1] / l, f[2] / l] if l > 0.0 else [0.0, 1.0, 0.0]
+                for q in range(3):
+                    let r = list(rows[3 * k + q])
+                    r[3] = f[0]
+                    r[4] = f[1]
+                    r[5] = f[2]
+                    rows[3 * k + q] = r
+        return rows
+
+let _IDENT = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+fn _col(m):
+    let f = [float(x) for x in m]
+    return [f[0], f[4], f[8], f[12], f[1], f[5], f[9], f[13], f[2], f[6], f[10], f[14], f[3], f[7], f[11], f[15]]
+
+fn _mat_mul(a, b):
+    var out = [0.0] * 16
+    for r in range(4):
+        for c in range(4):
+            out[r * 4 + c] = a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c] + a[r * 4 + 3] * b[12 + c]
+    return out
+
+fn _apply(m, p, w):
+    let x = float(p[0])
+    let y = float(p[1])
+    let z = float(p[2])
+    return [m[0] * x + m[1] * y + m[2] * z + m[3] * w, m[4] * x + m[5] * y + m[6] * z + m[7] * w,
+            m[8] * x + m[9] * y + m[10] * z + m[11] * w]
+
+fn _trs(t, q, s):
+    let x = float(q[0])
+    let y = float(q[1])
+    let z = float(q[2])
+    let w = float(q[3])
+    let sx = float(s[0])
+    let sy = float(s[1])
+    let sz = float(s[2])
+    return [(1.0 - 2.0 * (y * y + z * z)) * sx, (2.0 * (x * y - z * w)) * sy, (2.0 * (x * z + y * w)) * sz, float(t[0]),
+            (2.0 * (x * y + z * w)) * sx, (1.0 - 2.0 * (x * x + z * z)) * sy, (2.0 * (y * z - x * w)) * sz, float(t[1]),
+            (2.0 * (x * z - y * w)) * sx, (2.0 * (y * z + x * w)) * sy, (1.0 - 2.0 * (x * x + y * y)) * sz, float(t[2]),
+            0.0, 0.0, 0.0, 1.0]
+
+fn _slerp4(a, b, u):
+    var d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    var bb = b
+    if d < 0.0:                                          # the short way round
+        bb = [-b[0], -b[1], -b[2], -b[3]]
+        d = -d
+    var ka = 1.0 - u
+    var kb = u
+    if d < 0.9995:
+        let th = acos(min(d, 1.0))
+        ka = sin((1.0 - u) * th) / sin(th)
+        kb = sin(u * th) / sin(th)
+    let q = [a[0] * ka + bb[0] * kb, a[1] * ka + bb[1] * kb, a[2] * ka + bb[2] * kb, a[3] * ka + bb[3] * kb]
+    let l = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    return [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+
+fn _sample(times, values, t, interp, rotation):
+    # a sampler's value at time t: step, linear (slerp for rotations) or cubic spline (in-tangent, value, out-tangent)
+    let n = len(times)
+    let cubic = interp == "CUBICSPLINE"
+    fn val(k) = values[3 * k + 1] if cubic else values[k]
+    if n == 0:
+        return none
+    if t <= float(times[0]) or n == 1:
+        return [float(x) for x in val(0)]
+    if t >= float(times[n - 1]):
+        return [float(x) for x in val(n - 1)]
+    var lo = 0
+    var hi = n - 1
+    while hi - lo > 1:                                   # (binary search: long clips stay cheap)
+        let mid = (lo + hi) // 2
+        if float(times[mid]) <= t:
+            lo = mid
+        else:
+            hi = mid
+    let t0 = float(times[lo])
+    let t1 = float(times[hi])
+    let u = (t - t0) / (t1 - t0) if t1 > t0 else 0.0
+    let a = [float(x) for x in val(lo)]
+    let b = [float(x) for x in val(hi)]
+    if interp == "STEP":
+        return a
+    if cubic:
+        let dt = t1 - t0
+        let m0 = [float(x) * dt for x in values[3 * lo + 2]]
+        let m1 = [float(x) * dt for x in values[3 * hi]]
+        let u2 = u * u
+        let u3 = u2 * u
+        var out = []
+        for k in range(len(a)):
+            out.append((2.0 * u3 - 3.0 * u2 + 1.0) * a[k] + (u3 - 2.0 * u2 + u) * m0[k] + (-2.0 * u3 + 3.0 * u2) * b[k] + (u3 - u2) * m1[k])
+        if rotation:
+            let l = sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3])
+            out = [x / l for x in out]
+        return out
+    if rotation:
+        return _slerp4(a, b, u)
+    return [a[k] + (b[k] - a[k]) * u for k in range(len(a))]
+
+fn gltf(path):
+    """a glTF 2.0 model: path.gltf (with its .bin files, or data: URIs) or path.glb (one binary file)"""
+    let raw = read_bytes(path)
+    var doc = none
+    var bins = []
+    if len(raw) >= 12 and raw[0] == 103 and raw[1] == 108 and raw[2] == 84 and raw[3] == 70:     # "glTF": a .glb
+        if _u32(raw, 4) != 2:
+            raise ValueError(f"geometry.gltf: {path} is glTF {_u32(raw, 4)}; version 2 is read")
+        var at = 12
+        var glb_bin = none
+        while at + 8 <= len(raw):
+            let size = _u32(raw, at)
+            let kind = _u32(raw, at + 4)
+            let body = raw[at + 8:at + 8 + size]
+            if kind == 1313821514:                       # "JSON"
+                doc = json_parse(body.decode("utf-8"))
+            elif kind == 5130562:                        # "BIN\0"
+                glb_bin = body
+            at = at + 8 + size
+        if doc == none:
+            raise ValueError(f"geometry.gltf: {path} has no JSON chunk")
+        for i, b in enumerate(doc.get("buffers", [])):
+            if "uri" not in b:
+                bins.append(glb_bin)
+            else:
+                bins.append(_buffer(b["uri"], path))
+    else:
+        doc = json_parse(raw.decode("utf-8"))
+        for b in doc.get("buffers", []):
+            bins.append(_buffer(b.get("uri", ""), path))
+    let ver = str(doc.get("asset", {}).get("version", "2.0"))
+    if not ver.startswith("2"):
+        raise ValueError(f"geometry.gltf: {path} is glTF {ver}; version 2 is read")
+    return Model(doc, bins, path)
+
+fn _buffer(uri, path):
+    if uri.startswith("data:"):
+        return _b64(uri[uri.find(",") + 1:])
+    return read_bytes(_dirname(path) + uri)

@@ -308,6 +308,12 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `geometry.gltf(path)`: glTF 2.0 models (.gltf with .bin files or data: URIs, and .glb): interleaved and strided
+  buffers, integer and normalized components, sparse accessors, the node tree, materials (color, metal, roughness,
+  texture file or built-in image), and animation (step, linear, slerp for rotations, cubic spline) with skinning
+  (four joints a vertex): `model.vertices("walk", t)` gives the posed scene. `geometry.obj(path, by_material=true)`
+  and `geometry.mtl(path)`: parts by material with their .mtl colors and textures. `tests/test_gltf.py` checks
+  every number against one worked out by hand, in `apsi run` and a native build.
 - `apsi play GAME`: the game starts again when its code or assets (images, sounds, models) change; a change that
   fails the checker leaves it running and prints why; `--window`, `--borderless`, `--fullscreen` (APSI_WINDOW,
   read by every window). `gfx.window(borderless=true)`; full screen and frameless windows on Linux (X11) too, as on
