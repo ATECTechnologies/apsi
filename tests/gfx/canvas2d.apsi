@@ -1,0 +1,71 @@
+use canvas
+use gfx
+# use canvas: what each shape covers, its smooth edge, transforms, images and passes, checked pixel by pixel
+
+var c = canvas.Canvas(64, 48, background=[0.0, 0.0, 0.0, 1.0])
+c.rect(4, 4, 20, 10, [1.0, 0.0, 0.0])
+c.circle(44, 12, 8, [0.0, 1.0, 0.0])
+c.line(4, 30, 60, 30, [0.0, 0.0, 1.0], width=4)
+c.rect(30, 36, 20, 10, [1.0, 1.0, 1.0], line=2)
+let img = c.render()
+fn px(im, x, y, k) = round(float(im[y, x, k]), 3)
+print("shape", img.shape)
+print("rect", px(img, 10, 8, 0), px(img, 3, 8, 0), px(img, 25, 8, 0), "top-left origin", px(img, 10, 2, 0))
+print("circle", px(img, 44, 12, 1), px(img, 44, 2, 1), px(img, 36, 4, 1))
+# the edge of the circle is smooth: some pixels part covered, none on the far side
+var part = 0
+for y in range(48):
+    for x in range(30, 60):
+        let g = float(img[y, x, 1])
+        if g > 0.05 and g < 0.95:
+            part += 1
+print("smooth edge", part > 10)
+print("line", px(img, 30, 30, 2), px(img, 30, 31, 2), px(img, 30, 27, 2), "round end", px(img, 61, 30, 2) > 0.2 and px(img, 63, 30, 2) < 0.05)
+print("outline", px(img, 31, 41, 0), px(img, 40, 41, 0), px(img, 40, 37, 0))
+
+# a polygon with a notch (not convex), and the transform: the same box turned 90 degrees about its centre
+var d = canvas.Canvas(40, 40, background=[0.0, 0.0, 0.0, 1.0])
+d.polygon([[5, 5], [35, 5], [35, 35], [20, 20], [5, 35]], [1.0, 1.0, 0.0])
+let pi_ = d.render()
+print("polygon", px(pi_, 10, 10, 0), px(pi_, 20, 30, 0), px(pi_, 32, 30, 0), len(canvas.triangulate([[5, 5], [35, 5], [35, 35], [20, 20], [5, 35]])))
+d.save()
+d.translate(20, 20)
+d.rotate(90)
+d.rect(-15, -3, 30, 6, [1.0, 1.0, 1.0])
+d.restore()
+let r = d.render()
+print("turned", px(r, 20, 6, 0), px(r, 6, 20, 0), "scaled edge", px(r, 20, 20, 0))
+d.scale(2)
+d.circle(10, 10, 5, [1.0, 1.0, 1.0])
+let s = d.render()
+print("scaled", px(s, 20, 20, 0), px(s, 20, 11, 0), px(s, 20, 8, 0))
+
+# images: four different ones in one frame (one pass more than a draw takes), each where it was put, tinted
+var e = canvas.Canvas(40, 10, background=[0.0, 0.0, 0.0, 1.0])
+var texs = []
+for k in range(4):
+    var im = zeros(2, 2, 4)
+    for y in range(2):
+        for x in range(2):
+            im[y, x, 0] = (k + 1) * 0.2
+            im[y, x, 3] = 1.0
+    im[0, 0, 1] = 1.0                                     # the top-left pixel of each image is green
+    texs.append(gfx.texture(im, mipmaps=false))
+for k in range(4):
+    e.image(texs[k], k * 10, 0, 10, 10)
+e.image(texs[0], 0, 0, 10, 10, tint=[1.0, 1.0, 1.0, 0.0])          # fully transparent: no change
+let im2 = e.render()
+print("images", px(im2, 7, 7, 0), px(im2, 17, 7, 0), px(im2, 27, 7, 0), px(im2, 37, 7, 0), "passes", e.draws)
+print("top-left of the image", px(im2, 1, 1, 1), px(im2, 8, 8, 1))
+e.image(texs[1], 0, 0, 10, 10, src=[0.0, 0.0, 0.5, 0.5])            # its top-left quarter: all green
+let im3 = e.render()
+print("part of an image", px(im3, 5, 5, 1), px(im3, 15, 5, 1))
+var t = canvas.Canvas(30, 10, background=[0.0, 0.0, 0.0, 1.0])
+t.text("AB", 2, 2, 7, [1.0, 1.0, 1.0])
+let ti = t.render()
+var on = 0
+for y in range(10):
+    for x in range(30):
+        if ti[y, x, 0] > 0.5:
+            on += 1
+print("text", on > 20 and on < 80, px(ti, 2, 1, 0), t.text_width("AB", 7))

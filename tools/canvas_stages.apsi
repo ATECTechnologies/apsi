@@ -1,0 +1,43 @@
+# The two stages of `use canvas` (apsi/aot/lib/canvas.apsi), in the shader language. tools/build_canvas.py compiles
+# them and writes the SPIR-V into canvas.apsi, so a program that draws 2D needs no shader of its own.
+#
+# A vertex: pos (clip space), local (the shape's own coordinates), color (straight alpha), shape (kind, a, b, c),
+# extra (kinds 1-3: stroke width and the shape units of one pixel; kinds 4-7: the texture coordinates).
+#   kind 0  a filled triangle                kind 1  a rounded box: half width a, half height b, corner radius c
+#   kind 2  an ellipse: radii a, b           kind 3  a line, round ends: length a, half width b
+#   kind 4  the layer below (several passes), 5 / 6 / 7: image t1 / t2 / t3, tinted by color
+
+@vertex
+fn canvas_vs(pos: Vec2, local: Vec2, color: Vec4, shape: Vec4, extra: Vec2):
+    return (vec4(pos, 0.5, 1.0), local, color, shape, extra)
+
+@fragment
+fn canvas_fs(local: Vec2, color: Vec4, shape: Vec4, extra: Vec2, layer: Texture, t1: Texture, t2: Texture,
+             t3: Texture) -> Vec4:
+    let kind = shape.x
+    if kind < 0.5:
+        return color
+    if kind > 3.5:
+        var c = sample_lod(layer, extra, 0.0)
+        if kind > 4.5 and kind < 5.5:
+            c = sample_lod(t1, extra, 0.0)
+        if kind > 5.5 and kind < 6.5:
+            c = sample_lod(t2, extra, 0.0)
+        if kind > 6.5:
+            c = sample_lod(t3, extra, 0.0)
+        return c * color
+    var d = 0.0
+    if kind < 1.5:
+        let q = abs(local) - vec2(shape.y, shape.z) + vec2(shape.w)
+        d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - shape.w
+    if kind > 1.5 and kind < 2.5:
+        let r = vec2(shape.y, shape.z)
+        let k = length(local / r)
+        d = (k - 1.0) * min(r.x, r.y)
+    if kind > 2.5:
+        let p = local - vec2(clamp(local.x, 0.0, shape.y), 0.0)
+        d = length(p) - shape.z
+    if extra.x > 0.0:
+        d = abs(d + extra.x * 0.5) - extra.x * 0.5        # an outline extra.x wide, inside the edge
+    let a = clamp(0.5 - d / extra.y, 0.0, 1.0)
+    return vec4(color.xyz, color.w * a)

@@ -308,6 +308,11 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `use canvas`: 2D drawing without writing a shader (boxes with round corners, circles, ellipses, lines, polylines,
+  polygons of any shape, images with a source part, tint and turn, text, transforms), smooth edges, one draw call a
+  frame (more than three images: passes); its stages come compiled (`tools/build_canvas.py`, checked in sync).
+  `gfx.draw` takes compiled SPIR-V as bytes in `apsi run` as a native build does, so libraries can ship stages.
+  `tests/gfx/canvas2d.apsi`: the same pixels in `apsi run` and a native build.
 - Shader library: `height_fog`, `filmic` tone mapping, `bloom`, `god_rays`, `motion_blur`, `taa` and
   `particle_fade`; `geometry.Particles` (emit with a round spread, gravity and drag, expiry, camera-facing quads).
   `tests/gfx/effects.apsi` checks each on lavapipe (fog against a 20,000-step integral, light kept by motion blur,

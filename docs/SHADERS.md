@@ -183,6 +183,24 @@ win.close()
 
 ### 2D
 
+`use canvas` draws in pixels with no shader of your own: boxes (round corners), circles and ellipses, lines with
+round ends, polylines, triangles, any simple polygon (ear clipping), images (a part of one, tinted, turned), text,
+and a transform stack (`save`, `restore`, `translate`, `rotate`, `scale`). Edges are smooth (a distance to the edge
+per pixel, so a circle stays round at any size). Everything drawn until `render()` / `texture()` / `present(window)`
+is one draw call; more than three images in a frame are drawn in passes by the canvas itself.
+
+```apsi
+use canvas
+var c = canvas.Canvas(800, 600, background=[0.08, 0.08, 0.1, 1.0])
+c.rect(40, 40, 200, 120, [0.9, 0.3, 0.2], radius=12)
+c.circle(400, 300, 80, [0.2, 0.7, 1.0], line=4)
+c.line(0, 590, 800, 590, [1.0, 1.0, 1.0], width=2)
+c.text("SCORE 120", 20, 20, 21, [1.0, 1.0, 1.0])
+let picture = c.render()                 # or c.present(window) every frame
+```
+
+Lower level, with your own stages:
+
 - `gfx.ortho2d(width, height)`: pixel coordinates, (0, 0) top-left, y down. `gfx.sprite(x, y, w, h, u0, v0, u1, v1,
   extra...)`: the 6 vertices of a rectangle (texture part from a sprite sheet, v = 0 the image's top row); add the
   sprites of a frame together and draw them in one call. `blend="alpha"` (or `"add"` for lights), `depth=false`

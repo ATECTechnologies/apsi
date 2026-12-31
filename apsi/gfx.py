@@ -131,9 +131,70 @@ def _name(fn):
     return n
 
 
+class _Input:
+    def __init__(self, n):
+        self.kind, self.n = ("vec", n) if n > 1 else ("float", 1)
+
+    def __repr__(self):
+        return f"Vec{self.n}" if self.n > 1 else "Float"
+
+
+class _SpvStage:
+    """what drawing needs of compiled SPIR-V given as bytes (as a library ships its stages): the vertex inputs and
+    the resources of its note"""
+    def __init__(self, spv, name):
+        import struct
+        self.name, self.uniforms = name, []
+        w = struct.unpack(f"<{len(spv) // 4}I", spv[:len(spv) // 4 * 4])
+        if len(w) < 5 or w[0] != 0x07230203:
+            raise RuntimeErr(f"gfx: {name} is not SPIR-V")
+        loc, ptr_to, ncomp, isf, inputs, self.note = {}, {}, {}, set(), {}, []
+        for pas in (0, 1):
+            i = 5
+            while i < len(w):
+                op, wc = w[i] & 0xFFFF, w[i] >> 16
+                if not wc or i + wc > len(w):
+                    break
+                if pas == 0:
+                    if op == 71 and wc >= 4 and w[i + 2] == 30:
+                        loc[w[i + 1]] = w[i + 3]
+                    elif op == 22:
+                        isf.add(w[i + 1]), ncomp.__setitem__(w[i + 1], 1)
+                    elif op == 23 and w[i + 2] in isf:
+                        isf.add(w[i + 1]), ncomp.__setitem__(w[i + 1], w[i + 3])
+                    elif op == 32:
+                        ptr_to[w[i + 1]] = w[i + 3]
+                    elif op == 4:
+                        text = bytes(spv[4 * (i + 1):4 * (i + wc)]).split(b"\0")[0].decode(errors="replace")
+                        if text.startswith("apsi-resources"):
+                            for item in text.split(";")[1:]:
+                                parts = item.split()
+                                if len(parts) >= 3:
+                                    self.note.append((int(parts[2]), parts[1], parts[0]))
+                elif op == 59 and wc >= 4 and w[i + 3] == 1 and w[i + 2] in loc:
+                    t = ptr_to.get(w[i + 1])
+                    inputs[loc[w[i + 2]]] = ncomp.get(t, 1) if t in isf else 1
+                i += wc
+        self.inputs = [(f"in{k}", _Input(inputs[k])) for k in sorted(inputs)]
+
+
+def _bytes_pipeline(vs, fs):
+    v = bytes(vs)
+    f = bytes(fs) if fs is not None else None
+    vst = _SpvStage(v, "the vertex stage")
+    fst = _SpvStage(f, "the fragment stage") if f is not None else None
+    seen = {}
+    for st in (vst, fst):
+        for b, name, k in (st.note if st is not None else []):
+            seen[b] = (name, {"U": "uniforms", "B": "buffers"}.get(k, "textures"))
+    return v, f, vst, fst, [seen[b] for b in sorted(seen)]
+
+
 def pipeline(vs, fs=None):
     """(vs SPIR-V, fs SPIR-V or None, vs Stage, fs Stage, [(name, kind)] in binding order), compiled once"""
     from .shader import ShaderError, compile_pipeline, front_of_program
+    if isinstance(vs, (bytes, bytearray)):                 # stages compiled ahead (a library's own)
+        return _bytes_pipeline(vs, fs)
     prog = _program_of(vs)
     key = (id(prog), _name(vs), _name(fs) if fs is not None else None)
     if key not in _compiled:
@@ -472,6 +533,8 @@ def _draw(vs, fs, vertices, resources, width, height, clear, cull, want_color, k
         if name not in res:
             raise RuntimeErr(f"gfx: no value for {name} (resources is a dict: {{\"{name}\": ...}})")
         if kind == "uniforms":
+            if not isinstance(res[name], (bytes, bytearray)) and name not in unis:
+                raise RuntimeErr(f"gfx: give the uniform {name} of compiled stages as its std140 bytes")
             b = bytes(res[name]) if isinstance(res[name], (bytes, bytearray)) else bytes(pack_std140(unis[name],
                                                                                               res[name]))
             buf = ctypes.create_string_buffer(b, len(b))
