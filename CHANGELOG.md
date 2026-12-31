@@ -308,6 +308,10 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `apsi build` with no file builds the project's programs (`[project] main` and `[build] programs`) into
+  `dist/NAME/`; `apsi build FOLDER` builds every program of the folder (the files nothing else in it uses) into
+  `FOLDER-build/`: one new folder, nothing written among the sources. (`apsi convert FOLDER` already writes a new
+  `FOLDER-apsi`.)
 - Libraries: `apsi add NAME` (newest version, into apsi.toml and the lock) and `apsi remove NAME`; the lock pins
   each library's file SHA-256 and registry, so a locked version served with other bytes, or the same name from
   another registry, is refused; downloads without a SHA-256 or over plain http are refused; `apsi install

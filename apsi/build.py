@@ -307,7 +307,73 @@ def cmd_build_native(args):
     return 0
 
 
+def _programs_in(folder):
+    """the programs of a folder: its .apsi files that no other file of it uses or imports (the roots of its
+    imports), tests and libraries' own folders left out"""
+    import re
+    files = []
+    for root, dirs, names in os.walk(folder):
+        dirs[:] = [d for d in dirs if not d.startswith((".", "_")) and d not in ("build", "dist", "apsi_packages",
+                                                                                 "node_modules", "tests", "test")]
+        files += [os.path.join(root, n) for n in names if n.endswith(".apsi") and not n.startswith(("test_", "_"))]
+    used = set()
+    for f in files:
+        try:
+            text = open(f, encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        for m in re.finditer(r'^\s*(?:use|from)\s+([A-Za-z_][\w.]*)|^\s*import\s+"([^"]+)"', text, re.M):
+            if m.group(1):
+                used.add(os.path.join(os.path.dirname(f), m.group(1).replace(".", os.sep) + ".apsi"))
+            else:
+                used.add(os.path.normpath(os.path.join(os.path.dirname(f), m.group(2))))
+    used = {os.path.normcase(os.path.abspath(u)) for u in used}
+    return sorted(f for f in files if os.path.normcase(os.path.abspath(f)) not in used)
+
+
+def cmd_build_many(args, programs, out_dir):
+    """every program into one new folder: the executables side by side, nothing written among the sources"""
+    import copy
+    os.makedirs(out_dir, exist_ok=True)
+    ok, failed = [], []
+    for f in programs:
+        a = copy.copy(args)
+        a.file, a.output, a.name = f, out_dir, None
+        rc = cmd_build_native(a) if getattr(args, "native", False) else cmd_build(a)
+        (ok if rc == 0 else failed).append(os.path.relpath(f))
+    if not args.quiet:
+        print(f"apsi build: {len(ok)} program(s) into {out_dir}" + (f"; failed: {', '.join(failed)}" if failed else ""))
+    return 0 if not failed else 1
+
+
 def cmd_build(args):
+    if not args.file or os.path.isdir(args.file):
+        from .project import load_project
+        if args.file:
+            folder = os.path.abspath(args.file)
+            programs = _programs_in(folder)
+            out = os.path.abspath(args.output) if args.output else folder.rstrip(os.sep) + "-build"
+        else:
+            root, cfg = load_project()
+            if not root:
+                print("apsi build: give the program (apsi build app.apsi), a folder, or run inside a project",
+                      file=sys.stderr)
+                return 2
+            proj = cfg.get("project") or {}
+            listed = list((cfg.get("build") or {}).get("programs") or [])
+            if proj.get("main"):
+                listed = [proj["main"]] + [x for x in listed if x != proj["main"]]
+            programs = [os.path.join(root, x) for x in listed] or _programs_in(root)
+            name = proj.get("name") or os.path.basename(root)
+            out = os.path.abspath(args.output) if args.output else os.path.join(root, "dist", name)
+        if not programs:
+            print("apsi build: no programs found", file=sys.stderr)
+            return 2
+        missing = [p for p in programs if not os.path.isfile(p)]
+        if missing:
+            print(f"apsi build: no such file: {', '.join(missing)}", file=sys.stderr)
+            return 2
+        return cmd_build_many(args, programs, out)
     if getattr(args, "native", False):
         return cmd_build_native(args)
     from .checker import Checker
@@ -538,8 +604,10 @@ def register(sub, perm_flags):
     t = sub.add_parser("toolchain", help="the optional C toolchain (ANX, built in, needs none: for APSI_BACKEND=c)")
     t.set_defaults(fn=cmd_toolchain)
     p = sub.add_parser("build", help="make an executable from a program (app.exe on Windows)")
-    p.add_argument("file", help="the program's main .apsi file")
-    p.add_argument("-o", "--output", help="output folder (default: next to the program)")
+    p.add_argument("file", nargs="?", help="the program's main .apsi file, or a folder (every program in it); "
+                                           "default: the project's programs ([project] main, [build] programs)")
+    p.add_argument("-o", "--output", help="output folder (default: next to the program; a folder or a project: one "
+                                          "new folder, NAME-build, beside it)")
     p.add_argument("--name", help="name of the executable (default: the file name)")
     p.add_argument("--standalone", action="store_true",
                    help="Windows: a folder with its own Python runtime, for computers without Apsi")
