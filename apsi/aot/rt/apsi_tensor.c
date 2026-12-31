@@ -2174,7 +2174,7 @@ static AV red(int op, int n, AV *a, ADict *kw) {
 }
 static AV t_reshape_any(AV x, int nd, int64_t *sh) {
     if (is_n(x)) { int64_t sh2[MAXD]; memcpy(sh2, sh, sizeof(int64_t) * (size_t)nd); AV v = t_reshape_any(ND(x)->val, nd, sh2); int sp = a_ntmp; A_PUSH(v); AV r = node_new(v, N_RESHAPE, x, A_NONE, A_NONE); a_ntmp = sp; return r; }
-    return reshape(as_tensor(x), nd, sh);
+    return reshape(is_t(x) && TT(x)->dt == DT_U8 ? x : as_tensor(x), nd, sh);   /* (codes keep their bytes) */
 }
 static AV t_permute_any(AV x, int nd, const int *perm) {
     if (is_n(x)) {

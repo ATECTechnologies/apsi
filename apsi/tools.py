@@ -152,6 +152,15 @@ def cmd_play(args):
         return subprocess.Popen(run, env=env)
 
     proc = start("start")
+    import signal
+
+    def _term(*_):                                           # (stopped from outside: the game stops too)
+        _stop(proc)
+        raise SystemExit(0)
+    try:
+        signal.signal(signal.SIGTERM, _term)
+    except (ValueError, OSError):                            # (not the main thread)
+        pass
     before = _snapshot([folder], PLAY_EXTS)
     ended = False
     restarts = 0

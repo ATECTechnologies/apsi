@@ -287,6 +287,8 @@ fn _entry_bytes(v):
 fn _bytes_of_codes(q):
     # a compact tensor's codes as the bytes apsi run stores (int formats in two's complement, 4 / 6 bits packed)
     let info = _prec.format_spec(q.fmt)
+    if info[0] == 8 and str(q.codes.dtype) == "uint8":
+        return (q.codes, false)                       # (one byte a code already: written as it is, in its shape)
     var c = reshape(tensor(q.codes, "float64"), -1)
     if info[1] == "int":
         let m = 2.0 ** info[0]
@@ -307,10 +309,12 @@ fn _bytes_of_codes(q):
         let b1 = w1 - floor(w1 / 256.0) * 256.0
         let b2 = floor(w1 / 256.0)
         return (reshape(stack([b0, b1, b2], axis=1), -1), true)
-    return (c, false)
+    return (reshape(c, *q.shape) if len(q.shape) > 0 else c, false)     # (unpacked: in its shape, as apsi run)
 
 fn _codes_of_bytes(raw, fmt, count):
     let info = _prec.format_spec(fmt)
+    if info[0] == 8 and str(raw.dtype) == "uint8":
+        return reshape(raw, -1)                       # (the codes as quantize makes them: one byte each)
     var b = reshape(tensor(raw, "float64"), -1)
     var c = b
     if info[0] == 4:

@@ -308,6 +308,14 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- Model files, native: a checkpoint of 1 MB or more is mapped copy-on-write (2 GB or more on Windows, which cannot
+  save over a mapped file): its tensors are views, nothing is copied, and a change stays in memory. Quantised
+  codes are written and read as their bytes, in their shape (as `apsi run` does), so files cross both ways. On the
+  2-core VM, native: 134 MB float64 checkpoint load 177 -> 102 ms; a 17 MB INT8 one save 588 -> 141 ms, load 889
+  -> 13 ms. `apsi run`: loaded tensors are copy-on-write too (they were read-only: `w[0, 0] = x` failed).
+- `apsi build` builds the files a program names in as an object of their own (no C text: the build of a program
+  naming a 134 MB file went from over 20 minutes to 3 s), and never the files the program writes (save_model,
+  write_text, open(..., "w")).
 - Quantised products: native builds keep 8-bit and smaller codes one byte a number (they were 8-byte floats), and
   `qmatmul(x, w)` never decodes the whole matrix: INT8 / INT4 weights go through ANX's new AVX2 kernels
   (`dq8`, `dq8x4`: bytes widened and multiplied-added in the vector registers, four rows a pass), FP8 / FP6 / FP4

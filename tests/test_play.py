@@ -51,8 +51,12 @@ def test_hot_reload_and_window_mode(tmp_path):
                 break
         assert "version 2 borderless\n" in lines, "".join(lines)
     finally:
-        p.kill()
-        p.wait()
+        p.terminate()                                          # (apsi play stops the game it started)
+        try:
+            p.wait(10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
 
 
 def test_play_needs_a_file(tmp_path):

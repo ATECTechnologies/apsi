@@ -273,10 +273,59 @@ def embed_files(src, path):
         size = os.path.getsize(full)
         if total + size > EMBED_LIMIT:
             continue
+        if _written_by_program(src, name):        # (a file the program saves: its output, not its data)
+            continue
         seen.add(name)
         total += size
         found.append((name.replace("\\", "/").lstrip("./") if name.startswith("./") else name.replace("\\", "/"), full))
     return found
+
+
+_WRITERS = None
+
+
+def _written_by_program(src, name):
+    """the name is given to a function that writes files somewhere in the program (save_model("m.apsim", ...),
+    write_text, open(..., "w")): the program makes that file, so it is not built in"""
+    import re
+    global _WRITERS
+    if _WRITERS is None:
+        _WRITERS = re.compile(r'(?:\b(?:save\w*|write\w*|export\w*|dump\w*|to_csv|to_json|to_file)\s*\(\s*|'
+                              r'open\s*\(\s*)$')
+    q = re.escape(name)
+    for m in re.finditer(r'["\']' + q + r'["\']', src):
+        before = src[max(0, m.start() - 48):m.start()]
+        if _WRITERS.search(before):
+            if not before.rstrip().endswith("open(") and not re.search(r"open\s*\(\s*$", before):
+                return True
+            rest = src[m.end():m.end() + 24]                 # open(name, "w" / "a" / "x" ...)
+            if re.match(r'\s*,\s*(?:mode\s*=\s*)?["\'][^"\']*[wax+]', rest):
+                return True
+    return False
+
+
+def _embed_object(files, windows):
+    """the files as one object file of read-only data (symbols apsi_emb0, apsi_emb1, ...): no C text to parse, so
+    a large file built in costs the time of copying it"""
+    from ..native import x64 as X
+    datas = []
+    for i, (_name, full) in enumerate(files):
+        with open(full, "rb") as fh:
+            data = fh.read() + b"\0"
+        datas.append((f"apsi_emb{i}", data, 16, False, False, True, [], False))
+    return X._coff_full(b"", {}, {}, [], datas) if windows else X._elf_full(b"", {}, {}, [], datas)
+
+
+def _embed_c_extern(files):
+    out = ["/* files built into the program (apsi build: the files it names; the bytes in an object of their own) */"]
+    for i, _f in enumerate(files):
+        out.append(f"extern const unsigned char apsi_emb{i}[];")
+    out.append("static const AEmbed apsi_embedded[] = {")
+    for i, (name, full) in enumerate(files):
+        esc = name.replace("\\", "\\\\").replace('"', '\\"')
+        out.append(f'    {{"{esc}", apsi_emb{i}, {os.path.getsize(full)}}},')
+    out.append("};")
+    return "\n".join(out) + "\n"
 
 
 def _closed_to_reading(path):
@@ -367,7 +416,22 @@ def _build(path, out, opt, keep_c, target, perms):
     emb = embed_files(src, path)                # the files it names, built in: one file to hand over
     if emb and init in c and "\nint main(" in c:
         main_at = c.index("\nint main(") + 1
-        c = c[:main_at] + _embed_c(emb) + c[main_at:]
+        win_t = ("windows" in target or "mingw" in target) if target else \
+            (os.environ["APSI_ANX_TARGET"].lower().startswith("win") if os.environ.get("APSI_ANX_TARGET") else os.name == "nt")
+        mac_t = bool(target) and any(w in target.lower() for w in ("darwin", "macos", "apple")) or \
+            (not target and not os.environ.get("APSI_ANX_TARGET") and sys.platform == "darwin")
+        anx = (os.environ.get("APSI_BACKEND") or "anx").lower() == "anx" and not os.environ.get("APSI_GPU_EMU_BUILD")
+        obj_ok = anx and not mac_t and (not target or not target.lower().startswith(("aarch64", "arm64")))
+        if obj_ok:
+            import tempfile as _tf
+            ed = _tf.mkdtemp(prefix="apsi-embed-")
+            eo = os.path.join(ed, "embedded.obj" if win_t else "embedded.o")
+            with open(eo, "wb") as fh:
+                fh.write(_embed_object(emb, win_t))
+            extra.append(eo)
+            c = c[:main_at] + _embed_c_extern(emb) + c[main_at:]
+        else:
+            c = c[:main_at] + _embed_c(emb) + c[main_at:]
         c = c.replace(init, f"\n    a_embed_register(apsi_embedded, {len(emb)});{init}", 1)
         LAST_REPORT.append((f"files built in: {len(emb)} ({sum(os.path.getsize(f) for _, f in emb) // 1024} KB)",
                             "note", 0.0))

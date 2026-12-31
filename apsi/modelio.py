@@ -504,7 +504,7 @@ def _map(path):
     if _WINDOWS and os.path.getsize(path) < _WIN_COPY_BELOW:
         with open(path, "rb") as fh:
             return np.frombuffer(fh.read(), np.uint8)
-    return np.memmap(path, dtype=np.uint8, mode="r")
+    return np.memmap(path, dtype=np.uint8, mode="c")                   # (copy-on-write: a change stays in memory)
 
 
 def _replace(tmp, path):

@@ -408,7 +408,7 @@ static void put_tensor_bytes(ATensor *t, const unsigned char *src, const char *c
 }
 static int st_dtype(const char *code, int *size) {
     static const struct { const char *c; int dt, sz; } m[] = {{"F64", DT_F64, 8}, {"F32", DT_F32, 4}, {"F16", DT_F32, 2}, {"BF16", DT_F32, 2},
-        {"I64", DT_I64, 8}, {"I32", DT_I64, 4}, {"I16", DT_I64, 2}, {"I8", DT_I64, 1}, {"U8", DT_I64, 1}, {"U16", DT_I64, 2}, {"BOOL", DT_BOOL, 1}};
+        {"I64", DT_I64, 8}, {"I32", DT_I64, 4}, {"I16", DT_I64, 2}, {"I8", DT_I64, 1}, {"U8", DT_U8, 1}, {"U16", DT_I64, 2}, {"BOOL", DT_BOOL, 1}};
     for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) if (!strcmp(m[i].c, code)) { *size = m[i].sz; return m[i].dt; }
     return -1;
 }
@@ -449,12 +449,27 @@ static void layout_hash(HCtx *h, LayRow *rows, int64_t n) {
     h_update(h, "}", 1);
 }
 /* __st_load(path, names_or_none) -> (tensors dict, metadata dict) */
+static void *map_private(const char *path, size_t *len);
 BI(lb_st_load) {
-    (void)self; (void)kw; const char *path = a_fs_path(lib_str(a[0], "load_safetensors")->s, 1, "model files"); size_t len; unsigned char *b = read_all(path, &len);
-    if (len < 8) { free(b); a_error("ValueError", "'%s' is not a safetensors file", path); }
-    uint64_t hn = le64(b); if (hn > len - 8 || hn > ((uint64_t)100 << 20)) { free(b); a_error("ValueError", "'%s' is not a safetensors file (bad header size)", path); }
+    (void)self; (void)kw; const char *path = a_fs_path(lib_str(a[0], "load_safetensors")->s, 1, "model files"); size_t len;
+    /* a big file is mapped (copy-on-write): its tensors are views on the mapping, no copy and no allocation; the
+       mapping goes when the last of them does */
+    unsigned char *b = NULL; ATensor *holder = NULL;
+    { FILE *pf = fopen(path, "rb"); long long fl = -1; if (pf) { if (!fseek(pf, 0, SEEK_END)) fl = (long long)ftell(pf); fclose(pf); }
+#ifdef _WIN32
+      if (fl >= ((long long)2 << 30) && !getenv("APSI_NO_MMAP")) {   /* (Windows: a mapped file cannot be saved over) */
+#else
+      if (fl >= (1 << 20) && !getenv("APSI_NO_MMAP")) {
+#endif
+          size_t ml = 0; void *mp = map_private(path, &ml);
+          if (mp) { int64_t hsh = (int64_t)ml; holder = (ATensor *)a_alloc(sizeof(ATensor), O_TENSOR); holder->dt = DT_U8; holder->nd = 1;
+                    holder->sh[0] = hsh; holder->n = hsh; holder->p = mp; holder->pad = 2; holder->base = NULL; b = (unsigned char *)mp; len = ml; } } }
+    int sp0 = a_ntmp; if (holder) A_PUSH(a_obj(holder));
+    if (!b) b = read_all(path, &len);
+    if (len < 8) { if (!holder) free(b); a_error("ValueError", "'%s' is not a safetensors file", path); }
+    uint64_t hn = le64(b); if (hn > len - 8 || hn > ((uint64_t)100 << 20)) { if (!holder) free(b); a_error("ValueError", "'%s' is not a safetensors file (bad header size)", path); }
     int sp = a_ntmp; AV head = json_parse_text((const char *)b + 8, (size_t)hn); A_PUSH(head);
-    if (!a_is(head, O_DICT)) { free(b); a_error("ValueError", "'%s': the header is not a JSON object", path); }
+    if (!a_is(head, O_DICT)) { if (!holder) free(b); a_error("ValueError", "'%s': the header is not a JSON object", path); }
     AV out = a_dict(); A_PUSH(out); AV meta = a_dict(); A_PUSH(meta);
     ADict *H = (ADict *)head.o; const unsigned char *data = b + 8 + hn; uint64_t dlen = len - 8 - hn;
     AV want = n > 1 ? a[1] : A_NONE;
@@ -474,7 +489,7 @@ BI(lb_st_load) {
             if (end > dlen) end = dlen;
             h_update(&hc, data, (size_t)end); uint8_t d[32]; h_final(&hc, d); char got[65]; static const char *hx = "0123456789abcdef";
             for (int i = 0; i < 32; i++) { got[2 * i] = hx[d[i] >> 4]; got[2 * i + 1] = hx[d[i] & 15]; } got[64] = 0;
-            if (strcmp(got, want_hex)) { free(b); a_error("ValueError", "%s is damaged or was modified: its data does not match the SHA-256 stored in the file", path); }
+            if (strcmp(got, want_hex)) { if (!holder) free(b); a_error("ValueError", "%s is damaged or was modified: its data does not match the SHA-256 stored in the file", path); }
         }
     }
     for (int64_t i = 0; i < H->nent; i++) {
@@ -484,17 +499,25 @@ BI(lb_st_load) {
         if (want.t != T_NONE && !a_contains(want, k)) continue;
         AV dt = a_getitem(v, a_str("dtype")), shp = a_getitem(v, a_str("shape")), off = a_getitem(v, a_str("data_offsets"));
         int esz; int dtn = st_dtype(STR(dt)->s, &esz);
-        if (dtn < 0) { free(b); a_error("ValueError", "'%s': tensor '%s' has the type %s, which native programs do not read", path, STR(k)->s, STR(dt)->s); }
-        AList *sl = (AList *)shp.o; int64_t sh[MAXD]; if (sl->len > MAXD) { free(b); a_error("ValueError", "too many dimensions"); }
+        if (dtn < 0) { if (!holder) free(b); a_error("ValueError", "'%s': tensor '%s' has the type %s, which native programs do not read", path, STR(k)->s, STR(dt)->s); }
+        AList *sl = (AList *)shp.o; int64_t sh[MAXD]; if (sl->len > MAXD) { if (!holder) free(b); a_error("ValueError", "too many dimensions"); }
         int64_t count = 1; for (int64_t j = 0; j < sl->len; j++) { sh[j] = sl->v[j].i; count *= sh[j]; }
         int64_t o0 = ((AList *)off.o)->v[0].i, o1 = ((AList *)off.o)->v[1].i;
-        if (o0 < 0 || o1 < o0 || (uint64_t)o1 > dlen || o1 - o0 != count * esz) { free(b); a_error("ValueError", "'%s': tensor '%s' has bad offsets", path, STR(k)->s); }
-        ATensor *t = t_new(dtn, (int)sl->len, sh); A_PUSH(a_obj(t));
-        if ((dtn == DT_F64 && esz == 8) || (dtn == DT_F32 && esz == 4 && !strcmp(STR(dt)->s, "F32")) || (dtn == DT_I64 && esz == 8) || dtn == DT_BOOL) memcpy(t->p, data + o0, (size_t)(count * esz));
-        else put_tensor_bytes(t, data + o0, STR(dt)->s, count);
+        if (o0 < 0 || o1 < o0 || (uint64_t)o1 > dlen || o1 - o0 != count * esz) { if (!holder) free(b); a_error("ValueError", "'%s': tensor '%s' has bad offsets", path, STR(k)->s); }
+        int same = (dtn == DT_F64 && esz == 8) || (dtn == DT_F32 && esz == 4 && !strcmp(STR(dt)->s, "F32")) || (dtn == DT_I64 && esz == 8) || dtn == DT_BOOL || dtn == DT_U8;
+        ATensor *t;
+        if (holder && same && ((uintptr_t)(data + o0) % (uintptr_t)esz) == 0) {   /* a view on the mapped file */
+            t = (ATensor *)a_alloc(sizeof(ATensor), O_TENSOR); t->dt = (uint8_t)dtn; t->nd = (uint8_t)sl->len; t->dev = 0;
+            t->n = count; for (int64_t j = 0; j < sl->len; j++) t->sh[j] = sh[j];
+            t->p = (void *)(data + o0); t->base = (AObj *)holder; A_PUSH(a_obj(t));
+        } else {
+            t = t_new(dtn, (int)sl->len, sh); A_PUSH(a_obj(t));
+            if (same) memcpy(t->p, data + o0, (size_t)(count * esz));
+            else put_tensor_bytes(t, data + o0, STR(dt)->s, count);
+        }
         a_dict_set((ADict *)out.o, k, a_obj(t)); a_ntmp--;
     }
-    free(b);
+    if (!holder) free(b);
     AV r = ltuple2(out, meta); a_ntmp = sp; return r;
 }
 static void json_esc(FILE *f, const char *s) {
@@ -510,7 +533,7 @@ BI(lb_st_save) {
     int64_t cnt = 0; for (int64_t i = 0; i < D->nent; i++) if (D->e[i].used) cnt++;
     ATensor **ts = (ATensor **)malloc(sizeof(ATensor *) * (size_t)(cnt + 1)); const char **nm = (const char **)malloc(sizeof(char *) * (size_t)(cnt + 1)); int64_t k = 0;
     ATensor **lg = (ATensor **)malloc(sizeof(ATensor *) * (size_t)(cnt + 1)); const char **cd = (const char **)malloc(sizeof(char *) * (size_t)(cnt + 1));
-    static const char *codes[] = {"F64", "F32", "I64", "BOOL"};
+    static const char *codes[] = {"F64", "F32", "I64", "BOOL", "U8"};
     for (int64_t i = 0; i < D->nent; i++) if (D->e[i].used) {
         if (!a_is(D->e[i].k, O_STR)) { free(ts); free(nm); free(lg); free(cd); a_error("TypeError", "save_safetensors: the names are text"); }
         AV v0 = D->e[i].v; const char *tag = NULL;
@@ -519,7 +542,8 @@ BI(lb_st_save) {
         }
         AV t = deepval(v0); if (!is_t(t)) t = as_tensor(t); if (TT(t)->dev) t = to_host(t); A_PUSH(t);
         lg[k] = TT(t); ts[k] = TT(t); cd[k] = codes[TT(t)->dt];
-        if (tag && (!strcmp(tag, "U8") || !strcmp(tag, "I8") || !strcmp(tag, "U16") || !strcmp(tag, "F16"))) {
+        if (tag && (!strcmp(tag, "U8") || !strcmp(tag, "I8")) && TT(t)->dt == DT_U8) cd[k] = tag;   /* one-byte codes: as they are */
+        else if (tag && (!strcmp(tag, "U8") || !strcmp(tag, "I8") || !strcmp(tag, "U16") || !strcmp(tag, "F16"))) {
             int w = !strcmp(tag, "U16") || !strcmp(tag, "F16") ? 2 : 1; int64_t nb = TT(t)->n * w;
             ATensor *b = t_new(DT_BOOL, 1, &nb); A_PUSH(a_obj(b));
             for (int64_t q = 0; q < TT(t)->n; q++) {
@@ -623,6 +647,16 @@ static void *map_file(const char *path, size_t bytes, int write) {
     return p;
 }
 static int map_flush(void *p, size_t bytes) { return FlushViewOfFile(p, bytes) ? 0 : -1; }
+static void *map_private(const char *path, size_t *len) {     /* the whole file, copy-on-write (writes stay ours) */
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    LARGE_INTEGER sz; if (!GetFileSizeEx(f, &sz) || sz.QuadPart == 0) { CloseHandle(f); return NULL; }
+    HANDLE m = CreateFileMappingA(f, NULL, PAGE_WRITECOPY, 0, 0, NULL); CloseHandle(f);
+    if (!m) return NULL;
+    void *p = MapViewOfFile(m, FILE_MAP_COPY, 0, 0, 0); CloseHandle(m);
+    if (p) *len = (size_t)sz.QuadPart;
+    return p;
+}
 #else
 #include <sys/mman.h>
 void a_unmap(void *p, size_t bytes) { munmap(p, bytes); }
@@ -632,6 +666,14 @@ static void *map_file(const char *path, size_t bytes, int write) {
     return p == MAP_FAILED ? NULL : p;
 }
 static int map_flush(void *p, size_t bytes) { return msync(p, bytes, MS_SYNC); }
+static void *map_private(const char *path, size_t *len) {
+    int fd = open(path, O_RDONLY); if (fd < 0) return NULL;
+    struct stat st; if (fstat(fd, &st) || st.st_size <= 0) { close(fd); return NULL; }
+    void *p = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0); close(fd);
+    if (p == MAP_FAILED) return NULL;
+    *len = (size_t)st.st_size;
+    return p;
+}
 #endif
 BI(lb_npy_map) {      /* __npy_map(path, shape | none, dtype, mode): mode "w+" makes the file; "r" / "r+" open it */
     (void)self; (void)kw; const char *mode = n > 3 ? lib_str(a[3], "open_tensor")->s : "w+"; const char *path = a_fs_path(lib_str(a[0], "open_tensor")->s, strcmp(mode, "r") ? 3 : 1, "open_tensor()");
