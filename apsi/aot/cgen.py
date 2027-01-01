@@ -1143,6 +1143,10 @@ class CGen:
         self.base_dir = os.path.dirname(path)
         self.dotted = _dotted(prog)
         try:
+            if not internal and getattr(self, "_natsrc", None) is not None and \
+                    os.environ.get("APSI_NATIVE_LLVM", "1") != "0" and os.environ.get("APSI_NATIVE_MODULES", "1") != "0":
+                from .llvm_native import program_table
+                _native_fns(prog.body, self, self._natsrc, program_table(prog.body))   # its functions: machine code
             self.analyzer = Analyzer(self.use_names)
             self.mod_scope = self.analyzer.run(prog)
             self.function_body(cname, self.mod_scope, f"<module {os.path.basename(path)}>", None, prog.body, None)
@@ -3342,14 +3346,27 @@ def machine_code_parts(prog, g, sources_out):
                 if nl is not None:
                     g.native_loops[id(lp)] = nl
                     sources_out.extend(nl["objs"])
-        for st in prog.body:                 # top-level functions with Int / Float / Bool parameters
+        g._natsrc = sources_out             # (the functions of the program's own modules: local_module)
+        if os.environ.get("APSI_NATIVE_MODULES", "1") != "0":
+            table.update(_module_tables(prog.body, g))   # mod.fn(...) and mod.K in machine code: calls, constants
+        _native_fns(prog.body, g, sources_out, table)
+
+
+def _native_fns(body_stmts, g, sources_out, table):
+    """machine code for a body's top-level @native functions and functions with number parameters (typed, or
+    guessed from the calls): the program's, and those of a module of its own it uses"""
+    from .llvm_native import compile_function, guess_kinds, native_options
+    from ..compile_cache import cache_dir
+    prog_body = body_stmts
+    if True:
+        for st in prog_body:                 # top-level functions with Int / Float / Bool parameters
             if not isinstance(st, A.FnDef):
                 continue
             explicit = len(st.decorators or []) == 1 and native_options(st) is not None
             auto = not st.decorators and all(getattr(p, "type", None) is not None for p in st.params)   # (no parameters: too)
             guess = None
             if not explicit and not auto and os.environ.get("APSI_NATIVE_GUESS", "1") != "0":
-                guess = guess_kinds(st, prog.body, speculate=True)   # parameters without types: their likely
+                guess = guess_kinds(st, prog_body, speculate=True)   # parameters without types: their likely
                 auto = guess is not None                                 # types, checked per call
             spec = None
             if guess is not None and "?" in guess:   # parameters with no sign: Floats, and a second variant Ints
@@ -3366,17 +3383,55 @@ def machine_code_parts(prog, g, sources_out):
                         nat = alt
                     elif alt is not None:
                         nat["alts"] = [alt]
-                        sources_out.append(alt["obj"])
+                        _add_obj(sources_out, alt["obj"])
                 if nat is not None and guess is not None and "L" in nat["kinds"]:
                     alt = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=True,
                                            table=table, guess=["K" if x == "L" else x for x in guess])
                     if alt is not None:       # the same lists holding Ints
                         nat["alts"] = (nat.get("alts") or []) + [alt]
-                        sources_out.append(alt["obj"])
+                        _add_obj(sources_out, alt["obj"])
                 if nat is not None:
                     nat["auto"] = not explicit
                     g.llvm_natives[id(st)] = nat
-                    sources_out.append(nat["obj"])
+                    _add_obj(sources_out, nat["obj"])
+
+
+class _ModNS:
+    """a module of the program's own (use NAME) as the native compiler sees it: its functions and constants"""
+
+    def __init__(self, entries):
+        for k, v in entries.items():
+            if not k.startswith("\0"):
+                setattr(self, k, v)
+
+
+def _module_tables(body, g):
+    """{name: _ModNS} for each `use NAME` of a module file of the program's own (not Apsi's library)"""
+    from .llvm_native import program_table
+    out = {}
+    aot_dir = os.path.dirname(os.path.abspath(__file__))
+    for st in body:
+        if not isinstance(st, A.Use) or st.names is not None or getattr(st, "py", None) or "." in st.path:
+            continue
+        try:
+            r = g.resolve_use(st)
+        except Exception:                        # noqa: BLE001 - the ordinary compile reports it
+            continue
+        if r[0] != "local" or os.path.abspath(r[1]).startswith(os.path.join(aot_dir, "lib") + os.sep):
+            continue
+        try:
+            with open(r[1], encoding="utf-8-sig") as fh:
+                mprog = exact_rewrite(ffi_rewrite(_own_parse(fh.read())))
+        except Exception:                        # noqa: BLE001
+            continue
+        out[st.alias or st.path] = _ModNS(program_table(mprog.body))
+    return out
+
+
+def _add_obj(sources_out, o):
+    if o not in sources_out:                 # (the same function in two files: one object, one symbol)
+        sources_out.append(o)
+
 
 def compile_c(src, filename="<program>", sources_out=None):
     _EV[0] = 0                               # evolve_deriv_1 … numbered per program: the same source, the same C
