@@ -308,6 +308,10 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `apsi build --lib FILE`: the file's Int / Float / Bool functions as a shared library with a C/C++ header, a
+  Python ctypes module and a Fortran bind(C) module, so C, C++, Fortran and Python call Apsi directly (the other
+  way round from cload). Errors inside set NAME_last_error(). Checked from C, C++ and Python here; gfortran was
+  not installed, so the Fortran module was written but not compiled here.
 - Own runtime: `bor` / `band` / `bxor` of sets (and dicts for bor) work as on the bytecode engine; other values
   get the operator's own error there too (found by the extra case matrix: 17,673 of 17,673 now pass on both).
 - Across files: the functions and constants of a program's own module (`use mathx`) reach machine code, both

@@ -26,6 +26,24 @@ env = it.run(open("physics.apsi", encoding="utf-8").read(), "physics.apsi")
 kinetic = env.vars["kinetic"]          # Apsi functions can be called from Python directly
 ```
 
+### Calling Apsi from C, C++, Fortran and Python: `apsi build --lib`
+
+```
+apsi build --lib physics.apsi      # physics-lib/: libphysics.so (.dll, .dylib), physics.h, physics.py, physics_mod.f90
+```
+
+Every top-level function of the file whose parameters and result are Int, Float or Bool becomes a C function of
+the same name (Int and Bool: `int64_t`, Float: `double`), machine code with no Apsi runtime or Python inside. The
+folder also has a header for C and C++, a ctypes module for Python (`import physics`; errors raise
+`physics.ApsiError`) and a `bind(C)` module for Fortran (`use physics_mod`). An error inside a call (an Int past
+64 bits, a division by zero, an index out of range) sets `physics_last_error()` (0: none; each call clears it).
+Functions with text, lists or objects are listed as left out.
+
+```c
+#include "physics.h"       // cc app.c -Iphysics-lib -Lphysics-lib -lphysics
+double h = hyp(3, 4);      // 5
+```
+
 ## PyTorch
 
 ```apsi
