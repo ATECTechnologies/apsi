@@ -22,7 +22,7 @@ except Exception as e:
 os.remove("crt_a.txt")
 os.remove("crt_b.bin")
 print(int("-123") * 2, int("0x1f", 16), float("1e-3"), float("  2.5 "), 0.1 + 0.2, 1.0 / 3, 2 ** 64, -7 // 2)
-print(f"{3.14159:.2f} {1234567.891:,.1f} {255:x} {255:08b} {1e21} {-0.0} {12345678901234567890}")
+print(f"{3.14159:.2f} {1234567.891:,.1f} {255:x} {255:08b} {1e21} {-0.0} {2 ** 70}")
 print(sqrt(2.0), exp(1.0), log(10.0), sin(1.0), atan2(1.0, 2.0), floor(-2.5), ceil(2.1), round(2.675, 2))
 print(sorted([5, 3, 9, 1, 7], reverse=true), sorted(["b", "A", "c"]), max([2, 8, 3]))
 print(time.time() > 1.7e9, time.monotonic() >= 0, time.process_time() >= 0)
