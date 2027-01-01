@@ -388,7 +388,7 @@ _VSCRATCH = {}
 
 def _vfn(name, nargs):
     """a declaration of one of ANX's vector operations (llvm.anx.*: memory to memory, see x64.vector_mem)"""
-    from .._vendor import llvmlite_ir as ir
+    from .. import ir
     f = _VSCRATCH.get(name)
     if f is None:
         m = _VSCRATCH.get("") or ir.Module("anx-vectors")
@@ -405,7 +405,7 @@ def vectors_to_memory(f):
     every vector value gets 8N bytes of the frame, and + - * / sqrt, loads, stores, broadcasts and lanes become
     llvm.anx.* operations on that memory (vaddpd ... on ymm registers), lane by lane the same IEEE operations as
     the scalar code. Anything else of a vector type: Unsupported, and the function is made without vectors."""
-    from .._vendor.llvmlite_ir import types as T
+    from ..ir import types as T
 
     def vec(t):
         return _tn(t) == "VectorType"
@@ -584,7 +584,7 @@ def split_slots(f):
     small structs passed by value: written from two registers, read as a tag byte, a pointer, a number) becomes
     one 8-byte local per word; a narrower read is the word truncated (little-endian: the low bytes come first).
     mem2reg then keeps the words in registers instead of in the stack frame."""
-    from .._vendor.llvmlite_ir import types as T
+    from ..ir import types as T
     only = os.environ.get("APSI_X64_SPLIT_ONLY")
     if only is not None and not (f.name.startswith(only) if only else False):
         return False
@@ -2389,7 +2389,7 @@ def strip_ptr_casts(f):
 def scale_gep(f):
     """getelementptr i8, p, x * 8 (C's pointer arithmetic in bytes) -> getelementptr i64, p, x: the scale goes
     into the addressing mode ([p + x*8]) and the multiply disappears"""
-    from .._vendor.llvmlite_ir import IntType
+    from ..ir import IntType
     changed = False
     for b in f.blocks:
         for g in b.instructions:
@@ -2830,7 +2830,7 @@ def phi_ptr_loads(f):
     """`p = phi [&a, ...], [&b, ...]` read only by loads at the start of its block (C's `c ? x : y` of structs, as
     a_gload's `v unset ? a_gundef(name) : v`): each load becomes a phi of the same load made at the end of each
     predecessor. The locals behind the pointers are then only loaded and stored, so they live in registers."""
-    from .._vendor.llvmlite_ir import types as T
+    from ..ir import types as T
     users = users_map(f)
     changed = False
     for b in f.blocks:

@@ -2,7 +2,7 @@
 
     python tools/native_anx.py [-o DIR] [--backend anx|c] [--only ld|cc]
 
-Copies ANX's sources (apsi/anxld; apsi/anxc with apsi/_vendor/llvmlite_ir and apsi/native/x64*.py), converts them
+Copies ANX's sources (apsi/anxld; apsi/anxc with apsi/ir and apsi/native/x64*.py), converts them
 with `apsi convert`, adds the two driver programs (apsi/anxld/apsi_ld.apsi, apsi/anxc/native_main/anx_cc.apsi) and
 builds them with `apsi build --native`:
 
@@ -56,9 +56,8 @@ def build_cc(out, env):
     os.makedirs(os.path.join(src, "native"), exist_ok=True)
     for f in ("x64.py", "x64opt.py"):
         shutil.copy(os.path.join(APSI, "native", f), os.path.join(src, "native", f))
-    os.makedirs(os.path.join(src, "_vendor"), exist_ok=True)
-    copy_tree(os.path.join(APSI, "_vendor", "llvmlite_ir"), os.path.join(src, "_vendor", "llvmlite_ir"))
-    for pkg in ("native", "_vendor"):
+    copy_tree(os.path.join(APSI, "ir"), os.path.join(src, "ir"))          # (Apsi's own IR)
+    for pkg in ("native",):
         open(os.path.join(src, pkg, "__init__.py"), "a").close()
     run("convert", src, "-o", conv, "--force")
     copy_tree(os.path.join(APSI, "anxc", "include"), os.path.join(conv, "anxc", "include"))
@@ -80,7 +79,7 @@ def build_native(out, env):
         build_cc(out, env)
     if not os.path.isdir(ld):
         build_ld(out, env)
-    for d in ("anxc", "native", "_vendor"):
+    for d in ("anxc", "native", "ir"):
         copy_tree(os.path.join(cc, d), os.path.join(conv, d))
     copy_tree(ld, os.path.join(conv, "anxld"))
     for f in os.listdir(os.path.join(APSI, "selfhost")):

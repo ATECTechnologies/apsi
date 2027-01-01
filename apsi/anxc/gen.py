@@ -9,7 +9,7 @@ Conventions of the IR made here:
   eightbytes, larger ones through a hidden pointer; Windows x64: 1, 2, 4, 8-byte structs in a register, others by
   reference), so code from ANX C links with code from any C compiler.
 """
-from .._vendor import llvmlite_ir as ir                  # (the pure-Python IR builder bundled with Apsi)
+from .. import ir                  # (Apsi's own IR: apsi/ir)
 
 from .lex import CError
 from .parse import N, Obj, Init

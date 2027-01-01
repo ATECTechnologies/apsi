@@ -31,7 +31,7 @@ from ..units import Quantity, DIMLESS, DIM_NAMES, dim_name
 from .engine import NCHUNKS
 
 try:                                                   # the IR builder Apsi carries (pure Python; ANX x64 reads it)
-    from .._vendor import llvmlite_ir as ir
+    from .. import ir
 except ImportError:                                    # pragma: no cover
     ir = None
 

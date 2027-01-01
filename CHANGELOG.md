@@ -308,6 +308,13 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- **Apsi's own IR** (apsi/ir, about 1,100 lines): the typed SSA form ANX C and the native compiler build and ANX
+  x64 / AArch64 read; the vendored copy of llvmlite's IR builder (4,430 lines) is gone. Checked: all 18 objects of
+  the runtime and its C library (apsi_rt.o: 1.5 MB) come out byte for byte the same as with the old builder, and
+  LLVM's own parser accepts and verifies the text it prints (the GPU's path still reads that text).
+- `apsi build --lib`: the shared library is linked by ANX's linker (a real shared object: no loader named, no PIE
+  flag, DT_SONAME), so no C compiler is needed; C++ and Fortran files given to cload are converted to Apsi first.
+- The host's C libraries (gfx, pqc, netgame, the small C kernels, the hub's int8 product) are built only by ANX.
 - **Programs with no C library at all (Linux x86-64)**: `apsi build` links a static program that needs only the
   kernel: no ld-linux, no libc.so/libm.so/libpthread.so/libdl.so. Apsi's own C library (apsi/aot/rt/libc, about
   4,200 lines of C over system calls): start-up and thread-local storage, malloc (per-thread size classes, mremap

@@ -24,7 +24,7 @@ MANY = 24                                               # from this many rows on
 
 def _build():
     """y[t, o] = sum_i bf16(W[o, i]) * x[t, i] for o in [o0, o1): rows of one thread's share."""
-    from ._vendor import llvmlite_ir as ir
+    from . import ir
     from .native import engine as _eng
     eng = _eng.engine()
     i16, i32, i64, f32 = ir.IntType(16), ir.IntType(32), ir.IntType(64), ir.FloatType()
@@ -176,7 +176,7 @@ _S_LAST = 16
 
 def _build_team(eng, kernels):
     """worker(state, idx, spins) -> 1 to stop, 0 when idle for `spins` checks; wait(state, n): until n are done."""
-    from ._vendor import llvmlite_ir as ir
+    from . import ir
     i8, i16, i64, f32 = ir.IntType(8), ir.IntType(16), ir.IntType(64), ir.FloatType()
     m = ir.Module(name="apsi_hub_team")
     vp = i8.as_pointer()

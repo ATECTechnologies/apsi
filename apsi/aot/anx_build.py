@@ -70,7 +70,7 @@ def _tool_hash():
                                if ((k.startswith("APSI_X64_") and k not in ("APSI_X64_FNCACHE", "APSI_X64_JOBS", "APSI_X64_SPAWN")) or k in ("APSI_PORTABLE", "APSI_ANX_TARGET", "APSI_ANX_ARCH"))
                                and not same_as_host(k, v)).encode()
                        + (b"avx" if _avx() else b""))          # (the code generator's knobs, the processor)
-    for d in (os.path.join(ANX, "anxc"), os.path.join(ANX, "native"), os.path.join(ANX, "anxld")):
+    for d in (os.path.join(ANX, "anxc"), os.path.join(ANX, "native"), os.path.join(ANX, "anxld"), os.path.join(ANX, "ir")):
         for root, _, files in sorted(os.walk(d)):
             for f in sorted(files):
                 if f.endswith((".py", ".h", ".c")):
