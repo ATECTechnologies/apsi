@@ -67,6 +67,20 @@ dxc to DXIL, or Vulkan through `dxc -spirv`; `[[vk::binding]]` keeps Vulkan's nu
 then textures); matrices stay column-major in every language. WGSL and Metal have no 64-bit floats. These three are
 written by Apsi but not yet run through dxc, Metal or a browser here.
 
+## Checking and profiling: `apsi shader`
+
+```
+apsi shader scene.apsi                  # each @kernel / @vertex / @fragment: instruction counts by kind
+apsi shader scene.apsi --check          # SPIR-V through spirv-val, GLSL through glslangValidator (when installed)
+apsi shader scene.apsi --stage shade --lang hlsl     # the text (glsl, hlsl, msl, wgsl, spirv-asm)
+apsi shader scene.apsi --json
+```
+
+The counts are a static profile of the SPIR-V, the same on every card: arithmetic, transcendental (sin, exp, pow,
+sqrt ... on the slower units), texture samples, memory and branches. They show what a change costs before it runs;
+the time it takes is the card's. Checked here: every stage of tests/gfx/effects.apsi passes spirv-val and
+glslangValidator.
+
 ## The language
 
 - Types: `Float` (32-bit on the GPU), `Float64`, `Int` (32-bit), `UInt`, `Bool`, `Vec2`-`Vec4`, `IVec2`-`IVec4`,

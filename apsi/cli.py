@@ -1651,6 +1651,8 @@ def _parser(light=False):
     _loadtest.register(sub)
     from . import bundle as _bundle
     _bundle.register(sub)
+    from .shader import tool as _shtool
+    _shtool.register(sub)
     return ap, sub
 
 
