@@ -56,9 +56,13 @@ const m = await load();             // browsers, Node.js, Deno, edge workers
 m.hyp(3, 4);                        // 5
 ```
 
-The same functions as `--lib` (Int, Float and Bool parameters and results), through LLVM's wasm32 target and
-`wasm-ld`. Int results within 2^53 come back as JavaScript numbers, larger ones as BigInt; an error inside throws a
-RangeError that says what happened. The three-function example is 360 bytes of WebAssembly.
+The same functions as `--lib` (Int, Float and Bool parameters and results), through Apsi's own WebAssembly back
+end (`apsi/native/wasm.py`: no LLVM, no wasm-ld). It compiles the same IR as native builds after ANX's optimiser,
+and puts Apsi's own mathematics library (the correctly rounded one native programs use) in the module, so results
+match native builds. Int results within 2^53 come back as JavaScript numbers, larger ones as BigInt; an error
+inside throws a RangeError that says what happened. The three-function example is 852 bytes of WebAssembly.
+Needs a WebAssembly engine with multi-value, bulk memory and saturating conversions (every current browser,
+Node.js 16+, Deno).
 
 ## PyTorch
 

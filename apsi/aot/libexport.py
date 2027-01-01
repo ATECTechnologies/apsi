@@ -160,95 +160,70 @@ __all__ = ["build_lib", "cmd_build_lib", "shutil"]
 
 
 # ------------------------------------------------------------------------------------------------ WebAssembly
-WASM_LL = {"i": "i64", "b": "i64", "f": "double"}
 
 
 def build_wasm(path, out_dir=None):
     """`apsi build --wasm FILE`: the file's number functions as a WebAssembly module (NAME.wasm) and an ES module
-    that loads it (NAME.js), for browsers, Node.js, Deno and edge workers; the same machine code path as --lib,
-    through LLVM's wasm32 target and wasm-ld."""
+    that loads it (NAME.js), for browsers, Node.js, Deno and edge workers. Apsi's own WebAssembly back end
+    (apsi/native/wasm.py) compiles the same IR as --lib, with Apsi's mathematics library in the module."""
     import tempfile
     from .cgen import _own_parse
     from .llvm_native import compile_function, program_table, WHY
     from .. import ast as A
-    from ..native import engine as _E  # noqa: F401 - loads llvmlite
-    import llvmlite.binding as llvm
-    ld = shutil.which("wasm-ld") or shutil.which("wasm-ld-18") or shutil.which("rust-lld")
-    if not ld:
-        raise SystemExit("apsi build --wasm: wasm-ld (LLVM's WebAssembly linker) is needed: apt install lld, "
-                         "brew install llvm, or the LLVM installer on Windows")
+    from ..native import wasm as W
+    from ..anxc import compile_file
     src = open(path, encoding="utf-8-sig").read()
     prog = _own_parse(src)
     table = program_table(prog.body)
     name = re.sub(r"\W", "_", os.path.splitext(os.path.basename(path))[0])
     out_dir = out_dir or os.path.join(os.path.dirname(os.path.abspath(path)), f"{name}-wasm")
     os.makedirs(out_dir, exist_ok=True)
-    work = tempfile.mkdtemp(prefix="apsi-wasm-")
-    old = os.environ.get("APSI_DUMP_IR")
-    os.environ["APSI_DUMP_IR"] = work
     made, left = [], []
-    try:
-        from ..compile_cache import cache_dir
-        for st in prog.body:
-            if not isinstance(st, A.FnDef) or st.name.startswith("_"):
-                continue
-            nat = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=True, table=table)
-            if nat is None or any(k not in C_TYPES for k in nat["kinds"]) or nat["ret"] not in C_TYPES:
-                left.append((st.name, WHY.get(st.name) or "its values are not all Int, Float or Bool"))
-                continue
-            made.append((st.name, [p.name for p in st.params], nat))
-    finally:
-        if old is None:
-            os.environ.pop("APSI_DUMP_IR", None)
-        else:
-            os.environ["APSI_DUMP_IR"] = old
+    from ..compile_cache import cache_dir
+    for st in prog.body:
+        if not isinstance(st, A.FnDef) or st.name.startswith("_"):
+            continue
+        nat = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=True, table=table)
+        if nat is None or any(k not in C_TYPES for k in nat["kinds"]) or nat["ret"] not in C_TYPES:
+            left.append((st.name, WHY.get(st.name) or "its values are not all Int, Float or Bool"))
+            continue
+        made.append((st.name, [p.name for p in st.params], nat))
     if not made:
         raise SystemExit(f"apsi build --wasm: no function of {path} can be exported: "
                          + "; ".join(f"{n}: {w}" for n, w in left))
-    llvm.initialize_all_targets()
-    llvm.initialize_all_asmprinters()
-    tm = llvm.Target.from_triple("wasm32-unknown-unknown").create_target_machine(opt=3)
-    objs = []
-    for fn, _params, nat in made:
-        lls = [f for f in os.listdir(work) if f.endswith(".ll") and nat["sym"][len("apsi_direct_"):] in f]
-        if not lls:
-            raise SystemExit(f"apsi build --wasm: {fn}: no IR")
-        m = llvm.parse_assembly(open(os.path.join(work, lls[0])).read())
-        m.triple = "wasm32-unknown-unknown"
-        m.data_layout = str(tm.target_data)
-        m.verify()
-        pto = llvm.create_pipeline_tuning_options(speed_level=3)
-        pb = llvm.create_pass_builder(tm, pto)
-        pb.getModulePassManager().run(m, pb)
-        o = os.path.join(work, fn + ".o")
-        with open(o, "wb") as fh:
-            fh.write(tm.emit_object(m))
-        objs.append(o)
-    shim = ['target triple = "wasm32-unknown-unknown"', "@apsi_err = global [8 x i64] zeroinitializer",
-            "@apsi_native_stack_floor = global i32 0"]
-    err0 = "i64* getelementptr ([8 x i64], [8 x i64]* @apsi_err, i32 0, i32 0)"
+    # the entry points: each clears the error slot, then calls the function; last_error() reads the slot
+    shim = ["typedef long long int64_t;", "long long apsi_err[8];", "int apsi_native_stack_floor;"]
     for fn, params, nat in made:
-        ps = ", ".join(f"{WASM_LL[k]} %a{i}" for i, k in enumerate(nat["kinds"]))
-        args = ", ".join(f"{WASM_LL[k]} %a{i}" for i, k in enumerate(nat["kinds"]))
-        rt = WASM_LL[nat["ret"]]
-        shim += [f"declare {rt} @{nat['sym']}({', '.join(WASM_LL[k] for k in nat['kinds'])})",
-                 f"define {rt} @{fn}({ps}) {{", f"  store i64 0, {err0}",
-                 f"  %r = call {rt} @{nat['sym']}({args})", f"  ret {rt} %r", "}"]
-    shim += ["define i64 @last_error() {", f"  %v = load i64, {err0}", "  ret i64 %v", "}"]
-    m = llvm.parse_assembly("\n".join(shim) + "\n")
-    m.data_layout = str(tm.target_data)
-    so = os.path.join(work, "shim.o")
-    with open(so, "wb") as fh:
-        fh.write(tm.emit_object(m))
+        ps = ", ".join(f"{C_TYPES[k]} a{i}" for i, k in enumerate(nat["kinds"])) or "void"
+        args = ", ".join(f"a{i}" for i in range(len(nat["kinds"])))
+        rt = C_TYPES[nat["ret"]]
+        shim += [f"extern {rt} {nat['sym']}({', '.join(C_TYPES[k] for k in nat['kinds']) or 'void'});",
+                 f"{rt} {fn}({ps}) {{ apsi_err[0] = 0; return {nat['sym']}({args}); }}"]
+    shim.append("long long last_error(void) { return apsi_err[0]; }")
+    work = tempfile.mkdtemp(prefix="apsi-wasm-")
+    try:
+        sp = os.path.join(work, "shim.c")
+        with open(sp, "w") as fh:
+            fh.write("\n".join(shim) + "\n")
+        mods = [compile_file(sp)]
+        renames = [{}]
+        for _fn, _p, nat in made:
+            mods.append(nat["module"])
+            renames.append({"apsi_direct_HASH": nat["sym"]})
+        for lib in ("math.c", "wasm_rt.c"):
+            mods.append(compile_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), "rt", "libc", lib)))
+            renames.append({})
+        exports = {fn: fn for fn, _p, _n in made}
+        exports["last_error"] = "last_error"
+        try:
+            data = W.compile_modules(mods, exports, renames)
+        except W.Unsupported as e:
+            raise SystemExit(f"apsi build --wasm: {e}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     wasm = os.path.join(out_dir, name + ".wasm")
-    cmd = [ld, "--no-entry", "--strip-all", "-O2"] + [f"--export={fn}" for fn, _p, _n in made] + \
-        ["--export=last_error", so] + objs + ["-o", wasm]
-    if ld.endswith("rust-lld"):
-        cmd[1:1] = ["-flavor", "wasm"]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    shutil.rmtree(work, ignore_errors=True)
-    if r.returncode != 0:
-        raise SystemExit("apsi build --wasm: linking failed:\n" + r.stderr[-3000:])
+    with open(wasm, "wb") as fh:
+        fh.write(data)
     _wasm_js(out_dir, name, made)
     return wasm, made, left
 

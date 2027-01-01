@@ -233,7 +233,7 @@ these ways:
 | Processors | 64-bit only: Intel Core i5-8400 / i7-8700 or newer (i3, i9: 12th gen+); AMD Zen 3 or newer and Ryzen 5 3600; EPYC Rome+, Xeon Scalable 2nd gen+, Graviton5; Apple Silicon; no GPU needed ([details](docs/INSTALL.md)) |
 | Python (host runtime) | 3.12, 3.13, 3.14 |
 | Native programs | `apsi build --native` with ANX on Windows x64, Linux and macOS (no C compiler needed); x86-64 with AVX2 / AVX-512, ARM64 with NEON |
-| `@native` functions | inside `apsi run`, through LLVM (`llvmlite`) |
+| `@native` functions | inside `apsi run`, through ANX (Linux, Windows and macOS on x86-64) |
 | GPUs | NVIDIA GTX 1660 / RTX 2060 and newer (training on Apsi's own tensor-core kernels; only the NVIDIA driver needed); AMD RDNA 2 RX 6000 (not 6500 XT / 6400), RX 7600+, RDNA 4, Instinct MI100+ |
 | Editors | VS Code, Cursor, Windsurf, VSCodium, Sublime Text, Vim/Neovim, Notepad++, JetBrains, Helix, Zed, Emacs |
 

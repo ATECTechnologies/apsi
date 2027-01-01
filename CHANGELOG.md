@@ -9,6 +9,12 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- `apsi build --wasm` uses Apsi's own WebAssembly back end (`apsi/native/wasm.py`) instead of LLVM's wasm32 target
+  and wasm-ld: the IR after ANX's optimiser, control flow structured along the dominator tree, aggregates as
+  several locals (multi-value results), a shadow stack for allocas, and Apsi's own `math.c` plus a small runtime
+  (`rt/libc/wasm_rt.c`: malloc over memory.grow, serial parallel loops) in the module. Tested in Node.js 22:
+  gcd, primes, factorial overflow, series, floor/sqrt, floor division, NaN comparisons, lists and nested loops
+  give the same results as `apsi run`.
 - ANX's ELF linker, converted with `apsi convert` and built as a native program, links a program byte-identical
   to the Python linker's (hello world: 6 objects, a 5.3 MB executable, 0.33 s; the Python linker 0.08 s).
 - ANX's C compiler (the C front end, the IR builder and ANX x64: about 20,000 lines of Python) converted the same
