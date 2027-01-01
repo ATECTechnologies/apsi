@@ -777,6 +777,20 @@ def install(requirements, project_dir=None, global_=False, registry=None, upgrad
             if twin:
                 raise PackageError(f"'{name}' looks like '{twin}' (a typosquatted name?). If you really mean {name}: "
                                    f"apsi install --exact {name}, or [security] allow = [\"{name}\"]")
+        vend = _vendored(project_dir, name, lock)
+        if vend is not None and not upgrade:      # the project's own copy (apsi vendor): no network at all
+            man = install_file(vend, project_dir, global_, quiet, expected_sha=lock[name]["sha256"], level=lv)
+            for root in package_roots(None if global_ else project_dir, include_global=True)[:1]:
+                try:
+                    with open(_source_path(os.path.join(root, name, man["version"])), "w", encoding="utf-8") as fh:
+                        json.dump({k: lock[name][k] for k in ("registry", "sha256") if lock[name].get(k)}, fh)
+                except OSError:
+                    pass
+            seen[name] = man["version"]
+            done.append(man)
+            done += install([f"{k}@{s}" for k, s in man.get("dependencies", {}).items()], project_dir, global_,
+                            registry, False, quiet, seen, lv, frozen=frozen)
+            continue
         base = registry_url(registry)
         pinned = lock.get(name, {}).get("registry")
         if pinned and pinned.rstrip("/") != base and lv != "off" and (frozen or not upgrade):
@@ -822,6 +836,10 @@ def install(requirements, project_dir=None, global_=False, registry=None, upgrad
             _download(dl, f, meta.get("size"), quiet)
             man = install_file(f, project_dir, global_, quiet, expected_sha=want_sha, level=lv)
             src_sha = _sha256_file(f)
+            vdir = os.path.join(project_dir, "vendor") if project_dir else None
+            if vdir and os.path.isdir(vdir):       # a project that keeps its libraries (apsi vendor): one more
+                import shutil as _sh
+                _sh.copyfile(f, os.path.join(vdir, f"{name}-{v}.apsil"))
         for root in package_roots(None if global_ else project_dir, include_global=True)[:1]:
             try:                                   # (where it came from, for the lock file)
                 with open(_source_path(os.path.join(root, name, v)), "w", encoding="utf-8") as fh:
@@ -839,6 +857,41 @@ def install(requirements, project_dir=None, global_=False, registry=None, upgrad
         done += install([f"{k}@{s}" for k, s in man.get("dependencies", {}).items()], project_dir, global_,
                         registry, False, quiet, seen, lv, frozen=frozen)
     return done
+
+
+def _vendored(project_dir, name, lock):
+    """vendor/NAME-VERSION.apsil of the locked version, when its SHA-256 is the lock's"""
+    ent = lock.get(name) or {}
+    if not project_dir or not ent.get("version") or not ent.get("sha256"):
+        return None
+    f = os.path.join(project_dir, "vendor", f"{name}-{ent['version']}.apsil")
+    if os.path.isfile(f) and _sha256_file(f) == ent["sha256"]:
+        return f
+    return None
+
+
+def vendor(project_dir, registry=None, quiet=False):
+    """every library of the lock as a file in vendor/, so the project installs with no network (apsi vendor)"""
+    vdir = os.path.join(project_dir, "vendor")
+    os.makedirs(vdir, exist_ok=True)
+    lock_path = os.path.join(project_dir, "apsi-packages.lock")
+    if not os.path.isfile(lock_path):
+        raise PackageError("apsi vendor needs apsi-packages.lock (apsi install first)")
+    lock = json.load(open(lock_path, encoding="utf-8")).get("packages", {})
+    got = []
+    for name, ent in sorted(lock.items()):
+        if _vendored(project_dir, name, lock):
+            got.append(name)
+            continue
+        base = ent.get("registry") or registry_url(registry)
+        dl = f"{base.rstrip('/')}/api/v1/packages/{name}/{ent['version']}/download"
+        f = os.path.join(vdir, f"{name}-{ent['version']}.apsil")
+        _download(dl, f, None, quiet)
+        if ent.get("sha256") and _sha256_file(f) != ent["sha256"]:
+            os.remove(f)
+            raise PackageError(f"{name} {ent['version']}: the registry serves other bytes than the lock's: refused")
+        got.append(name)
+    return got
 
 
 def uninstall(name, project_dir=None, global_=False):
@@ -998,6 +1051,20 @@ def publish(path=None, token=None, registry=None, quiet=False):
 def _err(e):
     print(f"error: {e}", file=sys.stderr)
     return 1
+
+
+def cmd_vendor(args):
+    proj = _project_dir()
+    if proj is None:
+        print("apsi vendor: run it in a project (a folder with apsi.toml)", file=sys.stderr)
+        return 1
+    try:
+        got = vendor(proj)
+    except PackageError as e:
+        return _err(e)
+    print(f"vendor/: {len(got)} librar{'y' if len(got) == 1 else 'ies'} ({', '.join(got) or 'none'}); commit the "
+          f"folder and installs work offline")
+    return 0
 
 
 def cmd_install(args):
@@ -1189,6 +1256,8 @@ def cmd_lib(args):
 
 
 def add_parser(sub):
+    p = sub.add_parser("vendor", help="keep every locked library as a file in vendor/: installs need no network")
+    p.set_defaults(fn=cmd_vendor)
     p = sub.add_parser("install", help="install Apsi libraries (.apsil) from the registry or a file")
     p.add_argument("packages", nargs="*", help="NAME, NAME@^1.2, \"NAME>=1,<2\" or a path to an .apsil file")
     p.add_argument("-g", "--global", dest="global_", action="store_true", help="install for your user, not the project")

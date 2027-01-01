@@ -34,6 +34,10 @@ registry that gives no SHA-256, or points a download at a plain `http://` addres
 lock is an error, and the lock is never rewritten. Names that look like a known library's (`unit-math` for
 `unit-maths`) are stopped as possible typosquats; `--exact` or `[security] allow` says you mean it.
 
+`apsi vendor` keeps every locked library as a file in `vendor/` (checked against the lock's SHA-256). Commit the
+folder and `apsi install --frozen` works with no network and no registry: on an air-gapped machine, in CI without
+internet, or years later when a registry is gone. A later install that downloads a library puts it there too.
+
 Dependencies of a library are installed automatically. If two libraries need incompatible versions of the same dependency, installation stops with a clear message instead of picking one silently.
 
 Pre-release versions (`2.0.0-rc.1`) are installed only when a requirement names a pre-release.

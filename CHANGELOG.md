@@ -308,6 +308,8 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `apsi vendor`: every locked library as a file in vendor/, so installs need no network or registry (checked
+  against the lock's SHA-256; a changed file is not used).
 - `apsi build --wasm FILE`: the file's Int / Float / Bool functions as a WebAssembly module with an ES-module
   loader for browsers, Node.js, Deno and edge workers (run in Node.js here; needs wasm-ld).
 - `apsi iso FOLDER -o disk.iso [--boot IMG]`: ISO 9660 + Joliet images with an optional El Torito boot entry, and

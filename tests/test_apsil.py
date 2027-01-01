@@ -377,6 +377,24 @@ class SupplyChain(Base):
         self.assertNotIn("unit-maths", open(os.path.join(self.proj, "apsi.toml")).read())
         self.assertNotIn("unit-maths", apsil.installed(self.proj))
 
+    def test_vendor_then_install_with_no_registry(self):
+        apsil.cmd_add(self._args("unit-maths"))
+        self.assertEqual(apsil.cmd_vendor(None), 0)
+        self.assertTrue(os.path.isfile(os.path.join(self.proj, "vendor", "unit-maths-1.1.0.apsil")))
+        shutil.rmtree(os.path.join(self.proj, "apsi_packages"))
+        self.reg.close()                               # no network: the project's own copies
+        args = self._args(frozen=True)
+        args.registry = "http://127.0.0.1:9"
+        self.assertEqual(apsil.cmd_install(args), 0)
+        self.assertEqual(apsil.installed(self.proj)["unit-maths"][0], "1.1.0")
+        lock = json.load(open(os.path.join(self.proj, "apsi-packages.lock")))["packages"]["unit-maths"]
+        self.assertEqual(lock["registry"], self.reg.url)          # the lock still names where it came from
+        # a vendored file with other bytes is not used
+        open(os.path.join(self.proj, "vendor", "unit-maths-1.1.0.apsil"), "ab").write(b"x")
+        self.assertIsNone(apsil._vendored(self.proj, "unit-maths",
+                                          json.load(open(os.path.join(self.proj, "apsi-packages.lock")))["packages"]))
+        self.reg = Registry()                          # (tearDown closes it)
+
     def test_the_registry_serving_other_bytes_for_a_locked_version_is_refused(self):
         apsil.cmd_add(self._args("unit-maths"))
         shutil.rmtree(os.path.join(self.proj, "apsi_packages"))
