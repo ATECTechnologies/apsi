@@ -85,16 +85,17 @@ def build_lib(path, out_dir=None, cc=None):
     with open(os.path.join(out_dir, f"{name}.h"), "w") as fh:
         fh.write("\n".join(header))
     lib = os.path.join(out_dir, ("" if windows else "lib") + name + _suffix(windows, mac))
-    from .build import find_cc
-    cc = cc or os.environ.get("APSI_CC") or find_cc()
-    if not cc:
-        raise SystemExit("apsi build --lib: a C compiler (gcc or clang) is needed to make the shared library")
-    cmd = [cc, "-shared", "-O2", shim_c] + objs + ["-o", lib]
-    if not windows:
-        cmd.insert(1, "-fPIC")
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise SystemExit("apsi build --lib: linking failed:\n" + r.stderr[-3000:])
+    if windows or mac:
+        raise SystemExit("apsi build --lib: ANX links shared libraries for Linux (ELF) so far")
+    from .anx_build import compile_c_file
+    shim_o = shim_c[:-2] + ".o"
+    compile_c_file(shim_c, shim_o)                   # (ANX C)
+    from ..anxld.elf import link, LinkError
+    try:                                             # (ANX's linker: a shared library, the C library imported)
+        link([shim_o] + objs, lib, shared=True, soname=os.path.basename(lib))
+    except LinkError as e:
+        raise SystemExit(f"apsi build --lib: linking failed: {e}")
+    os.remove(shim_o)
     os.remove(shim_c)
     _python(out_dir, name, made, os.path.basename(lib))
     _fortran(out_dir, name, made)

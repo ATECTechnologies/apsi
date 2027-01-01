@@ -1,5 +1,4 @@
-"""Small C kernels compiled on first use (ANX; with APSI_BACKEND=c gcc/clang/cc), cached per user; everything works
-without them."""
+"""Small C kernels compiled on first use by ANX, cached per user; everything works without them."""
 import ctypes
 import hashlib
 import os
@@ -39,19 +38,4 @@ def _build(name):
     from .anxld.inproc import load_c, usable
     if usable():
         return load_c(src)                                     # (ANX: no C compiler)
-    with open(src, "rb") as fh:
-        code = fh.read()
-    tag = hashlib.sha256(code + sys.platform.encode()).hexdigest()[:16]
-    ext = ".dll" if sys.platform.startswith("win") else ".so"
-    out = os.path.join(_cache_dir(), f"{name}-{tag}{ext}")
-    if not os.path.exists(out):
-        cc = next((c for c in (os.environ.get("CC"), "cc", "gcc", "clang") if c and shutil.which(c)), None)
-        if cc is None:
-            return None
-        tmp = out + f".{os.getpid()}.tmp"
-        flags = ["-O3", "-shared"] + ([] if sys.platform.startswith("win") else ["-fPIC"])
-        r = subprocess.run([cc, *flags, "-o", tmp, src], capture_output=True, timeout=120)
-        if r.returncode != 0:
-            return None
-        os.replace(tmp, out)
-    return ctypes.CDLL(out)
+    return None                                                # (no ANX in this process: NumPy / Python)

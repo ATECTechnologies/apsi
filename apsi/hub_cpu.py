@@ -24,7 +24,7 @@ MANY = 24                                               # from this many rows on
 
 def _build():
     """y[t, o] = sum_i bf16(W[o, i]) * x[t, i] for o in [o0, o1): rows of one thread's share."""
-    import llvmlite.ir as ir
+    from ._vendor import llvmlite_ir as ir
     from .native import engine as _eng
     eng = _eng.engine()
     i16, i32, i64, f32 = ir.IntType(16), ir.IntType(32), ir.IntType(64), ir.FloatType()
@@ -84,7 +84,7 @@ def _build():
         loop(b, ir.Constant(i64, 0), T, per_t)
     loop(b, o0, o1, row)
     b.ret_void()
-    addr = eng.compile("; apsi hub bf16\n" + str(m), ["apsi_hub_bf16_rows"])["apsi_hub_bf16_rows"]
+    addr = eng.load_module(m, "; apsi hub bf16\n" + str(m), ["apsi_hub_bf16_rows"])["apsi_hub_bf16_rows"]
     proto = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
                              ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64)
     return proto(addr)
@@ -94,96 +94,12 @@ QB = 32                                                 # values per int8 block 
 
 
 def _build_q8():
-    """y[t, o] = sum_b s[o, b] * sum_{i in block b} int8(W[o, i]) * x[t, i]: half the bytes of bfloat16."""
-    import llvmlite.ir as ir
-    from .native import engine as _eng
-    eng = _eng.engine()
-    i8, i64, f32 = ir.IntType(8), ir.IntType(64), ir.FloatType()
-    m = ir.Module(name="apsi_hub_cpu_q8")
-    fn = ir.Function(m, ir.FunctionType(ir.VoidType(), [i8.as_pointer(), f32.as_pointer(), f32.as_pointer(),
-                                                       f32.as_pointer(), i64, i64, i64, i64, i64]),
-                     name="apsi_hub_q8_rows")
-    W, S, X, Y, o0, o1, I, T, O = fn.args
-    for a in (W, S, X, Y):
-        a.add_attribute("noalias")
-    fast = ("fast",)
-    b = ir.IRBuilder(fn.append_basic_block("entry"))
-    nb = b.sdiv(I, ir.Constant(i64, QB))
-
-    def loop(b, lo, hi, body, carry=None):
-        pre = b.block
-        head = b.append_basic_block("h")
-        bod = b.append_basic_block("b")
-        end = b.append_basic_block("e")
-        b.branch(head)
-        b.position_at_end(head)
-        i = b.phi(i64)
-        i.add_incoming(lo, pre)
-        acc = None
-        if carry is not None:
-            acc = b.phi(f32)
-            acc.add_incoming(carry, pre)
-        b.cbranch(b.icmp_signed("<", i, hi), bod, end)
-        b.position_at_end(bod)
-        nxt = body(b, i, acc)
-        i.add_incoming(b.add(i, ir.Constant(i64, 1)), b.block)
-        if carry is not None:
-            acc.add_incoming(nxt, b.block)
-        b.branch(head)
-        b.position_at_end(end)
-        return acc
-
-    V = ir.VectorType(f32, QB)
-    vi8 = ir.VectorType(i8, QB)
-    zero = ir.Constant(V, [0.0] * QB)
-    fmav = ir.Function(m, ir.FunctionType(V, [V, V, V]), name=f"llvm.fma.v{QB}f32")
-    red = ir.Function(m, ir.FunctionType(f32, [f32, V]), name=f"llvm.vector.reduce.fadd.v{QB}f32")
-
-    def vloop(b, lo, hi, body, carry):
-        pre = b.block
-        head = b.append_basic_block("vh")
-        bod = b.append_basic_block("vb")
-        end = b.append_basic_block("ve")
-        b.branch(head)
-        b.position_at_end(head)
-        i = b.phi(i64)
-        i.add_incoming(lo, pre)
-        acc = b.phi(V)
-        acc.add_incoming(carry, pre)
-        b.cbranch(b.icmp_signed("<", i, hi), bod, end)
-        b.position_at_end(bod)
-        nxt = body(b, i, acc)
-        i.add_incoming(b.add(i, ir.Constant(i64, 1)), b.block)
-        acc.add_incoming(nxt, b.block)
-        b.branch(head)
-        b.position_at_end(end)
-        return acc
-
-    def row(b, o, _):
-        wrow = b.gep(W, [b.mul(o, I)])
-        srow = b.gep(S, [b.mul(o, nb)])
-
-        def per_t(b, t, _):
-            xrow = b.gep(X, [b.mul(t, I)])
-
-            def block(b, k, acc):
-                base = b.mul(k, ir.Constant(i64, QB))
-                wv = b.load(b.bitcast(b.gep(wrow, [base]), vi8.as_pointer()), align=1)
-                xv = b.load(b.bitcast(b.gep(xrow, [base]), V.as_pointer()), align=4)
-                sc = b.load(b.gep(srow, [k]))
-                sv = b.insert_element(ir.Constant(V, ir.Undefined), sc, ir.Constant(ir.IntType(32), 0))
-                sv = b.shuffle_vector(sv, ir.Constant(V, ir.Undefined), ir.Constant(ir.VectorType(ir.IntType(32), QB), [0] * QB))
-                p = b.fmul(b.sitofp(wv, V), xv, flags=fast)
-                return b.call(fmav, [p, sv, acc])
-            tot = vloop(b, ir.Constant(i64, 0), nb, block, zero)
-            b.store(b.call(red, [ir.Constant(f32, 0.0), tot], fastmath=fast), b.gep(Y, [b.add(b.mul(t, O), o)]))
-        loop(b, ir.Constant(i64, 0), T, per_t)
-    loop(b, o0, o1, row)
-    b.ret_void()
-    addr = eng.compile("; apsi hub q8\n" + str(m), ["apsi_hub_q8_rows"])["apsi_hub_q8_rows"]
+    """y[t, o] = sum_b s[o, b] * sum_{i in block b} int8(W[o, i]) * x[t, i]: half the bytes of bfloat16 (C, by ANX)"""
+    from .anxld.inproc import load_c
+    lib = load_c(os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc", "hub_q8.c"))
     proto = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                              ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64)
-    return proto(addr)
+    return proto(lib.address("apsi_hub_q8_rows"))
 
 
 class Q8:
@@ -260,7 +176,7 @@ _S_LAST = 16
 
 def _build_team(eng, kernels):
     """worker(state, idx, spins) -> 1 to stop, 0 when idle for `spins` checks; wait(state, n): until n are done."""
-    import llvmlite.ir as ir
+    from ._vendor import llvmlite_ir as ir
     i8, i16, i64, f32 = ir.IntType(8), ir.IntType(16), ir.IntType(64), ir.FloatType()
     m = ir.Module(name="apsi_hub_team")
     vp = i8.as_pointer()
@@ -268,7 +184,7 @@ def _build_team(eng, kernels):
     qtype = ir.FunctionType(ir.VoidType(), [vp, f32.as_pointer(), f32.as_pointer(), f32.as_pointer(),
                                             i64, i64, i64, i64, i64])
     x86 = eng.triple.startswith(("x86_64", "i686", "i386"))
-    pause = ir.Function(m, ir.FunctionType(ir.VoidType(), []), name="llvm.x86.sse2.pause") if x86 else None
+    pause = ir.Function(m, ir.FunctionType(ir.VoidType(), []), name="llvm.anx.pause") if x86 else None
     P = i64.as_pointer()
 
     def slot(b, st, k):
@@ -392,7 +308,7 @@ def _build_team(eng, kernels):
     b.atomic_rmw("sub", slot(b, fu.args[0], _S_SLEEP), ir.Constant(i64, 1), "seq_cst")
     b.ret_void()
 
-    addrs = eng.compile("; apsi hub team v2\n" + str(m), ["apsi_hub_worker", "apsi_hub_wait", "apsi_hub_publish",
+    addrs = eng.load_module(m, "; apsi hub team v2\n" + str(m), ["apsi_hub_worker", "apsi_hub_wait", "apsi_hub_publish",
                                                                   "apsi_hub_unsleep"])
     worker = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)(addrs["apsi_hub_worker"])
     wait = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int64)(addrs["apsi_hub_wait"])

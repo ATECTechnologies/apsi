@@ -400,19 +400,18 @@ def load_c_many(paths, cache_root=None, defines=None, extra=None):
 
 
 def usable():
-    """ANX code runs in this process: an x86-64 Python, and APSI_BACKEND is not c"""
+    """ANX code runs in this process: an x86-64 Python"""
     import platform
-    return os.environ.get("APSI_BACKEND", "anx").lower() != "c" and \
-        platform.machine().lower() in ("x86_64", "amd64")
+    return platform.machine().lower() in ("x86_64", "amd64")
 
 
 def host_library(path, what):
-    """the library a host module needs, from C source: ANX by default (no C compiler); None when APSI_BACKEND=c
-    asks for the system's C compiler instead. A failure names what and why."""
+    """the library a host module needs, from C source, by ANX (no C compiler); None where ANX does not run in
+    this process. A failure names what and why."""
     if not usable():
         return None                                     # (ANX writes x86-64: an ARM64 Python uses the C compiler)
     try:
         return load_c(path)
     except Exception as e:                                                     # noqa: BLE001 - reported
         from ..errors import RuntimeErr
-        raise RuntimeErr(f"{what}: ANX could not build its C code ({e}); APSI_BACKEND=c uses a C compiler instead")
+        raise RuntimeErr(f"{what}: ANX could not build its C code ({e})")

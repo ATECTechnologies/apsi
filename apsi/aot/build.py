@@ -1,4 +1,4 @@
-"""Build an Apsi program into a native executable: Apsi -> C (cgen) -> machine code (clang, or gcc)."""
+"""Build an Apsi program into a native executable: Apsi -> C (cgen) -> machine code (ANX, Apsi's own)."""
 import os
 import shutil
 import subprocess
@@ -11,11 +11,8 @@ RT = os.path.join(os.path.dirname(__file__), "rt")
 
 
 def find_cc():
-    from .toolchain import find, ToolchainError
-    try:
-        return find()
-    except ToolchainError as e:
-        raise NativeError(str(e))
+    """(no C compiler is used: ANX builds everything) the name kept for callers that ask"""
+    return "anx"
 
 
 class CheckError(NativeError):
@@ -79,58 +76,6 @@ def _check(src, path):
 def _cache_root():
     base = os.environ.get("APSI_CACHE") or os.path.join(os.path.expanduser("~"), ".apsi", "cache")
     return os.path.join(base, "rt")
-
-
-def runtime_objects(cc, flags, names, target):
-    """The runtime compiled once per compiler, flags and runtime source, then kept: a program's build compiles only
-    the program. The objects are built side by side in parallel and moved into place whole (no half-written cache)."""
-    import hashlib
-    h = hashlib.sha256()
-    try:
-        st = os.stat(shutil.which(cc) or cc)
-        h.update(f"{cc}|{st.st_size}|{st.st_mtime_ns}".encode())
-    except OSError:
-        h.update(cc.encode())
-    h.update(repr((flags, names, target)).encode())
-    for f in sorted(os.listdir(RT)):
-        if f.endswith((".c", ".h")):
-            with open(os.path.join(RT, f), "rb") as fh:
-                h.update(f.encode() + b"\0" + fh.read())
-    key = h.hexdigest()[:24]
-    root = _cache_root()
-    final = os.path.join(root, key)
-    objs = [os.path.join(final, n[:-2] + ".o") for n in names]
-    if all(os.path.isfile(o) for o in objs):
-        try:
-            os.utime(final, None)                # used now: the cache keeps it longest
-        except OSError:
-            pass
-        return objs
-    os.makedirs(root, exist_ok=True)
-    tmp = tempfile.mkdtemp(prefix=key + "-", dir=root)
-    procs = []
-    for n in names:
-        o = os.path.join(tmp, n[:-2] + ".o")
-        procs.append((n, subprocess.Popen([cc] + flags + ["-c", os.path.join(RT, n), "-o", o],
-                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)))
-    errs = []
-    for n, pr in procs:
-        _, err = pr.communicate()
-        if pr.returncode != 0:
-            errs.append(f"{n}:\n{err[-3000:]}")
-    if errs:
-        shutil.rmtree(tmp, ignore_errors=True)
-        raise NativeError("compiling the runtime failed:\n" + "\n".join(errs))
-    try:
-        os.replace(tmp, final)
-    except OSError:                      # another build put it there first
-        shutil.rmtree(tmp, ignore_errors=True)
-    if not all(os.path.isfile(o) for o in objs):
-        raise NativeError("the runtime cache in " + root + " is not writable; set APSI_CACHE to another folder")
-    return objs
-
-
-PERM_BITS = {"fs": 1, "net": 2, "env": 4, "ffi": 8}
 
 
 def perms_of_args(args):
@@ -383,7 +328,7 @@ def _build(path, out, opt, keep_c, target, perms):
     LAST_REPORT.clear()
     if target:
         os.environ["APSI_TARGET"] = target       # the machine code of native functions: for the target's processor
-        if (os.environ.get("APSI_BACKEND") or "anx").lower() == "anx":
+        if True:
             from . import anx_build as AB
             if AB.target_os(target):
                 AB.set_target(AB.target_os(target), "aarch64" if target.lower().startswith(("aarch64", "arm64"))
@@ -420,7 +365,7 @@ def _build(path, out, opt, keep_c, target, perms):
             (os.environ["APSI_ANX_TARGET"].lower().startswith("win") if os.environ.get("APSI_ANX_TARGET") else os.name == "nt")
         mac_t = bool(target) and any(w in target.lower() for w in ("darwin", "macos", "apple")) or \
             (not target and not os.environ.get("APSI_ANX_TARGET") and sys.platform == "darwin")
-        anx = (os.environ.get("APSI_BACKEND") or "anx").lower() == "anx" and not os.environ.get("APSI_GPU_EMU_BUILD")
+        anx = True
         obj_ok = anx and not mac_t and (not target or not target.lower().startswith(("aarch64", "arm64")))
         if obj_ok:
             import tempfile as _tf
@@ -455,9 +400,11 @@ def _build(path, out, opt, keep_c, target, perms):
         f.write(c)
     if keep_c:
         shutil.copy(cfile, os.path.splitext(out)[0] + ".c")
-    # the default: Apsi's own tools only (ANX C, ANX x64, ANX's linker); APSI_BACKEND=c chooses the C compiler
-    backend = (os.environ.get("APSI_BACKEND") or "anx").lower()
-    if backend == "anx" and not os.environ.get("APSI_GPU_EMU_BUILD"):
+    # Apsi's own tools only: ANX C, ANX x64, ANX's linker (no other compiler, ever)
+    if os.environ.get("APSI_GPU_EMU_BUILD"):
+        shutil.rmtree(work, ignore_errors=True)
+        raise NativeError("the card emulated on host threads (APSI_GPU_EMU_BUILD) is not built by ANX yet")
+    if True:
         from . import anx_build as AB
         why = AB.supported(target)
         if why is None and target:
@@ -489,106 +436,8 @@ def _build(path, out, opt, keep_c, target, perms):
                 why = str(e)
         shutil.rmtree(work, ignore_errors=True)         # (Apsi's own tools, or nothing: no other compiler instead)
         raise NativeError(f"ANX cannot build this: {why}")
-    cc = find_cc()
-    cross_gcc = None
-    if target and not os.environ.get("APSI_CC"):
-        cross_gcc = shutil.which(target + "-gcc")     # a GNU cross compiler (aarch64-linux-gnu-gcc ...)
-        if cross_gcc:
-            cc = cross_gcc
-    rt_src = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c"]
-    # -fno-optimize-sibling-calls: a call in tail position keeps its frame, so deep recursion is a RecursionError
-    # (as apsi run) rather than a loop the C compiler made of it
-    cmd = [cc, opt, "-std=gnu11", "-w", "-D_CRT_SECURE_NO_WARNINGS", "-I", RT, cfile, "-o", out]
-    if os.environ.get("APSI_GPU_EMU_BUILD"):        # tests: the card emulated on host threads
-        rt_src.append("kernels.c")
-        cmd[1:1] = ["-DAPSI_GPU_EMU_BUILD", "-DAPSI_EMU", "-DAPSI_CHECK_DEV"]
-    if target and not cross_gcc and "gcc" not in os.path.basename(cc):
-        cmd[1:1] = ["-target", target]
-    elif not target and not os.environ.get("APSI_PORTABLE"):
-        cmd[1:1] = ["-march=native", "-mprefer-vector-width=512"]   # built where it runs: every vector unit it has
-    cmd[1:1] = ["-fno-math-errno"]
-    from .toolchain import link_flags
-    cmd[1:1] = link_flags(cc, target)             # llvm-mingw: compiler-rt, libunwind, libc++, lld
-    flags = [x for x in cmd[1:] if x not in (cfile, "-o", out)]
-    # the runtime is always built at -O3 (once, cached): a quick -O1 build of a program only changes the program
-    t0 = _t.perf_counter()
-    had = _runtime_cached(cc, [("-O3" if x == opt else x) for x in flags], rt_src, target)
-    objs_rt = runtime_objects(cc, [("-O3" if x == opt else x) for x in flags], rt_src, target)
-    LAST_REPORT.append((f"runtime ({len(objs_rt)} objects)", "from the cache" if had else "rebuilt",
-                        _t.perf_counter() - t0))
-    if not cc.lower().endswith("cl.exe"):
-        cmd.insert(1, "-fno-optimize-sibling-calls")   # the program only (see above); the runtime is unchanged
-    windows = os.name == "nt" or "windows" in (target or "") or "mingw" in (target or "")
-    if not windows:
-        cmd += ["-lm", "-lpthread", "-ldl"]
-    elif "msvc" not in (target or "") and not cc.lower().endswith("cl.exe"):
-        cmd += ["-static", "-lm", "-lws2_32", "-lbcrypt", "-lwinhttp", "-ladvapi32", "-Wl,--stack,268435456"]   # 256 MB for deep recursion               # MinGW: one file with nothing to install beside it
-    if extra:                                   # C / C++ files the program cload()s: built into it, symbols exported
-        from .csource import CXX_SUFFIXES, cxx_of, cxx_include_flags
-        objs, any_cxx = [], False
-        for i, f in enumerate(extra):
-            if f.lower().endswith((".o", ".obj")):       # (an object made here: the embedded files)
-                objs.append(f)
-                continue
-            if f.lower().endswith(CXX_SUFFIXES):
-                any_cxx = True
-                o = os.path.join(work, f"cxx{i}.o")
-                rc = subprocess.run([cxx_of(cc), opt, "-std=c++17"] + (["-target", target] if target else []) + link_flags(cc, target) + cxx_include_flags(cxx_of(cc)) + ["-I", os.path.dirname(f), "-c", f, "-o", o]
-                                    + (["-fPIC"] if os.name != "nt" else []), capture_output=True, text=True)
-                if rc.returncode != 0:
-                    shutil.rmtree(work, ignore_errors=True)
-                    raise NativeError(f"compiling {os.path.basename(f)} failed:\n" + rc.stderr[-3000:])
-                objs.append(o)
-            else:
-                cmd.insert(cmd.index("-o"), f)
-        if any_cxx:
-            cmd[0] = cxx_of(cc)
-            first = cmd.index(cfile)
-            cmd[first:first] = ["-x", "c"]
-            cmd.insert(cmd.index("-o"), "-x")
-            cmd.insert(cmd.index("-o"), "none")
-            cmd[cmd.index("-std=gnu11")] = "-std=gnu11"
-        for o in objs:
-            cmd.insert(cmd.index("-o"), o)
-        windows_t = os.name == "nt" or "windows" in (target or "") or "mingw" in (target or "")
-        cmd += ["-Wl,--export-all-symbols"] if windows_t else (["-rdynamic"] if sys.platform != "darwin" else [])
-    at = cmd.index("-o")                       # the runtime's objects: after any `-x c` (read as objects, not as C)
-    cmd[at:at] = (["-x", "none"] if "-x" in cmd[:at] and cmd[:at][::-1][cmd[:at][::-1].index("-x") - 1] != "none"
-                  else []) + objs_rt
-    # the same program, flags, compiler and runtime as a build before: its executable comes from the cache
-    import hashlib
-    key = hashlib.sha256(repr(cmd).replace(work, "").encode() + c.encode()
-                         + b"".join(open(x, "rb").read() for x in extra if os.path.isfile(x))
-                         + "|".join(objs_rt).encode() + str(bool(os.environ.get("APSI_ONE_UNIT"))).encode()).hexdigest()[:24]
-    cached = os.path.join(_cache_root(), "programs", key + (".exe" if out.lower().endswith(".exe") else ""))
-    t0 = _t.perf_counter()
-    if os.path.isfile(cached):
-        from .cache_limits import touch, maybe_prune
-        touch(cached)
-        shutil.copy2(cached, out)
-        maybe_prune(keep=[cached])
-        shutil.rmtree(work, ignore_errors=True)
-        LAST_REPORT.append((f"program ({opt}) and link", "from the cache", _t.perf_counter() - t0))
-        return out
-    units = None if extra or os.environ.get("APSI_ONE_UNIT") or c.count("\n") < 2500 else \
-        split_c(c, max(4, min(16, (os.cpu_count() or 2))))
-    if units:                                   # a large program: its parts compile side by side, each cached
-        r = _build_units(cmd, cfile, units, cc, work)
-        if r is not None:
-            shutil.rmtree(work, ignore_errors=True)
-            if r.returncode != 0:
-                raise NativeError("C compiler failed:\n" + r.stderr[-4000:])
-            _keep(out, cached)
-            return out
-    r = subprocess.run(cmd, capture_output=True, text=True)
     shutil.rmtree(work, ignore_errors=True)
-    if r.returncode != 0:
-        raise NativeError("C compiler failed:\n" + r.stderr[-4000:])
-    LAST_REPORT.append((f"program ({opt}) and link", "rebuilt", _t.perf_counter() - t0))
-    from .cache_limits import maybe_prune
-    maybe_prune(keep=[cached])                 # the build caches stay under APSI_CACHE_MB
-    _keep(out, cached)
-    return out
+    raise NativeError(f"ANX cannot build this: {why}")
 
 
 def _publish(tmp, final):
@@ -618,88 +467,6 @@ def _keep(path, cached):
         os.replace(tmp, cached)                     # whole or not at all: safe with builds running side by side
     except OSError:
         pass
-
-
-def _build_units(cmd, cfile, units, cc, work):
-    """Compile the program's units in parallel (each object cached by its text, the flags and the compiler), then
-    link. None: fall back to one unit."""
-    import hashlib
-    import time as _t
-    from concurrent.futures import ThreadPoolExecutor
-    at, oi = cmd.index(cfile), cmd.index("-o")
-    flags = [x for x in cmd[1:at] if x not in ("-x",)]
-    link_tail = cmd[at + 1:]
-    try:
-        st = os.stat(shutil.which(cc) or cc)
-        ccid = f"{cc}|{st.st_size}|{st.st_mtime_ns}"
-    except OSError:
-        ccid = cc
-    root = os.path.join(_cache_root(), "units")
-    os.makedirs(root, exist_ok=True)
-    # the headers the parts include are part of their text too: a runtime whose inline functions changed must
-    # not meet a part compiled against the old ones
-    hh = hashlib.sha256()
-    for f in sorted(os.listdir(RT)):
-        if f.endswith(".h"):
-            with open(os.path.join(RT, f), "rb") as fh:
-                hh.update(f.encode() + fh.read())
-    hdr = hh.hexdigest()
-    jobs, objs, hits = [], [], 0
-    for i, u in enumerate(units):
-        key = hashlib.sha256((ccid + repr(flags) + hdr + u).encode()).hexdigest()[:24]
-        o = os.path.join(root, key + ".o")
-        objs.append(o)
-        if os.path.isfile(o):
-            hits += 1
-            try:
-                os.utime(o, None)                  # used now: kept longest
-            except OSError:
-                pass
-            continue
-        src = os.path.join(work, f"unit{i}.c")
-        with open(src, "w", encoding="utf-8") as f:
-            f.write(u)
-        jobs.append((src, o))
-
-    def one(job):
-        src, o = job
-        tmp = o + f".{os.getpid()}.{os.path.basename(src)}.tmp"
-        r = subprocess.run([cc] + flags + ["-c", src, "-o", tmp], capture_output=True, text=True)
-        if r.returncode == 0:
-            _publish(tmp, o)
-        return r
-
-    t0 = _t.perf_counter()
-    with ThreadPoolExecutor(max_workers=max(1, min(len(jobs), os.cpu_count() or 2))) as ex:
-        results = list(ex.map(one, jobs))
-    bad = [r for r in results if r.returncode != 0]
-    if bad:
-        return bad[0]
-    LAST_REPORT.append((f"program: {len(units)} parts in parallel", f"{len(jobs)} rebuilt, {hits} cached",
-                        _t.perf_counter() - t0))
-    t0 = _t.perf_counter()
-    link = [cc] + [x for x in flags if not x.startswith("-O") or True] + objs + link_tail
-    r = subprocess.run(link, capture_output=True, text=True)
-    LAST_REPORT.append(("link", "rebuilt", _t.perf_counter() - t0))
-    return r
-
-
-def _runtime_cached(cc, flags, names, target):
-    """True when runtime_objects would take every object from the cache (for the build report)."""
-    import hashlib
-    h = hashlib.sha256()
-    try:
-        st = os.stat(shutil.which(cc) or cc)
-        h.update(f"{cc}|{st.st_size}|{st.st_mtime_ns}".encode())
-    except OSError:
-        h.update(cc.encode())
-    h.update(repr((flags, names, target)).encode())
-    for f in sorted(os.listdir(RT)):
-        if f.endswith((".c", ".h")):
-            with open(os.path.join(RT, f), "rb") as fh:
-                h.update(f.encode() + b"\0" + fh.read())
-    final = os.path.join(_cache_root(), h.hexdigest()[:24])
-    return all(os.path.isfile(os.path.join(final, n[:-2] + ".o")) for n in names)
 
 
 def main(argv=None):

@@ -49,23 +49,9 @@ def _load():
             pass
     from .anxld.inproc import host_library
     L = host_library(os.path.join(sd, "apsi_gfxlib.c"), "gfx")       # (ANX: no C compiler)
-    if L is not None:
-        return _setup(L)
-    ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
-    path = os.path.join(d, f"apsi_gfx-{h.hexdigest()[:16]}{ext}")
-    if not os.path.exists(path):
-        cc = os.environ.get("APSI_CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-        if cc is None:
-            raise RuntimeErr("gfx: a C compiler is needed once to build the Vulkan runtime")
-        tmp = path + f".{os.getpid()}.tmp"
-        cmd = [cc, "-O2", "-shared", "-fPIC", "-o", tmp, os.path.join(sd, "apsi_gfxlib.c")]
-        if sys.platform.startswith("linux"):
-            cmd.append("-ldl")
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeErr("gfx: building the Vulkan runtime failed: " + r.stderr[-400:])
-        os.replace(tmp, path)
-    return _setup(ctypes.CDLL(path))
+    if L is None:
+        raise RuntimeErr("gfx: the Vulkan runtime is built by ANX, which runs in an x86-64 process")
+    return _setup(L)
 
 
 def _setup(L):

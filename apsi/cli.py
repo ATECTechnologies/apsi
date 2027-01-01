@@ -239,8 +239,6 @@ def _spawn(argv):
 def _runtime_missing():
     """true when ANX's runtime for this machine is not compiled yet (the first run after an install or update)"""
     try:
-        if (os.environ.get("APSI_BACKEND") or "anx").lower() != "anx":
-            return False
         from .aot import anx_build as AB
         from .aot.build import _cache_root
         if AB.supported() is not None:
@@ -268,13 +266,11 @@ def _run_aot(args):
     if not os.path.isfile(entry):
         return None
     explicit = _aot_explicit(args)
-    try:
-        from .aot.anx_build import supported
-        if (os.environ.get("APSI_BACKEND") or "anx").lower() != "anx" or supported() is not None:
-            find_cc()                                          # ANX builds here: no C compiler needed
-    except NativeError as e:                                   # no C compiler: the host runs it
+    from .aot.anx_build import supported
+    why = supported()
+    if why is not None:                                        # (ANX does not build for this machine)
         if explicit:
-            print(f"apsi run: this program needs the Python host ({str(e).splitlines()[0][:200]})", file=sys.stderr)
+            print(f"apsi run: this program needs the Python host ({why[:200]})", file=sys.stderr)
         return None
     perms = perms_of_args(args)
     try:

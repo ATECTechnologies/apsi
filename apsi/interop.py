@@ -335,7 +335,7 @@ def install(interp):
 
     def cload(path):
         _need(interp, "ffi", f"cload(\"{path}\")")
-        from .aot.csource import is_source, compile_shared, FORTRAN_SUFFIXES
+        from .aot.csource import is_source, FORTRAN_SUFFIXES
         if is_source(path) or str(path).lower().endswith(FORTRAN_SUFFIXES):   # a C / C++ / Fortran source: built once
             src = path if os.path.isabs(path) else os.path.join(interp.dir_stack[-1], path)
             from .anxld.inproc import usable
@@ -345,10 +345,10 @@ def install(interp):
                     return CLibrary(src, load_c(src))
                 except Exception as e:                   # noqa: BLE001 - reported
                     raise RuntimeErr(f"cannot build '{path}' with ANX: {e}")
-            try:
-                return CLibrary(compile_shared(src))
-            except (OSError, RuntimeError) as e:
-                raise RuntimeErr(f"cannot build '{path}': {e}")
+            if src.lower().endswith(".c"):
+                raise RuntimeErr(f"cannot build '{path}' here: ANX compiles C in an x86-64 process")
+            raise RuntimeErr(f"cload('{path}'): Apsi builds C itself; C++ and Fortran are converted to Apsi first "
+                             f"(apsi convert {os.path.basename(path)})")
         found = resolve_library(path, interp.dir_stack[-1])
         from .guard import check_native
         found = check_native(interp.policy, found) if os.path.exists(found) else found

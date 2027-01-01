@@ -45,27 +45,9 @@ def _load():
             pass
     from .anxld.inproc import host_library
     L = host_library(os.path.join(sd, "apsi_netgamelib.c"), "netgame")       # (ANX: no C compiler)
-    if L is not None:
-        return _setup(L)
-    ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
-    path = os.path.join(d, f"apsi_netgame-{tag}{ext}")
-    if not os.path.exists(path):
-        try:                                                  # the compiler apsi build uses (APSI_CC, Apsi's
-            from .aot.toolchain import find                   # own toolchain, then the system's)
-            cc = find()
-        except Exception:                                     # noqa: BLE001 - none: the message below
-            cc = None
-        if cc is None:
-            raise RuntimeErr("netgame: a C compiler is needed once to build the network runtime")
-        tmp = path + f".{os.getpid()}.tmp"
-        cmd = [cc, "-O2", "-shared", "-fPIC", "-o", tmp, os.path.join(sd, "apsi_netgamelib.c")]
-        if sys.platform == "win32":
-            cmd += ["-lws2_32", "-lbcrypt"]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeErr("netgame: building the network runtime failed: " + r.stderr[-400:])
-        os.replace(tmp, path)
-    return _setup(ctypes.CDLL(path))
+    if L is None:
+        raise RuntimeErr("netgame: the network runtime is built by ANX, which runs in an x86-64 process")
+    return _setup(L)
 
 
 def _setup(L):

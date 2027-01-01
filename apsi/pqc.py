@@ -38,25 +38,9 @@ def _load():
         os.replace(srcpath + ".tmp", srcpath)
     from .anxld.inproc import host_library
     L = host_library(srcpath, "pqc")       # (ANX: no C compiler)
-    if L is not None:
-        return _setup(L)
-    ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
-    path = os.path.join(d, f"apsi_pqc-{tag}{ext}")
-    if not os.path.exists(path):
-        try:                                                  # the compiler apsi build uses (APSI_CC, Apsi's
-            from .aot.toolchain import find                   # own toolchain, then the system's)
-            cc = find()
-        except Exception:                                     # noqa: BLE001 - none: the message below
-            cc = None
-        if cc is None:
-            raise RuntimeErr("pqc: a C compiler is needed once to build the post-quantum code (or use a compiled "
-                             "program: apsi build)")
-        tmp = path + f".{os.getpid()}.tmp"
-        r = subprocess.run([cc, "-O2", "-shared", "-fPIC", "-o", tmp, srcpath], capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeErr("pqc: building the post-quantum code failed: " + r.stderr[-400:])
-        os.replace(tmp, path)
-    return _setup(ctypes.CDLL(path))
+    if L is None:
+        raise RuntimeErr("pqc: the post-quantum code is built by ANX, which runs in an x86-64 process")
+    return _setup(L)
 
 
 def _setup(L):

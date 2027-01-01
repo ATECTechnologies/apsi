@@ -95,8 +95,9 @@ def _hash(name):
     return h
 
 
-def link(objects, out, libs=None, entry="main", export_all=True):
-    """objects: paths or (name, bytes); out: the executable's path. Returns the executable's bytes."""
+def link(objects, out, libs=None, entry="main", export_all=True, shared=False, soname=None):
+    """objects: paths or (name, bytes); out: the executable's path. Returns the executable's bytes. shared: a
+    shared library instead (no loader named, no entry, DT_SONAME; another program's dlopen loads it)."""
     libs = LIBS if libs is None else libs
     objs = []
     for o in objects:
@@ -110,6 +111,8 @@ def link(objects, out, libs=None, entry="main", export_all=True):
     start = bytes([0x31, 0xED, 0x49, 0x89, 0xD1, 0x5E, 0x48, 0x89, 0xE2, 0x48, 0x83, 0xE4, 0xF0, 0x50, 0x54,
                    0x45, 0x31, 0xC0, 0x31, 0xC9, 0x48, 0x8D, 0x3D, 0, 0, 0, 0, 0xFF, 0x15, 0, 0, 0, 0, 0xF4])
     start_relocs = [(23, R_PC32, entry, -4), (29, R_GOTPCREL, "__libc_start_main", -4)]
+    if shared:                                                # (a library has no entry of its own)
+        start, start_relocs = b"", []
 
     # ---- sections placed by kind, in object order
     parts = {"text": [], "rodata": [], "data": [], "bss": [], "tdata": []}
@@ -222,6 +225,7 @@ def link(objects, out, libs=None, entry="main", export_all=True):
         dynstr.extend(s.encode() + b"\0")
         return off
     lib_off = [s_add(lib) for lib in libs]
+    soname_off = s_add(soname) if shared and soname else None
     exports = sorted(n for n in defined if export_all and n not in ("_start",)
                      and defined[n][0] not in ("tdata", "tbss"))
     dsyms = [None] + imports + exports
@@ -275,7 +279,7 @@ def link(objects, out, libs=None, entry="main", export_all=True):
     a += 8 * len(got)
     a = (a + 7) // 8 * 8
     o_dynamic = a
-    ndyn = len(libs) + 13
+    ndyn = len(libs) + 13 + (1 if soname_off is not None else 0)
     a += 16 * ndyn
     file_end = a
     a = (a + 63) // 64 * 64
@@ -362,7 +366,7 @@ def link(objects, out, libs=None, entry="main", export_all=True):
             raise LinkError(f"relocation type {typ} is not supported (against {target})")
     for n, (k, v) in defined.items():
         pass
-    if entry not in defined:
+    if entry not in defined and not shared:
         raise LinkError(f"no {entry}() in the objects")
 
     # dynamic symbols
@@ -393,18 +397,20 @@ def link(objects, out, libs=None, entry="main", export_all=True):
     for k, (off, typ, si, add) in enumerate(dyn):
         struct.pack_into("<QQq", img, o_rela + 24 * k, off, (si << 32) | typ, add)
     # dynamic section
-    d = [(1, x) for x in lib_off] + [
+    d = [(1, x) for x in lib_off] + ([(14, soname_off)] if soname_off is not None else []) + [
         (4, o_hash), (5, o_dynstr), (6, o_dynsym), (10, len(dynstr)), (11, 24),
         (7, o_rela), (8, 24 * len(dyn)), (9, 24), (0x6ffffff9, nrel),
-        (21, 0), (30, 8), (0x6ffffffb, 1 | 0x08000000), (0, 0)]
+        (21, 0), (30, 8), (0x6ffffffb, 1 if shared else 1 | 0x08000000), (0, 0)]   # DF_1_NOW (| DF_1_PIE)
     assert len(d) == ndyn, (len(d), ndyn)
     for k, (tag, val) in enumerate(d):
         struct.pack_into("<qQ", img, o_dynamic + 16 * k, tag, val)
     # headers
     e_ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)
-    struct.pack_into("<16sHHIQQQIHHHHHH", img, 0, e_ident, 3, 62, 1, o_text, 64, 0, 0, 64, 56, nph, 64, 0, 0)
+    struct.pack_into("<16sHHIQQQIHHHHHH", img, 0, e_ident, 3, 62, 1, 0 if shared else o_text, 64, 0, 0, 64, 56, nph,
+                     64, 0, 0)
     ph = [
         (6, 4, 64, 64, 64, 56 * nph, 56 * nph, 8),                               # PT_PHDR
+        (0, 0, 0, 0, 0, 0, 0, 0) if shared else
         (3, 4, o_interp, o_interp, o_interp, len(INTERP), len(INTERP), 1),        # PT_INTERP
         (1, 4, 0, 0, 0, seg1_end, seg1_end, PAGE),                               # PT_LOAD r
         (1, 5, o_text, o_text, o_text, seg2_end - o_text, seg2_end - o_text, PAGE),   # PT_LOAD r-x
