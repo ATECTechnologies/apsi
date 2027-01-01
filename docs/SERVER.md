@@ -116,7 +116,7 @@ route matching reads each part from its fixed place.
 | Passwords | `use crypto` → `password_hash` (scrypt, or PBKDF2 with 600k rounds) |
 | TLS | `app.run(tls_cert="cert.pem", tls_key="key.pem")` — TLS 1.2 or newer |
 | HTTP/2 | native programs: over TLS when the client offers it (ALPN `h2`; curl and browsers do), and in cleartext with prior knowledge (h2c). Up to 100 streams at once, flow control both ways, header blocks to 64 KB, a malformed frame ends only its own connection. The handlers are the same; WebSocket stays on HTTP/1.1. `APSI_NO_HTTP2=1` offers HTTP/1.1 only. Under `apsi run --python` HTTP/2 comes from the `h2` package when it is installed (`pip install h2`; the Windows installer adds it), else HTTP/1.1 |
-| TLS on Windows | native programs use OpenSSL's DLLs when the machine has them (Git for Windows installs `libssl-3-x64.dll`; `APSI_LIBSSL` / `APSI_LIBCRYPTO` can name others); without them, serve HTTP behind Caddy, IIS or a tunnel |
+| TLS on Windows | Apsi's own TLS 1.3, as on Linux and macOS: nothing to install. TLS 1.2-only clients cannot connect (serve them behind Caddy, IIS or a tunnel) |
 | Program permissions | opening a port needs `--allow-net`; serving files needs the `fs` permission |
 | Spoofed visitor address | `app.trust_proxy(...)`: forwarding headers are believed only from the proxies you name |
 | Host-header attacks | `app.allowed_hosts("example.com", "*.example.com")` → 421 for any other name |

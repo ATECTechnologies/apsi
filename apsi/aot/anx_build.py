@@ -215,7 +215,7 @@ def static_target():
     return TARGET == "linux" and ARCH == "x86_64" and not WINDOWS and not MACOS
 
 
-# what a program may load from the system while it runs (a GPU driver, OpenSSL, zlib, SQLite, ALSA, Vulkan, X11,
+# what a program may load from the system while it runs (a GPU driver, zlib, SQLite, ALSA, Vulkan, X11,
 # a C library through cload): such a program is linked dynamically, as the system's libraries need its C library
 _NEEDS_SYSTEM = ("dlopen(", "a_gpu_", "\"cuda\"", "\"gpu\"", "cload")
 

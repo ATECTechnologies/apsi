@@ -1062,7 +1062,7 @@ static void conn_park(Conn *c) {          /* every pooled block is 8193 bytes: 8
     pool_give(c->in, c->incap); c->in = NULL; c->incap = 0;
     pool_give(c->out, c->outcap); c->out = NULL; c->outcap = 0;
 }
-/* TLS for the server (OpenSSL, in apsi_net.c): io returns bytes, 0 when closed, -1 to wait, -2 on an error;
+/* TLS for the server (Apsi's own TLS 1.3, in apsi_net.c): io returns bytes, 0 when closed, -1 to wait, -2 on an error;
    hs returns 1 when the handshake is done, 0 / 2 to wait for reading / writing, -1 on an error */
 static int srv_tls_setup(const char *cert, const char *key, char *err, size_t errn);
 static void *srv_tls_new(sock_t fd);
@@ -1542,7 +1542,9 @@ BI(lb_http_serve) {
         if (!http_stop && srv_nc < maxc) { pf[np].fd = L; pf[np].events = POLLIN; pf[np].revents = 0; np++; }
         int base = np;
         for (int i = 0; i < srv_nc; i++) { srv_cs[i].pfi = np; pf[np].fd = srv_cs[i].fd; pf[np].events = srv_cs[i].hs ? (short)(srv_cs[i].hs == 3 ? POLLOUT : POLLIN) : srv_cs[i].state == C_WRITE ? POLLOUT : (srv_cs[i].state == C_WS || srv_cs[i].state == C_H2) ? (short)(POLLIN | (srv_cs[i].outl > srv_cs[i].outpos ? POLLOUT : 0)) : POLLIN; pf[np].revents = 0; np++; }
-        int r = sock_poll(pf, (unsigned)np, 250);
+        int ready = 0;                             /* (TLS data already read and decrypted: no wait) */
+        for (int i = 0; i < srv_nc; i++) if (srv_cs[i].tls && !srv_cs[i].hs && srv_tls_pending(srv_cs[i].tls)) ready = 1;
+        int r = sock_poll(pf, (unsigned)np, ready ? 0 : 250);
         double t = now_s(); S.round_start = t;
         if (http_stop) for (int i = 0; i < srv_nc; i++) if (srv_cs[i].state != C_WRITE) srv_cs[i].deadline = 0;     /* shutting down: finish answers only */
         if (r > 0 && base && (pf[0].revents & POLLIN)) for (int acc = 0; acc < 64 && srv_nc < maxc; acc++) {
@@ -1566,6 +1568,7 @@ BI(lb_http_serve) {
         }
         for (int i = 0; i < srv_nc; i++) {
             Conn *c = &srv_cs[i]; short ev = c->pfi >= base && c->pfi < np && pf[c->pfi].fd == c->fd ? pf[c->pfi].revents : 0;
+            if (c->tls && !c->hs && srv_tls_pending(c->tls)) ev |= POLLIN;
             int drop = 0;
             if (ev & (POLLERR | POLLNVAL)) drop = 1;
             else if (c->hs) {                          /* the TLS handshake, step by step */

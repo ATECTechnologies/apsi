@@ -9,6 +9,15 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- Apsi's own TLS 1.3 (`aot/rt/apsi_tls.c`, `apsi_tls_crypto.c`) replaces OpenSSL in native programs, client and server:
+  AES-128/256-GCM and ChaCha20-Poly1305, x25519 and P-256 key exchange (HelloRetryRequest), ECDSA P-256 / P-384
+  and RSA-PSS signatures, X.509 chains against the system's trust store (PEM bundles; the Windows root store
+  through crypt32), host names, dates. Nothing is loaded from the system any more for TLS. Checked here: known
+  answers (FIPS / RFC vectors, hashlib), the client against OpenSSL's s_server in 6 configurations, Python's ssl
+  against the server with RSA, P-256 and P-384 keys, the native HTTPS / wss:// server test, and pypi.org through
+  the workspace's TLS proxy. TLS 1.2 is not spoken (a server without 1.3 gets a clear error). Not measured: speed.
+- ANX x64's cache of compiled functions now keys on the bodies of the named structs and the types of the globals a
+  function uses (a struct that changed while a function's text did not gave stale code).
 - The GPU's PTX without LLVM: ANX PTX (`apsi/native/ptx.py`) compiles Apsi's IR to PTX for the training kernels
   (`gpu_train_kernels.py`), the hub's kernels (`hub_gpu.py`), `@gpu` functions (`native/gpu.py`, with
   `gpu_math.c` compiled by ANX C and inlined) and the tensor kernels of built programs (`rt/kernels.c`, by ANX C;

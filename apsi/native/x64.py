@@ -1,13 +1,12 @@
-"""Apsi's own machine-code back end: the LLVM IR the native compiler builds (llvmlite.ir objects, in memory) to an
-x86-64 object file (ELF on Linux, COFF on Windows) with no LLVM, no llvmlite binary and no C compiler.
+"""Apsi's own machine-code back end: the IR the native compiler and ANX C build (apsi/ir objects, in memory, LLVM's
+instruction set) to an x86-64 object file (ELF on Linux, COFF on Windows) with no LLVM and no C compiler.
 
     obj_bytes = compile_module(module, exported=["apsi_direct_..."], fmt="elf")
 
 It takes the subset of LLVM IR that apsi/native/compiler.py writes for scalar code, lists and arrays: integer
 arithmetic of 1 to 64 bits, double arithmetic and comparisons, the overflow intrinsics, loads, stores, getelementptr,
 structs and arrays as values, phi, select, calls between the module's functions and calls of C library functions.
-Anything else raises Unsupported and the caller uses another way (clang or llvmlite), so a program never depends on
-what this back end lacks.
+Anything else raises Unsupported and the caller says what is missing (there is no other compiler to fall back to).
 
 The code is simple and checkable rather than fast: every IR value has its own stack slot, each instruction loads its
 operands into rax / rcx / xmm0 / xmm1, computes and stores the result. It is several times slower than LLVM -O3 on
@@ -6227,6 +6226,7 @@ class _FnCache:
                             seen.add(id(o))
                             ini = getattr(o, "initializer", None)
                             ctx.add(f"{o.name}:{tn}:{getattr(o, 'linkage', '')}:{bool(getattr(o, 'blocks', None))}:"
+                                    f"{getattr(o, 'value_type', '')}:{getattr(o, 'align', '')}:"
                                     f"{ini is not None}:{getattr(o, 'global_constant', False)}:"
                                     f"{str(ini) if ini is not None and getattr(o, 'global_constant', False) else ''}")
         h = self.h.sha256(self.base.encode())
@@ -6235,8 +6235,31 @@ class _FnCache:
             h.update(t.encode())
         for t in sorted(ctx):
             h.update(t.encode())
+        h.update(self._types(parts, f).encode())
         k = self.key1[id(f)] = h.hexdigest()[:32]
         return k
+
+    def _types(self, parts, f):
+        """the bodies of the named structs the texts use (a struct that changed while a function's text did not:
+        its fields' offsets moved), nested ones too"""
+        import re
+        types = getattr(getattr(getattr(f, "module", None), "context", None), "identified_types", None) or {}
+        names, out, work = set(), [], []
+        for t in parts:
+            work += re.findall(r'%"([^"]+)"', t)
+        while work:
+            n = work.pop()
+            if n in names:
+                continue
+            names.add(n)
+            ty = types.get(n)
+            if ty is None or ty.elements is None:
+                out.append(f"{n}=opaque")
+                continue
+            body = ",".join(str(e) for e in ty.elements)
+            out.append(f"{n}={'<' if ty.packed else ''}{body}")
+            work += re.findall(r'%"([^"]+)"', body)
+        return ";".join(sorted(out))
 
     def _path(self, k, ext):
         return os.path.join(_FNCACHE_DIR, k[:2], k + ext)

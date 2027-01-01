@@ -1,7 +1,6 @@
 /* Network clients for native programs: TCP connections (the database and cache protocols are written in Apsi on top),
-   TLS through the system's own library (OpenSSL's libssl, loaded when first used, on Linux and macOS), and one HTTP(S)
-   request function (WinHTTP on Windows: its TLS, certificates and proxy settings are the system's). Nothing is linked
-   in and nothing has to be installed. Included by apsi_tensor.c after apsi_lib.c (sockets, sock_t, lib_str). */
+   TLS with Apsi's own TLS 1.3 (apsi_tls.c: the certificates checked against the system's trust store), and one
+   HTTP(S) request function (WinHTTP on Windows: its proxy settings are the system's). No TLS library is loaded. Included by apsi_tensor.c after apsi_lib.c (sockets, sock_t, lib_str). */
 
 #ifdef _WIN32
 #include <winhttp.h>
@@ -21,138 +20,96 @@ static void net_init(void) {
 }
 static AV net_err(const char *kind, const char *msg) { AV p[3] = {a_str("error"), a_str(kind), a_str(msg)}; return a_tuple(3, p); }
 
-/* ---- TLS through OpenSSL (POSIX: the system's libssl; Windows: an OpenSSL DLL when the machine has one, for the
-   server: APSI_LIBSSL / APSI_LIBCRYPTO, or the copy Git for Windows installs) */
-#ifdef _WIN32
-static void *w_dlopen(const char *name) {
-    return (void *)LoadLibraryExA(name, NULL, strchr(name, '\\') || strchr(name, '/') ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
-}
-#define dlopen(n, f) w_dlopen(n)
-#define dlsym(h, n) ((void *)GetProcAddress((HMODULE)(h), (n)))
-#ifndef RTLD_NOW
-#define RTLD_NOW 0
-#define RTLD_GLOBAL 0
-#endif
-#endif
-static struct {
-    int state; void *ssl, *crypto; void *ctx;
-    int (*init_ssl)(uint64_t, const void *); const void *(*client_method)(void);
-    void *(*ctx_new)(const void *); int (*ctx_default_paths)(void *); int (*ctx_load)(void *, const char *, const char *);
-    void (*ctx_verify)(void *, int, void *); void *(*ssl_new)(void *); int (*set_fd)(void *, int);
-    long (*ctrl)(void *, int, long, void *); int (*set1_host)(void *, const char *); int (*connect)(void *);
-    int (*read)(void *, void *, int); int (*write)(void *, const void *, int); int (*shutdown)(void *); void (*free_)(void *);
-    long (*verify_result)(const void *); int (*get_error)(const void *, int);
-    unsigned long (*err_get)(void); void (*err_string)(unsigned long, char *, size_t);
-    const char *(*verify_string)(long);
-} ossl;
-static void tls_harden(void *ctx, int server);
-static int ossl_load(void) {
-    if (ossl.state) return ossl.state > 0;
-    ossl.state = -1;
-#ifdef _WIN32
-    const char *cr_names[] = {getenv("APSI_LIBCRYPTO"), "libcrypto-3-x64.dll", "libcrypto-1_1-x64.dll",
-                              "C:\\Program Files\\Git\\mingw64\\bin\\libcrypto-3-x64.dll",
-                              "C:\\Program Files\\OpenSSL-Win64\\bin\\libcrypto-3-x64.dll", NULL, NULL};
-    const char *ssl_names[] = {getenv("APSI_LIBSSL"), "libssl-3-x64.dll", "libssl-1_1-x64.dll",
-                               "C:\\Program Files\\Git\\mingw64\\bin\\libssl-3-x64.dll",
-                               "C:\\Program Files\\OpenSSL-Win64\\bin\\libssl-3-x64.dll", NULL, NULL};
-    for (int i = 0; i < 6 && !ossl.crypto; i++) if (cr_names[i] && *cr_names[i]) ossl.crypto = dlopen(cr_names[i], RTLD_NOW | RTLD_GLOBAL);
-    for (int i = 0; i < 6 && !ossl.ssl; i++) if (ssl_names[i] && *ssl_names[i]) ossl.ssl = dlopen(ssl_names[i], RTLD_NOW | RTLD_GLOBAL);
-#else
-    const char *ssl_names[] = {getenv("APSI_LIBSSL"), "libssl.so.3", "libssl.so.1.1", "libssl.so", "libssl.3.dylib", "/usr/lib/libssl.dylib", NULL};
-    const char *cr_names[] = {getenv("APSI_LIBCRYPTO"), "libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so", "libcrypto.3.dylib", "/usr/lib/libcrypto.dylib", NULL};
-    for (int i = 0; i < 6 && !ossl.ssl; i++) if (ssl_names[i] && *ssl_names[i]) ossl.ssl = dlopen(ssl_names[i], RTLD_NOW | RTLD_GLOBAL);
-    for (int i = 0; i < 6 && !ossl.crypto; i++) if (cr_names[i] && *cr_names[i]) ossl.crypto = dlopen(cr_names[i], RTLD_NOW | RTLD_GLOBAL);
-#endif
-    if (!ossl.ssl) return 0;
-    #define OS(f, n) *(void **)&ossl.f = dlsym(ossl.ssl, n)
-    #define OC(f, n) *(void **)&ossl.f = ossl.crypto ? dlsym(ossl.crypto, n) : NULL
-    OS(init_ssl, "OPENSSL_init_ssl"); OS(client_method, "TLS_client_method"); OS(ctx_new, "SSL_CTX_new");
-    OS(ctx_default_paths, "SSL_CTX_set_default_verify_paths"); OS(ctx_load, "SSL_CTX_load_verify_locations");
-    OS(ctx_verify, "SSL_CTX_set_verify"); OS(ssl_new, "SSL_new"); OS(set_fd, "SSL_set_fd"); OS(ctrl, "SSL_ctrl");
-    OS(set1_host, "SSL_set1_host"); OS(connect, "SSL_connect"); OS(read, "SSL_read"); OS(write, "SSL_write");
-    OS(shutdown, "SSL_shutdown"); OS(free_, "SSL_free"); OS(verify_result, "SSL_get_verify_result"); OS(get_error, "SSL_get_error");
-    OC(err_get, "ERR_get_error"); OC(err_string, "ERR_error_string_n"); OC(verify_string, "X509_verify_cert_error_string");
-    #undef OS
-    #undef OC
-    if (!ossl.client_method || !ossl.ctx_new || !ossl.ssl_new || !ossl.set_fd || !ossl.connect || !ossl.read || !ossl.write || !ossl.ctrl) return 0;
-    if (ossl.init_ssl) ossl.init_ssl(0, NULL);
-    ossl.ctx = ossl.ctx_new(ossl.client_method());
-    if (!ossl.ctx) return 0;
-    const char *ca = getenv("APSI_CA_FILE"); if (!ca || !*ca) ca = getenv("SSL_CERT_FILE");
-    if (ca && *ca && ossl.ctx_load) ossl.ctx_load(ossl.ctx, ca, NULL);
-    if (ossl.ctx_default_paths) ossl.ctx_default_paths(ossl.ctx);
-    if (ossl.ctx_verify) ossl.ctx_verify(ossl.ctx, 1, NULL);              /* SSL_VERIFY_PEER */
-    tls_harden(ossl.ctx, 0);
-    ossl.state = 1; return 1;
-}
-
-/* Safe TLS settings for both ends: TLS 1.2 at the least (APSI_TLS_MIN=1.3 for 1.3 only), no TLS compression (CRIME),
-   no renegotiation; a server also prefers its own order of forward-secret AEAD ciphers (ECDHE with AES-GCM or
-   ChaCha20-Poly1305) for TLS 1.2. */
-static void tls_harden(void *ctx, int server) {
-    long (*ctx_ctrl)(void *, int, long, void *) = NULL; uint64_t (*set_opts)(void *, uint64_t) = NULL; int (*ciphers)(void *, const char *) = NULL;
-    *(void **)&ctx_ctrl = dlsym(ossl.ssl, "SSL_CTX_ctrl"); *(void **)&set_opts = dlsym(ossl.ssl, "SSL_CTX_set_options");
-    *(void **)&ciphers = dlsym(ossl.ssl, "SSL_CTX_set_cipher_list");
-    const char *mn = getenv("APSI_TLS_MIN");
-    if (ctx_ctrl) ctx_ctrl(ctx, 123, mn && !strcmp(mn, "1.3") ? 0x0304 : 0x0303, NULL);   /* SSL_CTRL_SET_MIN_PROTO_VERSION */
-    if (set_opts) set_opts(ctx, 0x00020000ULL | 0x40000000ULL | (server ? 0x00400000ULL : 0));   /* NO_COMPRESSION, NO_RENEGOTIATION, CIPHER_SERVER_PREFERENCE */
-    if (server && ciphers) ciphers(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!eNULL:!MD5:!RC4:!3DES:!SHA1");
-}
-
-/* ---- TLS for the HTTP / WebSocket server (OpenSSL: the system's, or on Windows an OpenSSL DLL as above) */
-static struct { void *ctx; const void *(*server_method)(void); int (*use_chain)(void *, const char *); int (*use_key)(void *, const char *, int);
-                int (*check_key)(const void *); int (*accept)(void *); int (*pending)(const void *); } osrv;
-/* ALPN: HTTP/2 when the client offers it, else HTTP/1.1 (the server reads the client's preface either way) */
-static int srv_alpn(void *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned inlen, void *arg) {
-    (void)ssl; (void)arg;
-    const unsigned char *h11 = NULL;
-    for (unsigned i = 0; i < inlen; ) {
-        unsigned n = in[i];
-        if (i + 1 + n > inlen) break;
-        if (n == 2 && !memcmp(in + i + 1, "h2", 2)) { *out = in + i + 1; *outlen = 2; return 0; }      /* SSL_TLSEXT_ERR_OK */
-        if (n == 8 && !memcmp(in + i + 1, "http/1.1", 8)) h11 = in + i + 1;
-        i += 1 + n;
-    }
-    if (h11) { *out = h11; *outlen = 8; return 0; }
-    return 3;                                                                                      /* SSL_TLSEXT_ERR_NOACK */
-}
-static int srv_tls_setup(const char *cert, const char *key, char *err, size_t errn) {
-#ifdef _WIN32
-    if (!ossl_load()) { snprintf(err, errn, "TLS serving needs OpenSSL's DLLs (libssl-3-x64.dll and libcrypto-3-x64.dll: Git for Windows has them; APSI_LIBSSL / APSI_LIBCRYPTO can name them), or serve HTTP behind Caddy / IIS / a tunnel"); return 0; }
-#else
-    if (!ossl_load()) { snprintf(err, errn, "TLS needs OpenSSL's libssl on this machine (or set APSI_LIBSSL)"); return 0; }
-#endif
-    *(void **)&osrv.server_method = dlsym(ossl.ssl, "TLS_server_method"); *(void **)&osrv.use_chain = dlsym(ossl.ssl, "SSL_CTX_use_certificate_chain_file");
-    *(void **)&osrv.use_key = dlsym(ossl.ssl, "SSL_CTX_use_PrivateKey_file"); *(void **)&osrv.check_key = dlsym(ossl.ssl, "SSL_CTX_check_private_key");
-    *(void **)&osrv.accept = dlsym(ossl.ssl, "SSL_accept"); *(void **)&osrv.pending = dlsym(ossl.ssl, "SSL_pending");
-    if (!osrv.server_method || !osrv.use_chain || !osrv.use_key || !osrv.accept) { snprintf(err, errn, "this libssl has no TLS server functions"); return 0; }
-    osrv.ctx = ossl.ctx_new(osrv.server_method());
-    if (!osrv.ctx) { snprintf(err, errn, "TLS: no server context"); return 0; }
-    tls_harden(osrv.ctx, 1);
-    if (osrv.use_chain(osrv.ctx, cert) != 1) { snprintf(err, errn, "TLS: cannot read the certificate %s", cert); return 0; }
-    if (osrv.use_key(osrv.ctx, key, 1) != 1) { snprintf(err, errn, "TLS: cannot read the private key %s", key); return 0; }      /* SSL_FILETYPE_PEM */
-    if (osrv.check_key && osrv.check_key(osrv.ctx) != 1) { snprintf(err, errn, "TLS: the private key does not match the certificate"); return 0; }
-    void (*alpn)(void *, int (*)(void *, const unsigned char **, unsigned char *, const unsigned char *, unsigned, void *), void *) = NULL;
-    *(void **)&alpn = dlsym(ossl.ssl, "SSL_CTX_set_alpn_select_cb");
-    if (alpn && !getenv("APSI_NO_HTTP2")) alpn(osrv.ctx, srv_alpn, NULL);       /* "h2" when the client offers it */
+/* ---- TLS: Apsi's own TLS 1.3 (apsi_tls.c: no OpenSSL, nothing loaded), for the clients and the server */
+#include "apsi_tls.c"
+static int tls_sock_send_all(sock_t fd, const uint8_t *p, size_t n) {
+    while (n) { long k = send(fd, (const char *)p, (int)(n > 1 << 30 ? 1 << 30 : n), 0); if (k <= 0) return 0; p += k; n -= (size_t)k; }
     return 1;
 }
-static void *srv_tls_new(sock_t fd) { void *s = ossl.ssl_new(osrv.ctx); if (s && ossl.set_fd(s, (int)fd) != 1) { ossl.free_(s); return NULL; } return s; }
-static int srv_tls_hs(void *ssl) {
-    int r = osrv.accept(ssl); if (r == 1) return 1;
-    int e = ossl.get_error(ssl, r); return e == 2 ? 0 : e == 3 ? 2 : -1;      /* SSL_ERROR_WANT_READ / WANT_WRITE */
+/* blocking: everything the engine has to send, sent */
+static int tls_flush_blocking(ATls *t, sock_t fd) {
+    if (!t->out.n) return 1;
+    int ok = tls_sock_send_all(fd, t->out.p, t->out.n); t->out.n = 0; return ok;
 }
-static long srv_tls_io(void *ssl, char *buf, size_t n, int write) {
-    int k = (int)(n > (1u << 30) ? (1u << 30) : n);
-    int r = write ? ossl.write(ssl, buf, k) : ossl.read(ssl, buf, k);
-    if (r > 0) return r;
-    int e = ossl.get_error(ssl, r);
-    if (e == 2 || e == 3) return -1;
-    return e == 6 ? 0 : -2;                                                        /* SSL_ERROR_ZERO_RETURN: closed */
+
+/* the server's side: one set of credentials; non-blocking sockets (io: bytes, 0 closed, -1 wait, -2 error) */
+static TlsCreds *srv_creds;
+typedef struct { ATls *t; sock_t fd; } SrvTls;
+static int srv_tls_setup(const char *cert, const char *key, char *err, size_t errn) {
+    srv_creds = tls_load_creds(cert, key, err, errn);
+    return srv_creds != NULL;
 }
-static int srv_tls_pending(void *ssl) { return osrv.pending ? osrv.pending(ssl) : 0; }
-static void srv_tls_free(void *ssl) { if (ossl.shutdown) ossl.shutdown(ssl); ossl.free_(ssl); }
+static void *srv_tls_new(sock_t fd) { SrvTls *s = calloc(1, sizeof(SrvTls)); s->t = atls_server(srv_creds); s->fd = fd; return s; }
+#ifdef _WIN32
+#define TLS_WOULD_BLOCK() (WSAGetLastError() == WSAEWOULDBLOCK)
+#else
+#define TLS_WOULD_BLOCK() (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+#endif
+/* what is waiting to go out: 1 all sent, 0 the socket is full, -1 an error */
+static int srv_flush(SrvTls *s) {
+    ATls *t = s->t;
+    size_t done = 0;
+    while (done < t->out.n) {
+        long k = send(s->fd, (const char *)t->out.p + done, (int)(t->out.n - done), 0);
+        if (k < 0) { if (TLS_WOULD_BLOCK()) break; return -1; }
+        if (k == 0) return -1;
+        done += (size_t)k;
+    }
+    tl_buf_drop(&t->out, done);
+    return t->out.n == 0;
+}
+/* one read from the socket into the engine: 1 some, 0 nothing now, -1 closed or an error */
+static int srv_pull(SrvTls *s) {
+    uint8_t buf[16384];
+    long k = recv(s->fd, (char *)buf, sizeof buf, 0);
+    if (k < 0) return TLS_WOULD_BLOCK() ? 0 : -1;
+    if (k == 0) return -1;
+    atls_feed(s->t, buf, (size_t)k);
+    return 1;
+}
+static int srv_tls_hs(void *p) {                         /* 1 done, 0 wants to read, 2 wants to write, -1 error */
+    SrvTls *s = p;
+    for (;;) {
+        int f = srv_flush(s);
+        if (f < 0) return -1;
+        if (s->t->state == ST_ERROR) { srv_flush(s); return -1; }
+        if (!f) return 2;
+        if (s->t->state == ST_OPEN || s->t->state == ST_CLOSED) return 1;
+        int r = srv_pull(s);
+        if (r < 0) return -1;
+        if (r == 0) return 0;
+    }
+}
+static long srv_tls_io(void *p, char *buf, size_t n, int write) {
+    SrvTls *s = p; ATls *t = s->t;
+    if (write) {
+        if (t->state != ST_OPEN) return -2;
+        size_t k = n > (1u << 20) ? (1u << 20) : n;
+        atls_write(t, buf, k);
+        for (;;) {                                          /* (the records out before the call returns) */
+            int f = srv_flush(s);
+            if (f < 0) return -2;
+            if (f) break;
+#ifdef _WIN32
+            Sleep(1);
+#else
+            struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL);
+#endif
+        }
+        return (long)k;
+    }
+    for (;;) {
+        if (t->plain.n) return (long)atls_read(t, buf, n);
+        if (t->state == ST_CLOSED || t->peer_closed) return 0;
+        if (t->state == ST_ERROR) return -2;
+        int r = srv_pull(s);
+        srv_flush(s);                                        /* (a key update's answer) */
+        if (r < 0) return t->plain.n ? (long)atls_read(t, buf, n) : (t->peer_closed ? 0 : 0);
+        if (r == 0 && !t->plain.n) return -1;
+    }
+}
+static int srv_tls_pending(void *p) { SrvTls *s = p; return s->t->plain.n > 0; }
+static void srv_tls_free(void *p) { SrvTls *s = p; if (!s) return; atls_close(s->t); srv_flush(s); atls_free(s->t); free(s); }
 
 /* ---- connections: a table of open sockets (and their TLS sessions), handed to Apsi as small integers */
 typedef struct { sock_t fd; void *tls; int used; double timeout; } NetConn;
@@ -229,52 +186,60 @@ static AV net_connect(const char *host, int64_t port, double timeout) {
 }
 
 static AV net_tls(NetConn *c, const char *host, int verify) {
-#ifdef _WIN32
-    (void)c; (void)host; (void)verify;
-    return net_err("OSError", "TLS on a raw connection is not available in native programs on Windows yet (HTTPS works: it goes through WinHTTP)");
-#else
-    if (!ossl_load()) return net_err("OSError", "TLS needs OpenSSL's libssl (install the openssl package; APSI_LIBSSL can name the library file)");
-    void *s = ossl.ssl_new(ossl.ctx); if (!s) return net_err("OSError", "TLS: cannot start a session");
-    ossl.set_fd(s, (int)c->fd);
-    ossl.ctrl(s, 55, 0, (void *)host);                         /* SSL_set_tlsext_host_name: SNI */
-    if (!verify) {                                              /* encrypted, certificate not checked (asked for by name) */
-        void (*set_verify)(void *, int, void *) = NULL; *(void **)&set_verify = dlsym(ossl.ssl, "SSL_set_verify");
-        if (set_verify) set_verify(s, 0, NULL);
-    } else if (ossl.set1_host) ossl.set1_host(s, host);        /* the certificate must name this host */
-    if (ossl.connect(s) != 1) {
-        char m[512] = "TLS handshake failed";
-        long vr = ossl.verify_result ? ossl.verify_result(s) : 0;
-        if (vr && ossl.verify_string) snprintf(m, sizeof m, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: %s", ossl.verify_string(vr));
-        else if (ossl.err_get && ossl.err_string) { unsigned long e = ossl.err_get(); if (e) { char t[256]; ossl.err_string(e, t, sizeof t); snprintf(m, sizeof m, "TLS handshake failed: %s", t); } }
-        ossl.free_(s); return net_err("SSLError", m);
+    ATls *t = atls_client(host, verify, NULL);
+    uint8_t buf[16384];
+    if (!tls_flush_blocking(t, c->fd)) { atls_free(t); return net_err("SSLError", "TLS: the connection closed during the handshake"); }
+    while (t->state != ST_OPEN && t->state != ST_ERROR) {
+        long k = recv(c->fd, (char *)buf, sizeof buf, 0);
+        if (k <= 0) { atls_free(t); return net_err("SSLError", k == 0 ? "TLS: the server closed the connection during the handshake" : "TLS: the handshake timed out or failed"); }
+        atls_feed(t, buf, (size_t)k);
+        if (!tls_flush_blocking(t, c->fd)) break;
     }
-    c->tls = s; return A_NONE;
-#endif
+    if (t->state != ST_OPEN) {
+        char m[320]; snprintf(m, sizeof m, "%s", t->err[0] ? t->err : "TLS handshake failed");
+        tls_flush_blocking(t, c->fd);                        /* (the alert) */
+        atls_free(t); return net_err("SSLError", m);
+    }
+    c->tls = t; return A_NONE;
 }
 
 static int64_t net_send_all(NetConn *c, const char *p, int64_t n) {
+    if (c->tls) {
+        ATls *t = c->tls; int64_t done = 0;
+        while (done < n) {
+            size_t k = (size_t)(n - done > (1 << 20) ? (1 << 20) : n - done);
+            if (atls_write(t, p + done, k) < 0) return -1;
+            if (!tls_flush_blocking(t, c->fd)) return -1;
+            done += (int64_t)k;
+        }
+        return done;
+    }
     int64_t done = 0;
     while (done < n) {
-        int64_t k;
-#ifndef _WIN32
-        if (c->tls) k = ossl.write(c->tls, p + done, (int)(n - done > 1 << 30 ? 1 << 30 : n - done)); else
-#endif
-        k = send(c->fd, p + done, (int)(n - done > 1 << 30 ? 1 << 30 : n - done), 0);
+        int64_t k = send(c->fd, p + done, (int)(n - done > 1 << 30 ? 1 << 30 : n - done), 0);
         if (k <= 0) return -1;
         done += k;
     }
     return done;
 }
 static int64_t net_recv(NetConn *c, char *buf, int64_t cap) {
-#ifndef _WIN32
-    if (c->tls) { int k = ossl.read(c->tls, buf, (int)cap); if (k <= 0) { int e = ossl.get_error ? ossl.get_error(c->tls, k) : 0; return e == 6 || e == 0 ? 0 : -1; } return k; }
-#endif
+    if (c->tls) {
+        ATls *t = c->tls; uint8_t tmp[16384];
+        for (;;) {
+            if (t->plain.n) return (int64_t)atls_read(t, buf, (size_t)cap);
+            if (t->peer_closed || t->state == ST_CLOSED) return 0;
+            if (t->state == ST_ERROR) return -1;
+            long k = recv(c->fd, (char *)tmp, sizeof tmp, 0);
+            if (k == 0) return 0;
+            if (k < 0) { if (errno == EINTR) continue; return -1; }
+            atls_feed(t, tmp, (size_t)k);
+            tls_flush_blocking(t, c->fd);
+        }
+    }
     return recv(c->fd, buf, (int)cap, 0);
 }
 static void net_close(NetConn *c) {
-#ifndef _WIN32
-    if (c->tls) { ossl.shutdown(c->tls); ossl.free_(c->tls); }
-#endif
+    if (c->tls) { ATls *t = c->tls; atls_close(t); tls_flush_blocking(t, c->fd); atls_free(t); }
     sock_close(c->fd); c->used = 0; c->tls = NULL;
 }
 static int net_timed_out(void) {
