@@ -1,4 +1,5 @@
 """Every test of Apsi, item by item, in one run: python tests/run_all.py [--out DIR] [--only STAGE,...] [--skip ...]
+[-j N: N test files at once]
 
 Stages (in this order; each one runs even when an earlier one failed):
 
@@ -40,7 +41,7 @@ STAGES = ["env", "toolchain", "handoff", "host", "native", "anx", "examples", "s
 SECURITY = ["test_security.py", "test_modelpack.py", "test_ai_server.py", "test_web.py", "test_websocket.py",
             "test_native_fuzz.py", "test_venv.py"]
 OWN_STAGE = {"test_native_aot.py", "test_stress.py"} | set(SECURITY)
-TIMEOUT = {"test_native_aot.py": 3600, "test_stress.py": 1800}       # seconds for one item; the rest: 1200
+TIMEOUT = {"test_native_aot.py": 3600, "test_stress.py": 1800, "test_matrix_extra.py": 7200}   # seconds; the rest: 1200
 GPU_EXAMPLES = ["30_gpu_training.apsi", "32_gpu.apsi", "43_gpu_video.apsi"]
 
 
@@ -170,7 +171,8 @@ def stage_handoff(r):
 
 
 # files that measure time or load the machine run alone, after the others
-ALONE = {"test_rt.py", "test_idioms.py", "test_web.py", "test_toolchain.py", "test_run_native_default.py"}
+ALONE = {"test_rt.py", "test_idioms.py", "test_web.py", "test_toolchain.py", "test_run_native_default.py",
+         "test_production_web.py", "test_cross_module_speed.py", "test_convert_speed.py"}
 
 
 def stage_host(r):
@@ -507,6 +509,9 @@ def main(argv):
             i += 2
         elif argv[i] == "--skip":
             skip = {s.strip() for s in argv[i + 1].split(",")}
+            i += 2
+        elif argv[i] in ("--jobs", "-j"):                # test files at once (APSI_TEST_JOBS): -j 5
+            os.environ["APSI_TEST_JOBS"] = argv[i + 1]
             i += 2
         else:
             print(__doc__)
