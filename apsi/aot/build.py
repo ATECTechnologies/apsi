@@ -534,6 +534,9 @@ def _build(path, out, opt, keep_c, target, perms):
         from .csource import CXX_SUFFIXES, cxx_of, cxx_include_flags
         objs, any_cxx = [], False
         for i, f in enumerate(extra):
+            if f.lower().endswith((".o", ".obj")):       # (an object made here: the embedded files)
+                objs.append(f)
+                continue
             if f.lower().endswith(CXX_SUFFIXES):
                 any_cxx = True
                 o = os.path.join(work, f"cxx{i}.o")

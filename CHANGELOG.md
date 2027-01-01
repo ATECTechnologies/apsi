@@ -308,6 +308,9 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- Fixed two regressions of this round: a program with C++ sources and files built in passed the embedded-files
+  object to the C compiler as C; ANX's Windows headers lacked PAGE_WRITECOPY / FILE_MAP_COPY (used by the
+  copy-on-write model load), so Windows builds with ANX failed.
 - 17,673 more generated cases (tests/matrix_extra.py, tests/test_matrix_extra.py): the matrix at eight times the
   size with another seed, plus tensors, derivatives, units, sets, generators, number formats, nested data and
   training loops; each on the bytecode engine (41 s here) and the own runtime (batches of 1,000).
