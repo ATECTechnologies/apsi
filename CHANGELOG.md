@@ -308,6 +308,8 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `apsi iso FOLDER -o disk.iso [--boot IMG]`: ISO 9660 + Joliet images with an optional El Torito boot entry, and
+  `--list` to read one. Not booted in a VM here (no QEMU); USB writing is left to the system's tools.
 - `apsi shader FILE`: each GPU function's instruction profile (arithmetic, transcendental, texture, memory,
   branch), its text in GLSL / HLSL / MSL / WGSL / SPIR-V assembly, and `--check` with spirv-val and glslangValidator.
 - Own runtime: `float()` of a quantity is the UnitError the Python host gives ("cannot convert Time [s] to Float;

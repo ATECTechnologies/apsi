@@ -1653,6 +1653,8 @@ def _parser(light=False):
     _bundle.register(sub)
     from .shader import tool as _shtool
     _shtool.register(sub)
+    from . import isowriter as _iso
+    _iso.register(sub)
     return ap, sub
 
 

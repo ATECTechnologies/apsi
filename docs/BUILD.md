@@ -126,3 +126,17 @@ dpkg, WiX or Xcode needed. A hello-world package is 1.4 MB here (the program 5.2
 program in /usr/lib/NAME with a `NAME` command in /usr/bin. MSI, DMG, signed macOS apps, APK and iOS packages need
 each platform's own tools and signing keys and are not made by this command.
 
+## Disc images: `apsi iso`
+
+```
+apsi iso build/ -o myos.iso --boot boot/boot.img --label MYOS    # bootable (El Torito, no emulation)
+apsi iso build/ -o data.iso                                      # a data disc
+apsi iso --list myos.iso                                          # what is on it
+```
+
+An ISO 9660 image with Joliet names (long and mixed-case) and an optional El Torito boot entry, written by Apsi
+itself. Checked here by reading both name trees back and with `file` ("ISO 9660 CD-ROM filesystem data, bootable");
+not yet booted in a virtual machine here (no QEMU on this VM). Writing the image to a USB stick is the system's
+step (Rufus or balenaEtcher, or `dd` on Linux and macOS): it needs the administrator and the right device, so Apsi
+prints the command and never chooses a disk. An emulator inside Apsi is not made yet.
+
