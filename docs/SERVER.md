@@ -172,6 +172,24 @@ a trusted proxy keeps its real address: nobody can pick their own `req.client` b
 `req.peer` is the TCP peer, `req.client` the visitor, `req.scheme` `"http"`/`"https"`, `req.host` the host name,
 `req.url` the full address.
 
+## A database admin page: `use admin`
+
+```apsi
+use web
+use db
+use admin
+let app = server(name="shop")
+let data = db.sqlite("shop.db")
+admin.mount(app, data, token=env.get("ADMIN_TOKEN"))   # /admin: tables, rows, search, add, edit, delete
+app.run()
+```
+
+`admin.mount(app, database, token=none, prefix="/admin", tables=none, page_size=50, read_only=false)` adds one
+page (no files, no CDN) and its JSON API under the prefix. With a token a request needs it: the login form sets a
+cookie (HttpOnly, SameSite=Strict) or send `Authorization: Bearer TOKEN`; without one the page answers only this
+machine (127.0.0.1, ::1). Table and column names are checked against the database's own list and values go as
+parameters, so nothing a visitor types becomes SQL. It runs the same in native programs and on the Python host.
+
 ## API
 
 ```apsi

@@ -1,0 +1,190 @@
+# shared: use admin - a database admin page for a web app: tables, rows, search, add, edit, delete (docs/SERVER.md)
+#
+#   use web
+#   use db
+#   use admin
+#   let app = server(name="shop")
+#   let data = db.sqlite("shop.db")
+#   admin.mount(app, data, token=env.get("ADMIN_TOKEN"))     # /admin: log in with the token
+#   app.run()
+#
+# Without a token the page answers only requests from this machine (127.0.0.1, ::1). With one, a request needs it:
+# the login form sets a cookie (HttpOnly, SameSite=Strict), or send "Authorization: Bearer TOKEN". Table and column
+# names are checked against the database's own list, values always go as parameters: nothing a visitor sends
+# becomes SQL text. tables=[...] limits the page to some tables; read_only=true hides add, edit and delete.
+use web
+
+fn _local(req) = req.peer == "127.0.0.1" or req.peer == "::1" or req.peer == "localhost"
+
+fn _cookie(req, name):
+    for part in req.headers.get("cookie", "").split(";"):
+        let kv = part.strip().partition("=")
+        if kv[0] == name:
+            return kv[2]
+    return none
+
+fn _unquote(s):
+    # %XX in a form value (the token may hold any character)
+    var out = []
+    var i = 0
+    while i < len(s):
+        if s[i] == "%" and i + 2 < len(s) + 0 and i + 2 <= len(s) - 1:
+            out.append(chr(int(s[i + 1:i + 3], 16)))
+            i = i + 3
+        else:
+            out.append(s[i])
+            i = i + 1
+    return "".join(out)
+
+fn _same(a, b):
+    # the same text, in a time that does not depend on where they differ
+    if a == none or b == none or len(a) != len(b):
+        return false
+    var diff = 0
+    for i in range(len(a)):
+        if a[i] != b[i]:
+            diff = diff + 1
+    return diff == 0
+
+class Admin:
+    fn __init__(self, db, token, prefix, tables, page_size, read_only):
+        self.db = db
+        self.token = token
+        self.prefix = prefix
+        self.only = tables
+        self.page_size = page_size
+        self.read_only = read_only
+
+    fn allowed(self, req):
+        if self.token == none or self.token == "":
+            return _local(req)
+        let auth = req.headers.get("authorization", "")
+        if auth.startswith("Bearer ") and _same(auth[7:], self.token):
+            return true
+        return _same(_cookie(req, "apsi_admin"), self.token)
+
+    fn tables(self):
+        var names = [r["name"] for r in self.db.query("select name from sqlite_master where type = 'table' and name not like 'sqlite_%' order by name").dicts()]
+        if self.only != none:
+            names = [n for n in names if n in self.only]
+        return names
+
+    fn columns(self, table):
+        if table not in self.tables():
+            web.abort(404, f"no table {table!r}")
+        return self.db.query(f"pragma table_info(\"{table}\")").dicts()
+
+    fn rows(self, table, page, q):
+        let cols = self.columns(table)
+        let names = [c["name"] for c in cols]
+        var where = ""
+        var params = []
+        if q != none and q != "":
+            where = " where " + " or ".join([f"cast(\"{n}\" as text) like ?" for n in names])
+            params = [f"%{q}%" for n in names]
+        let total = self.db.query(f"select count(*) from \"{table}\"" + where, *params).scalar()
+        let off = max(0, int(page)) * self.page_size
+        let data = self.db.query(f"select rowid as _rowid, * from \"{table}\"" + where + f" limit {self.page_size} offset {off}", *params)
+        return {"table": table, "columns": cols, "rows": data.dicts(), "total": total, "page": int(page),
+                "page_size": self.page_size, "read_only": self.read_only}
+
+    fn _values(self, table, body):
+        let names = [c["name"] for c in self.columns(table)]
+        var cols = []
+        var vals = []
+        for k in body:
+            if k not in names:
+                web.abort(400, f"no column {k!r} in {table}")
+            cols.append(k)
+            vals.append(body[k])
+        return [cols, vals]
+
+    fn insert(self, table, body):
+        let cv = self._values(table, body)
+        if len(cv[0]) == 0:
+            self.db.query(f"insert into \"{table}\" default values")
+        else:
+            let marks = ", ".join(["?" for c in cv[0]])
+            self.db.query(f"insert into \"{table}\" (" + ", ".join([f"\"{c}\"" for c in cv[0]]) + f") values ({marks})", *cv[1])
+        return {"ok": true}
+
+    fn update(self, table, rowid, body):
+        let cv = self._values(table, body)
+        if len(cv[0]) > 0:
+            let sets = ", ".join([f"\"{c}\" = ?" for c in cv[0]])
+            self.db.query(f"update \"{table}\" set {sets} where rowid = ?", *(cv[1] + [int(rowid)]))
+        return {"ok": true}
+
+    fn delete(self, table, rowid):
+        self.columns(table)
+        self.db.query(f"delete from \"{table}\" where rowid = ?", int(rowid))
+        return {"ok": true}
+
+fn mount(app, database, token=none, prefix="/admin", tables=none, page_size=50, read_only=false):
+    let a = Admin(database, token, prefix.rstrip("/"), tables, int(page_size), read_only)
+    let p = a.prefix
+
+    fn guard(req):
+        if not a.allowed(req):
+            if req.path == p or req.path == p + "/":
+                return web.response(_LOGIN.replace("{{prefix}}", p), 401, type="text/html; charset=utf-8")
+            web.abort(401, "the admin page needs its token")
+        return none
+
+    fn page(req):
+        let g = guard(req)
+        if g != none:
+            return g
+        return web.response(_PAGE.replace("{{prefix}}", p), type="text/html; charset=utf-8")
+
+    fn login(req):
+        var t = ""
+        for part in req.text.split("&"):
+            let kv = part.partition("=")
+            if kv[0] == "token":
+                t = _unquote(kv[2].replace("+", " "))
+        if a.token == none or not _same(t, a.token):
+            return web.response(_LOGIN.replace("{{prefix}}", p).replace("<!--msg-->", "<p class=err>Wrong token.</p>"), 401, type="text/html; charset=utf-8")
+        return web.response("", 303, {"Location": p + "/", "Set-Cookie": f"apsi_admin={t}; Path={p}; HttpOnly; SameSite=Strict"})
+
+    fn list_tables(req):
+        guard(req)
+        return {"tables": a.tables(), "read_only": a.read_only}
+
+    fn show(req):
+        guard(req)
+        return a.rows(req.params["name"], req.query.get("page", "0"), req.query.get("q", ""))
+
+    fn add(req):
+        guard(req)
+        if a.read_only:
+            web.abort(403, "read only")
+        return a.insert(req.params["name"], req.json())
+
+    fn change(req):
+        guard(req)
+        if a.read_only:
+            web.abort(403, "read only")
+        return a.update(req.params["name"], req.params["rowid"], req.json())
+
+    fn remove(req):
+        guard(req)
+        if a.read_only:
+            web.abort(403, "read only")
+        return a.delete(req.params["name"], req.params["rowid"])
+
+    app.get(p, page)
+    app.get(p + "/", page)
+    app.post(p + "/login", login)
+    app.get(p + "/api/tables", list_tables)
+    app.get(p + "/api/tables/{name}", show)
+    app.post(p + "/api/tables/{name}", add)
+    app.put(p + "/api/tables/{name}/{rowid}", change)
+    app.delete(p + "/api/tables/{name}/{rowid}", remove)
+    return a
+
+let _STYLE = "<style>body{font:14px system-ui,sans-serif;margin:0;display:flex;min-height:100vh;color:#1d2433}nav{width:220px;background:#f3f5f9;padding:16px;border-right:1px solid #dde2ea}nav a{display:block;padding:6px 8px;border-radius:6px;color:#1d2433;text-decoration:none}nav a.on,nav a:hover{background:#dfe6f3}main{flex:1;padding:16px 24px;overflow:auto}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #e6e9ef;padding:6px 8px;text-align:left;vertical-align:top}th{background:#fafbfd;position:sticky;top:0}input{font:inherit;padding:4px 6px;border:1px solid #c9d0dc;border-radius:5px}button{font:inherit;padding:4px 10px;border:1px solid #9aa7bd;border-radius:5px;background:#fff;cursor:pointer}button.del{color:#b3261e;border-color:#e3a7a2}.bar{display:flex;gap:8px;align-items:center;margin:8px 0 12px}.err{color:#b3261e}.muted{color:#6b7587}</style>"
+
+let _LOGIN = "<!doctype html><html><head><meta charset=utf-8><title>Admin</title>" + _STYLE + "</head><body><main><h2>Admin</h2><!--msg--><form method=post action='{{prefix}}/login'><input type=password name=token placeholder='token' autofocus> <button>Log in</button></form></main></body></html>"
+
+let _PAGE = "<!doctype html><html><head><meta charset=utf-8><title>Admin</title>" + _STYLE + "</head><body><nav><b>Tables</b><div id=tables></div></nav><main><h2 id=title>Admin</h2><div class=bar><input id=q placeholder='search'> <button onclick='go(0)'>Search</button> <span id=count class=muted></span> <button id=prev onclick='go(page-1)'>&lt;</button><button id=next onclick='go(page+1)'>&gt;</button></div><div id=grid></div><p id=msg class=err></p></main><script>\nconst P='{{prefix}}';let cur=null,page=0,ro=false,cols=[];\nconst esc=s=>String(s==null?'':s).replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));\nasync function api(m,u,b){const r=await fetch(P+u,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined,credentials:'same-origin'});const j=await r.json().catch(()=>({}));if(!r.ok){document.getElementById('msg').textContent=j.error||r.status;throw j}document.getElementById('msg').textContent='';return j}\nasync function start(){const t=await api('GET','/api/tables');ro=t.read_only;document.getElementById('tables').innerHTML=t.tables.map(n=>`<a href='#' data-t='${esc(n)}'>${esc(n)}</a>`).join('');document.querySelectorAll('[data-t]').forEach(a=>a.onclick=e=>{e.preventDefault();cur=a.dataset.t;go(0)});if(t.tables.length){cur=t.tables[0];go(0)}}\nfunction val(v,c){if(v==='')return null;if(/INT/i.test(c.type))return Number.parseInt(v);if(/REAL|FLOA|DOUB|NUM/i.test(c.type))return Number(v);return v}\nasync function go(p){if(p<0)return;page=p;const q=document.getElementById('q').value;const d=await api('GET',`/api/tables/${encodeURIComponent(cur)}?page=${p}&q=${encodeURIComponent(q)}`);cols=d.columns;document.getElementById('title').textContent=cur;document.querySelectorAll('[data-t]').forEach(a=>a.classList.toggle('on',a.dataset.t===cur));document.getElementById('count').textContent=`${d.total} rows`;document.getElementById('prev').disabled=p==0;document.getElementById('next').disabled=(p+1)*d.page_size>=d.total;let h='<table><tr>'+cols.map(c=>`<th>${esc(c.name)} <span class=muted>${esc(c.type)}</span></th>`).join('')+(ro?'':'<th></th>')+'</tr>';if(!ro)h+='<tr>'+cols.map(c=>`<td><input data-new='${esc(c.name)}' size=10></td>`).join('')+`<td><button onclick='add()'>Add</button></td></tr>`;for(const r of d.rows){h+='<tr>'+cols.map(c=>ro?`<td>${esc(r[c.name])}</td>`:`<td><input data-row='${r._rowid}' data-col='${esc(c.name)}' value='${esc(r[c.name])}' size=10></td>`).join('')+(ro?'':`<td><button onclick='save(${r._rowid})'>Save</button> <button class=del onclick='del(${r._rowid})'>Delete</button></td>`)+'</tr>'}document.getElementById('grid').innerHTML=h+'</table>'}\nasync function add(){const b={};for(const c of cols){const e=document.querySelector(`[data-new='${CSS.escape(c.name)}']`);if(e.value!=='')b[c.name]=val(e.value,c)}await api('POST',`/api/tables/${encodeURIComponent(cur)}`,b);go(page)}\nasync function save(id){const b={};for(const c of cols){const e=document.querySelector(`[data-row='${id}'][data-col='${CSS.escape(c.name)}']`);b[c.name]=val(e.value,c)}await api('PUT',`/api/tables/${encodeURIComponent(cur)}/${id}`,b);go(page)}\nasync function del(id){if(!confirm('Delete this row?'))return;await api('DELETE',`/api/tables/${encodeURIComponent(cur)}/${id}`);go(page)}\nstart()\n</script></body></html>"

@@ -308,6 +308,9 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `use admin`: a database admin page for a web app (tables, rows, search, add, edit, delete), token or local-only,
+  names checked, values as parameters, on both engines (tests/test_admin.py).
+- Native `req.host` is the attribute the Python host has (it was a method there only natively).
 - Native web servers: `app.production()`, `app.force_https()`, `app.compress()` and `trust_proxy("cloudflare",
   "local", "10.0.0.0/8")` with address ranges (IPv4 and IPv6) as on the Python host (before: only exact
   addresses, no production / gzip / https redirect natively). The domain can come from `APSI_DOMAIN` and the port

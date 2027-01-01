@@ -213,12 +213,9 @@ class Request:
         self.started = __time()
         self.user = none
         self.text = body
+        let h = headers.get("host", "")           # req.host: the host name, as apsi run's attribute
+        self.host = h.rsplit(":", 1)[0].lower() if h.count(":") == 1 else h.lower()
 
-    fn host(self):
-        let h = self.headers.get("host", "")
-        if h.count(":") == 1:
-            return h.rsplit(":", 1)[0].lower()
-        return h.lower()
 
     fn json(self):
         if self.body == "":
@@ -620,14 +617,14 @@ class App:
                 if proto == "https" or (proto == "" and "https" in h.get("cf-visitor", "")):
                     req.scheme = "https"
             if self.hosts != none:
-                let host = req.host()
+                let host = req.host
                 var ok = false
                 for h in self.hosts:
                     if host == h or (h.startswith("*.") and host.endswith(h[1:])):
                         ok = true
                 if not ok:
                     raise HTTPError(421, "this server does not answer for that host name")
-            if self.force_https_on and req.scheme != "https" and req.host() not in ["localhost", "127.0.0.1", "::1"]:
+            if self.force_https_on and req.scheme != "https" and req.host not in ["localhost", "127.0.0.1", "::1"]:
                 let q = "&".join([f"{k}={req.query[k]}" for k in req.query]) if len(req.query) > 0 else ""
                 let loc = "https://" + req.headers.get("host", "") + req.path + ("?" + q if q != "" else "")
                 return self._finish(req, Response("", 308, {"Location": loc}))
