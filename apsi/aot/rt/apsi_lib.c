@@ -1835,7 +1835,8 @@ static int64_t ival(AV v, const char *what) { if (v.t == T_INT || v.t == T_BOOL)
 /* band / bor / bxor / bnot: Ints of any size (past 64 bits through the big-number code, as apsi run) */
 static int bigish(AV v) { return a_is(v, O_BIG); }
 #define BITOP(nm, op, cop) BI(nm) { (void)self; (void)kw; (void)n; \
-    if (bigish(a[0]) || bigish(a[1])) return a_binop(op, a[0], a[1]); \
+    if (bigish(a[0]) || bigish(a[1]) || !(a[0].t == T_INT || a[0].t == T_BOOL) || !(a[1].t == T_INT || a[1].t == T_BOOL)) \
+        return a_binop(op, a[0], a[1]);   /* sets, dicts (or), bool tensors: as the operator */ \
     return a_int(ival(a[0], #nm + 3) cop ival(a[1], #nm + 3)); }
 BITOP(lg_band, OP_AND, &)
 BITOP(lg_bor, OP_OR, |)

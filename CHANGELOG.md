@@ -308,6 +308,8 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- Own runtime: `bor` / `band` / `bxor` of sets (and dicts for bor) work as on the bytecode engine; other values
+  get the operator's own error there too (found by the extra case matrix: 17,673 of 17,673 now pass on both).
 - Across files: the functions and constants of a program's own module (`use mathx`) reach machine code, both
   as the module's own functions and as `mathx.sq(i)` / `mathx.K` from the program's functions. A loop calling
   `mathx.sq` 3,000,000 times: 208 -> 15 ms here, the same as a call to a function of the same file. Objects of a
