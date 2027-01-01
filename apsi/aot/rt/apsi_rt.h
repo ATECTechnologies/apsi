@@ -146,6 +146,15 @@ extern int a_unpack_from_dict;
 A_CC int a_exc_matches_named(AV exc, AV cls, const char *name, int pos);
 extern A_LOCAL size_t a_allocated, a_threshold, a_dev_since, a_dev_limit;
 A_CC void a_gc_now(void);
+/* the write barrier: an old (marked) object given a young one is remembered, so the next minor collection sees it */
+A_CC void a_remember(AObj *o);
+A_CC void a_shade(AObj *o);
+extern A_LOCAL int a_major_on;
+#define A_WB(p, val) do { AObj *a_wbp_ = (AObj *)(p); AV a_wbv_ = (val); \
+    if (a_wbv_.t == T_OBJ && a_wbv_.o) { \
+        if ((a_wbp_->mark & 3) == 1 && !(a_wbv_.o->mark & 1)) a_remember(a_wbp_); \
+        if (a_major_on && !(a_wbv_.o->mark & 8)) a_shade(a_wbv_.o); } } while (0)
+#define A_WBD(d, val) A_WB((d)->owner ? (d)->owner : (AObj *)(d), val)     /* a dict: its object when it is one's fields */
 static inline void a_gc_safe(void) { if (a_allocated > a_threshold || a_dev_since > a_dev_limit) a_gc_now(); }   /* the safe-point check, inline */
 A_CC void a_gc_full(void);                       /* collect now (the card ran out of memory) */                      /* a safe point: collects when enough was allocated */
 A_CC void a_root(AV *slots, int n);             /* module globals */
@@ -220,7 +229,7 @@ A_CC void a_setitem_x(AV o, AV i, AV v);
 static inline void a_setitem(AV o, AV i, AV v) {          /* a list with a whole number: no call */
     if (o.t == T_OBJ && o.o->kind == O_LIST && i.t == T_INT) {
         AList *l = (AList *)o.o; int64_t k = i.i < 0 ? i.i + l->len : i.i;
-        if (k >= 0 && k < l->len) { l->v[k] = v; return; }
+        if (k >= 0 && k < l->len) { A_WB(l, v); l->v[k] = v; return; }
     }
     a_setitem_x(o, i, v);
 }
@@ -276,8 +285,8 @@ static inline void a_setattrk(AV o, AV key, AV v) {   /* o.key = v: the place th
         if (ic->c == (void *)s->cls && ic->k == (void *)key.o && ic->i < d->nent) {
             ADEnt *e = &d->e[ic->i];
             if (e->k.t == T_OBJ && e->k.o == key.o) {
-                if (e->used) { e->v = v; return; }
-                if ((uint8_t)e->v.tw == A_RESERVED) { e->v = v; e->used = 1; d->len++; return; }
+                if (e->used) { A_WBD(d, v); e->v = v; return; }
+                if ((uint8_t)e->v.tw == A_RESERVED) { A_WBD(d, v); e->v = v; e->used = 1; d->len++; return; }
             }
         }
     }
@@ -297,8 +306,8 @@ static inline void a_setattrk_at(AV o, AV key, AV v, int pos) {   /* o.key = v a
             if (i < d->nent) {
                 ADEnt *e = &d->e[i];
                 if (e->k.t == key.t && e->k.i == key.i) {
-                    if (e->used) { e->v = v; return; }
-                    if ((uint8_t)e->v.tw == A_RESERVED) { e->v = v; e->used = 1; d->len++; return; }
+                    if (e->used) { A_WBD(d, v); e->v = v; return; }
+                    if ((uint8_t)e->v.tw == A_RESERVED) { A_WBD(d, v); e->v = v; e->used = 1; d->len++; return; }
                 }
             }
         }
@@ -453,8 +462,8 @@ static inline void a_setattrk_atp(const AV *op, const AV *kp, const AV *vp, int 
             if (i < d->nent) {
                 ADEnt *e = &d->e[i];
                 if (e->k.i == kp->i && e->k.t == kp->t) {
-                    if (e->used) { e->v = *vp; return; }
-                    if ((uint8_t)e->v.tw == A_RESERVED) { e->v = *vp; e->used = 1; d->len++; return; }
+                    if (e->used) { A_WBD(d, *vp); e->v = *vp; return; }
+                    if ((uint8_t)e->v.tw == A_RESERVED) { A_WBD(d, *vp); e->v = *vp; e->used = 1; d->len++; return; }
                 }
             }
         }

@@ -3501,6 +3501,10 @@ void a_tensor_mark(AObj *o) {
     if (o->kind == O_TENSOR) { if (((ATensor *)o)->base) a_mark_value(a_obj(((ATensor *)o)->base)); return; }
     if (o->kind == O_NODE) { ANode *n = (ANode *)o; a_mark_value(n->val); a_mark_value(n->a); a_mark_value(n->b); a_mark_value(n->x); a_mark_value(n->grad); }
 }
+void a_tensor_each(AObj *o, void (*f)(AV)) {       /* its references, for the incremental old-object marking */
+    if (o->kind == O_TENSOR) { if (((ATensor *)o)->base) f(a_obj(((ATensor *)o)->base)); return; }
+    if (o->kind == O_NODE) { ANode *n = (ANode *)o; f(n->val); f(n->a); f(n->b); f(n->x); f(n->grad); }
+}
 void a_tensor_free(AObj *o) { if (o->kind == O_TENSOR) tfree(o); }
 void a_tensor_init(void) { a_tensor_random = t_random; (void)tmark; }
 

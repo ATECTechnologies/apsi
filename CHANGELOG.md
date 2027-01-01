@@ -308,6 +308,11 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- Own runtime memory: generational collection with sticky mark bits and a write barrier; the old objects are
+  marked incrementally, a step after each minor collection, with a short final step. Pauses no longer grow with the
+  heap: a 524,287-node tree built three times went from 6 collections, longest 80 ms, to a longest pause of 2 ms;
+  the dict / sort / list / loop set from longest 80 ms to 1.05 ms (measured here, APSI_GC_STATS=1).
+  APSI_GC_VERIFY=1 checks every collection against a full walk (used on the case matrix and the native tests).
 - `use arena`: manual memory that stays safe (one block taken once, pieces handed out, reset in O(1); use after
   reset, overruns and out-of-bounds are clear errors), on both engines.
 - `apsi vendor`: every locked library as a file in vendor/, so installs need no network or registry (checked
