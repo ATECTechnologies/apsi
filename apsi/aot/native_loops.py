@@ -153,7 +153,7 @@ def compile_loop(loop, table, cache_dir):
                 pos[0] += 1
                 return b.load(p, align=8)
             vals = [_unpack(b, t, slot, C) for t in key]
-            r = b.call(root.fn, vals)
+            r = C.call_spec(b, root.fn, vals)
             if root.ret.npv is C.DYN:
                 r = b.extract_value(r, 0)
             b.ret(b.bitcast(r, C.i64t()) if rt == C.F64 else r)

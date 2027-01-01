@@ -9,6 +9,13 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- Fix: the garbage collector freed a young object that a write barrier had put on the incremental marking's
+  stack (written into another young object while the old objects were being marked, then dead): the marking
+  then read freed memory. Built programs that allocate a lot crashed in `a_shade` (the self-hosted front-end on
+  11 of 448 programs, among them itself). Dead young objects now leave that stack before they are freed.
+- Fix: since Apsi's own IR replaced llvmlite, `parallel for` loops and `@native` functions with array arguments
+  were silently not compiled to machine code (a struct argument passed whole where the function takes its
+  fields): they ran as ordinary compiled code. Both now call through `call_spec`, as the rest already did.
 - ANX x64's cache of single compiled functions is off by default (`APSI_X64_FNCACHE=1` turns it on): its key
   missed dependencies three times (struct layouts, string contents, and a third not found: test_x64 seed 7 and
   the native model-file tests got another program's code from it). Program parts and whole programs stay cached

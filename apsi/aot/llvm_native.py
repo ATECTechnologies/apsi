@@ -495,7 +495,7 @@ def _compile_function(fd, cache_dir, auto=False, table=None, guess=None, par=Non
                 continue
             vals.append(b.trunc(a, ir.IntType(1)) if k == "b" else a)
             ai += 1
-        r = b.call(root.fn, vals)
+        r = C.call_spec(b, root.fn, vals)
         if dyn:
             r = b.extract_value(r, 0)
         if rt == C.NONE:

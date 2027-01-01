@@ -308,6 +308,11 @@ static void promote(AObj *o) {
     if (sticky_kind(o->kind)) push_obj(&sticky_set, &st_n, &st_cap, o);
 }
 static void sweep_young(void) {
+    if (gray_n) {                                     /* a young object shaded by a barrier and dead since: it leaves */
+        size_t k = 0;                                 /* the gray stack before it is freed (old ones have bit 1) */
+        for (size_t i = 0; i < gray_n; i++) if (gray[i]->mark & 1) gray[k++] = gray[i];
+        gray_n = k;
+    }
     AObj *o = a_objects; a_objects = NULL;
     while (o) { AObj *nx = o->gcnext; if (o->mark & 1) promote(o); else free_obj(o); o = nx; }
 }
