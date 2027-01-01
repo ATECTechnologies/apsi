@@ -36,7 +36,7 @@ if not defined PY (
     exit /b 1
 )
 echo Python: !PY! >> "%LOG%"
-"!PY!" -m pip install --quiet --disable-pip-version-check --no-warn-script-location numpy ml_dtypes llvmlite pytest >nul 2>&1
+"!PY!" -m pip install --quiet --disable-pip-version-check --no-warn-script-location numpy ml_dtypes pytest >nul 2>&1
 timeout /t 10 /nobreak >nul
 
 echo == 1. the machine

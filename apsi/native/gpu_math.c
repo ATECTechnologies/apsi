@@ -183,7 +183,13 @@ double apsi_gpu_tanh(double x) {
 }
 double apsi_gpu_log2(double x) { return apsi_gpu_log(x) * 1.44269504088896338700; }
 double apsi_gpu_log10(double x) { return apsi_gpu_log(x) * 0.43429448190325181667; }
-double apsi_gpu_exp2(double x) { return apsi_gpu_exp(x * 6.93147180559945286227e-01); }
+double apsi_gpu_exp2(double x) {                 /* 2^k exactly, then e^(f ln 2) for |f| <= 1/2 */
+    if (x != x) return x;
+    if (x > 1100) return x * 1e300 * 1e300;
+    if (x < -1100) return 0.0;
+    double k = rnd(x);
+    return sc2(apsi_gpu_exp((x - k) * 6.93147180559945286227e-01), (int)k);
+}
 double apsi_gpu_pow(double x, double y) {
     if (y == 0) return 1.0;
     if (x != x || y != y) return x + y;

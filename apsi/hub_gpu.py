@@ -42,21 +42,21 @@ NTA = 256                               # threads per attention block (8 warps)
 MAX_DH = 256                            # head sizes the attention kernel takes
 
 
-# ======================================================================================== kernels (LLVM -> PTX)
+# ======================================================================================== kernels (IR -> PTX)
 def _cache_path():
     import hashlib
     try:
-        import llvmlite
         from .security import config_dir
-        with open(__file__, "rb") as fh:
-            key = hashlib.sha256(fh.read() + llvmlite.__version__.encode()).hexdigest()[:20]
+        from .native import ptx as _ptxmod
+        with open(__file__, "rb") as fh, open(_ptxmod.__file__, "rb") as fh2:
+            key = hashlib.sha256(fh.read() + fh2.read()).hexdigest()[:20]
         return os.path.join(config_dir(), "cache", "gpu", f"hub-kernels-{key}.ptx")
     except Exception:
         return None
 
 
 def _build_ptx():
-    """The kernels as PTX: from memory, else from the disk cache (keyed by this file and LLVM), else built."""
+    """The kernels as PTX: from memory, else from the disk cache (keyed by this file and ANX PTX), else built."""
     global _ptx
     if _ptx is not None:
         return _ptx
@@ -85,9 +85,7 @@ def _build_ptx():
 
 
 def _generate_ptx():
-    import llvmlite.ir as ir
-    import llvmlite.binding as llvm
-    from .native import engine as _eng
+    from . import ir
 
     i32, i64, f32 = ir.IntType(32), ir.IntType(64), ir.FloatType()
     G = lambda t: t.as_pointer(1)                                  # noqa: E731  global memory
@@ -957,16 +955,8 @@ def _generate_ptx():
         gemvq(f"gemvq{tag}n", bits, norm=True, fmt=fmt)
         deq(f"deq{tag}", bits, fmt)
 
-    _eng.engine()                                   # initialises LLVM
-    llvm.initialize_all_targets()
-    llvm.initialize_all_asmprinters()
-    mod = llvm.parse_assembly(str(m))
-    mod.verify()
-    tm = llvm.Target.from_triple("nvptx64-nvidia-cuda").create_target_machine(cpu="sm_75", opt=3)
-    mod.data_layout = str(tm.target_data)
-    pb = llvm.create_pass_builder(tm, llvm.create_pipeline_tuning_options(speed_level=3))
-    pb.getModulePassManager().run(mod, pb)
-    return tm.emit_assembly(mod)
+    from .native.ptx import compile_modules
+    return compile_modules([m], "sm_75")
 
 
 # ---------------------------------------------------------------------------------------- tensor cores (sm_80+)
@@ -978,9 +968,7 @@ def _generate_tc_ptx():
     """Y[T, O] (+)= X[T, I] @ W[O, I].T (+ bias) on tensor cores: mma.sync m16n8k16, bfloat16 inputs, float32 sums.
     W is bfloat16 already; X is split into two bfloat16 parts (high + low), so the result matches the float32
     product to about 1e-5 instead of the 1e-2 of plain bfloat16 inputs. Ampere and newer; I a multiple of 16."""
-    import llvmlite.ir as ir
-    import llvmlite.binding as llvm
-    from .native import engine as _eng
+    from . import ir
     i32, i64, f32 = ir.IntType(32), ir.IntType(64), ir.FloatType()
     G = lambda t: t.as_pointer(1)                                  # noqa: E731
     m = ir.Module(name="apsi_hub_tc")
@@ -1092,16 +1080,8 @@ def _generate_tc_ptx():
 
     kernel("apsi_kernel", True)
     kernel("gemm_tc1", False)
-    _eng.engine()
-    llvm.initialize_all_targets()
-    llvm.initialize_all_asmprinters()
-    mod = llvm.parse_assembly(str(m))
-    mod.verify()
-    tm = llvm.Target.from_triple("nvptx64-nvidia-cuda").create_target_machine(cpu="sm_80", opt=3)
-    mod.data_layout = str(tm.target_data)
-    pb = llvm.create_pass_builder(tm, llvm.create_pipeline_tuning_options(speed_level=3))
-    pb.getModulePassManager().run(mod, pb)
-    return tm.emit_assembly(mod)
+    from .native.ptx import compile_modules
+    return compile_modules([m], "sm_80")
 
 
 _tc_ptx = None

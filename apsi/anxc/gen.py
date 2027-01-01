@@ -246,6 +246,8 @@ class Gen:
             g = ir.GlobalVariable(self.m, ir.ArrayType(I8, size), name=o.name)
             g.initializer = ir.Constant(ir.ArrayType(I8, size), bytearray(data) if any(data) else None)
         g.align = max(o.align, 1)
+        if o.shared:
+            g._anx_shared = True
         if o.static:
             g.linkage = "internal"
         if o.str_data is not None:
@@ -1589,10 +1591,21 @@ class Gen:
             return ir.Constant(F64, float("inf"))
         if name == "__builtin_nan":
             return ir.Constant(F64, float("nan"))
-        if name in ("__builtin_fabs", "__builtin_sqrt"):
+        if name in ("__builtin_fabs", "__builtin_sqrt", "__builtin_rint", "__builtin_floor", "__builtin_ceil",
+                    "__builtin_trunc"):
             v = self.convert(self.expr(a[0]), a[0].ty, e.ty)
             f = intr(f"llvm.{name[10:]}.f64", F64, [F64])
             return self.b.call(f, [v])
+        if name in ("__builtin_fabsf", "__builtin_sqrtf", "__builtin_floorf", "__builtin_ceilf", "__builtin_truncf",
+                    "__builtin_rintf"):
+            v = self.convert(self.expr(a[0]), a[0].ty, e.ty)
+            return self.b.call(intr(f"llvm.{name[10:-1]}.f32", F32, [F32]), [v])
+        if name == "__builtin_fmaf":
+            vs = [self.convert(self.expr(x), x.ty, e.ty) for x in a[:3]]
+            return self.b.call(intr("llvm.fma.f32", F32, [F32, F32, F32]), vs)
+        if name == "__builtin_fma":
+            vs = [self.convert(self.expr(x), x.ty, e.ty) for x in a[:3]]
+            return self.b.call(intr("llvm.fma.f64", F64, [F64, F64, F64]), vs)
         if name == "__builtin_va_start":
             # the backend fills the va_list (System V: gp/fp offsets, overflow and register save areas; Windows:
             # the address past the last named argument in the caller's home area)

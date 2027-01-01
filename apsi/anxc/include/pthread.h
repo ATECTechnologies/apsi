@@ -54,6 +54,13 @@ void *pthread_getspecific(pthread_key_t); int pthread_setspecific(pthread_key_t,
 int pthread_kill(pthread_t, int); int pthread_cancel(pthread_t); void pthread_exit(void *) __attribute__((noreturn));
 int pthread_setname_np(pthread_t, const char *); int pthread_getattr_np(pthread_t, pthread_attr_t *);
 int pthread_attr_getstack(const pthread_attr_t *, void **, size_t *);
+/* barriers (the layout of glibc's on x86-64 Linux: 32 bytes; Apsi's own C library keeps count, waiting and
+   generation in it) */
+typedef union { char __size[32]; long __align; } pthread_barrier_t;
+typedef union { char __size[4]; int __align; } pthread_barrierattr_t;
+int pthread_barrier_init(pthread_barrier_t *, const pthread_barrierattr_t *, unsigned);
+int pthread_barrier_destroy(pthread_barrier_t *); int pthread_barrier_wait(pthread_barrier_t *);
+#define PTHREAD_BARRIER_SERIAL_THREAD (-1)
 #define PTHREAD_CREATE_JOINABLE 0
 #define PTHREAD_CREATE_DETACHED 1
 #define PTHREAD_MUTEX_RECURSIVE 1

@@ -24,8 +24,8 @@ if not defined PY (
 )
 echo Python: !PY! >> "%OUT%"
 echo == packages >> "%OUT%"
-!PY! -m pip install --quiet --disable-pip-version-check --no-warn-script-location numpy ml_dtypes llvmlite pytest >> "%OUT%" 2>&1
-!PY! -c "import sys, numpy, llvmlite; print(sys.version); print('numpy', numpy.__version__, 'llvmlite', llvmlite.__version__)" >> "%OUT%" 2>&1
+!PY! -m pip install --quiet --disable-pip-version-check --no-warn-script-location numpy ml_dtypes pytest >> "%OUT%" 2>&1
+!PY! -c "import sys, numpy; print(sys.version); print('numpy', numpy.__version__)" >> "%OUT%" 2>&1
 echo == device >> "%OUT%"
 !PY! -m apsi doctor >> "%OUT%" 2>&1
 echo == every kernel against the reference >> "%OUT%"

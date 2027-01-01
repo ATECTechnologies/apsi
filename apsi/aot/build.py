@@ -401,9 +401,6 @@ def _build(path, out, opt, keep_c, target, perms):
     if keep_c:
         shutil.copy(cfile, os.path.splitext(out)[0] + ".c")
     # Apsi's own tools only: ANX C, ANX x64, ANX's linker (no other compiler, ever)
-    if os.environ.get("APSI_GPU_EMU_BUILD"):
-        shutil.rmtree(work, ignore_errors=True)
-        raise NativeError("the card emulated on host threads (APSI_GPU_EMU_BUILD) is not built by ANX yet")
     if True:
         from . import anx_build as AB
         why = AB.supported(target)

@@ -161,7 +161,7 @@ def available():
         if _fn is None and _why is None:
             try:
                 _fn = _build()
-            except Exception as e:                      # no llvmlite, an odd platform: NumPy instead
+            except Exception as e:                      # an odd platform: NumPy instead
                 _why = f"{type(e).__name__}: {e}"
     return _fn is not None
 

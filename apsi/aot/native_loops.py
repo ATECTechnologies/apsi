@@ -109,7 +109,6 @@ def compile_loop(loop, table, cache_dir):
     order, kinds, red = info
     try:
         from ..native import compiler as C
-        from ..native import engine as E  # noqa: F401 - loads llvmlite into the compiler (C.ir)
         from ..native import _unpack
         from ..units import DIMLESS
         from .llvm_native import _TopFn, _ALLOWED
@@ -127,7 +126,7 @@ def compile_loop(loop, table, cache_dir):
         fd = A.FnDef(f"__ploop_{L}", [], params, None, body, False, [], False, line=L, col=Col)
         from .llvm_native import emit_object, target_id
         tid = target_id()
-        triple = tid[1] if tid[0] == "llvmlite" else tid[1][1]
+        triple = tid[1][1]
         variants = []
         objs = []
         elems = ("f8", "f4") if any(k == "a" for k, _ in kinds) else ("f8",)
@@ -185,7 +184,7 @@ def compile_loop(loop, table, cache_dir):
         if not variants:
             return None
         return {"names": order, "variants": variants, "objs": objs, "red": red}
-    except Exception:                                # noqa: BLE001 - no llvmlite, an LLVM error: the loop as is
+    except Exception:                                # noqa: BLE001 - not compilable: the loop as is
         return None
 
 

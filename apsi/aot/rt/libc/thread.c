@@ -268,3 +268,27 @@ int __cpus_online(void) {
     return c > 0 ? c : 1;
 }
 int get_nprocs(void) { return __cpus_online(); }
+
+/* barriers: the last thread to arrive starts a new generation and wakes the others */
+typedef struct { unsigned count; volatile int waiting, gen; } Barrier;
+int pthread_barrier_init(pthread_barrier_t *b, const pthread_barrierattr_t *a, unsigned count) {
+    (void)a;
+    if (count == 0) return 22;                              /* EINVAL */
+    Barrier *x = (Barrier *)b;
+    x->count = count; x->waiting = 0; x->gen = 0;
+    return 0;
+}
+int pthread_barrier_destroy(pthread_barrier_t *b) { (void)b; return 0; }
+int pthread_barrier_wait(pthread_barrier_t *b) {
+    Barrier *x = (Barrier *)b;
+    int g = __atomic_load_n(&x->gen, __ATOMIC_ACQUIRE);
+    if (__atomic_add_fetch(&x->waiting, 1, __ATOMIC_ACQ_REL) == (int)x->count) {
+        __atomic_store_n(&x->waiting, 0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&x->gen, 1, __ATOMIC_RELEASE);
+        futex(&x->gen, 129, 0x7fffffff, 0, 0);               /* FUTEX_WAKE_PRIVATE: all */
+        return -1;
+    }
+    while (__atomic_load_n(&x->gen, __ATOMIC_ACQUIRE) == g)
+        futex(&x->gen, 128, g, 0, 0);                        /* FUTEX_WAIT_PRIVATE */
+    return 0;
+}

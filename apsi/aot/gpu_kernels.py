@@ -131,7 +131,7 @@ def build(fd, table, kinds=None):
                          False, [], line=fd.line, col=fd.col)
         return {"variants": variants, "written": [p.name in written for p in fd.params], "ret_red": ret_red,
                 "red_types": red_types or "", "helper": helper}
-    except Exception:                              # noqa: BLE001 - no llvmlite / NVPTX, an analysis problem
+    except Exception:                              # noqa: BLE001 - an analysis problem
         return None
 
 

@@ -43,7 +43,7 @@ if not defined PY (
 )
 echo Python: !PY! >> "%LOG%"
 echo == 0. packages
-!PY! -m pip install --quiet --disable-pip-version-check --no-warn-script-location numpy ml_dtypes llvmlite pytest >> "%LOG%" 2>&1
+!PY! -m pip install --quiet --disable-pip-version-check --no-warn-script-location numpy ml_dtypes pytest >> "%LOG%" 2>&1
 
 echo == 1. the machine
 echo == 1. the machine >> "%LOG%"

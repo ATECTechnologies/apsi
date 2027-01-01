@@ -190,12 +190,6 @@ def _needed_python_packages(sources, include):
     names |= set(re.findall(r'pyimport\(\s*"([A-Za-z0-9_\.]+)"', text))
     if re.search(r'backend\s*=\s*"(torch|auto)"|torch_module\(|check_torch\(|to_torch\(', text):
         names.add("torch")
-    if re.search(r'@native\b|@gpu\b|^\s*parallel\s+for\b', text, re.M):   # the native compiler
-        try:
-            import llvmlite  # noqa: F401
-            names.add("llvmlite")
-        except ImportError:
-            pass
     return {n.split(".")[0] for n in names}
 
 

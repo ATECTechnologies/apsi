@@ -1,5 +1,6 @@
 """Builds the PTX of every GPU training module from apsi/gpu_train_kernels.py into apsi/ptx/ (gzip), keyed by the
-source file's hash: shipped with Apsi so a card needs no LLVM build. Run after changing the kernels:
+source (this file and ANX PTX, apsi/native/ptx.py): shipped with Apsi so a card needs no build. Run after changing
+the kernels or the back end:
     python tools/build_ptx.py"""
 import glob
 import gzip
@@ -13,8 +14,7 @@ from apsi import gpu_train_kernels as K  # noqa: E402
 
 out = os.path.join(os.path.dirname(K.__file__), "ptx")
 os.makedirs(out, exist_ok=True)
-with open(K.__file__, "rb") as fh:
-    src = hashlib.sha256(fh.read()).hexdigest()[:16]
+src = K.source_key()
 for old in glob.glob(os.path.join(out, "*.ptx.gz")):
     if not old.endswith(f"-{src}.ptx.gz"):
         os.remove(old)

@@ -29,13 +29,15 @@ class N:
 class Obj:
     """a variable or function"""
     __slots__ = ("name", "ty", "local", "static", "extern", "init", "is_def", "body", "params", "locals",
-                 "inline", "noreturn", "returns_twice", "str_data", "used", "align", "va_obj", "tok", "tls", "rip")
+                 "inline", "noreturn", "returns_twice", "str_data", "used", "align", "va_obj", "tok", "tls", "rip",
+                 "shared")
 
     def __init__(self, name, ty, local=False):
         self.name, self.ty, self.local = name, ty, local
         self.static = self.extern = self.inline = self.noreturn = self.returns_twice = False
         self.tls = False
         self.rip = False
+        self.shared = False                                  # (address_space(3): the card's shared memory)
         self.init = None
         self.is_def = False
         self.body = None
@@ -785,6 +787,7 @@ class Parser:
             o.ty = ty
         o.static = o.static or "static" in st
         o.tls = o.tls or "thread" in st
+        o.shared = o.shared or "address_space" in attrs
         o.extern = "extern" in st and not o.is_def
         if "anx_local" in attrs:                              # (defined in the same program: addressed from rip)
             o.rip = True
@@ -984,6 +987,7 @@ class Parser:
                 o.extern = "extern" in st
                 o.is_def = "extern" not in st
                 o.tls = "thread" in st                     # (static _Thread_local: one per thread)
+                o.shared = "address_space" in attrs
                 for a in attrs:
                     if isinstance(a, tuple) and a[0] == "aligned":
                         o.align = max(o.align, a[1])
@@ -1532,7 +1536,9 @@ class Parser:
                  "__builtin_prefetch", "__builtin_assume_aligned", "__builtin_constant_p", "__builtin_abort",
                  "__builtin_copysign", "__builtin_signbit", "__builtin_parity", "__builtin_ffs",
                  "__builtin_ffsll", "__builtin_infinity", "__builtin_isfinite", "__builtin_fmin",
-                 "__builtin_fmax"}
+                 "__builtin_fmax", "__builtin_rint", "__builtin_floor", "__builtin_ceil", "__builtin_trunc",
+                 "__builtin_fma", "__builtin_fabsf", "__builtin_sqrtf", "__builtin_floorf", "__builtin_ceilf",
+                 "__builtin_truncf", "__builtin_rintf", "__builtin_fmaf"}
 
     def builtin_call(self, name, args, t):
         if name == "__builtin_expect":
@@ -1555,7 +1561,12 @@ class Parser:
                "__builtin_signbit": self.t_int,
                "__builtin_huge_val": self.t_double, "__builtin_inf": self.t_double, "__builtin_infinity":
                self.t_double, "__builtin_nan": self.t_double, "__builtin_fabs": self.t_double,
-               "__builtin_sqrt": self.t_double, "__builtin_copysign": self.t_double, "__builtin_fmin":
+               "__builtin_sqrt": self.t_double, "__builtin_rint": self.t_double, "__builtin_floor": self.t_double,
+               "__builtin_ceil": self.t_double, "__builtin_trunc": self.t_double, "__builtin_fma": self.t_double,
+               "__builtin_fabsf": self.t_float, "__builtin_sqrtf": self.t_float, "__builtin_floorf": self.t_float,
+               "__builtin_ceilf": self.t_float, "__builtin_truncf": self.t_float, "__builtin_rintf": self.t_float,
+               "__builtin_fmaf": self.t_float,
+               "__builtin_copysign": self.t_double, "__builtin_fmin":
                self.t_double, "__builtin_fmax": self.t_double,
                "__builtin_alloca": self.tgt.ptr(self.t_void), "__builtin_frame_address": self.tgt.ptr(self.t_void),
                "__builtin_memcpy": self.tgt.ptr(self.t_void), "__builtin_memset": self.tgt.ptr(self.t_void),

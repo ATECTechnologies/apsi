@@ -625,12 +625,14 @@ class Gpu(unittest.TestCase):
             ptx = self.g(name).ptx(*args)
             self.assertIn(".target sm_75", ptx)
             self.assertIn(".entry apsi_kernel", ptx)
-        self.assertIn("atom.global.add.f64", self.g("sumsq").ptx(np.zeros(8)))
+        self.assertIn("atom.add.f64", self.g("sumsq").ptx(np.zeros(8)))
 
     def test_unsupported_kernels_are_refused_with_a_reason(self):
         from apsi.native.compiler import Unsupported
-        # exp has no C library on the card: Apsi's own (gpu_math.c) is linked into the kernel
-        self.assertIn("apsi_gpu_exp", self.g("uses_exp").ptx(np.zeros(4)))
+        # exp has no C library on the card: Apsi's own (gpu_math.c) is compiled into the kernel (inlined)
+        ptx = self.g("uses_exp").ptx(np.zeros(4))
+        self.assertIn(".entry apsi_kernel", ptx)
+        self.assertNotIn(".extern .func", ptx)
         with self.assertRaises(Unsupported):
             self.g("no_loop").ptx(np.zeros(4))
 

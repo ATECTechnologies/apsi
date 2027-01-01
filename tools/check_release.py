@@ -18,8 +18,11 @@ FORBIDDEN = re.compile(r"(^|/)(\.env)$", re.I)
 
 
 def _expected():
-    with open(os.path.join(ROOT, "apsi", "gpu_train_kernels.py"), "rb") as f:
-        src16 = hashlib.sha256(f.read()).hexdigest()[:16]
+    h = hashlib.sha256()                              # (as gpu_train_kernels.source_key: the kernels and ANX PTX)
+    for p in (("apsi", "gpu_train_kernels.py"), ("apsi", "native", "ptx.py")):
+        with open(os.path.join(ROOT, *p), "rb") as f:
+            h.update(f.read())
+    src16 = h.hexdigest()[:16]
     names = sorted(f for f in os.listdir(os.path.join(ROOT, "apsi", "ptx")) if f.endswith(f"-{src16}.ptx.gz"))
     version = re.search(r'__version__ = "([^"]+)"', open(os.path.join(ROOT, "apsi", "__init__.py")).read()).group(1)
     return src16, names, version

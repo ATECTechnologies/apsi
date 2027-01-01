@@ -198,7 +198,7 @@ def convert(fn):
             ni.operands = []
         elif ins.opname == "call":
             ni.operands = [val(a) for a in ins.args]
-            if _tn(ins.callee) != "Function":                 # a call through a pointer: the pointer is a use
+            if _tn(ins.callee) not in ("Function", "InlineAsm"):   # a call through a pointer: the pointer is a use
                 ni.operands.append(val(ins.callee))
                 ni.indirect = True
                 ni.callee = ni.operands[-1]

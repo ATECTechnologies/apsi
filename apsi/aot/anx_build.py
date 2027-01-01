@@ -139,6 +139,9 @@ def compile_c_file(path, out, defines=None, quick=False):
     from ..anxc.ctype import Target
     from ..native import x64
     d = dict(defines or {})
+    if os.environ.get("APSI_GPU_EMU_BUILD") and (os.path.dirname(os.path.abspath(path)) == RT or
+                                                 os.path.abspath(path) == SUPPORT):
+        d.update(APSI_GPU_EMU_BUILD=1, APSI_EMU=1, APSI_CHECK_DEV=1)   # (tests: the card on host threads)
     if _avx():
         d.setdefault("__AVX__", 1)                          # (what the code is made for, as -march=native says)
     if WINDOWS:
@@ -186,7 +189,7 @@ def compile_c_file(path, out, defines=None, quick=False):
 
 def _runtime_plan(cache_root):
     """(objects, [(source, object) still to compile]) of the runtime for the current target"""
-    h = hashlib.sha256(_tool_hash().encode())
+    h = hashlib.sha256(_tool_hash().encode() + (b"gpu-emu" if os.environ.get("APSI_GPU_EMU_BUILD") else b""))
     own_libc = static_target()
     dirs = [RT] + ([LIBC] if own_libc else [])
     for dr in dirs:
@@ -197,8 +200,11 @@ def _runtime_plan(cache_root):
     d = os.path.join(cache_root, "anx-rt-" + h.hexdigest()[:16])
     os.makedirs(d, exist_ok=True)
     srcs = [os.path.join(RT, s) for s in RT_SRC] + [SUPPORT]
+    if os.environ.get("APSI_GPU_EMU_BUILD"):
+        srcs.append(os.path.join(RT, "kernels.c"))            # (the card's kernels, for the processor)
     if own_libc:
-        srcs += [os.path.join(LIBC, f) for f in sorted(os.listdir(LIBC)) if f.endswith(".c")]
+        srcs += [os.path.join(LIBC, f) for f in sorted(os.listdir(LIBC))
+                 if f.endswith(".c") and not f.startswith("wasm_")]      # (wasm_rt.c: apsi build --wasm only)
     outs = [os.path.join(d, ("libc_" if os.path.dirname(s) == LIBC else "") + os.path.splitext(os.path.basename(s))[0] + ".o")
             for s in srcs]
     return outs, [(s, o) for s, o in zip(srcs, outs) if not os.path.isfile(o)]

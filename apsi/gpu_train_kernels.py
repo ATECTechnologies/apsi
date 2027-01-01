@@ -1,4 +1,5 @@
-"""The kernels of Apsi's own GPU training (gpu_train.py): LLVM -> PTX through llvmlite, loaded with the CUDA driver.
+"""The kernels of Apsi's own GPU training (gpu_train.py): Apsi's IR -> PTX through ANX PTX (apsi/native/ptx.py),
+loaded with the CUDA driver.
 
 Two modules: the main one (sm_75: every NVIDIA GPU from the GTX 16xx / RTX 20xx on) with the element-wise,
 normalisation, attention-softmax, loss, optimizer and weight-format kernels plus a float32 matrix product, and the
@@ -41,25 +42,26 @@ DYN_SWZ = 3 * 2 * 128 * 32 * 2                          # (the swizzled build: n
 
 
 def _setup(name):
-    import llvmlite.ir as ir
+    from . import ir
     m = ir.Module(name=name)
     m.triple = "nvptx64-nvidia-cuda"
     return ir, m
 
 
+def source_key():
+    """what the shipped PTX (apsi/ptx/) is keyed by: this file and the back end that makes the PTX"""
+    import hashlib
+    from .native import ptx as _ptxmod
+    h = hashlib.sha256()
+    for p in (__file__, _ptxmod.__file__):
+        with open(p, "rb") as fh:
+            h.update(fh.read())
+    return h.hexdigest()[:16]
+
+
 def _emit(m, cpu):
-    import llvmlite.binding as llvm
-    from .native import engine as _eng
-    _eng.engine()
-    llvm.initialize_all_targets()
-    llvm.initialize_all_asmprinters()
-    mod = llvm.parse_assembly(str(m))
-    mod.verify()
-    tm = llvm.Target.from_triple("nvptx64-nvidia-cuda").create_target_machine(cpu=cpu, opt=3)
-    mod.data_layout = str(tm.target_data)
-    pb = llvm.create_pass_builder(tm, llvm.create_pipeline_tuning_options(speed_level=3))
-    pb.getModulePassManager().run(mod, pb)
-    return tm.emit_assembly(mod)
+    from .native.ptx import compile_modules
+    return compile_modules([m], cpu)
 
 
 class _Gen:
@@ -1890,7 +1892,7 @@ def _act_ir(b, x, kind, F, C, ex2_f):
 def _act_one(b, x, j, F, ex2_f, deriv):
     """f(x) (or f'(x)) of the one activation numbered j (approximate reciprocals: the products round to bfloat16
     anyway)."""
-    import llvmlite.ir as ir
+    from . import ir
     m = b.module
     try:
         rcp_f = m.get_global("llvm.nvvm.rcp.approx.ftz.f")
@@ -2989,10 +2991,10 @@ def ptx(which):
     import hashlib
     path = None
     try:
-        import llvmlite
         from .security import config_dir
-        with open(__file__, "rb") as fh:
-            key = hashlib.sha256(fh.read() + llvmlite.__version__.encode()).hexdigest()[:20]
+        from .native import ptx as _ptxmod
+        with open(__file__, "rb") as fh, open(_ptxmod.__file__, "rb") as fh2:
+            key = hashlib.sha256(fh.read() + fh2.read()).hexdigest()[:20]
         path = os.path.join(config_dir(), "cache", "gpu", f"train-{which}-{key}.ptx")
         if os.environ.get("APSI_NO_CACHE", "").strip() not in ("1", "true", "yes"):
             with open(path, encoding="ascii") as fh:
@@ -3002,13 +3004,11 @@ def ptx(which):
                 return text
     except (OSError, ImportError):
         pass
-    # shipped with Apsi: the PTX built from this very file (apsi/ptx/, gzip), so a card needs no LLVM build at all
-    # (and no LLVM bug of the computer's own llvmlite can stop it)
+    # shipped with Apsi: the PTX built from this very file (apsi/ptx/, gzip), so a card needs no build at all
     try:
         import gzip
         import hashlib
-        with open(__file__, "rb") as fh:
-            src = hashlib.sha256(fh.read()).hexdigest()[:16]
+        src = source_key()
         shipped = os.path.join(os.path.dirname(__file__), "ptx", f"{which}-{src}.ptx.gz")
         if os.path.exists(shipped):
             with gzip.open(shipped, "rt", encoding="ascii") as fh:

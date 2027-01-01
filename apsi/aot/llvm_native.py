@@ -527,7 +527,7 @@ def _compile_function(fd, cache_dir, auto=False, table=None, guess=None, par=Non
         return {"sym": sym, "kinds": kinds, "ret": {C.I64: "i", C.BOOL: "b", C.F64: "f", C.F32: "f",
                                                      C.NONE: "n"}[rt], "obj": obj, "names": list(mc.fn_names),
                 "module": m}                     # (the IR itself: apsi build --wasm compiles it again)
-    except Exception as e:                       # noqa: BLE001 - Unsupported, no llvmlite, an LLVM error: the body
+    except Exception as e:                       # noqa: BLE001 - Unsupported or a back end error: the body
         WHY[fd.name] = f"{type(e).__name__}: {e}"
         if os.environ.get("APSI_ANX_TRACE"):          # (which functions ANX left to the C compiler, and why)
             import sys

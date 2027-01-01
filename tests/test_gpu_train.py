@@ -487,10 +487,6 @@ class Trainer(unittest.TestCase):
     def test_your_own_kernels_as_a_layer(self):
         """gpu_layer: @gpu kernels written in Apsi as a layer (forward, backward with parameter gradients); the GPU
         trainer calls them on its own buffers; NumPy and the card train the same; with recompute too."""
-        try:
-            import llvmlite  # noqa: F401
-        except ImportError:
-            self.skipTest("llvmlite is not installed")
         from apsi import Interpreter
         os.environ["APSI_NATIVE_QUIET"] = "1"
         env = Interpreter().run("""use layers
@@ -1402,10 +1398,6 @@ class Kernels(unittest.TestCase):
     """Every kernel module builds (no GPU needed): a mistake in one of them must fail here, not on the card."""
 
     def test_every_module_builds(self):
-        try:
-            import llvmlite  # noqa: F401
-        except ImportError:
-            self.skipTest("llvmlite is not installed here (the GPU kernels are generated with it)")
         from apsi import gpu_train_kernels as KS
         for which, build in (("main", KS._main_module), ("tc", KS._tc_module), ("tiled", KS._tiled_module),
                              ("tiled_x", lambda: KS._tiled_module(True)),

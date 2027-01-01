@@ -1,6 +1,6 @@
 /* Apsi native runtime: the GPU. The CUDA driver is loaded when the program first asks for the card (nvcuda.dll /
  * libcuda.so: it comes with the NVIDIA driver, nothing else is needed); the kernels are PTX built into the program
- * (kernels.c, compiled by clang), so the driver compiles them for whatever card it finds. With APSI_GPU_EMU=1 the
+ * (kernels.c, compiled by ANX C and ANX PTX), so the driver compiles them for whatever card it finds. With APSI_GPU_EMU=1 the
  * same kernels run on host threads instead: the GPU path can be tested anywhere. */
 #include "apsi_rt.h"
 #include "kernels.h"

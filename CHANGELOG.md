@@ -9,6 +9,24 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- The GPU's PTX without LLVM: ANX PTX (`apsi/native/ptx.py`) compiles Apsi's IR to PTX for the training kernels
+  (`gpu_train_kernels.py`), the hub's kernels (`hub_gpu.py`), `@gpu` functions (`native/gpu.py`, with
+  `gpu_math.c` compiled by ANX C and inlined) and the tensor kernels of built programs (`rt/kernels.c`, by ANX C;
+  `aot/gen_kernels.py`). llvmlite and clang are gone from every GPU path; `gen_gpu_math.py` and `gpu_math_ll.py`
+  are removed. The shipped PTX (`apsi/ptx/`) is rebuilt by ANX PTX and keyed by the kernels and the back end.
+- A PTX interpreter (`apsi/native/ptxsim.py`: warps meet at shfl / mma / ldmatrix, blocks at bar.sync; bf16
+  m16n8k16 products, cp.async) checks the card's code where there is no card. Measured here against the LLVM
+  PTX shipped before, same inputs, output buffers compared bit for bit: main 97 of 97 runs identical, tc 4/4,
+  tiled 54/54, tiled_h 38/38, hub 85/85, hub tensor-core 4/4, flash 16 of 18 — the 2 others are flash_k32 and
+  flash_k64, where LLVM's PTX gives a dK different from flash_b's for the same inputs while ANX PTX gives flash_b's
+  bits exactly (so the old shipped PTX had that fault). kernels.c against clang's PTX: identical except k_gemm,
+  k_gemm128, k_gevm and k_adam, within 8e-6 relative (clang fused multiply-adds; ANX PTX rounds each operation).
+  gpu_math.c on the card's code: within 2 ulp of Python's math; exp2 now exact to 1 ulp (2^k apart).
+- Not measured: speed on a real card (no GPU here); ptxas has not seen this PTX.
+- Built programs' emulated card (APSI_GPU_EMU_BUILD) is built by ANX again (kernels.c for the processor;
+  pthread barriers in Apsi's C library).
+- ANX C: `__builtin_rint/floor/ceil/trunc/fma` and their float forms; `__attribute__((address_space(3)))` marks a
+  variable as the card's shared memory.
 - `apsi build --wasm` uses Apsi's own WebAssembly back end (`apsi/native/wasm.py`) instead of LLVM's wasm32 target
   and wasm-ld: the IR after ANX's optimiser, control flow structured along the dominator tree, aggregates as
   several locals (multi-value results), a shadow stack for allocas, and Apsi's own `math.c` plus a small runtime

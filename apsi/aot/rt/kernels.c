@@ -1,4 +1,4 @@
-/* Apsi's GPU kernels, written in C. Built for the card by clang (-target nvptx64-nvidia-cuda) into PTX that the
+/* Apsi's GPU kernels, written in C. Built for the card by ANX C and ANX PTX (aot/gen_kernels.py) into PTX that the
  * runtime loads through the CUDA driver; built for the CPU with -DAPSI_EMU they run on host threads, which is how
  * the GPU path is tested on machines without a card. Every kernel takes one KArgs by value. */
 #include "kernels.h"
@@ -28,6 +28,13 @@ static inline void __atomic_fetch_add_float(float *p, float v) {
     do { nw = old + v; } while (!__atomic_compare_exchange(p, &old, &nw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
 }
 #else
+#ifdef __ANXC__                             /* ANX C: clang's NVPTX builtins as functions ANX PTX knows */
+extern unsigned __nvvm_read_ptx_sreg_tid_x(void), __nvvm_read_ptx_sreg_ctaid_x(void);
+extern unsigned __nvvm_read_ptx_sreg_ntid_x(void), __nvvm_read_ptx_sreg_nctaid_x(void);
+extern void __nvvm_bar_sync(int);
+extern float __nvvm_ex2_approx_f(float), __nvvm_lg2_approx_f(float), __nvvm_sqrt_rn_f(float), __nvvm_floor_f(float);
+extern float __nvvm_atom_add_gen_f(float *, float);
+#endif
 #define TID __nvvm_read_ptx_sreg_tid_x()
 #define BID __nvvm_read_ptx_sreg_ctaid_x()
 #define NTID __nvvm_read_ptx_sreg_ntid_x()
