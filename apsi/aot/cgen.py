@@ -923,7 +923,7 @@ class CGen:
         self.mod_info = {}           # module id -> (file, source or None, part of Apsi's own library)
         self.base_dir = os.path.dirname(os.path.abspath(filename)) if filename else "."
         self.local_mods = {}         # path -> (id, init function, public names)
-        self.dotted = set()          # names written as name.attr in the file being compiled (_dotted)
+        self.dotted_names = set()          # names written as name.attr in the file being compiled (_dotted)
         self.compiling = set()       # module files being compiled now
         self.c_sources = []          # C / C++ files cload() builds into the program
         self.thunks = []             # C code: one caller per C function signature
@@ -1038,7 +1038,7 @@ class CGen:
         from ..parser import parse, static_public
         with open(r[1], encoding="utf-8-sig") as fh:
             names = list(static_public(parse(fh.read())))
-        return names + ([s.path] if "." not in s.path and s.path not in names and (s.path in self.dotted or (
+        return names + ([s.path] if "." not in s.path and s.path not in names and (s.path in self.dotted_names or (
             s.path not in BUILTINS and s.path not in prelude_names())) else [])
 
     def import_path(self, s):
@@ -1137,11 +1137,11 @@ class CGen:
             os.path.abspath(path) == os.path.abspath(PRELUDE)
         self.mod_info[mid] = (path, None if internal else text, internal)
         self.compiling.add(path)
-        saved = (self.fn, self.mod_scope, self.analyzer, self.mod_id, self.base_dir, self.dotted)
+        saved = (self.fn, self.mod_scope, self.analyzer, self.mod_id, self.base_dir, self.dotted_names)
         self.fn = None
         self.mod_id = mid
         self.base_dir = os.path.dirname(path)
-        self.dotted = _dotted(prog)
+        self.dotted_names = _dotted(prog)
         try:
             if not internal and getattr(self, "_natsrc", None) is not None and \
                     os.environ.get("APSI_NATIVE_LLVM", "1") != "0" and os.environ.get("APSI_NATIVE_MODULES", "1") != "0":
@@ -1155,7 +1155,7 @@ class CGen:
                 e.file = path
                 e.args = (f"{path}: {e.args[0]}",)
             raise
-        self.fn, self.mod_scope, self.analyzer, self.mod_id, self.base_dir, self.dotted = saved
+        self.fn, self.mod_scope, self.analyzer, self.mod_id, self.base_dir, self.dotted_names = saved
         self.compiling.discard(path)
         return self.local_mods[path]
 
@@ -1203,7 +1203,7 @@ class CGen:
             self.store(n, v)
         if "." not in s.path and s.path not in pub and s.path not in BUILTINS and s.path not in prelude_names():
             self.store(s.path, self.module_obj(s.path, vals))      # (`use log` keeps log() the logarithm, as apsi run)
-        elif "." not in s.path and s.path not in pub and s.path in self.dotted:
+        elif "." not in s.path and s.path not in pub and s.path in self.dotted_names:
             # a module named as a function, and the program writes log.info(...): the module, called as the function
             if s.path in BUILTINS:
                 f = self.k_builtin(s.path)
@@ -1280,7 +1280,7 @@ class CGen:
     # ---- program
     def program(self, prog):
         prog = exact_rewrite(ffi_rewrite(prog))
-        self.dotted = _dotted(prog)
+        self.dotted_names = _dotted(prog)
         self.analyzer = Analyzer(self.use_names)
         self.mod_scope = self.analyzer.run(prog)
         main = self.function_body("apsi_main", self.mod_scope, "<module>", None, prog.body, None)

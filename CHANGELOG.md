@@ -9,8 +9,11 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- Fix: `apsi build` of a `match` with a dotted pattern (`case Color.RED`) failed (`'set' object is not callable`):
+  an attribute of the C generator hid its method of the same name.
 - ANX x64's cache of compiled functions: the key now holds the initial contents of every global a function uses,
-  constant or not. A C string literal is such a global: two programs with the same function text and other
+  constant or not, and every global its text names (a string literal's address is a constant expression, not an
+  operand of its own). A C string literal is such a global: two programs with the same function text and other
   strings shared one cached machine code, so `open()` of a built program could look up another name than "File"
   and recurse (found by test_error_parity; the same cause explains earlier failures that went away when caches
   were cleared).

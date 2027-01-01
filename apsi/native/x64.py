@@ -6236,6 +6236,7 @@ class _FnCache:
         for t in sorted(ctx):
             h.update(t.encode())
         h.update(self._types(parts, f).encode())
+        h.update(self._globals_named(parts, f, seen).encode())
         k = self.key1[id(f)] = h.hexdigest()[:32]
         return k
 
@@ -6250,6 +6251,20 @@ class _FnCache:
             return ""
         t = str(ini)
         return t if len(t) < 256 else self.h.sha256(t.encode()).hexdigest()[:16]
+
+    def _globals_named(self, parts, f, seen):
+        """the globals the texts name anywhere (inside constant expressions too: a string literal's address is a
+        constant gep of @".str.N", not an operand of its own), with their contents"""
+        import re
+        gl = getattr(getattr(f, "module", None), "globals", None) or {}
+        out = []
+        for n in sorted({m for t in parts for m in re.findall(r'@"([^"]+)"', t)}):
+            o = gl.get(n)
+            if o is None or _tn(o) != "GlobalVariable":
+                continue
+            out.append(f"{n}:{getattr(o, 'value_type', '')}:{getattr(o, 'linkage', '')}:"
+                       f"{self._init_text(o, getattr(o, 'initializer', None))}")
+        return ";".join(out)
 
     def _types(self, parts, f):
         """the bodies of the named structs the texts use (a struct that changed while a function's text did not:
