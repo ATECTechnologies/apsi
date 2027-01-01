@@ -46,6 +46,21 @@ ticks, 0 missed, lateness p50 0.2 µs, p99 0.3–0.4 µs, worst single tick 26�
 On Linux the loop asks for 1 ns timer slack while it runs, so sleeps end on time. It deliberately does not switch to
 `SCHED_FIFO`: a spinning real-time thread is throttled by the kernel and then stalls for about 50 ms.
 
+## Games: frame times as players feel them (`use frametime`)
+
+```apsi
+use frametime
+let stats = frametime.Stats(hitch_ms=50)
+while win.open():
+    stats.add(win.dt())
+    ...
+print(stats.report())     # average fps, 1% low, 0.1% low, p50 / p99 / p99.9 / max ms, hitches, a histogram
+```
+
+The 1% low is the average fps of the slowest 1% of frames, as capture tools count it: a game at 97 fps average
+with four 80 ms frames in a thousand shows a 1% low of 25.9 fps. A hitch is a frame longer than `hitch_ms` or than
+`spike` (2.5) times the median. `summary()` gives the numbers as a dict, `histogram()` as [bound ms, frames].
+
 ## Video
 
 One call runs the whole pipeline: a capture thread, a newest-frame-only hand-off (frames never queue up, so latency

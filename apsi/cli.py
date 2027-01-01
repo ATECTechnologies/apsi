@@ -233,6 +233,20 @@ def _spawn(argv):
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
 
 
+def _runtime_missing():
+    """true when ANX's runtime for this machine is not compiled yet (the first run after an install or update)"""
+    try:
+        if (os.environ.get("APSI_BACKEND") or "anx").lower() != "anx":
+            return False
+        from .aot import anx_build as AB
+        from .aot.build import _cache_root
+        if AB.supported() is not None:
+            return False
+        return bool(AB._runtime_plan(_cache_root())[1])
+    except Exception:                                  # noqa: BLE001 - then the usual path decides
+        return False
+
+
 def _run_aot(args):
     """Run the program as machine code built with Apsi's own runtime (no Python at run time). The build is cached
     until the program, its modules or Apsi change. The first run of a program builds it quickly (-O1) and runs it;
@@ -272,6 +286,25 @@ def _run_aot(args):
             with open(host, encoding="utf-8", errors="replace") as fh:
                 why = (fh.read().splitlines() or [""])[0][:200]
             print(f"apsi run: this program needs the Python host ({why})", file=sys.stderr)
+        return None
+    if not os.path.exists(exe) and explicit and not getattr(args, "aot", False) and \
+            os.environ.get("APSI_RUN", "").strip().lower() != "aot" and \
+            os.environ.get("APSI_FIRST_RUN", "").lower() != "wait" and _runtime_missing():
+        # the very first run after installing (or updating) Apsi: the runtime compiles once (about 15 s on two
+        # cores); this run answers at once on the Python host and the build goes on in the background
+        os.makedirs(out_dir, exist_ok=True)
+        lock = os.path.join(out_dir, "building")
+        try:
+            fresh = time.time() - os.path.getmtime(lock) < 900
+        except OSError:
+            fresh = False
+        if not fresh:
+            with open(lock, "w", encoding="utf-8") as fh:
+                fh.write(str(os.getpid()))
+            try:
+                _spawn(["_aot_build", entry, exe, str(perms)])
+            except OSError:
+                pass
         return None
     if not os.path.exists(exe):
         os.makedirs(out_dir, exist_ok=True)

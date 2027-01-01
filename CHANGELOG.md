@@ -308,6 +308,11 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `use frametime`: average fps, 1% and 0.1% lows, p99 / p99.9 / max frame time, hitches and a histogram for games,
+  on both engines.
+- The first `apsi run` after installing or updating Apsi answers at once on the Python host while ANX compiles
+  its runtime in the background (about 15 s on 2 cores here; before, that first run waited for it). Measured
+  here: first run 0.28 s, the next one native. APSI_FIRST_RUN=wait keeps the old way.
 - `apsi check --json`: diagnostics as data (file, line, column, kind, message, the line, and the suggestion, fix
   or hint the message carries) for editors, CI and AI tools.
 - `apsi bundle PROGRAM --format deb|tar|zip|app`: a native program as a .deb, .tar.gz, Windows .zip or macOS .app,

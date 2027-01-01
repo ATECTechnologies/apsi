@@ -1,0 +1,95 @@
+# shared: use frametime - a game's frame times as the numbers players feel: average fps, 1% and 0.1% lows, hitches
+#
+#   use frametime
+#   let stats = frametime.Stats(hitch_ms=50)
+#   while win.open():
+#       stats.add(win.dt())              # seconds (or a Time) of each frame
+#       ...
+#   print(stats.report())
+#
+# 1% low: the average fps of the slowest 1% of frames (as capture tools such as CapFrameX and PresentMon count it),
+# so one long frame among a thousand shows where the average hides it. A hitch is a frame longer than hitch_ms or
+# than `spike` times the median (a shader compiled on first use, a level streamed in, a collection that paused).
+# Only the last `keep` frames are kept (default 100,000: memory stays fixed in a long session).
+
+fn _sec(dt):
+    if isinstance(dt, int) or isinstance(dt, float):
+        return float(dt)
+    return float(dt / 1[s])
+
+class Stats:
+    fn __init__(self, hitch_ms=50.0, spike=2.5, keep=100000):
+        self.ms = []
+        self.hitch_ms = float(hitch_ms)
+        self.spike = float(spike)
+        self.keep = int(keep)
+        self.total = 0
+
+    fn add(self, dt):
+        self.ms.append(_sec(dt) * 1000.0)
+        self.total = self.total + 1
+        if len(self.ms) > self.keep:
+            self.ms = self.ms[len(self.ms) - self.keep:]
+
+    fn _low(self, xs, frac):
+        # average fps of the slowest frac of frames (at least one frame)
+        let n = max(1, int(len(xs) * frac))
+        let worst = xs[len(xs) - n:]
+        return 1000.0 / (sum(worst) / len(worst))
+
+    fn summary(self):
+        if len(self.ms) == 0:
+            return {"frames": 0}
+        let xs = sorted(self.ms)
+        let n = len(xs)
+        fn pct(q) = xs[min(n - 1, int(q * (n - 1) + 0.5))]
+        let med = pct(0.5)
+        let limit = min(self.hitch_ms, self.spike * med) if med > 0 else self.hitch_ms
+        var hitches = 0
+        for x in self.ms:
+            if x > limit:
+                hitches = hitches + 1
+        let mean = sum(xs) / n
+        return {"frames": n, "avg_fps": 1000.0 / mean if mean > 0 else 0.0, "low_1": self._low(xs, 0.01),
+                "low_01": self._low(xs, 0.001), "p50_ms": med, "p99_ms": pct(0.99), "p999_ms": pct(0.999),
+                "max_ms": xs[n - 1], "hitches": hitches, "hitch_limit_ms": limit}
+
+    fn histogram(self):
+        # [upper bound ms, frames]: 1, 2, 4 ... 512 ms and above
+        var out = []
+        var lo = 0.0
+        var hi = 1.0
+        while hi <= 512.0:
+            var c = 0
+            for x in self.ms:
+                if x > lo and x <= hi:
+                    c = c + 1
+            out.append([hi, c])
+            lo = hi
+            hi = hi * 2.0
+        var rest = 0
+        for x in self.ms:
+            if x > lo:
+                rest = rest + 1
+        out.append([inf, rest])
+        while len(out) > 0 and out[len(out) - 1][1] == 0:
+            out.pop()
+        while len(out) > 1 and out[0][1] == 0 and out[1][1] == 0:
+            out = out[1:]
+        return out
+
+    fn report(self):
+        let s = self.summary()
+        if s["frames"] == 0:
+            return "no frames"
+        var lines = [f"{s['frames']} frames: average {s['avg_fps']:.1f} fps, 1% low {s['low_1']:.1f} fps, 0.1% low {s['low_01']:.1f} fps",
+                     f"  frame time ms: p50 {s['p50_ms']:.2f}  p99 {s['p99_ms']:.2f}  p99.9 {s['p999_ms']:.2f}  max {s['max_ms']:.2f}",
+                     f"  hitches (> {s['hitch_limit_ms']:.1f} ms): {s['hitches']}"]
+        let hist = self.histogram()
+        var lo = hist[0][0] / 2.0 if len(hist) > 0 and hist[0][0] > 1.0 else 0.0
+        for b in hist:
+            let bar = "#" * int(40 * b[1] / s["frames"] + 0.999) if b[1] > 0 else ""
+            let label = f"> {lo:g}" if b[0] == inf else f"{lo:g}-{b[0]:g}"
+            lines.append(f"  {label:>9} ms {b[1]:>7}  {bar}")
+            lo = b[0]
+        return "\n".join(lines)

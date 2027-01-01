@@ -1,0 +1,8 @@
+use frametime
+let s = frametime.Stats(hitch_ms=50)
+for i in range(1000):
+    s.add(0.010 if i % 250 != 7 else 0.080)
+s.add(16.0[ms])
+let m = s.summary()
+print(m["frames"], round(m["avg_fps"], 2), round(m["low_1"], 2), round(m["low_01"], 2), m["hitches"], m["max_ms"], round(m["p50_ms"], 3))
+print(s.report())
