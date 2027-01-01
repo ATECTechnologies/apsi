@@ -124,6 +124,35 @@ def test_build_run_check_eval_repl(tool, tmp_path):
     labels = [x["label"] for x in got[6]["result"]]
     assert "add" in labels and "while" in labels and "sqrt" in labels
     assert got[7]["result"] is None and r.returncode == 0
+    # go to definition in other files: a module used by name, one imported by path (m.f), the standard library
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "geo.apsi").write_text("let k = 2\n\nfn area(w, h) = w * h\n")
+    text2 = 'use helper\nimport "sub/geo.apsi" as g\nuse web\nprint(twice(1), g.area(2, 3))\nlet app = server()\n'
+    uri2 = (tmp_path / "multi.apsi").as_uri()
+    inp = b"".join(msg(m) for m in [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri2, "text": text2}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition",
+         "params": {"textDocument": {"uri": uri2}, "position": {"line": 3, "character": 8}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "textDocument/definition",
+         "params": {"textDocument": {"uri": uri2}, "position": {"line": 3, "character": 20}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "textDocument/definition",
+         "params": {"textDocument": {"uri": uri2}, "position": {"line": 4, "character": 12}}},
+        {"jsonrpc": "2.0", "id": 5, "method": "textDocument/hover",
+         "params": {"textDocument": {"uri": uri2}, "position": {"line": 3, "character": 20}}},
+        {"jsonrpc": "2.0", "id": 6, "method": "shutdown"}, {"jsonrpc": "2.0", "method": "exit"}])
+    r = subprocess.run([tool, "lsp"], input=inp, capture_output=True, env=env, cwd=tmp_path, timeout=120)
+    out, got = r.stdout, {}
+    while out:
+        head, _, rest = out.partition(b"\r\n\r\n")
+        n = int(head.split(b":")[1])
+        m = json.loads(rest[:n])
+        got[m.get("id", m.get("method"))] = m
+        out = rest[n:]
+    assert got[2]["result"]["uri"].endswith("/helper.apsi") and got[2]["result"]["range"]["start"]["line"] == 0, got[2]
+    assert got[3]["result"]["uri"].endswith("/sub/geo.apsi") and got[3]["result"]["range"]["start"]["line"] == 2, got[3]
+    assert got[4]["result"]["uri"].endswith("/aot/lib/web.apsi"), got[4]
+    assert "fn area(w, h)" in got[5]["result"]["contents"]["value"], got[5]
     # debug: a breakpoint in a function, its variables, the frames, stepping, the globals
     (tmp_path / "d.apsi").write_text("fn sq(v):\n    let w = v * v\n    return w\nvar x = 3\nlet y = sq(x)\nprint(\"y\", y)\n")
     r = sh(tool, ["debug", "d.apsi"], env, tmp_path, stdin="b 2\nc\np v\nn\np w\nw\nl\no\ng\nc\n")

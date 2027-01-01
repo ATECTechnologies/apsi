@@ -784,6 +784,95 @@ fn lsp_defs(prog):
             out.append([f'test "{F(st, 0)}"', 24, LN(st), CL(st), "test"])
     return out
 
+# definitions in other files: the modules a file uses (its folder's, then the standard library's), and the other
+# open files; kept per file while it does not change
+var LSP_MOD_DEFS = {}
+fn file_defs(path):
+    var st = none
+    try:
+        st = os.stat(path)
+    except Exception:
+        return []
+    let key = f"{st.st_mtime}:{st.st_size}"
+    if path in LSP_MOD_DEFS and LSP_MOD_DEFS[path][0] == key:
+        return LSP_MOD_DEFS[path][1]
+    var defs = []
+    try:
+        defs = lsp_defs(parse(read_text(path)))
+    except Exception:
+        defs = []
+    LSP_MOD_DEFS[path] = [key, defs]
+    return defs
+
+fn path_uri(p):
+    let a = os.path.abspath(p).replace("\\", "/")
+    var out = []
+    for ch in a:
+        out.append("%20" if ch == " " else ("%25" if ch == "%" else ch))
+    return ("file://" if a.startswith("/") else "file:///") + "".join(out)
+
+fn used_modules(prog, base, aot):
+    # [[alias or none, path]] of the file's `use` and `import "file"`
+    var out = []
+    if prog == none:
+        return out
+    for st in F(prog, 0):
+        if K(st, "Use"):
+            let name = F(st, 0)
+            var path = local_module_file(name, base)
+            if path == none:
+                let lib = os.path.join(aot, "lib", name.replace(".", "/") + ".apsi")
+                if os.path.isfile(lib):
+                    path = lib
+            if path != none:
+                out.append([F(st, 1) ?? name.split(".")[-1], path])
+        elif K(st, "Import") and type(F(st, 0)) == type("") and F(st, 0).endswith(".apsi"):
+            let path = os.path.join(base, F(st, 0))
+            if os.path.isfile(path):
+                out.append([F(st, 1), os.path.abspath(path)])
+    return out
+
+fn qualifier_at(text, pos):
+    # `m` of `m.name` under the cursor (none when the word has no qualifier)
+    let lines = text.split("\n")
+    if pos["line"] >= len(lines):
+        return none
+    let src = lines[pos["line"]]
+    var a = min(pos["character"], len(src))
+    while a > 0 and word_ch(src[a - 1]):
+        a -= 1
+    if a == 0 or src[a - 1] != ".":
+        return none
+    var b = a - 1
+    while b > 0 and word_ch(src[b - 1]):
+        b -= 1
+    return src[b:a - 1]
+
+fn lsp_find(docs, uri, word, qual, aot):
+    # [uri, def] of a name: this file, the modules it uses (qual: the one named so), the other open files
+    let here = docs[uri]
+    if qual == none:
+        for d in lsp_defs(here["prog"]):
+            if d[0] == word:
+                return [uri, d]
+    let path = uri_path(uri)
+    let base = os.path.dirname(path) if path != "" else os.getcwd()
+    for m in used_modules(here["prog"], base, aot):
+        if qual != none and m[0] != qual:
+            continue
+        let open_uri = path_uri(m[1])
+        let defs = lsp_defs(docs[open_uri]["prog"]) if open_uri in docs else file_defs(m[1])
+        for d in defs:
+            if d[0] == word:
+                return [open_uri, d]
+    if qual == none:
+        for other in docs:
+            if other != uri:
+                for d in lsp_defs(docs[other]["prog"]):
+                    if d[0] == word:
+                        return [other, d]
+    return none
+
 fn word_at(text, pos):
     let lines = text.split("\n")
     if pos["line"] >= len(lines):
@@ -861,12 +950,13 @@ fn lsp(argv):
                 let uri = p["textDocument"]["uri"]
                 if uri in docs:
                     let w = word_at(docs[uri]["text"], p["position"])
-                    for d in lsp_defs(docs[uri]["prog"]):
-                        if d[0] == w:
-                            if method == "textDocument/definition":
-                                result = {"uri": uri, "range": lsp_range(d[2] - 1, d[3] - 1, d[3] - 1)}
-                            else:
-                                result = {"contents": {"kind": "markdown", "value": "```apsi\n" + d[4] + "\n```"}}
+                    let hit = lsp_find(docs, uri, w, qualifier_at(docs[uri]["text"], p["position"]), s[1]) if w != "" else none
+                    if hit != none:
+                        let d = hit[1]
+                        if method == "textDocument/definition":
+                            result = {"uri": hit[0], "range": lsp_range(d[2] - 1, d[3] - 1, d[3] - 1)}
+                        else:
+                            result = {"contents": {"kind": "markdown", "value": "```apsi\n" + d[4] + "\n```"}}
                     if result == none and method == "textDocument/hover" and w in CG_BUILTINS:
                         result = {"contents": {"kind": "markdown", "value": f"**{w}** (builtin)"}}
             elif method == "textDocument/completion":
