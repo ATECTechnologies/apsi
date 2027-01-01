@@ -17,10 +17,12 @@
 #   apsi_native repl                                             an interactive prompt (each entry is built and run)
 #   apsi_native version
 #
-# The program's @native functions take the plain compiled path (no LLVM here).
+# A program's machine code (@native and typed functions, `parallel for`) comes from apsi_plan next to this program
+# (aot/plan_gen.py converted: tools/native_anx.py --only plan); without it those run as ordinary compiled code.
 use parser
 use checker
 use cgen
+use lsp_index
 import "anxc/__init__.apsi" as anxc
 import "native/x64.apsi" as x64
 import "anxld/elf.apsi" as elf
@@ -35,6 +37,7 @@ let sys = pyimport("sys")
 let time = pyimport("time")
 let hashlib = pyimport("hashlib")
 let re = pyimport("re")
+let subprocess = pyimport("subprocess")
 
 let RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c", "apsi_gemm_avx.c", "apsi_gemm_avx1.c"]
 
@@ -84,6 +87,41 @@ fn compile_c_file(path, out, include_dirs, quick, target):
     with open(tmp, "wb") as fh:
         fh.write(obj)
     os.replace(tmp, out)
+
+fn cc_jobs(jobs):
+    # [[C file, object, include folders, quick, target]]: compiled by copies of this program at once, one per
+    # processor (APSI_NATIVE_JOBS=N: N at a time, 1: here, one after another)
+    var n = os.cpu_count() or 1
+    let want = os.environ.get("APSI_NATIVE_JOBS")
+    if want != none and want.isdigit():
+        n = int(want)
+    n = min(n, 8)
+    if n <= 1 or len(jobs) <= 1:
+        for j in jobs:
+            compile_c_file(j[0], j[1], j[2], j[3], j[4])
+        return
+    let exe = os.path.abspath(sys.argv[0])
+    var running = []
+    var i = 0
+    while i < len(jobs) or len(running) > 0:
+        while i < len(jobs) and len(running) < n:
+            let j = jobs[i]
+            var p = none
+            try:
+                p = subprocess.Popen([exe, "__cc", j[0], j[1], json_str(j[2]), "1" if j[3] else "0", j[4]])
+            except Exception:
+                p = none
+            if p == none:
+                compile_c_file(j[0], j[1], j[2], j[3], j[4])
+            else:
+                running.append([p, j])
+            i += 1
+        if len(running) > 0:
+            let first = running.pop(0)
+            first[0].communicate()
+            if not os.path.isfile(first[1][1]):     # (its error, here)
+                let j = first[1]
+                compile_c_file(j[0], j[1], j[2], j[3], j[4])
 
 fn stamp(paths):
     # the runtime's sources by their contents: a new version of them is a new runtime (prebuilt ones too)
@@ -139,14 +177,18 @@ fn runtime(aot, cache, target):
     let dir = os.path.join(cache, key)
     os.makedirs(dir, exist_ok=true)
     var objs = []
+    var jobs = []
     for s in srcs:
         let o = os.path.join(dir, obj_name(s))
         if not os.path.isfile(o):
-            let t0 = time.time()
-            sys.stderr.write(f"  runtime {os.path.basename(s)} (built once) ...\n")
-            compile_c_file(s, o, [rt, os.path.dirname(s)], true, target)
-            sys.stderr.write(f"  runtime {os.path.basename(s)}: {time.time() - t0:.1f} s\n")
+            jobs.append([s, o, [rt, os.path.dirname(s)], true, target])
         objs.append(o)
+    if len(jobs) > 0:
+        let t0 = time.time()
+        sys.stderr.write(f"  runtime: {len(jobs)} files (built once) ...\n")
+        jobs = sorted(jobs, key=fn(j) => -os.path.getsize(j[0]))      # (the biggest first)
+        cc_jobs(jobs)
+        sys.stderr.write(f"  runtime: {time.time() - t0:.1f} s\n")
     return objs
 
 fn split_c(c, parts, target):
@@ -301,6 +343,35 @@ fn check_file(path, aot, shown=none):
         print(f"{name}:{e[2]}:{e[3]}: {e[0]}: {e[1]}")
     return len(errs) == 0
 
+fn machine_plan(path, src, here, cache, target, quiet):
+    # [plan, object files] of the program's machine code (@native and typed functions, `parallel for`), made by
+    # apsi_plan next to this program (aot/plan_gen.py, converted); none: no plan (the ordinary compiled code runs)
+    if os.environ.get("APSI_NATIVE_LLVM", "1") == "0" or not ("fn " in src or "parallel" in src):
+        return none
+    let exe = os.path.join(here, "apsi_plan" + (".exe" if os.name == "nt" else ""))
+    if not os.path.isfile(exe):
+        return none
+    let t0 = time.time()
+    let key = hashlib.sha256((target + "\n" + os.path.abspath(path)).encode()).hexdigest()[:16]
+    let out = os.path.join(cache, f"plan-{key}.json")
+    let saved = os.environ.get("APSI_ANX_TARGET")
+    os.environ["APSI_ANX_TARGET"] = "windows" if target == "windows" else "linux"
+    let rc = os.spawnv(os.P_WAIT, exe, [exe, path, out])
+    os.environ["APSI_ANX_TARGET"] = saved ?? ""
+    if rc != 0 or not os.path.isfile(out):
+        if not quiet:
+            print(f"  machine code: apsi_plan failed (exit {rc}); the ordinary compiled code runs", flush=true)
+        return none
+    let r = json_parse(read_text(out))
+    os.remove(out)
+    if r.get("error") != none and not quiet:
+        print(f"  machine code: {r['error']}", flush=true)
+    if r.get("plan") == none:
+        return none
+    if not quiet:
+        print(f"  machine code: {len(r['plan']['fns'])} functions, {len(r['plan']['loops'])} loops, {time.time() - t0:.1f} s", flush=true)
+    return [r["plan"], r["objs"]]
+
 fn make_exe(path, out, target, perms, here, aot, cache, keep_c, quiet, shown=none, debug=false):
     # FILE.apsi -> the executable out; exit codes as apsi build's: 2 errors in the program, 3 not native
     let stem = os.path.splitext(os.path.basename(path))[0]
@@ -309,9 +380,11 @@ fn make_exe(path, out, target, perms, here, aot, cache, keep_c, quiet, shown=non
         sys.exit(2)
     let t0 = time.time()
     var c = ""
+    os.makedirs(cache, exist_ok=true)
+    let mp = none if debug else machine_plan(path, src, here, cache, target, quiet)
     set_debug(debug)
     try:
-        c = compile_c(src, path, aot, false)
+        c = compile_c(src, path, aot, false, mp[0] if mp != none else none)
     except ValueError as e:
         print("apsi_native: this program does not compile natively:", str(e))
         sys.exit(3)
@@ -339,27 +412,32 @@ fn make_exe(path, out, target, perms, here, aot, cache, keep_c, quiet, shown=non
         let udir = os.path.join(cache, "units")
         os.makedirs(udir, exist_ok=true)
         var rebuilt = 0
+        var jobs = []
         for u in units:
             let key = hashlib.sha256((target + "\n" + u).encode()).hexdigest()[:24]
             let o = os.path.join(udir, key + ".o")
             if not os.path.isfile(o):
                 let uc = os.path.join(udir, key + ".c")
                 write_text(uc, u)
-                compile_c_file(uc, o, [os.path.join(aot, "rt")], false, target)
-                os.remove(uc)
+                jobs.append([uc, o, [os.path.join(aot, "rt")], false, target])
                 rebuilt += 1
             pobjs.append(o)
+        cc_jobs(jobs)
+        for j in jobs:
+            if os.path.isfile(j[0]):
+                os.remove(j[0])
         if not quiet:
             print(f"  program: {len(units)} parts, {rebuilt} rebuilt", flush=true)
     if not quiet:
         print(f"  program: {time.time() - t1:.1f} s", flush=true)
     let t2 = time.time()
+    let mobjs = mp[1] if mp != none else []
     if target == "windows":
-        pe.link(pobjs + objs + [("setjmp.obj", winobj.object_bytes())], out, exports=win_exports(here, cache))
+        pe.link(pobjs + mobjs + objs + [("setjmp.obj", winobj.object_bytes())], out, exports=win_exports(here, cache))
     elif wants_static(c):
-        elf_static.link(pobjs + objs + [("start.o", startobj.object_bytes())], out)
+        elf_static.link(pobjs + mobjs + objs + [("start.o", startobj.object_bytes())], out)
     else:
-        elf.link(pobjs + [o for o in objs if not is_libc(o)], out)
+        elf.link(pobjs + mobjs + [o for o in objs if not is_libc(o)], out)
     if not quiet:
         print(f"  link: {time.time() - t2:.1f} s", flush=true)
     if not keep_c:
@@ -755,55 +833,10 @@ fn lsp_analyse(docs, uri, aot):
     except ValueError as err:
         let m = split_error(str(err))
         diags.append(lsp_diag("SyntaxError", m[0], m[1], m[2], text))
+    open_file(doc_path(uri), text)
     lsp_send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": diags}})
 
-fn lsp_defs(prog):
-    # [name, kind, line, col, detail] of the top level (and the methods of structs and classes)
-    var out = []
-    if prog == none:
-        return out
-    for st in F(prog, 0):
-        if K(st, "FnDef"):
-            var ps = []
-            for q in F(st, 2):
-                if is_node(q) and F(q, 0) != none:
-                    ps.append(F(q, 0))
-            out.append([F(st, 0), 12, LN(st), CL(st), "fn " + F(st, 0) + "(" + ", ".join(ps) + ")"])
-        elif K(st, "StructDef") or K(st, "ClassDef"):
-            out.append([F(st, 0), 23, LN(st), CL(st), ("struct " if K(st, "StructDef") else "class ") + F(st, 0)])
-            let inner = F(st, 2) if K(st, "StructDef") else F(st, 3)
-            for m in inner ?? []:
-                if K(m, "FnDef"):
-                    out.append([F(m, 0), 6, LN(m), CL(m), "fn " + F(st, 0) + "." + F(m, 0)])
-        elif K(st, "Let"):
-            let names = F(st, 0)
-            for nm in (names if is_list(names) else [names]):
-                if type(nm) == type(""):
-                    out.append([nm, 13 if F(st, 3) else 14, LN(st), CL(st), ("var " if F(st, 3) else "let ") + nm])
-        elif K(st, "Test"):
-            out.append([f'test "{F(st, 0)}"', 24, LN(st), CL(st), "test"])
-    return out
-
-# definitions in other files: the modules a file uses (its folder's, then the standard library's), and the other
-# open files; kept per file while it does not change
-var LSP_MOD_DEFS = {}
-fn file_defs(path):
-    var st = none
-    try:
-        st = os.stat(path)
-    except Exception:
-        return []
-    let key = f"{st.st_mtime}:{st.st_size}"
-    if path in LSP_MOD_DEFS and LSP_MOD_DEFS[path][0] == key:
-        return LSP_MOD_DEFS[path][1]
-    var defs = []
-    try:
-        defs = lsp_defs(parse(read_text(path)))
-    except Exception:
-        defs = []
-    LSP_MOD_DEFS[path] = [key, defs]
-    return defs
-
+# the language server's answers come from lsp_index (names, scopes, uses across the project's files)
 fn path_uri(p):
     let a = os.path.abspath(p).replace("\\", "/")
     var out = []
@@ -811,67 +844,112 @@ fn path_uri(p):
         out.append("%20" if ch == " " else ("%25" if ch == "%" else ch))
     return ("file://" if a.startswith("/") else "file:///") + "".join(out)
 
-fn used_modules(prog, base, aot):
-    # [[alias or none, path]] of the file's `use` and `import "file"`
+fn doc_path(uri) = uri_path(uri) if uri.startswith("file:") else uri
+
+let LSP_SYM = {"fn": 12, "method": 6, "class": 5, "struct": 23, "field": 8, "let": 13, "var": 13, "param": 13,
+               "loop": 13, "module": 2, "import": 13}
+let LSP_CMP = {"fn": 3, "method": 2, "class": 7, "struct": 22, "field": 5, "let": 6, "var": 6, "param": 6,
+               "loop": 6, "module": 9, "import": 6}
+
+fn lsp_loc(path, line, col, n):
+    return {"uri": path_uri(path) if not path.startswith("untitled:") else path,
+            "range": lsp_range(line - 1, col - 1, col - 1 + n)}
+
+fn lsp_hover_text(path, b, aot):
+    var parts = ["```apsi\n" + (b[5] if b[5] != "" else b[0]) + "\n```"]
+    let e = b[6]
+    if (b[4] == "fn" or b[4] == "method" or b[4] == "class" or b[4] == "struct") and is_list(e) and len(e) == 2 and e[1] != none:
+        parts.append(str(e[1]).strip())
+    var where = path
+    if aot != none and path.startswith(os.path.abspath(aot)):
+        where = "standard library: " + os.path.relpath(path, os.path.join(aot, "lib"))
+    elif LX_ROOT != none and path.startswith(LX_ROOT):
+        where = os.path.relpath(path, LX_ROOT)
+    let kinds = {"fn": "function", "method": "method", "class": "class", "struct": "struct", "field": "field",
+                 "let": "constant", "var": "variable", "param": "parameter", "loop": "loop variable",
+                 "module": "module", "import": "imported name"}
+    parts.append(f"*{kinds.get(b[4]) ?? b[4]}* · `{where}:{b[2]}`")
+    return "\n\n".join(parts)
+
+fn call_at(text, pos):
+    # [line, col, active parameter] of the function name of the call the cursor is in (none: not in a call)
+    let lines = text.split("\n")
+    var l = pos["line"]
+    var c = pos["character"]
+    var depth = 0
+    var commas = 0
+    var steps = 0
+    while l >= 0 and steps < 4000:
+        let src = lines[l] if l < len(lines) else ""
+        var i = min(c, len(src)) - 1
+        while i >= 0:
+            let ch = src[i]
+            if ch == ")" or ch == "]" or ch == "}":
+                depth += 1
+            elif ch == "(" or ch == "[" or ch == "{":
+                if depth == 0:
+                    if ch != "(":
+                        return none
+                    var j = i
+                    while j > 0 and src[j - 1] == " ":
+                        j -= 1
+                    if j > 0 and word_ch(src[j - 1]):
+                        return [l + 1, j, commas]
+                    return none
+                depth -= 1
+            elif ch == "," and depth == 0:
+                commas += 1
+            i -= 1
+            steps += 1
+        l -= 1
+        c = 1000000
+        if l >= 0 and l < len(lines) and lines[l].rstrip().endswith(":"):
+            return none
+    return none
+
+fn header_params(h):
+    # the parameters of a header `fn f(a, b: Int = 2)`, as written
+    let a = h.find("(")
+    if a < 0:
+        return []
     var out = []
-    if prog == none:
-        return out
-    for st in F(prog, 0):
-        if K(st, "Use"):
-            let name = F(st, 0)
-            var path = local_module_file(name, base)
-            if path == none:
-                let lib = os.path.join(aot, "lib", name.replace(".", "/") + ".apsi")
-                if os.path.isfile(lib):
-                    path = lib
-            if path != none:
-                out.append([F(st, 1) ?? name.split(".")[-1], path])
-        elif K(st, "Import") and type(F(st, 0)) == type("") and F(st, 0).endswith(".apsi"):
-            let path = os.path.join(base, F(st, 0))
-            if os.path.isfile(path):
-                out.append([F(st, 1), os.path.abspath(path)])
+    var depth = 0
+    var cur = ""
+    var i = a + 1
+    while i < len(h):
+        let ch = h[i]
+        if ch == "(" or ch == "[" or ch == "{":
+            depth += 1
+        elif ch == ")" or ch == "]" or ch == "}":
+            if depth == 0:
+                break
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+        i += 1
+    if cur.strip() != "":
+        out.append(cur.strip())
     return out
 
-fn qualifier_at(text, pos):
-    # `m` of `m.name` under the cursor (none when the word has no qualifier)
-    let lines = text.split("\n")
-    if pos["line"] >= len(lines):
-        return none
-    let src = lines[pos["line"]]
-    var a = min(pos["character"], len(src))
-    while a > 0 and word_ch(src[a - 1]):
-        a -= 1
-    if a == 0 or src[a - 1] != ".":
-        return none
-    var b = a - 1
-    while b > 0 and word_ch(src[b - 1]):
-        b -= 1
-    return src[b:a - 1]
-
-fn lsp_find(docs, uri, word, qual, aot):
-    # [uri, def] of a name: this file, the modules it uses (qual: the one named so), the other open files
-    let here = docs[uri]
-    if qual == none:
-        for d in lsp_defs(here["prog"]):
-            if d[0] == word:
-                return [uri, d]
-    let path = uri_path(uri)
-    let base = os.path.dirname(path) if path != "" else os.getcwd()
-    for m in used_modules(here["prog"], base, aot):
-        if qual != none and m[0] != qual:
-            continue
-        let open_uri = path_uri(m[1])
-        let defs = lsp_defs(docs[open_uri]["prog"]) if open_uri in docs else file_defs(m[1])
-        for d in defs:
-            if d[0] == word:
-                return [open_uri, d]
-    if qual == none:
-        for other in docs:
-            if other != uri:
-                for d in lsp_defs(docs[other]["prog"]):
-                    if d[0] == word:
-                        return [other, d]
-    return none
+fn lsp_symbol_tree(path):
+    let ix = file_index(path)
+    var out = []
+    for s in symbols(path):
+        let b = s[0]
+        let r = lsp_range(b[2] - 1, 0, 0)
+        let full = {"start": {"line": b[2] - 1, "character": 0}, "end": {"line": end_of(ix, b), "character": 0}}
+        var kids = []
+        for k in s[1]:
+            let kr = lsp_range(k[2] - 1, k[3] - 1, k[3] - 1 + len(k[0]))
+            kids.append({"name": k[0], "kind": LSP_SYM.get(k[4]) ?? 13, "detail": k[5],
+                         "range": {"start": {"line": k[2] - 1, "character": 0}, "end": {"line": end_of(ix, k), "character": 0}},
+                         "selectionRange": kr})
+        out.append({"name": b[0], "kind": LSP_SYM.get(b[4]) ?? 13, "detail": b[5], "range": full,
+                    "selectionRange": lsp_range(b[2] - 1, b[3] - 1, b[3] - 1 + len(b[0])), "children": kids})
+    return out
 
 fn word_at(text, pos):
     let lines = text.split("\n")
@@ -901,7 +979,20 @@ fn lsp(argv):
         var known = true
         try:
             if method == "initialize":
+                var root = none
+                if p.get("rootUri") != none:
+                    root = uri_path(p["rootUri"])
+                elif p.get("rootPath") != none:
+                    root = p["rootPath"]
+                elif p.get("workspaceFolders") != none and len(p["workspaceFolders"]) > 0:
+                    root = uri_path(p["workspaceFolders"][0]["uri"])
+                set_root(os.path.abspath(root) if root != none else os.getcwd(), s[1])
                 result = {"capabilities": {"textDocumentSync": 1, "hoverProvider": true, "definitionProvider": true,
+                                           "declarationProvider": true, "typeDefinitionProvider": true,
+                                           "referencesProvider": true, "documentHighlightProvider": true,
+                                           "renameProvider": {"prepareProvider": true},
+                                           "workspaceSymbolProvider": true,
+                                           "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
                                            "completionProvider": {"triggerCharacters": ["."]},
                                            "documentFormattingProvider": true, "documentSymbolProvider": true},
                           "serverInfo": {"name": "apsi-lsp", "version": apsi_version() + " (native)"}}
@@ -925,6 +1016,7 @@ fn lsp(argv):
                 let uri = p["textDocument"]["uri"]
                 if uri in docs:
                     docs.pop(uri)
+                close_file(doc_path(uri))
                 lsp_send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": []}})
             elif method == "textDocument/formatting":
                 let uri = p["textDocument"]["uri"]
@@ -941,41 +1033,136 @@ fn lsp(argv):
                         result = [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": len(text.split("\n")) + 1, "character": 0}}, "newText": new}]
             elif method == "textDocument/documentSymbol":
                 let uri = p["textDocument"]["uri"]
-                result = []
-                if uri in docs:
-                    for d in lsp_defs(docs[uri]["prog"]):
-                        let r = lsp_range(d[2] - 1, 0, 0)
-                        result.append({"name": d[0], "kind": d[1], "range": r, "selectionRange": r})
-            elif method == "textDocument/definition" or method == "textDocument/hover":
+                result = lsp_symbol_tree(doc_path(uri)) if uri in docs else []
+            elif method == "textDocument/definition" or method == "textDocument/declaration" or method == "textDocument/typeDefinition" or method == "textDocument/hover":
                 let uri = p["textDocument"]["uri"]
                 if uri in docs:
-                    let w = word_at(docs[uri]["text"], p["position"])
-                    let hit = lsp_find(docs, uri, w, qualifier_at(docs[uri]["text"], p["position"]), s[1]) if w != "" else none
-                    if hit != none:
-                        let d = hit[1]
-                        if method == "textDocument/definition":
-                            result = {"uri": hit[0], "range": lsp_range(d[2] - 1, d[3] - 1, d[3] - 1)}
+                    let pos = p["position"]
+                    let path = doc_path(uri)
+                    var defs = definitions(path, pos["line"] + 1, pos["character"] + 1)
+                    if method == "textDocument/typeDefinition":
+                        var types = []
+                        for d in defs:
+                            let t = lx_as_type([file_index(d[0]), d[1]])
+                            if t != none:
+                                types.append([t[0]["path"], t[1]])
+                        defs = types
+                    if len(defs) > 0:
+                        if method == "textDocument/hover":
+                            result = {"contents": {"kind": "markdown", "value": lsp_hover_text(defs[0][0], defs[0][1], s[1])}}
                         else:
-                            result = {"contents": {"kind": "markdown", "value": "```apsi\n" + d[4] + "\n```"}}
-                    if result == none and method == "textDocument/hover" and w in CG_BUILTINS:
-                        result = {"contents": {"kind": "markdown", "value": f"**{w}** (builtin)"}}
+                            var locs = []
+                            for d in defs:
+                                locs.append(lsp_loc(d[0], d[1][2], d[1][3], len(d[1][0])))
+                            result = locs[0] if len(locs) == 1 else locs
+                    if result == none and method == "textDocument/hover":
+                        let w = word_at(docs[uri]["text"], pos)
+                        if w in CG_BUILTINS:
+                            result = {"contents": {"kind": "markdown", "value": f"**{w}** (builtin)"}}
+            elif method == "textDocument/references" or method == "textDocument/documentHighlight":
+                let uri = p["textDocument"]["uri"]
+                result = []
+                if uri in docs:
+                    let pos = p["position"]
+                    let path = doc_path(uri)
+                    let decl = method == "textDocument/documentHighlight" or ((p.get("context") ?? {}).get("includeDeclaration") ?? true)
+                    for r in references(path, pos["line"] + 1, pos["character"] + 1, decl):
+                        if method == "textDocument/references":
+                            result.append(lsp_loc(r[0], r[1], r[2], r[3]))
+                        elif r[0] == os.path.abspath(path) or r[0] == path:
+                            result.append({"range": lsp_range(r[1] - 1, r[2] - 1, r[2] - 1 + r[3]), "kind": 1})
+            elif method == "textDocument/prepareRename" or method == "textDocument/rename":
+                let uri = p["textDocument"]["uri"]
+                if uri in docs:
+                    let pos = p["position"]
+                    let path = doc_path(uri)
+                    let defs = definitions(path, pos["line"] + 1, pos["character"] + 1)
+                    if len(defs) == 0:
+                        raise ValueError("there is no name of this project here to rename")
+                    if defs[0][0].startswith(os.path.abspath(s[1])):
+                        raise ValueError(f"'{defs[0][1][0]}' is in the standard library; it cannot be renamed here")
+                    let refs = references(path, pos["line"] + 1, pos["character"] + 1, true)
+                    if method == "textDocument/prepareRename":
+                        for r in refs:
+                            if (r[0] == os.path.abspath(path) or r[0] == path) and r[1] == pos["line"] + 1 and r[2] <= pos["character"] + 1 and pos["character"] + 1 <= r[2] + r[3]:
+                                result = {"range": lsp_range(r[1] - 1, r[2] - 1, r[2] - 1 + r[3]), "placeholder": defs[0][1][0]}
+                        if result == none:
+                            result = {"defaultBehavior": true}
+                    else:
+                        let new = p["newName"]
+                        if len(new) == 0 or not all([word_ch(ch) or ch > "\x7f" for ch in new]) or (new[0] >= "0" and new[0] <= "9") or new in LSP_WORDS:
+                            raise ValueError(f"'{new}' is not a name")
+                        var changes = {}
+                        for r in refs:
+                            let u = path_uri(r[0])
+                            if not (u in changes):
+                                changes[u] = []
+                            changes[u].append({"range": lsp_range(r[1] - 1, r[2] - 1, r[2] - 1 + r[3]), "newText": new})
+                        result = {"changes": changes}
+            elif method == "workspace/symbol":
+                result = []
+                for w in workspace_symbols(p.get("query") ?? ""):
+                    let b = w[1]
+                    var item = {"name": b[0], "kind": LSP_SYM.get(b[4]) ?? 13, "location": lsp_loc(w[0], b[2], b[3], len(b[0]))}
+                    if w[2] != "":
+                        item["containerName"] = w[2]
+                    result.append(item)
+            elif method == "textDocument/signatureHelp":
+                let uri = p["textDocument"]["uri"]
+                if uri in docs:
+                    let at = call_at(docs[uri]["text"], p["position"])
+                    if at != none:
+                        let defs = definitions(doc_path(uri), at[0], at[1])
+                        if len(defs) > 0:
+                            let b = defs[0][1]
+                            var h = b[5]
+                            if b[4] == "class" or b[4] == "struct":
+                                let init = lx_in([file_index(defs[0][0]), b], "__init__")
+                                if init != none:
+                                    h = init[1][5]
+                            var ps = header_params(h)
+                            if b[4] == "struct" and is_list(b[6]) and len(ps) == 0:
+                                ps = b[6][0]
+                            if len(ps) > 0 and (ps[0] == "self" or ps[0] == "cls") and (b[4] == "method" or b[4] == "class"):
+                                ps = ps[1:]
+                            var params = []
+                            for q in ps:
+                                params.append({"label": q})
+                            let label = b[0] + "(" + ", ".join(ps) + ")"
+                            var sig = {"label": label, "parameters": params}
+                            if is_list(b[6]) and len(b[6]) == 2 and b[6][1] != none:
+                                sig["documentation"] = str(b[6][1]).strip()
+                            result = {"signatures": [sig], "activeSignature": 0, "activeParameter": min(at[2], max(len(ps) - 1, 0))}
             elif method == "textDocument/completion":
                 let uri = p["textDocument"]["uri"]
                 var items = []
                 var seen = set()
                 if uri in docs:
-                    for d in lsp_defs(docs[uri]["prog"]):
-                        if not (d[0] in seen):
-                            seen.add(d[0])
-                            items.append({"label": d[0], "kind": 3 if d[1] == 12 else 6, "detail": d[4]})
-                for k in sorted(LSP_WORDS):
-                    if not (k in seen):
-                        seen.add(k)
-                        items.append({"label": k, "kind": 14})
-                for b in sorted(CG_BUILTINS):
-                    if not b.startswith("_") and not (b in seen):
-                        seen.add(b)
-                        items.append({"label": b, "kind": 3})
+                    let pos = p["position"]
+                    let lines = docs[uri]["text"].split("\n")
+                    let src = lines[pos["line"]] if pos["line"] < len(lines) else ""
+                    var a = min(pos["character"], len(src))
+                    while a > 0 and (word_ch(src[a - 1]) or src[a - 1] > "\x7f"):
+                        a -= 1
+                    var qual = none
+                    if a > 0 and src[a - 1] == ".":
+                        var b0 = a - 1
+                        while b0 > 0 and (word_ch(src[b0 - 1]) or src[b0 - 1] == "."):
+                            b0 -= 1
+                        qual = src[b0:a - 1]
+                    for b in visible(doc_path(uri), pos["line"] + 1, qual):
+                        if not (b[0] in seen):
+                            seen.add(b[0])
+                            items.append({"label": b[0], "kind": LSP_CMP.get(b[4]) ?? 6, "detail": b[5]})
+                    if qual == none:
+                        for k in sorted(LSP_WORDS):
+                            if not (k in seen):
+                                seen.add(k)
+                                items.append({"label": k, "kind": 14})
+                        for b in sorted(CG_BUILTINS):
+                            if not b.startswith("_") and not (b in seen):
+                                seen.add(b)
+                                items.append({"label": b, "kind": 3})
                 result = items
             else:
                 known = false
@@ -1006,7 +1193,10 @@ let argv = sys.argv[1:]
 if len(argv) == 0:
     usage()
 let cmd = argv[0]
-if cmd == "build":
+if cmd == "__cc":            # (a helper of cc_jobs: one C file to an object)
+    compile_c_file(argv[1], argv[2], json_parse(argv[3]), argv[4] == "1", argv[5])
+    sys.exit(0)
+elif cmd == "build":
     build(argv)
 elif cmd == "run":
     run(argv)

@@ -69,93 +69,14 @@ def compiler():
     return exe
 
 
-MARK = "9876543210123"        # a wrapper's number in a plan: apsic writes its own (the count of its C pieces so far)
-
-
-class _Open(list):
-    """The C pieces of a wrapper made on its own: their count is MARK, so the wrapper's names carry it."""
-    def __len__(self):
-        return int(MARK)
-
-
-class _Pieces:
-    def __init__(self, first=False):
-        self.thunks = _Open()
-        self.native_support = not first
-
-
-def _pieces(method, *args, first=False):
-    t = _Pieces(first)
-    method(t, *args)
-    return list.copy(t.thunks)
-
-
-def tree(x):
-    """A tree of apsi/parser.py in apsi/selfhost/parser.apsi's form: [kind, fields..., line, col]; a tuple is
-    ["$t", ...], a sequence pattern ["$p", line, col, ...]; a unit is kept as its text."""
-    from .. import ast as A
-    from .. import parser as P
-    if isinstance(x, A.AST):
-        k = type(x).__name__
-        out = [k]
-        for f in x._fields:
-            v = getattr(x, f)
-            if k in ("Num", "As") and f == "unit" and v is not None:
-                v = v[0]
-            if k == "TUnit" and f in ("scale", "dim"):
-                v = None
-            out.append(tree(v))
-        return out + [x.line, x.col]
-    if isinstance(x, P.PList):
-        return ["$p", x.line, x.col] + [tree(i) for i in x]
-    if isinstance(x, tuple):
-        return ["$t"] + [tree(i) for i in x]
-    if isinstance(x, list):
-        return [tree(i) for i in x]
-    if isinstance(x, bytes):
-        return x.decode("latin-1")
-    return x
+from .plan_gen import MARK, tree  # noqa: E402,F401  (the plan's C pieces: aot/plan_gen.py)
 
 
 def plan(src, path, sources_out):
-    """The machine-code parts of a build for apsic (None: there are none), their object files into sources_out.
-    {"fns": {"name:line:col": {"kind": "native" | "gpu" | "vk", ...}}, "loops": {"line:col": {...}},
-     "before": {"name:line:col": [trees of functions to put before it]}}"""
-    import os as _os
-    from .. import ast as A
+    """aot/plan_gen.py plan, with this compiler's @kernel shaders"""
     from . import cgen as CG
-    prog = CG._own_parse(src)
-    if _os.environ.get("APSI_HOIST_LOOPS", "1") != "0":
-        from .hoist import hoist_loops
-        hoist_loops(prog)
-    g = CG.CGen(path, src)
-    CG.machine_code_parts(prog, g, sources_out)
-    key = lambda st: f"{st.name}:{st.line}:{st.col}"     # noqa: E731
-    fns, loops, before = {}, {}, {}
-    for st in prog.body:
-        if not isinstance(st, A.FnDef):
-            continue
-        vk = g.vk_shaders.get(id(st))
-        gk = g.gpu_kernels.get(id(st))
-        nat = g.llvm_natives.get(id(st))
-        if vk is not None:
-            fns[key(st)] = {"kind": "vk", "thunks": _pieces(CG.CGen.vk_wrapper, st, vk)}
-        elif gk is not None:
-            fns[key(st)] = {"kind": "gpu", "thunks": _pieces(CG.CGen.gpu_wrapper, st, gk),
-                            "helpers": [p["helper"].name for p in gk]}
-            before[key(st)] = [tree(p["helper"]) for p in gk]
-        elif nat is not None:
-            fns[key(st)] = {"kind": "native", "thunks": _pieces(CG.CGen.native_wrapper, st, nat),
-                            "first": _pieces(CG.CGen.native_wrapper, st, nat, first=True)}
-    from .hoist import _walk
-    for n in _walk(prog.body):
-        nl = g.native_loops.get(id(n)) if isinstance(n, A.For) else None
-        if nl is not None:
-            loops[f"{n.line}:{n.col}"] = {"thunks": _pieces(CG.CGen.native_loop_table, nl), "names": nl["names"],
-                                          "n": len(nl["variants"]), "red": nl["red"]}
-    if not fns and not loops:
-        return None
-    return {"mark": MARK, "fns": fns, "loops": loops, "before": before}
+    from .plan_gen import plan as make
+    return make(src, path, sources_out, CG._gpu_shaders, CG.CGen.vk_wrapper)
 
 
 def _errors(rows):

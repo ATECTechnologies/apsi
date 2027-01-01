@@ -421,6 +421,9 @@ def _compile_function(fd, cache_dir, auto=False, table=None, guess=None, par=Non
                 for k, f in extra.items():
                     table[k] = _TopFn(f, table)
                 fd = fd2
+                if os.environ.get("APSI_ANX_TRACE") == "4":
+                    import sys
+                    print(f"ANX: {fd.name}: struct values: {sorted(extra)}; names {sorted(k for k in table if k[:1] != chr(0))}", file=sys.stderr)
         low = lower(fd)
         if getattr(low, "shape_params", None):
             return None
@@ -535,6 +538,8 @@ def _compile_function(fd, cache_dir, auto=False, table=None, guess=None, par=Non
             if os.environ.get("APSI_ANX_TRACE") == "2":
                 import traceback
                 traceback.print_exc()
+            if os.environ.get("APSI_ANX_TRACE") == "3":      # (the error itself, where it happened: apsi_plan)
+                raise
         return None
 
 

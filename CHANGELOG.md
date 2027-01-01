@@ -9,6 +9,25 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- **Machine code in `apsi_native`, no Python**: `apsi_plan` (tools/native_anx.py --only plan) is the planner of
+  `apsi build --native` (the new apsi/aot/plan_gen.py, which cgen.py and selfhost.py now use too) with the native
+  compiler and ANX x64, converted to Apsi over small stand-ins (apsi/aot/native_plan/stubs: no ctypes, NumPy or
+  parse cache). `apsi_native build` / `run` run it next to themselves: `@native` and typed functions and `parallel
+  for` loops become machine code. Measured on the 165 programs of tests/native_aot and examples: 160 give the same
+  plan as the Python planner, and all 149 objects they make are the same bytes; the other 5 are the @gpu / @kernel
+  programs (their PTX and SPIR-V are not in apsi_plan yet: ordinary compiled code) and 2 that both reject. A typed
+  loop (tri(200000000)): 0.19 s with apsi_native, 0.19 s with apsi build --native, 0.92 s without machine code.
+- `apsi_native lsp` across a project (apsi/selfhost/lsp_index.apsi): every name with its scope (functions, classes
+  and structs with their members, parameters, let / var, loop and comprehension names, imports); go to definition
+  and type definition in this file, a used module, an imported file and the standard library (`x.name` through the
+  module, the class a value holds, `self`), hover with the header (types, units), docstring and place, references,
+  highlight and rename in every file of the project, completion after `x.`, signature help, document symbols with
+  members, workspace symbols. tests/test_apsi_native.py test_lsp_project: passed.
+- Native programs (converted Python): `type(name, bases, dict)` makes a class; `class C(tuple)` (items through
+  `tuple.__new__`, compared and hashed as the tuple); `fractions.Fraction` (lib/_py/fractions.apsi);
+  `copy.deepcopy` / `copy.copy` copy objects of the program's classes (they returned the object itself);
+  `subprocess.Popen`; abs() / round() / int() use `__abs__` / `__round__` / `__int__`; `"%x" % n`, `format(n, "x")`
+  and the octal / binary forms are exact for Ints past 64 bits (and `"%d" % n` no longer fails).
 - `apsi_native debug FILE`: a debugger with no Python. The self-hosted front end writes, for this build only, a
   hook after each statement's place and the names of every function's slots and of the globals (the ordinary C
   is unchanged: test_selfhost's comparison holds); the runtime's prompt (apsi_rt.c a_dbg_stop) steps (s, n, o),

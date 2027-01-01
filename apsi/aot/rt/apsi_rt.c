@@ -698,7 +698,7 @@ int a_dict_del(ADict *d, AV k) {
     return 1;
 }
 static AV dict_get_str(ADict *d, const char *name) {
-    AV k = a_str(name), v;
+    AV k = a_intern(name), v;
     if (a_dict_get(d, k, &v)) return v;
     AV none; none.tw = 255; none.i = 0; return none;
 }
@@ -795,7 +795,8 @@ AV a_class(const char *name, AV base, int is_struct, int nfields, const char **f
     for (int i = 0; i < nb; i++) {
         if (a_is(bv[i], O_BUILTIN)) {                 /* class C(dict) / (list) / (set): its objects hold one */
             const char *bn = ((ABuiltin *)bv[i].o)->name;
-            int k = !strcmp(bn, "dict") ? O_DICT : !strcmp(bn, "list") ? O_LIST : !strcmp(bn, "set") ? O_SET : 0;
+            int k = !strcmp(bn, "dict") ? O_DICT : !strcmp(bn, "list") ? O_LIST : !strcmp(bn, "set") ? O_SET :
+                    !strcmp(bn, "tuple") ? O_TUPLE : 0;
             if (k && c->bkind && c->bkind != k) a_error("TypeError", "multiple bases have instance lay-out conflict");
             if (k) c->bkind = k;
             continue;                                 /* (other built-in types as bases: plain classes, as before) */
@@ -863,7 +864,7 @@ static AV new_inst(AClass *c) {
     }
     if (c->bkind) {                                    /* the dict / list / set inside an object of class C(dict) */
         int sp = a_ntmp; AV o = a_obj(s); A_PUSH(o);
-        AV v = c->bkind == O_LIST ? a_list(0, NULL) : a_obj(new_dict(c->bkind));
+        AV v = c->bkind == O_LIST ? a_list(0, NULL) : c->bkind == O_TUPLE ? a_tuple(0, NULL) : a_obj(new_dict(c->bkind));
         a_dict_set(s->attrs, a_intern("\001base"), v); a_ntmp = sp;
     }
     return a_obj(s);
@@ -1338,6 +1339,8 @@ uint64_t a_hash(AV v) {
     }
     case O_LIST: case O_DICT: case O_SET: case O_BYTEARRAY: a_error("TypeError", "unhashable type: '%s'", tname(v));
     case O_INST: {                                /* a class's own __hash__ (with its __eq__: equal objects meet) */
+        if (((AInst *)v.o)->cls->bkind == O_TUPLE && class_lookup(((AInst *)v.o)->cls, "__hash__").t == 255 &&
+            class_lookup(((AInst *)v.o)->cls, "__eq__").t == 255) { AV b = a_inst_base(v); if (b.t != 255) return a_hash(b); }
         AV h = a_getattr(v, "__hash__");
         if (h.t != 255 && !a_is(h, O_BUILTIN)) { AV r = a_call(h, 0, NULL, NULL); if (r.t == T_INT) return (uint64_t)r.i; }
         return (uint64_t)(uintptr_t)v.o * 0x9e3779b97f4a7c15ull;
@@ -1355,8 +1358,17 @@ static void class_cache(AClass *c) {
     c->c_eq = class_lookup(c, "__eq__");
     c->c_epoch = a_cls_epoch;
 }
+static AV tuple_side(AV x) {                   /* an object of class C(tuple) with no __eq__ of its own: its tuple */
+    if (x.t == T_OBJ && x.o->kind == O_INST && ((AInst *)x.o)->cls->bkind == O_TUPLE) {
+        AClass *c = ((AInst *)x.o)->cls;
+        if (c->c_epoch != a_cls_epoch) class_cache(c);
+        if (c->c_eq.t == 255) { AV b = a_inst_base(x); if (b.t != 255) return b; }
+    }
+    return x;
+}
 int a_eq(AV a, AV b) {
     if (a.t == T_INT && b.t == T_INT) return a.i == b.i;                                  /* the common cases first */
+    a = tuple_side(a); b = tuple_side(b);
     if (a.t == T_OBJ && b.t == T_OBJ && a.o->kind == O_STR && b.o->kind == O_STR) {
         AStr *x = STR(a), *y = STR(b);
         if (x == y) return 1;
@@ -2214,7 +2226,8 @@ AV a_binop(int op, AV a, AV b) {
     }
     if ((a.t == T_OBJ && a.o->kind == O_DEC) || (b.t == T_OBJ && b.o->kind == O_DEC)) return a_dec_binop(op, a, b);
     if ((a.t == T_OBJ && a.o->kind == O_BIG) || (b.t == T_OBJ && b.o->kind == O_BIG)) {
-        if (!((a_is(a, O_INST) || a_is(b, O_INST)) && op >= OP_ADD && op <= OP_SHR) && !a_is_tn(a) && !a_is_tn(b)) return a_big_binop(op, a, b);
+        if (!((a_is(a, O_INST) || a_is(b, O_INST)) && op >= OP_ADD && op <= OP_SHR) && !a_is_tn(a) && !a_is_tn(b) &&
+            !(op == OP_MOD && (a_is(a, O_STR) || a_is(a, O_BYTES)))) return a_big_binop(op, a, b);   /* ("%d" % big: formatting) */
     }
     if ((a_is(a, O_INST) || a_is(b, O_INST)) && op >= OP_ADD && op <= OP_SHR) {   /* a class's operators win over tensors */
         int ok; AV r = inst_op(a, b, a_dn[op], a_rn[op], &ok); if (ok) return r;
@@ -3132,7 +3145,7 @@ AV a_getattr(AV o, const char *name) {
     }
     if (a_is(o, O_INST)) {
         AInst *s = (AInst *)o.o; AV v;
-        if (a_dict_get(s->attrs, a_str(name), &v)) {
+        if (a_dict_get(s->attrs, a_intern(name), &v)) {            /* (the name's string made once, not per read) */
             int k = descr_kind(v);                       /* a class's property / classmethod copied into the object */
             if (!k) return v;
             if (k == 1) { AV g = descr_field(v, "fget"); return a_call(g, 1, &o, NULL); }
@@ -3433,9 +3446,9 @@ void a_setattr(AV o, const char *name, AV v) {
         if (descr_kind(pd) == 1) { AV st = descr_field(pd, "fset"); if (st.t == T_NONE) a_error("AttributeError", "property '%s' has no setter", name); AV args[2] = {o, v}; a_call(st, 2, args, NULL); return; }
         AV f = class_lookup(((AInst *)o.o)->cls, "__setattr__");      /* the class decides what x.name = v does */
         if (f.t != 255 && a_is(f, O_FUNC)) { int sp = a_ntmp; AV args[3] = {o, a_str(name), v}; A_PUSH(args[1]); a_call(f, 3, args, NULL); a_ntmp = sp; return; }
-        a_dict_set(((AInst *)o.o)->attrs, a_str(name), v); return;
+        a_dict_set(((AInst *)o.o)->attrs, a_intern(name), v); return;
     }
-    if (a_is(o, O_CLASS)) { a_dict_set(((AClass *)o.o)->attrs, a_str(name), v); return; }
+    if (a_is(o, O_CLASS)) { a_dict_set(((AClass *)o.o)->attrs, a_intern(name), v); return; }
     a_error("AttributeError", "cannot set attribute '%s' on '%s'", name, tname(o));
 }
 void a_delattr(AV o, const char *name) {                      /* del o.name */
@@ -3622,7 +3635,7 @@ AV a_call_x(AV f, int n, AV *args, ADict *kw) {
 }
 int a_param(AFunc *f, int n, AV *args, ADict *kw, int i, const char *name, int nparams, AV *out) {
     if (i < n) { *out = args[i]; return 1; }
-    if (kw) { AV k = a_str(name); if (a_dict_get(kw, k, out)) return 1; }
+    if (kw) { AV k = a_intern(name); if (a_dict_get(kw, k, out)) return 1; }
     int d = i - (nparams - f->ndef);
     if (d >= 0 && d < f->ndef) { *out = f->defaults[d]; return 1; }
     a_error("TypeError", "%s() missing argument '%s'", f->name, name);
@@ -4292,7 +4305,7 @@ static void sort_list(AList *l, AV key, int rev) {
     free(tk); free(tv);
     a_ntmp = sp;
 }
-static AV kwarg(ADict *kw, const char *name, AV dflt) { AV v; if (kw && a_dict_get(kw, a_str(name), &v)) return v; return dflt; }
+static AV kwarg(ADict *kw, const char *name, AV dflt) { AV v; if (kw && a_dict_get(kw, a_intern(name), &v)) return v; return dflt; }
 static A_CC AV m_list_sort(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; sort_list(LIST(s), kwarg(kw, "key", A_NONE), a_truthy(kwarg(kw, "reverse", a_bool(0)))); return A_NONE; }
 
 static A_CC AV m_dict_get(int n, AV *a, ADict *kw, AV s) { (void)kw; AV v; if (a_dict_get(DICT(s), a[0], &v)) return v; return n > 1 ? a[1] : A_NONE; }
@@ -4655,6 +4668,7 @@ static A_CC AV b_int(int n, AV *a, ADict *kw, AV self) {
     if (!n) return a_int(0);
     AV v = a[0];
     if (v.t == T_INT) return v;
+    if (a_is(v, O_INST) && n == 1) { AV f = a_getattr(v, "__int__"); if (f.t != 255) return a_call(f, 0, NULL, NULL); }
     if (v.t == T_BOOL) return a_int(v.i);
     if (v.t == T_FLOAT) { if (isnan(v.f) || isinf(v.f)) a_error("ValueError", "cannot convert float %f to integer", v.f); if (fabs(v.f) >= 9.2e18) return a_big_from_double(v.f); return a_int((int64_t)v.f); }
     if (a_is(v, O_BIG)) return v;
@@ -4726,7 +4740,7 @@ static A_CC AV b_dict(int n, AV *a, ADict *kw, AV self) {
     return d;
 }
 static A_CC AV b_set(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV s = a_set(); if (n) { int sp = a_ntmp; A_PUSH(s); AV it = a_iter(a[0]), x; A_PUSH(it); while (a_next(it, &x)) a_dict_set(DICT(s), x, A_NONE); a_ntmp = sp; } return s; }
-static A_CC AV b_abs(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("abs", 1)(n, a, kw, self); (void)n; (void)kw; (void)self; if (a_is(a[0], O_QTY)) return a_qty(fabs(QTY(a[0])->v), QTY(a[0])->dim, NULL, 1); if (a[0].t == T_FLOAT) return a_float(fabs(a[0].f)); if (a[0].t == T_INT || a[0].t == T_BOOL) return a_int(a[0].i < 0 ? -a[0].i : a[0].i); a_error("TypeError", "abs() of %s", tname(a[0])); }
+static A_CC AV b_abs(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0])) return a_tensor_builtin("abs", 1)(n, a, kw, self); (void)n; (void)kw; (void)self; if (a_is(a[0], O_INST)) { AV f = a_getattr(a[0], "__abs__"); if (f.t != 255) return a_call(f, 0, NULL, NULL); } if (a_is(a[0], O_QTY)) return a_qty(fabs(QTY(a[0])->v), QTY(a[0])->dim, NULL, 1); if (a[0].t == T_FLOAT) return a_float(fabs(a[0].f)); if (a[0].t == T_INT || a[0].t == T_BOOL) return a_int(a[0].i < 0 ? -a[0].i : a[0].i); a_error("TypeError", "abs() of %s", tname(a[0])); }
 static AV minmax(int n, AV *a, ADict *kw, int mx) {
     if (n == 1 && (a[0].t == T_INT || a[0].t == T_FLOAT)) return a[0];     /* max(x) of a number is x (as apsi run) */
     AV key = kwarg(kw, "key", A_NONE), best = A_NONE, bestk = A_NONE; int have = 0;
@@ -4778,6 +4792,10 @@ static A_CC AV b_all(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (voi
 double apsi_round_digits(double x, int64_t nd);
 static A_CC AV b_round(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
+    if (n && a_is(a[0], O_INST)) {                             /* a class's own __round__ (Fraction, Decimal) */
+        AV f = a_getattr(a[0], "__round__");
+        if (f.t != 255) return a_call(f, n > 1 ? 1 : 0, n > 1 ? &a[1] : NULL, NULL);
+    }
     if (a_is_tn(a[0])) {                                        /* elementwise, as numpy: rint(x * 10^d) / 10^d */
         int d = (n < 2 || a[1].t == T_NONE) ? 0 : (int)a[1].i;
         if (!d) return a_tensor_unary(U_ROUND_ID, a[0]);
@@ -4834,6 +4852,15 @@ static const AUnitName *dim_names; static int n_dim_names;
 void a_dim_names(const AUnitName *names, int n) { dim_names = names; n_dim_names = n; }
 static A_CC AV b_type(int n, AV *a, ADict *kw, AV self) {      /* the type's name, as apsi run shows it */
     (void)n; (void)kw; (void)self;
+    if (n == 3 && a_is(a[0], O_STR) && a_is(a[2], O_DICT)) {       /* type(name, bases, dict): a new class, as Python */
+        int sp = a_ntmp;
+        AV c = a_class(STR(a[0])->s, a[1], 0, 0, NULL); A_PUSH(c);
+        ADict *d = (ADict *)a[2].o;
+        for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) a_dict_set(((AClass *)c.o)->attrs, d->e[i].k, d->e[i].v);
+        a_class_ready(c);
+        a_ntmp = sp;
+        return c;
+    }
     AV v = a[0];
     if (a_pymode) {                                            /* Python: the type itself (int, float, str, …) */
         const char *pn = NULL;
@@ -5606,7 +5633,15 @@ void a_class_ready(AV cls) {                  /* class C(Base): Base's __init_su
 static A_CC AV b_object_new(int n, AV *a, ADict *kw, AV self) {
     (void)kw; (void)self;
     if (n < 1 || !a_is(a[0], O_CLASS)) a_error("TypeError", "object.__new__(X): X is not a type object");
-    return new_inst((AClass *)a[0].o);
+    AV o = new_inst((AClass *)a[0].o);
+    if (((AClass *)a[0].o)->bkind == O_TUPLE && n >= 2) {   /* tuple.__new__(C, items): class C(tuple)'s items */
+        int sp = a_ntmp; A_PUSH(o);
+        AV l = a_list_of(a[1]); A_PUSH(l);
+        AV t = a_tuple(LIST(l)->len, LIST(l)->v); A_PUSH(t);
+        a_dict_set(((AInst *)o.o)->attrs, a_intern("\001base"), t);
+        a_ntmp = sp;
+    }
+    return o;
 }
 AV a_global_builtin(const char *name) {
     if (!strcmp(name, "object")) return a_object_cls;

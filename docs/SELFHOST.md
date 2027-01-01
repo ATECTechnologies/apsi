@@ -37,10 +37,25 @@ the system's C library, which the drivers need. The first build makes the runtim
 minutes on the 2-core test machine; `--prebuild linux,windows` ships them with the tool); `APSI_NATIVE_CACHE`
 or `--cache` says where they are kept.
 
-What it does not do (yet): the DAP server for VS Code's debugger, hover with units and types (the Python LSP's) and the other tools of the Python CLI;
-@native functions and `parallel for` loops run as ordinary compiled code (their machine code comes from the
-Python compilers); the REPL builds each entry with the definitions before it, so a definition's side effects
-(a `print` in a `let`) happen again on each entry; `cload` of C files.
+The language server (`apsi_native lsp`, `selfhost/lsp_index.apsi`) knows the names of the whole project: every
+function, class and struct with its members, parameter, `let` / `var`, loop and comprehension name, and import, with
+the scope it lives in. It answers go to definition (in this file, in a module it uses, in a file it imports, in the
+standard library; `x.name` through the module, the class or the struct `x` holds, `self.name` through the class),
+type definition, hover (the definition's header with its types and units, its docstring, where it is), find
+references and highlight (every file of the project: the folder the editor opened, at most 5000 `.apsi` files),
+rename (every use, in every file; names of the standard library stay), completion (after `x.`: that module's or
+class's members; else the names in scope, keywords and built-ins), signature help, document symbols (classes with
+their members) and workspace symbols, with the diagnostics of the checker. A file open in the editor is read from
+its unsaved text; the others from disk, again when they change.
+
+With `apsi_plan` next to it (`tools/native_anx.py --only plan`), `apsi_native build` and `run` make the same machine
+code as `apsi build --native`: `@native` functions, functions with typed or guessed parameters and `parallel for`
+loops (see Machine code below).
+
+What it does not do (yet): the DAP server for VS Code's debugger and the other tools of the Python CLI; `@gpu`
+kernels and `@kernel` shaders run as ordinary compiled code in its builds; the REPL builds each entry with the
+definitions before it, so a definition's side effects (a `print` in a `let`) happen again on each entry; `cload`
+of C files.
 `tests/test_apsi_native.py` runs every command with no Python on the PATH.
 
 ## The same result as the Python front-end
@@ -68,8 +83,13 @@ A build's machine code (`@native` functions and functions with typed or guessed 
 the C of every wrapper and table with its number left open, the names it reads, and the trees of the `@gpu` bounds
 helpers. apsic puts them where the Python front-end does, so the C is the same with either front-end, machine code
 included (`test_machine_code_parts_give_the_same_c`). With a plan apsic writes no typed C of its own
-(`--no-typed`); without LLVM there is no plan and its typed C stands in, as before. In `apsi_native`, which runs
-no Python, there is no plan either: those parts run as ordinary compiled code or typed C.
+(`--no-typed`); without LLVM there is no plan and its typed C stands in, as before. `apsi_native`, which runs no Python, gets the
+plan from `apsi_plan`: `aot/plan_gen.py` (the planner `cgen.py` and `selfhost.py` use) with the native compiler
+(`native/compiler.py`, `lower.py`, `types.py`, `records.py`, `jam.py`) and ANX x64, converted to Apsi by
+`tools/native_anx.py --only plan` and built as one native program. The parts of `apsi run`'s in-process engine a
+build does not use (ctypes, NumPy, the parse cache) are replaced by the small files of `aot/native_plan/stubs`.
+The objects it writes carry the same names as the Python planner's (the same IR, the same back end), in the same
+cache folder.
 
 ## What it does not do
 

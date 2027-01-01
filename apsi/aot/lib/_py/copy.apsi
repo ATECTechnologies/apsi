@@ -1,5 +1,20 @@
-# copy for converted programs
+# copy for converted programs: copy / deepcopy of lists, tuples, dicts, sets and objects of the program's classes
+# (a new object of the same class, not made by __init__, with the fields copied; __copy__ / __deepcopy__ win)
+
+fn _is_obj(x):
+    # an object of a class (not a class, a function or a built-in value)
+    return hasattr(x, "__dict__") and not isinstance(type(x), str) and not isinstance(x, (list, dict, set, str))
+
+fn _blank(x) = object.__new__(type(x))
+
 fn copy(x):
+    if _is_obj(x):
+        if hasattr(x, "__copy__"):
+            return x.__copy__()
+        let c = _blank(x)
+        for k, v in list(x.__dict__.items()):
+            setattr(c, k, v)
+        return c
     if isinstance(x, list):
         return list(x)
     if isinstance(x, dict):
@@ -7,16 +22,42 @@ fn copy(x):
     if isinstance(x, set):
         return set(x)
     return x
+
 fn deepcopy(x, memo=none):
+    var m = memo
+    if m == none:
+        m = {}
+    if x == none or isinstance(x, (bool, int, float, str, bytes)):
+        return x
+    let k = id(x)
+    if k in m:
+        return m[k]
+    if _is_obj(x):
+        if hasattr(x, "__deepcopy__"):
+            let r = x.__deepcopy__(m)
+            m[k] = r
+            return r
+        let c = _blank(x)
+        m[k] = c
+        for name, v in list(x.__dict__.items()):
+            setattr(c, name, deepcopy(v, m))
+        return c
     if isinstance(x, list):
-        return [deepcopy(v) for v in x]
+        var out = []
+        m[k] = out
+        for v in x:
+            out.append(deepcopy(v, m))
+        return out
     if isinstance(x, tuple):
-        return tuple([deepcopy(v) for v in x])
+        let t = tuple([deepcopy(v, m) for v in x])
+        m[k] = t
+        return t
     if isinstance(x, dict):
         var d = {}
-        for k in x:
-            d[k] = deepcopy(x[k])
+        m[k] = d
+        for key in x:
+            d[deepcopy(key, m)] = deepcopy(x[key], m)
         return d
     if isinstance(x, set):
-        return set(x)
+        return set([deepcopy(v, m) for v in x])
     return x

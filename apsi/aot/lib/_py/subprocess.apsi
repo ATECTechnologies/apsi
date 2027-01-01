@@ -1,6 +1,6 @@
 # Python's subprocess for converted programs (native): run, call, check_call, check_output, getoutput,
 # getstatusoutput, CompletedProcess, CalledProcessError, DEVNULL / PIPE / STDOUT. The command runs to its end; its
-# standard output and error come back together (as with stderr=STDOUT).
+# standard output and error come back together (as with stderr=STDOUT). Popen: a program running beside this one.
 let PIPE = -1
 let STDOUT = -2
 let DEVNULL = -3
@@ -80,3 +80,74 @@ fn getstatusoutput(cmd):
     let r = __rt_run(_argv(cmd, true))
     return (r[0], r[1].rstrip("\n"))
 fn getoutput(cmd) = getstatusoutput(cmd)[1]
+
+
+class _Lines:
+    # a Popen's standard output: read line by line (readline keeps the "\n", "" at the end, as Python's)
+    fn __init__(self, proc):
+        self._p = proc
+    fn readline(self):
+        if self._p._h < 0:
+            return ""
+        let ln = __rt_readline(self._p._h)
+        return "" if ln == none else ln + "\n"
+    fn read(self):
+        var out = []
+        while true:
+            let ln = self.readline()
+            if ln == "":
+                break
+            out.append(ln)
+        return "".join(out)
+    fn __iter__(self):
+        var out = []
+        while true:
+            let ln = self.readline()
+            if ln == "":
+                break
+            out.append(ln)
+        return iter(out)
+
+class _Input:
+    fn __init__(self, proc):
+        self._p = proc
+    fn write(self, s):
+        __rt_write(self._p._h, s)
+    fn flush(self):
+        pass
+    fn close(self):
+        pass
+
+class Popen:
+    # a program running beside this one (its standard output read through a pipe, its standard error this
+    # program's): poll() / wait() / communicate(); at most 8 at a time in a native program
+    fn __init__(self, args, stdin=none, stdout=none, stderr=none, text=false, shell=false, cwd=none, env=none,
+                 universal_newlines=false, bufsize=-1, encoding=none, errors=none, **kw):
+        self.args = args
+        self.returncode = none
+        self._h = __rt_spawn(_argv(args, shell))
+        if self._h < 0:
+            raise FileNotFoundError(f"cannot run {args}")
+        self.pid = self._h
+        self.stdout = _Lines(self)
+        self.stdin = _Input(self)
+        self.stderr = none
+    fn communicate(self, input=none, timeout=none):
+        if input != none:
+            __rt_write(self._h, input)
+        let out = self.stdout.read()
+        self.wait()
+        return (out, none)
+    fn wait(self, timeout=none):
+        if self.returncode == none:
+            self.returncode = __rt_kill(self._h, true) ?? -1
+        return self.returncode
+    fn poll(self) = self.returncode
+    fn kill(self):
+        if self.returncode == none:
+            self.returncode = __rt_kill(self._h) ?? -1
+    fn terminate(self) = self.kill()
+    fn __enter__(self) = self
+    fn __exit__(self, *a):
+        self.wait()
+        return false

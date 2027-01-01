@@ -1,0 +1,21 @@
+# apsi_plan PROGRAM.apsi OUT.json: the machine-code plan of a program (aot/plan_gen.py, converted from Python
+# by tools/native_anx.py): {"plan": ..., "objs": [object files]}; {"plan": none, "error": ...} when it has none.
+use pycompat
+import "apsi/aot/plan_gen.apsi" as PG
+
+let argv = args()
+if len(argv) < 2:
+    print("usage: apsi_plan PROGRAM.apsi OUT.json")
+    exit(2)
+var objs = []
+var out = {"plan": none, "objs": []}
+if getenv("APSI_PLAN_RAISE") != none:          # (the error with where it happened, for finding it)
+    out = {"plan": PG.plan(read_text(argv[0]), argv[0], objs), "objs": objs}
+else:
+    try:
+        let src = read_text(argv[0])
+        let p = PG.plan(src, argv[0], objs)
+        out = {"plan": p, "objs": objs}
+    except Exception as e:
+        out = {"plan": none, "objs": [], "error": f"{type(e).__name__}: {e}"}
+write_text(argv[1], json_str(out))

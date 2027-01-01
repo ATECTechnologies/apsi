@@ -439,16 +439,25 @@ BI(tb_os_kill) {
 #endif
     return A_NONE;
 }
+/* __rt_kill(handle[, wait]) -> exit code: the helper ends (stopped after 0.2 s; with wait: when it ends by itself) */
 BI(tb_rt_kill) {
     UNUSED;
     if (a[0].t != T_INT || a[0].i < 0 || a[0].i >= RT_PROCS || !rt_procs[a[0].i].used) return A_NONE;
     RtProc *c = &rt_procs[a[0].i];
+    int wait_ = n > 1 && a_truthy(a[1]);
+    int64_t code = -1;
 #ifdef _WIN32
-    CloseHandle(c->wr); WaitForSingleObject(c->proc, 2000); TerminateProcess(c->proc, 0); CloseHandle(c->rd); CloseHandle(c->proc);
+    CloseHandle(c->wr); WaitForSingleObject(c->proc, wait_ ? INFINITE : 2000);
+    DWORD ec = 0;
+    if (GetExitCodeProcess(c->proc, &ec) && ec != 259) code = (int64_t)ec; else TerminateProcess(c->proc, 0);
+    CloseHandle(c->rd); CloseHandle(c->proc);
 #else
-    close(c->wr); int st = 0; if (waitpid(c->pid, &st, WNOHANG) == 0) { usleep(200000); if (waitpid(c->pid, &st, WNOHANG) == 0) { kill(c->pid, SIGTERM); waitpid(c->pid, &st, 0); } }
+    close(c->wr); int st = 0; pid_t got = 0;
+    if (wait_) { while ((got = waitpid(c->pid, &st, 0)) < 0 && errno == EINTR) {} }
+    else if ((got = waitpid(c->pid, &st, WNOHANG)) == 0) { usleep(200000); if ((got = waitpid(c->pid, &st, WNOHANG)) == 0) { kill(c->pid, SIGTERM); got = waitpid(c->pid, &st, 0); } }
+    if (got > 0) code = WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : -1;
     close(c->rd);
 #endif
     free(c->buf); c->used = 0;
-    return A_NONE;
+    return a_int(code);
 }

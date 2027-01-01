@@ -59,91 +59,9 @@ def _builtin_names():
 
 BUILTINS = _builtin_names()
 
-FFI_NAMES = {"cload", "ptr_f64", "ptr_f32", "ptr_i64", "ptr_i32", "ptr_u8", "ptr_void", "void", "u8", "u16", "u32", "u64",
-             "i8", "i16", "i32", "i64", "f32", "f64"}
+from .plan_gen import FFI_NAMES, exact_rewrite, ffi_rewrite  # noqa: E402
 
 
-def _is_exact_deco(d):
-    return (isinstance(d, A.Call) and isinstance(d.func, A.Name) and d.func.id == "precision" and len(d.args) == 1
-            and ((isinstance(d.args[0], A.Name) and d.args[0].id == "exact")
-                 or (isinstance(d.args[0], A.Str) and d.args[0].value == "exact")))
-
-
-def exact_rewrite(prog):
-    """@precision(exact): every number written in the function is an exact fraction (as apsi run has it), so
-    1 / 3 stays 1/3 and 0.1 + 0.2 is 3/10. Range bounds and indexes stay plain integers."""
-    def lit(n):
-        c = A.Call(A.Name("exact"), [A.Str(str(n.text or n.value).replace("_", ""))], [])
-        for x in (c, c.func, c.args[0]):
-            x.line, x.col = n.line, n.col
-        return c
-
-    def fix(n, keep=False):
-        if isinstance(n, A.Num):
-            return n if keep or n.unit is not None else lit(n)
-        if isinstance(n, (A.Range, A.Index)):
-            for f in n._fields:
-                setattr(n, f, fix(getattr(n, f), True))
-            return n
-        if isinstance(n, A.FnDef):
-            return n
-        if isinstance(n, A.AST):
-            for f in n._fields:
-                setattr(n, f, fix(getattr(n, f), keep))
-        elif isinstance(n, list):
-            return [fix(x, keep) for x in n]
-        elif type(n) is tuple:                       # not a Dim (a unit's dimension is a tuple of its own kind)
-            return tuple(fix(x, keep) for x in n)
-        return n
-
-    def find(n):
-        if isinstance(n, A.FnDef) and any(_is_exact_deco(d) for d in n.decorators or []):
-            body = n.body
-            if isinstance(body, list):
-                n.body = [fix(x) for x in body]
-            else:
-                n.body = fix(body)
-        if isinstance(n, A.AST):
-            for f in n._fields:
-                find(getattr(n, f))
-        elif isinstance(n, list):
-            for x in n:
-                find(x)
-    find(prog)
-    return prog
-
-
-def ffi_rewrite(prog):
-    """`use ffi`: ffi.cload / ffi.f64 / ... are the built-in cload and C type names (cload("x.c") is compiled in)."""
-    aliases = set()
-
-    def find(n):
-        if isinstance(n, A.Use) and n.path == "ffi" and not n.py and n.names is None:
-            aliases.add(n.alias or "ffi")
-        if isinstance(n, A.AST):
-            for f in n._fields:
-                find(getattr(n, f))
-        elif isinstance(n, list):
-            for x in n:
-                find(x)
-    find(prog)
-    if not aliases:
-        return prog
-
-    def fix(n):
-        if isinstance(n, A.Attr) and isinstance(n.obj, A.Name) and n.obj.id in aliases and n.name in FFI_NAMES:
-            r = A.Name(n.name)
-            r.line, r.col = n.line, n.col
-            return r
-        if isinstance(n, A.AST):
-            for f in n._fields:
-                setattr(n, f, fix(getattr(n, f)))
-        elif isinstance(n, list):
-            return [fix(x) for x in n]
-        elif type(n) is tuple:                       # not a Dim (a unit's dimension is a tuple of its own kind)
-            return tuple(fix(x) for x in n)
-        return n
-    return fix(prog)
 PRELUDE = os.path.join(os.path.dirname(__file__), "prelude.apsi")
 
 
@@ -201,7 +119,7 @@ PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/colle
              "types": "_py/types", "contextlib": "_py/contextlib",
              "hashlib": "_py/hashlib", "subprocess": "_py/subprocess", "shutil": "_py/shutil", "glob": "_py/glob",
              "fnmatch": "_py/fnmatch", "platform": "_py/platform", "shlex": "_py/shlex", "tempfile": "_py/tempfile",
-             "uuid": "_py/uuid", "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge", "signal": "_py/signal", "zlib": "_py/zlib", "gzip": "_py/gzip", "atexit": "_py/atexit", "io": "_py/io", "base64": "_py/base64", "textwrap": "_py/textwrap", "csv": "_py/csv", "urllib": "_py/urllib", "urllib.parse": "_py/urllib_parse"}
+             "uuid": "_py/uuid", "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge", "signal": "_py/signal", "zlib": "_py/zlib", "gzip": "_py/gzip", "atexit": "_py/atexit", "io": "_py/io", "base64": "_py/base64", "textwrap": "_py/textwrap", "csv": "_py/csv", "urllib": "_py/urllib", "urllib.parse": "_py/urllib_parse", "fractions": "_py/fractions"}
 
 # C types in cload(...).fn(name, [types], result): C spelling, AV -> C, C -> AV
 FFI = {
@@ -232,18 +150,7 @@ _SLOT_COPY = re.compile(r"^((?:S|G)\[[A-Za-z0-9_+ ]+\]) = ((?:S|G)\[[A-Za-z0-9_+
 FAST_BIN = {"+": "a_add", "-": "a_sub", "*": "a_mul", "%": "a_mod", "//": "a_floordiv"}
 
 
-def cstr(s):
-    b = s.encode("utf-8")
-    out = []
-    for ch in b:
-        c = chr(ch)
-        if c in '"\\':
-            out.append("\\" + c)
-        elif 32 <= ch < 127 and c != "?":
-            out.append(c)
-        else:
-            out.append(f"\\{ch:03o}")
-    return '"' + "".join(out) + '"'
+from .plan_gen import cstr  # noqa: E402
 
 
 # ======================================================================= scopes
@@ -1146,7 +1053,8 @@ class CGen:
             if not internal and getattr(self, "_natsrc", None) is not None and \
                     os.environ.get("APSI_NATIVE_LLVM", "1") != "0" and os.environ.get("APSI_NATIVE_MODULES", "1") != "0":
                 from .llvm_native import program_table
-                _native_fns(prog.body, self, self._natsrc, program_table(prog.body))   # its functions: machine code
+                from .plan_gen import native_fns
+                native_fns(prog.body, self, self._natsrc, program_table(prog.body))   # its functions: machine code
             self.analyzer = Analyzer(self.use_names)
             self.mod_scope = self.analyzer.run(prog)
             self.function_body(cname, self.mod_scope, f"<module {os.path.basename(path)}>", None, prog.body, None)
@@ -2065,16 +1973,14 @@ if {done}:
 
     def native_loop_table(self, nl):
         """The machine-code variants of a `parallel for` (aot/native_loops.py) as a C table: its number."""
-        k = len(self.thunks)
-        self.thunks.append("\n".join(f"extern int64_t {sym}(int64_t *);" for sym, _ in nl["variants"]) +
-                           f"\nstatic const ANLoopVar nl_{k}[] = {{" +
-                           ", ".join(f"{{{sym}, {cstr(code)}}}" for sym, code in nl["variants"]) + "};")
-        return k
+        from .plan_gen import native_loop_table
+        return native_loop_table(self, nl)
 
     def vk_wrapper(self, s, vk):
         """the C function of a @kernel: its SPIR-V through Vulkan (a_vk_kernel), the body per index otherwise"""
         code, st = vk
-        k = len(self.thunks)
+        from .plan_gen import _nth
+        k = _nth(self)
         words = [int.from_bytes(code[i:i + 4], "little") for i in range(0, len(code), 4)]
         from ..shader.types import size_align_std430
         kinds, offs = [], []
@@ -2109,129 +2015,14 @@ if {done}:
         return f"vkw_{k}"
 
     def gpu_wrapper(self, s, parts):
-        """The C function that runs a @gpu function's kernels on the card (a_gpu_kernels_run: every part, in order,
-        or none) when the arguments match a variant and there is a card, and the ordinary compiled body (self[0])
-        otherwise."""
-        k = len(self.thunks)
-        lines = []
-        for pi, gk in enumerate(parts):
-            for v, (ptx, code) in enumerate(gk["variants"]):
-                chunks = [ptx[i:i + 4000] for i in range(0, len(ptx), 4000)]
-                lines.append(f"static const char gk_ptx_{k}_{pi}_{v}[] =")
-                lines.extend(f"    {cstr(c)}" for c in chunks)
-                lines[-1] += ";"
-            vars_ = ", ".join(f"{{gk_ptx_{k}_{pi}_{v}, {cstr(code)}}}" for v, (_, code) in enumerate(gk["variants"]))
-            lines.append(f"static const AGkVar gk_vars_{k}_{pi}[] = {{{vars_}}};")
-            written = "".join("1" if w else "0" for w in gk["written"])
-            lines.append(f"static const AGk gk_{k}_{pi} = {{{cstr(s.name)}, {len(s.params)}, {len(gk['variants'])}, "
-                         f"gk_vars_{k}_{pi}, {cstr(written)}, {gk['ret_red']}, {len(gk['red_types'])}, "
-                         f"{cstr(gk['red_types'])}}};")
-        lines.append(f"static const AGk *gk_{k}[] = {{{', '.join(f'&gk_{k}_{pi}' for pi in range(len(parts)))}}};")
-        lines.append(f"static A_CC AV gpuw_{k}(int n, AV *a, ADict *kw, AV self) {{")
-        lines.append(f"    if (n == {len(s.params)} && !kw) {{ AV r; if (a_gpu_kernels_run(gk_{k}, {len(parts)}, a, self, &r)) return r; }}")
-        lines.append("    return a_call(a_getitem(self, a_int(0)), n, a, kw);")
-        lines.append("}")
-        self.thunks.append("\n".join(lines))
-        return f"gpuw_{k}"
+        """the C of a @gpu function's kernels (aot/plan_gen.py)"""
+        from .plan_gen import gpu_wrapper
+        return gpu_wrapper(self, s, parts)
 
     def native_wrapper(self, s, nat):
-        """The C function that calls an @native function's machine code with unboxed numbers when the arguments
-        have the annotated types, and the ordinary compiled body (its `self`) otherwise."""
-        from .llvm_native import error_codes
-        k = len(self.thunks)
-        cty = {"i": "int64_t", "b": "int64_t", "f": "double"}
-        ret = {"i": "int64_t", "b": "int64_t", "f": "double", "n": "void"}[nat["ret"]]
-
-        lines = []
-        if not self.native_support:
-            self.native_support = True
-            lines.append("extern int64_t apsi_err[8];")
-            lines.append("void *malloc(size_t); void free(void *);")
-            lines.append("static _Noreturn void a_native_fail(const char *fn) {")
-            lines.append("    int64_t code = apsi_err[0], x = apsi_err[3], y = apsi_err[4]; apsi_err[0] = 0;")
-            lines.append("    switch (code) {")
-            for code, fmt in error_codes().items():
-                lines.append(f"    case {code}: a_error(\"RuntimeError\", {cstr(fmt)}, (long long)x, (long long)y);")
-            lines.append("    }")
-            lines.append("    a_error(\"RuntimeError\", \"native runtime error %lld in %s()\", (long long)code, fn);")
-            lines.append("}")
-        lines.append(f"static A_CC AV natw_{k}(int n, AV *a, ADict *kw, AV self) {{")
-        lines.append(f"    if (n == {len(nat['kinds'])} && !kw) {{")
-        for var in [nat] + list(nat.get("alts") or []):     # each compiled variant, in order: the first that fits
-            kinds = var["kinds"]
-            vret = {"i": "int64_t", "b": "int64_t", "f": "double", "n": "void"}[var["ret"]]
-            def ct_of(x):
-                if x in ("L", "M"):
-                    return "double *, int64_t"
-                if x == "K":
-                    return "int64_t *, int64_t"
-                if x[0] in "DW":
-                    return ", ".join(["double *"] + ["int64_t"] * int(x[1:]))
-                return cty[x]
-
-            def arg_of(i, x):
-                if x in ("L", "K", "M"):
-                    return f"L{i}, ((AList *)a[{i}].o)->len"
-                if x[0] in "DW":
-                    return ", ".join([f"T{i}"] + [f"S{i}[{d}]" for d in range(int(x[1:]))])
-                return f"a[{i}].{'f' if x == 'f' else 'i'}"
-            vargs = ", ".join(ct_of(x) for x in kinds) or "void"
-            self.thunks.append(f"extern {vret} {var['sym']}({vargs});")
-            tests = " && ".join(f"(a_is(a[{i}], O_LIST) || a_is(a[{i}], O_TUPLE))" if x in ("L", "K") else
-                                f"a_is(a[{i}], O_LIST)" if x == "M" else
-                                f"a_tensor_f64_view(a[{i}], {int(x[1:])}, &T{i}, S{i})" if x[0] in "DW" else
-                                f"a[{i}].t == {'T_INT' if x == 'i' else 'T_FLOAT' if x == 'f' else 'T_BOOL'}"
-                                for i, x in enumerate(kinds))
-            call = f"{var['sym']}(" + ", ".join(arg_of(i, x) for i, x in enumerate(kinds)) + ")"
-            for i, x in enumerate(kinds):
-                if x[0] in "DW":
-                    lines.append(f"        double *T{i} = NULL; int64_t S{i}[8];")
-            box = {"i": "a_int(r)", "b": "a_bool((int)r)", "f": "a_float(r)", "n": "A_NONE"}[var["ret"]]
-            lines.append(f"        if ({tests or '1'}) {{")
-            lines.append(f"            int ok = {'!apsi_native_off' if nat.get('auto') else '1'};")
-            writ = [i for i, x in enumerate(kinds) if x[0] == "W"]
-            for i, x in enumerate(kinds):     # a list read in place: every item of the type (else the next way)
-                if x in ("L", "K", "M"):
-                    ct, tag, fld = ("int64_t", "T_INT", "i") if x == "K" else ("double", "T_FLOAT", "f")
-                    lines.append(f"            AList *l{i} = (AList *)a[{i}].o; {ct} *L{i} = l{i}->len ? &l{i}->v[0].{fld} : NULL;")
-                    lines.append(f"            for (int64_t j = 0; ok && j < l{i}->len; j++) if (l{i}->v[j].t != {tag}) ok = 0;")
-            lines.append("            if (ok) {")
-            for i in [i for i, x in enumerate(kinds) if x == "M"]:   # a list it writes: its numbers kept
-                lines.append(f"                int64_t m{i} = l{i}->len; double *B{i} = malloc(m{i} ? m{i} * 8 : 1);")
-                lines.append(f"                if (!B{i}) return a_call(self, n, a, kw);")
-                lines.append(f"                for (int64_t j = 0; j < m{i}; j++) B{i}[j] = l{i}->v[j].f;")
-            for i in writ:                    # a tensor the function writes: kept, so a failure can be undone
-                nd = int(kinds[i][1:])
-                size = " * ".join(f"S{i}[{d}]" for d in range(nd)) or "1"
-                lines.append(f"                size_t nb{i} = (size_t)({size}) * 8; void *B{i} = malloc(nb{i} ? nb{i} : 1);")
-                lines.append(f"                if (!B{i}) return a_call(self, n, a, kw);")
-                lines.append(f"                memcpy(B{i}, T{i}, nb{i});")
-            lines.append("                apsi_err[0] = 0;")
-            lines.append(f"                {'' if vret == 'void' else vret + ' r = '}{call};")
-            mw = [i for i, x in enumerate(kinds) if x == "M"]
-            if writ or mw:
-                undo = " ".join(f"memcpy(T{i}, B{i}, nb{i});" for i in writ) + \
-                    " ".join(f"for (int64_t j = 0; j < m{i}; j++) l{i}->v[j].f = B{i}[j];" for i in mw)
-                frees = " ".join(f"free(B{i});" for i in writ + mw)
-                lines.append(f"                if (apsi_err[0]) {{ {undo} }}")
-                lines.append(f"                {frees}")
-            if nat.get("auto"):
-                from ..native.compiler import STACK_MARK
-                from ..native.types import E_NORETURN
-                lines.append(f"                if (apsi_err[0] == {E_NORETURN} && apsi_err[3] == {STACK_MARK}) {{ "
-                             "apsi_err[0] = 0; apsi_native_off++; AV r = a_call(self, n, a, kw); apsi_native_off--; "
-                             "return r; }")
-                lines.append("                if (apsi_err[0]) { apsi_err[0] = 0; return a_call(self, n, a, kw); }")
-            else:
-                lines.append(f"                if (apsi_err[0]) a_native_fail({cstr(s.name)});")
-            lines.append(f"                return {box};")
-            lines.append("            }")
-            lines.append("        }")
-        lines.append("    }")
-        lines.append("    return a_call(self, n, a, kw);")
-        lines.append("}")
-        self.thunks.append("\n".join(lines))
-        return f"natw_{k}"
+        """the C that calls an @native function's machine code (aot/plan_gen.py)"""
+        from .plan_gen import native_wrapper
+        return native_wrapper(self, s, nat)
 
     def s_StructDef(self, s):
         fields = [f.name for f in s.fields]
@@ -3319,118 +3110,9 @@ def _gpu_shaders(prog):
 
 
 def machine_code_parts(prog, g, sources_out):
-    """The parts of a program that run as machine code in a build (sources_out: the object files they add), into g:
-    @kernel SPIR-V (g.vk_shaders), @gpu PTX with a helper function per kernel for its loop's bounds (put before the
-    function in prog.body; g.gpu_kernels), `parallel for` loops (g.native_loops) and @native / typed functions
-    (g.llvm_natives). Without a build (sources_out None): none, the ordinary compiled code runs."""
-    # GPU functions: their SPIR-V with the other machine-code paths (a build); without it, ordinary compiled code
-    g.vk_shaders = _gpu_shaders(prog) if sources_out is not None else {}
-    if sources_out is not None and os.environ.get("APSI_NATIVE_LLVM", "1") != "0":
-        from .llvm_native import compile_function, guess_kinds, native_options, program_table
-        from ..compile_cache import cache_dir
-        table = program_table(prog.body)
-        from . import gpu_kernels as GK
-        body = []
-        for st in prog.body:                 # @gpu functions: their PTX, and a helper for the loop's bounds
-            if isinstance(st, A.FnDef) and GK.gpu_options(st) is not None and os.environ.get("APSI_GPU_KERNELS", "1") != "0":
-                parts = GK.build_parts(st, table)
-                if parts:
-                    body.extend(p["helper"] for p in parts)
-                    g.gpu_kernels[id(st)] = parts
-            body.append(st)
-        prog.body[:] = body
-        if os.environ.get("APSI_NATIVE_LOOPS", "1") != "0":
-            from . import native_loops as NL
-            for lp in NL.parallel_loops(prog.body, table):    # parallel for in ordinary code: on every core
-                nl = NL.compile_loop(lp, table, os.path.join(cache_dir(), "aot", "native-objects"))
-                if nl is not None:
-                    g.native_loops[id(lp)] = nl
-                    sources_out.extend(nl["objs"])
-        g._natsrc = sources_out             # (the functions of the program's own modules: local_module)
-        if os.environ.get("APSI_NATIVE_MODULES", "1") != "0":
-            table.update(_module_tables(prog.body, g))   # mod.fn(...) and mod.K in machine code: calls, constants
-        _native_fns(prog.body, g, sources_out, table)
-
-
-def _native_fns(body_stmts, g, sources_out, table):
-    """machine code for a body's top-level @native functions and functions with number parameters (typed, or
-    guessed from the calls): the program's, and those of a module of its own it uses"""
-    from .llvm_native import compile_function, guess_kinds, native_options
-    from ..compile_cache import cache_dir
-    prog_body = body_stmts
-    if True:
-        for st in prog_body:                 # top-level functions with Int / Float / Bool parameters
-            if not isinstance(st, A.FnDef):
-                continue
-            explicit = len(st.decorators or []) == 1 and native_options(st) is not None
-            auto = not st.decorators and all(getattr(p, "type", None) is not None for p in st.params)   # (no parameters: too)
-            guess = None
-            if not explicit and not auto and os.environ.get("APSI_NATIVE_GUESS", "1") != "0":
-                guess = guess_kinds(st, prog_body, speculate=True)   # parameters without types: their likely
-                auto = guess is not None                                 # types, checked per call
-            spec = None
-            if guess is not None and "?" in guess:   # parameters with no sign: Floats, and a second variant Ints
-                spec = ["i" if x == "?" else x for x in guess]
-                guess = ["f" if x == "?" else x for x in guess]
-            if explicit or auto:
-                # without @native the machine code is only a faster way to the same result: any error in it
-                # (an Int past 64 bits, an index) runs the ordinary body instead, which behaves as apsi run
-                nat = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=not explicit, table=table, guess=guess)
-                if spec is not None:
-                    alt = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=True,
-                                           table=table, guess=spec)
-                    if alt is not None and nat is None:
-                        nat = alt
-                    elif alt is not None:
-                        nat["alts"] = [alt]
-                        _add_obj(sources_out, alt["obj"])
-                if nat is not None and guess is not None and "L" in nat["kinds"]:
-                    alt = compile_function(st, os.path.join(cache_dir(), "aot", "native-objects"), auto=True,
-                                           table=table, guess=["K" if x == "L" else x for x in guess])
-                    if alt is not None:       # the same lists holding Ints
-                        nat["alts"] = (nat.get("alts") or []) + [alt]
-                        _add_obj(sources_out, alt["obj"])
-                if nat is not None:
-                    nat["auto"] = not explicit
-                    g.llvm_natives[id(st)] = nat
-                    _add_obj(sources_out, nat["obj"])
-
-
-class _ModNS:
-    """a module of the program's own (use NAME) as the native compiler sees it: its functions and constants"""
-
-    def __init__(self, entries):
-        for k, v in entries.items():
-            if not k.startswith("\0"):
-                setattr(self, k, v)
-
-
-def _module_tables(body, g):
-    """{name: _ModNS} for each `use NAME` of a module file of the program's own (not Apsi's library)"""
-    from .llvm_native import program_table
-    out = {}
-    aot_dir = os.path.dirname(os.path.abspath(__file__))
-    for st in body:
-        if not isinstance(st, A.Use) or st.names is not None or getattr(st, "py", None) or "." in st.path:
-            continue
-        try:
-            r = g.resolve_use(st)
-        except Exception:                        # noqa: BLE001 - the ordinary compile reports it
-            continue
-        if r[0] != "local" or os.path.abspath(r[1]).startswith(os.path.join(aot_dir, "lib") + os.sep):
-            continue
-        try:
-            with open(r[1], encoding="utf-8-sig") as fh:
-                mprog = exact_rewrite(ffi_rewrite(_own_parse(fh.read())))
-        except Exception:                        # noqa: BLE001
-            continue
-        out[st.alias or st.path] = _ModNS(program_table(mprog.body))
-    return out
-
-
-def _add_obj(sources_out, o):
-    if o not in sources_out:                 # (the same function in two files: one object, one symbol)
-        sources_out.append(o)
+    """aot/plan_gen.py machine_code_parts, with this compiler's @kernel shaders"""
+    from .plan_gen import machine_code_parts as parts
+    parts(prog, g, sources_out, _gpu_shaders)
 
 
 _AOT_DIR = os.path.dirname(os.path.abspath(__file__))     # (the prelude and the standard library)

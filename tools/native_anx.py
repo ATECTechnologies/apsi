@@ -110,6 +110,61 @@ def build_native(out, env):
     return os.path.join(out, "build", "native", "apsi_native")
 
 
+# the planner (aot/plan_gen.py) and the native compiler it drives: Python files converted for apsi_plan
+PLAN_FILES = ["ast.py", "errors.py", "units.py", "lexer.py", "parser.py", "idioms.py",
+              "aot/plan_gen.py", "aot/llvm_native.py", "aot/native_loops.py", "aot/hoist.py",
+              "native/compiler.py", "native/lower.py", "native/types.py", "native/records.py", "native/jam.py",
+              "native/x64.py", "native/x64opt.py"]
+
+
+def _x64_version():
+    """as llvm_native._x64_version: the back end's sources (the objects' names carry it, as in Python builds)"""
+    import hashlib
+    h = hashlib.sha256()
+    for n in ("x64.py", "x64opt.py", "a64.py"):
+        with open(os.path.join(APSI, "native", n), "rb") as fh:
+            h.update(fh.read())
+    return "apsi-x64-" + h.hexdigest()[:16]
+
+
+def build_plan(out, env):
+    """apsi_plan: aot/plan_gen.py with the native compiler and ANX x64, converted, over the stubs of
+    aot/native_plan/stubs (the parts of apsi run's engine a build does not use)"""
+    src, conv = os.path.join(out, "src", "plan"), os.path.join(out, "conv", "plan")
+    shutil.rmtree(src, ignore_errors=True)
+    shutil.rmtree(conv, ignore_errors=True)
+    pkg = os.path.join(src, "apsi")
+    for f in PLAN_FILES:
+        os.makedirs(os.path.dirname(os.path.join(pkg, f)), exist_ok=True)
+        shutil.copy(os.path.join(APSI, f), os.path.join(pkg, f))
+    copy_tree(os.path.join(APSI, "ir"), os.path.join(pkg, "ir"))
+    copy_tree(os.path.join(APSI, "aot", "native_plan", "stubs"), pkg)
+    for f in ("native/compiler.py", "native/lower.py", "native/types.py"):     # NumPy: the stand-ins
+        p = os.path.join(pkg, f)
+        with open(p, encoding="utf-8") as fh:
+            text = fh.read()
+        text = text.replace("\nimport numpy as np\n", "\nfrom . import _npstub as np\n", 1)
+        text = text.replace("        import ml_dtypes\n", "        ml_dtypes = None\n")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    p = os.path.join(pkg, "aot", "llvm_native.py")
+    with open(p, encoding="utf-8") as fh:
+        text = fh.read()
+    head = "def _x64_version():\n"
+    i = text.index(head)
+    j = text.index("\n\n\ndef ", i)
+    text = text[:i] + head + f"    return {_x64_version()!r}" + text[j:]
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    run("convert", src, "-o", conv, "--force")
+    shutil.copy(os.path.join(APSI, "aot", "native_plan", "apsi_plan.apsi"), conv)
+    if os.environ.get("NATIVE_ANX_CONVERT_ONLY"):
+        return None
+    run("build", "--native", os.path.join(conv, "apsi_plan.apsi"), "-o", os.path.join(out, "build", "plan"),
+        "--allow-python=all", "--allow-all", env=env)
+    return os.path.join(out, "build", "plan", "apsi_plan")
+
+
 RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c", "apsi_gemm_avx.c", "apsi_gemm_avx1.c"]
 
 
@@ -185,7 +240,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("-o", "--out", default=os.path.join(os.path.expanduser("~"), ".apsi", "native-anx"))
     ap.add_argument("--backend", choices=("anx", "c"), default="anx")
-    ap.add_argument("--only", choices=("ld", "cc", "native"))
+    ap.add_argument("--only", choices=("ld", "cc", "native", "plan"))
     ap.add_argument("--prebuild", default="", help="runtime objects to ship with apsi_native: linux,windows")
     a = ap.parse_args(argv)
     env = dict(os.environ)
@@ -193,10 +248,12 @@ def main(argv=None):
     if a.backend == "c":
         env["APSI_BACKEND"] = "c"
     os.makedirs(os.path.join(a.out, "bin"), exist_ok=True)
-    for what, fn in (("ld", build_ld), ("cc", build_cc), ("native", build_native)):
+    for what, fn in (("ld", build_ld), ("cc", build_cc), ("native", build_native), ("plan", build_plan)):
         if a.only and a.only != what:
             continue
         exe = fn(a.out, env)
+        if exe is None:                          # (NATIVE_ANX_CONVERT_ONLY: the sources only)
+            continue
         dst = os.path.join(a.out, "bin", os.path.basename(exe))
         shutil.copy2(exe, dst)
         print("built", dst)

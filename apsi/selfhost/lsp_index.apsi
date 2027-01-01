@@ -1,0 +1,971 @@
+# The language server's view of a project: every name a file binds (functions, classes and their members,
+# parameters, let / var, loop and comprehension names, imports) with the scope it lives in, and every place a name
+# is used, so a use can be taken to its definition in this file or another one, and a definition to all its uses.
+#
+# An index of a file: {"path", "text", "lines", "scopes", "binds", "refs", "mods"}
+#   scopes  [kind, name, parent, first line, last line]         kind: "module" | "fn" | "class" | "comp"
+#   binds   [name, scope, line, col, kind, detail, extra]      line and col from 1; kind: "fn" | "method" |
+#           "class" | "struct" | "field" | "let" | "var" | "param" | "loop" | "module" | "import"
+#           extra: a module's file (kind "module"); [file, name] (kind "import"); a function's [parameter names]
+#   refs    [name, line, col, scope, qual]                      qual: none, or the text before `.name`
+#   mods    [[alias or none, file, star]]                       the files the module uses
+use parser
+
+let lx_os = pyimport("os")
+
+fn lx_word_ch(c) = (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_" or c > "\x7f"
+
+fn lx_names(x, out):
+    # the plain names of a binding target (strings, lists and [$p ...] patterns)
+    if type(x) == type(""):
+        if x != "" and not x.startswith("__d") and x != "_":
+            out.append(x)
+    elif is_pl(x):
+        for y in pl_items(x):
+            lx_names(y, out)
+    elif is_list(x) and not is_node(x):
+        for y in x:
+            lx_names(y, out)
+    return out
+
+fn lx_find_col(lines, name, line, col):
+    # [line, col] of `name` as a word at or after (line, col), on that line or the next few (col from 1)
+    var l = line
+    while l >= 1 and l <= len(lines) and l < line + 4:
+        let src = lines[l - 1]
+        var i = max(col - 1, 0) if l == line else 0
+        while true:
+            let j = src.find(name, i)
+            if j < 0:
+                break
+            let before = src[j - 1] if j > 0 else " "
+            let after = src[j + len(name)] if j + len(name) < len(src) else " "
+            if not lx_word_ch(before) and not lx_word_ch(after):
+                return [l, j + 1]
+            i = j + 1
+        l += 1
+    return [line, col]
+
+fn lx_loop_name(lines, name, it, line, col):
+    # [line, col] of a comprehension's name: after the last `for` before its iterable
+    if is_node(it) and LN(it) >= 1 and LN(it) <= len(lines):
+        let src = lines[LN(it) - 1]
+        let j = src[:max(CL(it) - 1, 0)].rfind("for ")
+        if j >= 0:
+            return lx_find_col(lines, name, LN(it), j + 4)
+    return lx_find_col(lines, name, line, col)
+
+fn lx_header(lines, line):
+    # the source of a definition's first line(s): a header whose brackets close, without a trailing ':'
+    if line < 1 or line > len(lines):
+        return ""
+    var text = lines[line - 1].strip()
+    var l = line
+    while (text.count("(") > text.count(")") or text.count("[") > text.count("]")) and l < len(lines) and l < line + 8:
+        text = text + " " + lines[l].strip()
+        l += 1
+    if text.endswith(":"):
+        text = text[:len(text) - 1]
+    return text
+
+fn lx_docstring(body):
+    if is_list(body) and not is_node(body) and len(body) > 0 and K(body[0], "ExprStmt") and K(F(body[0], 0), "Str"):
+        return F(F(body[0], 0), 0)
+    return none
+
+fn lx_local_module(name, base0):
+    # as cgen's local_module_file: NAME.apsi (NAME/__init__.apsi, NAME/main.apsi) from a file's folder
+    if base0 == none or base0 == "" or name == "":
+        return none
+    var base = base0
+    let rest = name.lstrip(".")
+    let dots = len(name) - len(rest)
+    for k in range(max(0, dots - 1)):
+        base = lx_os.path.dirname(base)
+    if rest == "":
+        return none
+    var p = base
+    for part in rest.split("."):
+        if part == "" or not all([lx_word_ch(c) for c in part]):
+            return none
+        p = lx_os.path.join(p, part)
+    for cand in [p + ".apsi", lx_os.path.join(p, "__init__.apsi"), lx_os.path.join(p, "main.apsi")]:
+        if lx_os.path.isfile(cand):
+            return lx_os.path.abspath(cand)
+    return none
+
+fn lx_module_file(name, base, aot, py):
+    var path = lx_local_module(name, base)
+    if path != none:
+        return path
+    if aot != none:
+        let rel = name.lstrip(".").replace(".", "/")
+        for cand in ([lx_os.path.join(aot, "lib", "_py", rel + ".apsi")] if py else []) + [lx_os.path.join(aot, "lib", rel + ".apsi"), lx_os.path.join(aot, "lib", rel, "__init__.apsi")]:
+            if lx_os.path.isfile(cand):
+                return lx_os.path.abspath(cand)
+    return none
+
+# ------------------------------------------------------------------------------------------------ building an index
+
+var LX = none       # the index being built
+var LX_BASE = ""
+var LX_AOT = none
+
+fn lx_scope(kind, name, parent, line):
+    LX["scopes"].append([kind, name, parent, line, line])
+    return len(LX["scopes"]) - 1
+
+fn lx_bind(name, scope, line, col, kind, detail, extra):
+    LX["binds"].append([name, scope, line, col, kind, detail, extra])
+    let s = LX["scopes"][scope]
+    if line > s[4]:
+        s[4] = line
+
+fn lx_ref(name, line, col, scope, qual):
+    if type(name) != type("") or name == "":
+        return
+    LX["refs"].append([name, line, col, scope, qual])
+    var s = scope
+    while s >= 0:
+        let sc = LX["scopes"][s]
+        if line > sc[4]:
+            sc[4] = line
+        s = sc[2]
+
+fn lx_qual_text(e):
+    # the dotted text of an expression made of names and attributes (none for anything else)
+    if K(e, "Name"):
+        return F(e, 0)
+    if K(e, "Attr"):
+        let q = lx_qual_text(F(e, 0))
+        return none if q == none else q + "." + F(e, 1)
+    if K(e, "Call") and K(F(e, 0), "Name") and F(F(e, 0), 0) == "super":
+        return "super()"
+    return none
+
+fn lx_class_of(scope):
+    # the class or struct scope a method's scope is in (-1: none)
+    var s = scope
+    while s >= 0:
+        let sc = LX["scopes"][s]
+        if sc[0] == "class":
+            return s
+        if sc[0] == "fn" and sc[2] >= 0 and LX["scopes"][sc[2]][0] == "class":
+            return sc[2]
+        s = sc[2]
+    return -1
+
+fn lx_type_of(t, val):
+    # ["$type", text] of what a name holds, when its type or its value (a call of a class) says so
+    if K(t, "TName") and type(F(t, 0)) == type(""):
+        return ["$type", F(t, 0)]
+    if K(val, "Call"):
+        let q = lx_qual_text(F(val, 0))
+        if q != none:
+            return ["$type", q]
+    return none
+
+fn lx_params(ps, scope, lines):
+    var names = []
+    for q in ps ?? []:
+        if K(q, "Param") and F(q, 0) != none:
+            let star = F(q, 3)
+            let nm = F(q, 0)
+            names.append(("*" if star == "*" else ("**" if star == "**" else "")) + nm)
+            lx_bind(nm, scope, LN(q), CL(q), "param", lx_param_text(lines, q), lx_type_of(F(q, 1), none))
+    return names
+
+fn lx_param_text(lines, q):
+    let l = LN(q)
+    if l < 1 or l > len(lines):
+        return F(q, 0)
+    let src = lines[l - 1]
+    var i = max(CL(q) - 1, 0)
+    var depth = 0
+    var j = i
+    while j < len(src):
+        let c = src[j]
+        if c == "(" or c == "[" or c == "{":
+            depth += 1
+        elif c == ")" or c == "]" or c == "}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif c == "," and depth == 0:
+            break
+        j += 1
+    return src[i:j].strip()
+
+fn lx_walk_list(xs, scope):
+    for x in xs:
+        lx_walk(x, scope)
+
+fn lx_walk(x, scope):
+    if x == none or type(x) == type("") or type(x) == type(0) or type(x) == type(0.5) or type(x) == type(true):
+        return
+    if not is_list(x):
+        return
+    if not is_node(x):
+        if len(x) > 0 and x[0] == "$t":
+            lx_walk_list(x[1:], scope)
+        elif is_pl(x):
+            lx_walk_list(pl_items(x), scope)
+        else:
+            lx_walk_list(x, scope)
+        return
+    let k = x[0]
+    let lines = LX["lines"]
+    if k == "Name":
+        let nm = F(x, 0)
+        if "." in nm:
+            let parts = nm.split(".")
+            lx_ref(parts[0], LN(x), CL(x), scope, none)
+            var off = CL(x) + len(parts[0]) + 1
+            for i in range(1, len(parts)):
+                lx_ref(parts[i], LN(x), off, scope, ".".join(parts[:i]))
+                off += len(parts[i]) + 1
+        else:
+            lx_ref(nm, LN(x), CL(x), scope, none)
+        return
+    if k == "TName":
+        let nm = F(x, 0)
+        if type(nm) == type("") and nm != "" and nm[0] >= "A" and nm[0] <= "Z":
+            let at = lx_find_col(lines, nm, LN(x), CL(x))
+            lx_ref(nm, at[0], at[1], scope, none)
+        lx_walk(F(x, 1), scope)
+        return
+    if k == "TUnit" or k == "Num" or k == "Str" or k == "Bytes" or k == "Bool" or k == "NoneLit":
+        return
+    if k == "Attr":
+        let obj = F(x, 0)
+        lx_walk(obj, scope)
+        let col = F(x, 2) if len(x) > 5 and type(F(x, 2)) == type(0) else CL(x)
+        var line = LN(x)
+        if len(x) > 5 and type(F(x, 2)) == type(0) and line >= 1 and line <= len(lines):
+            let src = lines[line - 1]
+            if src[col - 1:col - 1 + len(F(x, 1))] != F(x, 1):
+                let at = lx_find_col(lines, F(x, 1), line, 1)
+                line = at[0]
+        lx_ref(F(x, 1), line, col, scope, lx_qual_text(obj) ?? "?")
+        return
+    if k == "FnDef":
+        let nm = F(x, 0)
+        let cls = LX["scopes"][scope][0] == "class"
+        let at = lx_find_col(lines, nm, LN(x), CL(x))
+        for d in F(x, 6) ?? []:
+            lx_walk(d, scope)
+        for q in F(x, 2) ?? []:
+            if K(q, "Param"):
+                lx_walk(F(q, 1), scope)
+                lx_walk(F(q, 2), scope)
+        lx_walk(F(x, 3), scope)
+        let inner = lx_scope("fn", nm, scope, LN(x))
+        let pnames = lx_params(F(x, 2), inner, lines)
+        var det = lx_header(lines, LN(x))
+        let doc = lx_docstring(F(x, 4))
+        lx_bind(nm, scope, at[0], at[1], "method" if cls else "fn", det, [pnames, doc])
+        let body = F(x, 4)
+        if is_node(body):
+            lx_walk(body, inner)
+        else:
+            lx_walk_list(body ?? [], inner)
+        return
+    if k == "Lambda":
+        let inner = lx_scope("fn", "lambda", scope, LN(x))
+        lx_params(F(x, 0), inner, lines)
+        lx_walk(F(x, 1), inner)
+        return
+    if k == "ClassDef" or k == "StructDef":
+        let nm = F(x, 0)
+        let at = lx_find_col(lines, nm, LN(x), CL(x))
+        let doc = lx_docstring(F(x, 3)) if k == "ClassDef" else none
+        lx_bind(nm, scope, at[0], at[1], "class" if k == "ClassDef" else "struct", lx_header(lines, LN(x)), [[], doc])
+        let inner = lx_scope("class", nm, scope, LN(x))
+        if k == "ClassDef":
+            lx_walk(F(x, 1), scope)
+            lx_walk(F(x, 4), scope)
+            for st in F(x, 3) ?? []:
+                if K(st, "FieldDef"):
+                    lx_bind(F(st, 0), inner, LN(st), CL(st), "field", lx_header(lines, LN(st)), none)
+                    lx_walk(F(st, 2), inner)
+                elif K(st, "Let"):
+                    lx_walk(F(st, 2), inner)
+                    for n in lx_names(F(st, 0), []):
+                        let p = lx_find_col(lines, n, LN(st), CL(st))
+                        lx_bind(n, inner, p[0], p[1], "field", lx_header(lines, LN(st)), none)
+                else:
+                    lx_walk(st, inner)
+        else:
+            var fnames = []
+            let me = len(LX["binds"]) - 1
+            for fd in F(x, 1) ?? []:
+                if K(fd, "Param") and F(fd, 0) != none:
+                    fnames.append(F(fd, 0))
+                    lx_bind(F(fd, 0), inner, LN(fd), CL(fd), "field", lx_param_text(lines, fd), lx_type_of(F(fd, 1), none))
+                    lx_walk(F(fd, 1), scope)
+                    lx_walk(F(fd, 2), scope)
+            LX["binds"][me][6] = [fnames, none]
+            for m in F(x, 2) ?? []:
+                lx_walk(m, inner)
+        return
+    if k == "Let":
+        lx_walk(F(x, 1), scope)
+        lx_walk(F(x, 2), scope)
+        for n in lx_names(F(x, 0), []):
+            let p = lx_find_col(lines, n, LN(x), CL(x))
+            lx_bind(n, scope, p[0], p[1], "var" if F(x, 3) else "let", lx_header(lines, LN(x)), lx_type_of(F(x, 1), F(x, 2)))
+        return
+    if k == "Declare":
+        for n in lx_names(F(x, 0), []):
+            let p = lx_find_col(lines, n, LN(x), CL(x))
+            lx_bind(n, scope, p[0], p[1], "var", lx_header(lines, LN(x)), none)
+        return
+    if k == "Assign":
+        let tg = F(x, 0)
+        lx_walk(F(x, 1), scope)
+        lx_assign_target(tg, scope, lines, F(x, 1))
+        return
+    if k == "AugAssign":
+        lx_walk(F(x, 0), scope)
+        lx_walk(F(x, 2), scope)
+        return
+    if k == "NamedExpr":
+        lx_walk(F(x, 1), scope)
+        let p = lx_find_col(lines, F(x, 0), LN(x), CL(x))
+        lx_bind(F(x, 0), scope, p[0], p[1], "let", lx_header(lines, LN(x)), none)
+        return
+    if k == "For":
+        lx_walk(F(x, 1), scope)
+        for n in lx_names(F(x, 0), []):
+            let p = lx_find_col(lines, n, LN(x), CL(x))
+            lx_bind(n, scope, p[0], p[1], "loop", lx_header(lines, LN(x)), none)
+        lx_walk(F(x, 2), scope)
+        lx_walk(F(x, 4), scope)
+        return
+    if k == "ListComp" or k == "SetComp" or k == "GenExp" or k == "DictComp":
+        let off = 2 if k == "DictComp" else 1
+        let inner = lx_scope("comp", k, scope, LN(x))
+        lx_walk(F(x, off + 1), scope)
+        for n in lx_names(F(x, off), []):
+            let p = lx_loop_name(lines, n, F(x, off + 1), LN(x), CL(x))
+            lx_bind(n, inner, p[0], p[1], "loop", "", none)
+        lx_walk(F(x, off + 2), inner)
+        for cl in F(x, off + 3) ?? []:
+            lx_walk(cl[2], inner)
+            for n in lx_names(cl[1], []):
+                let p = lx_loop_name(lines, n, cl[2], LN(x), CL(x))
+                lx_bind(n, inner, p[0], p[1], "loop", "", none)
+            lx_walk(cl[3], inner)
+        lx_walk(F(x, 0), inner)
+        if k == "DictComp":
+            lx_walk(F(x, 1), inner)
+        return
+    if k == "Try":
+        lx_walk(F(x, 0), scope)
+        for h in F(x, 1) ?? []:
+            let nm = h[2]
+            let blk = h[3]
+            if nm != none:
+                let l0 = LN(blk[0]) - 1 if is_list(blk) and len(blk) > 0 and is_node(blk[0]) else LN(x)
+                var l = l0
+                var at = none
+                while l >= 1 and l > l0 - 6 and at == none:
+                    let src = lines[l - 1] if l <= len(lines) else ""
+                    let j = src.find(" as " + nm)
+                    if j >= 0:
+                        at = [l, j + 5]
+                    l -= 1
+                let p = at ?? [LN(x), CL(x)]
+                lx_bind(nm, scope, p[0], p[1], "let", "except ... as " + nm, none)
+            lx_walk(blk, scope)
+        lx_walk(F(x, 2), scope)
+        lx_walk(F(x, 3), scope)
+        return
+    if k == "Global":
+        for n in F(x, 0):
+            LX["globals"].append([scope, n, F(x, 1)])
+        return
+    if k == "Use" or k == "Import":
+        lx_use(x, scope, lines)
+        return
+    if k == "Test":
+        let inner = lx_scope("fn", "test", scope, LN(x))
+        lx_walk(F(x, 1), inner)
+        return
+    for i in range(1, len(x) - 2):
+        lx_walk(x[i], scope)
+
+fn lx_assign_target(tg, scope, lines, val):
+    if K(tg, "Name"):
+        let nm = F(tg, 0)
+        if lx_resolve_local(nm, scope, LN(tg)) < 0:
+            lx_bind(nm, scope, LN(tg), CL(tg), "var", lx_header(lines, LN(tg)), lx_type_of(none, val))
+        else:
+            lx_ref(nm, LN(tg), CL(tg), scope, none)
+    elif K(tg, "TupleLit") or K(tg, "ListLit"):
+        for e in F(tg, 0):
+            lx_assign_target(e, scope, lines, none)
+    elif K(tg, "Spread"):
+        lx_assign_target(F(tg, 0), scope, lines, none)
+    elif K(tg, "Attr") and K(F(tg, 0), "Name") and (F(F(tg, 0), 0) == "self"):
+        let cls = lx_class_of(scope)
+        lx_walk(tg, scope)
+        if cls >= 0:
+            var known = false
+            for b in LX["binds"]:
+                if b[1] == cls and b[0] == F(tg, 1):
+                    known = true
+            if not known:
+                let p = lx_find_col(lines, F(tg, 1), LN(tg), CL(tg))
+                lx_bind(F(tg, 1), cls, p[0], p[1], "field", lx_header(lines, LN(tg)), lx_type_of(none, val))
+    else:
+        lx_walk(tg, scope)
+
+fn lx_use(x, scope, lines):
+    # use m / use m as a / import m (python) / from m import a, b / import "f.apsi" [as a] / from "f.apsi" import a
+    let k = x[0]
+    let path0 = F(x, 0)
+    if type(path0) != type(""):
+        return
+    let py = k == "Use" and F(x, 3) == true
+    var file = none
+    if k == "Import":
+        if path0.endswith(".apsi"):
+            let cand = lx_os.path.join(LX_BASE, path0)
+            if lx_os.path.isfile(cand):
+                file = lx_os.path.abspath(cand)
+    else:
+        file = lx_module_file(path0, LX_BASE, LX_AOT, py)
+    let names = F(x, 2)
+    let alias = F(x, 1)
+    if names != none:
+        for t in names:
+            let n = t[1]
+            let a = t[2] ?? n
+            let p = lx_find_col(lines, a, LN(x), CL(x))
+            lx_bind(a, scope, p[0], p[1], "import", lx_header(lines, LN(x)), [file, n])
+        return
+    let header = lx_header(lines, LN(x))
+    if alias != none:
+        let p = lx_find_col(lines, alias, LN(x), CL(x))
+        lx_bind(alias, scope, p[0], p[1], "module", header, file)
+        LX["mods"].append([alias, file, false])
+        return
+    if k == "Import":
+        LX["mods"].append([none, file, true])       # import "f.apsi": its public names
+        return
+    let parts = path0.lstrip(".").split(".")
+    if py:
+        # import a.b: the name a (a.b.name through it)
+        let first = lx_module_file(("." * (len(path0) - len(path0.lstrip("."))) + parts[0]) if path0.startswith(".") else parts[0], LX_BASE, LX_AOT, true) if len(parts) > 1 else file
+        let p = lx_find_col(lines, parts[0], LN(x), CL(x))
+        lx_bind(parts[0], scope, p[0], p[1], "module", header, first)
+        LX["mods"].append([parts[0], file, false])
+        return
+    # use m: its public names, and m.name too
+    let p = lx_find_col(lines, parts[len(parts) - 1], LN(x), CL(x))
+    lx_bind(parts[len(parts) - 1], scope, p[0], p[1], "module", header, file)
+    LX["mods"].append([parts[len(parts) - 1], file, true])
+
+fn lx_resolve_local(name, scope, line):
+    # the bind of a name in a scope or the scopes around it (-1: none); a class's names are seen only inside it
+    var s = scope
+    var first = true
+    while s >= 0:
+        let sc = LX["scopes"][s]
+        if first or sc[0] != "class":
+            var best = -1
+            var any = -1
+            var i = 0
+            for b in LX["binds"]:
+                if b[1] == s and b[0] == name:
+                    if any < 0:
+                        any = i
+                    if b[2] <= line:
+                        best = i
+                i += 1
+            if best >= 0:
+                return best
+            if any >= 0:
+                return any
+        first = false
+        s = sc[2]
+    return -1
+
+fn index_text(path, text, aot):
+    # the index of a file (path: its file, "" for one not saved)
+    LX = {"path": path, "text": text, "lines": text.split("\n"), "scopes": [], "binds": [], "refs": [], "mods": [],
+          "globals": [], "ok": true}
+    LX_BASE = lx_os.path.dirname(path) if path != "" else lx_os.getcwd()
+    LX_AOT = aot
+    lx_scope("module", "", -1, 1)
+    var prog = none
+    try:
+        prog = parse(text)
+    except Exception:
+        prog = none
+        LX["ok"] = false
+    if prog != none:
+        lx_walk_list(F(prog, 0), 0)
+    let ix = LX
+    LX = none
+    return ix
+
+# ------------------------------------------------------------------------------------------------ the project
+
+var LX_FILES = {}     # path -> [key, index]: files on disk
+var LX_OPEN = {}      # path -> index: files open in the editor (their text, saved or not)
+var LX_ROOT = none
+var LX_AOT_DIR = none
+
+fn lx_norm(p) = lx_os.path.abspath(p) if p != "" else p
+
+fn set_root(root, aot):
+    LX_ROOT = root
+    LX_AOT_DIR = aot
+
+fn open_file(path, text):
+    let ix = index_text(path, text, LX_AOT_DIR)
+    LX_OPEN[lx_norm(path) if path != "" else path] = ix
+    return ix
+
+fn close_file(path):
+    let p = lx_norm(path)
+    if p in LX_OPEN:
+        LX_OPEN.pop(p)
+
+fn file_index(path):
+    # the index of a file: its open text, or the file on disk (kept while it does not change)
+    if path == none:
+        return none
+    let p = lx_norm(path)
+    if p in LX_OPEN:
+        return LX_OPEN[p]
+    var st = none
+    try:
+        st = lx_os.stat(p)
+    except Exception:
+        return none
+    let key = f"{st.st_mtime}:{st.st_size}"
+    if p in LX_FILES and LX_FILES[p][0] == key:
+        return LX_FILES[p][1]
+    var text = ""
+    try:
+        text = read_text(p)
+    except Exception:
+        return none
+    let ix = index_text(p, text, LX_AOT_DIR)
+    LX_FILES[p] = [key, ix]
+    return ix
+
+fn lx_skip_dir(name) = name.startswith(".") or name in ["build", "dist", "node_modules", "__pycache__", "target", "venv"]
+
+fn project_files():
+    # the .apsi files of the project (its root folder, at most 5000), and the open files
+    var out = []
+    var seen = set()
+    for p in LX_OPEN:
+        if p != "":
+            out.append(p)
+            seen.add(p)
+    if LX_ROOT == none or not lx_os.path.isdir(LX_ROOT):
+        return out
+    var todo = [LX_ROOT]
+    while len(todo) > 0 and len(out) < 5000:
+        let d = todo.pop()
+        var names = []
+        try:
+            names = sorted(lx_os.listdir(d))
+        except Exception:
+            names = []
+        for n in names:
+            let p = lx_os.path.join(d, n)
+            if lx_os.path.isdir(p):
+                if not lx_skip_dir(n):
+                    todo.append(p)
+            elif n.endswith(".apsi"):
+                let a = lx_norm(p)
+                if not (a in seen):
+                    seen.add(a)
+                    out.append(a)
+    return out
+
+# ------------------------------------------------------------------------------------------------ questions
+
+fn lx_pos_scope(ix, line):
+    # the innermost scope a line is in
+    var best = 0
+    var i = 0
+    for sc in ix["scopes"]:
+        if i > 0 and sc[3] <= line and line <= sc[4]:
+            if sc[3] >= ix["scopes"][best][3]:
+                best = i
+        i += 1
+    return best
+
+fn lx_resolve(ix, name, scope, line):
+    # [index, bind] a name used in a scope stands for (none: not found), through imports
+    let saved = LX
+    LX = ix
+    var s = scope
+    for g in ix["globals"]:
+        if g[1] == name and (g[0] == scope or lx_inside(ix, scope, g[0])):
+            s = 0
+    let b = lx_resolve_local(name, s, line)
+    LX = saved
+    if b >= 0:
+        return lx_follow(ix, ix["binds"][b], 0)
+    for m in ix["mods"]:
+        if m[2] and m[1] != none:
+            let mix = file_index(m[1])
+            if mix != none and mix["path"] != ix["path"]:
+                let hit = lx_top(mix, name)
+                if hit != none:
+                    return lx_follow(mix, hit, 0)
+    return none
+
+fn lx_inside(ix, s, outer):
+    var x = s
+    while x >= 0:
+        if x == outer:
+            return true
+        x = ix["scopes"][x][2]
+    return false
+
+fn lx_top(ix, name):
+    # a module-level bind of a file (the last one, as a module's name stands for its last value)
+    var found = none
+    for b in ix["binds"]:
+        if b[1] == 0 and b[0] == name:
+            if found == none or b[4] == "fn" or b[4] == "class" or b[4] == "struct" or not (found[4] == "fn" or found[4] == "class" or found[4] == "struct"):
+                found = b
+    return found
+
+fn lx_follow(ix, b, depth):
+    # an import stands for the name it brings in
+    if b[4] == "import" and depth < 8 and b[6] != none and b[6][0] != none:
+        let mix = file_index(b[6][0])
+        if mix != none:
+            let t = lx_top(mix, b[6][1])
+            if t != none:
+                return lx_follow(mix, t, depth + 1)
+            let sub = lx_module_file("." + b[6][1], lx_os.path.dirname(mix["path"]), none, false) if lx_os.path.basename(mix["path"]) == "__init__.apsi" else none
+            if sub != none:
+                return [ix, [b[0], b[1], b[2], b[3], "module", b[5], sub]]
+    return [ix, b]
+
+fn lx_members(ix, cls_scope):
+    var out = []
+    for b in ix["binds"]:
+        if b[1] == cls_scope:
+            out.append(b)
+    return out
+
+fn lx_class_scope(ix, name):
+    var i = 0
+    for sc in ix["scopes"]:
+        if sc[0] == "class" and sc[1] == name:
+            return i
+        i += 1
+    return -1
+
+fn lx_class_bases(ix, name):
+    # the names of a class's bases (from its header text)
+    for b in ix["binds"]:
+        if (b[4] == "class") and b[0] == name:
+            let h = b[5]
+            let a = h.find("(")
+            if a >= 0:
+                let e = h.rfind(")")
+                var out = []
+                for part in h[a + 1:e if e > a else len(h)].split(","):
+                    let w = part.strip().split("=")[0].strip()
+                    if w != "" and not ("=" in part):
+                        out.append(w.split(".")[-1])
+                return out
+    return []
+
+fn lx_member_in_class(ix, cls, name, depth):
+    # [index, bind] of a member of a class (or a class it derives from)
+    let cs = lx_class_scope(ix, cls)
+    if cs >= 0:
+        for b in lx_members(ix, cs):
+            if b[0] == name:
+                return [ix, b]
+    if depth < 6:
+        for base in lx_class_bases(ix, cls):
+            let t = lx_resolve(ix, base, 0, 1000000000)
+            if t != none and (t[1][4] == "class" or t[1][4] == "struct"):
+                let hit = lx_member_in_class(t[0], t[1][0], name, depth + 1)
+                if hit != none:
+                    return hit
+    return none
+
+fn lx_attr(ix, ref):
+    # the definitions an attribute `q.name` may stand for: of a module, of the class a name holds, or of self
+    let name = ref[0]
+    let qual = ref[4]
+    let scope = ref[3]
+    if qual == "self" or qual == "cls":
+        let saved = LX
+        LX = ix
+        let cls = lx_class_of(scope)
+        LX = saved
+        if cls >= 0:
+            let hit = lx_member_in_class(ix, ix["scopes"][cls][1], name, 0)
+            if hit != none:
+                return [hit]
+    elif qual != "?" and qual != none and qual != "super()":
+        let parts = qual.split(".")
+        var cur = lx_resolve(ix, parts[0], scope, ref[1])
+        var i = 1
+        while cur != none and i < len(parts):
+            cur = lx_in(cur, parts[i])
+            i += 1
+        if cur != none:
+            let hit = lx_in(cur, name)
+            if hit != none:
+                return [hit]
+    # anything else: the members of that name in the classes and structs of this file and the ones it uses
+    var out = []
+    var files = [ix]
+    for m in ix["mods"]:
+        if m[1] != none:
+            let mix = file_index(m[1])
+            if mix != none:
+                files.append(mix)
+    for f in files:
+        var i = 0
+        for sc in f["scopes"]:
+            if sc[0] == "class":
+                for b in lx_members(f, i):
+                    if b[0] == name:
+                        out.append([f, b])
+            i += 1
+    return out
+
+fn lx_as_type(hit):
+    # a name that holds a value of a class (by its type, or the call that made it): that class
+    if hit == none:
+        return none
+    let b = hit[1]
+    let e = b[6]
+    if (b[4] == "let" or b[4] == "var" or b[4] == "param" or b[4] == "field" or b[4] == "loop") and is_list(e) and len(e) == 2 and e[0] == "$type":
+        let parts = e[1].split(".")
+        var cur = lx_resolve(hit[0], parts[0], b[1], b[2])
+        var i = 1
+        while cur != none and i < len(parts):
+            cur = lx_in(cur, parts[i])
+            i += 1
+        if cur != none and (cur[1][4] == "class" or cur[1][4] == "struct"):
+            return cur
+    return hit
+
+fn lx_in(hit0, name):
+    # a name inside what a bind stands for: a module's top level, a class's members (of a value's class too)
+    let hit = lx_as_type(hit0)
+    let b = hit[1]
+    if b[4] == "module" and b[6] != none:
+        let mix = file_index(b[6])
+        if mix != none:
+            let t = lx_top(mix, name)
+            if t != none:
+                return lx_follow(mix, t, 0)
+            let sub = lx_module_file("." + name, lx_os.path.dirname(mix["path"]), none, false) if lx_os.path.basename(mix["path"]) == "__init__.apsi" else none
+            if sub != none:
+                return [mix, [name, 0, 1, 1, "module", "module " + name, sub]]
+        return none
+    if b[4] == "class" or b[4] == "struct":
+        return lx_member_in_class(hit[0], b[0], name, 0)
+    return none
+
+fn lx_ref_at(ix, line, col):
+    # the use or binding under a position (line and col from 1)
+    for r in ix["refs"]:
+        if r[1] == line and r[2] <= col and col <= r[2] + len(r[0]):
+            return ["ref", r]
+    for b in ix["binds"]:
+        if b[2] == line and b[3] <= col and col <= b[3] + len(b[0]):
+            return ["bind", b]
+    return none
+
+fn definitions(path, line, col):
+    # [[path, bind]] a position's name stands for (line and col from 1)
+    let ix = file_index(path)
+    if ix == none:
+        return []
+    let at = lx_ref_at(ix, line, col)
+    if at == none:
+        return []
+    if at[0] == "bind":
+        let f = lx_follow(ix, at[1], 0)
+        return [[f[0]["path"], f[1]]]
+    return lx_ref_defs(ix, at[1])
+
+fn lx_ref_defs(ix, r):
+    if r[4] == none:
+        let hit = lx_resolve(ix, r[0], r[3], r[1])
+        return [] if hit == none else [[hit[0]["path"], hit[1]]]
+    var out = []
+    for h in lx_attr(ix, r):
+        out.append([h[0]["path"], h[1]])
+    return out
+
+fn lx_same(a, b) = a[0] == b[0] and a[1][2] == b[1][2] and a[1][3] == b[1][3] and a[1][0] == b[1][0]
+
+fn references(path, line, col, with_decl):
+    # [[path, line, col, len]] of every use of the name under a position, in every file of the project
+    let defs = definitions(path, line, col)
+    if len(defs) == 0:
+        return []
+    let target = defs[0]
+    let name = target[1][0]
+    let b = target[1]
+    # a local (a parameter, a name inside a function) is used only in its own file
+    let local = b[1] != 0 and not (b[4] == "method" or b[4] == "field")
+    var files = [target[0]] if local else project_files()
+    if not (target[0] in files):
+        files = [target[0]] + files
+    var out = []
+    var seen = set()
+    for f in files:
+        let ix = file_index(f)
+        if ix == none or not (name in ix["text"]):
+            continue
+        for r in ix["refs"]:
+            if r[0] == name:
+                let hits = lx_ref_defs(ix, r)
+                for h in hits:
+                    if lx_same(h, target):
+                        let k = f"{f}:{r[1]}:{r[2]}"
+                        if not (k in seen):
+                            seen.add(k)
+                            out.append([f, r[1], r[2], len(name)])
+                        break
+        for bb in ix["binds"]:
+            if bb[4] == "import" and bb[0] != name and bb[6] != none and bb[6][1] == name:
+                let f2 = lx_follow(ix, bb, 0)
+                if lx_same([f2[0]["path"], f2[1]], target):
+                    let at = lx_find_col(ix["lines"], name, bb[2], 1)
+                    let k = f"{f}:{at[0]}:{at[1]}"
+                    if not (k in seen):
+                        seen.add(k)
+                        out.append([f, at[0], at[1], len(name)])
+            if bb[0] == name and (bb[4] == "import" or (with_decl and f == target[0] and bb[2] == b[2] and bb[3] == b[3])):
+                let f2 = lx_follow(ix, bb, 0)
+                if lx_same([f2[0]["path"], f2[1]], target):
+                    let k = f"{f}:{bb[2]}:{bb[3]}"
+                    if not (k in seen):
+                        seen.add(k)
+                        out.append([f, bb[2], bb[3], len(name)])
+    return out
+
+fn visible(path, line, qual):
+    # the binds a name at a line may use (qual: the text before `.`, for a module's or a class's members)
+    let ix = file_index(path)
+    if ix == none:
+        return []
+    let scope = lx_pos_scope(ix, line)
+    var out = []
+    if qual != none:
+        var hit = none
+        if qual == "self" or qual == "cls":
+            let saved = LX
+            LX = ix
+            let cls = lx_class_of(scope)
+            LX = saved
+            if cls >= 0:
+                hit = [ix, [ix["scopes"][cls][1], 0, 0, 0, "class", "", none]]
+                let cix = lx_resolve(ix, ix["scopes"][cls][1], 0, line)
+                if cix != none:
+                    hit = cix
+        else:
+            let parts = qual.split(".")
+            hit = lx_resolve(ix, parts[0], scope, line)
+            var i = 1
+            while hit != none and i < len(parts):
+                hit = lx_in(hit, parts[i])
+                i += 1
+            hit = lx_as_type(hit)
+        if hit == none:
+            return out
+        let b = hit[1]
+        if b[4] == "module" and b[6] != none:
+            let mix = file_index(b[6])
+            if mix != none:
+                for x in mix["binds"]:
+                    if x[1] == 0 and not x[0].startswith("_"):
+                        out.append(x)
+        elif b[4] == "class" or b[4] == "struct":
+            var cls = [[hit[0], b[0]]]
+            var k = 0
+            while k < len(cls) and k < 8:
+                let cs = lx_class_scope(cls[k][0], cls[k][1])
+                if cs >= 0:
+                    for x in lx_members(cls[k][0], cs):
+                        out.append(x)
+                for base in lx_class_bases(cls[k][0], cls[k][1]):
+                    let t = lx_resolve(cls[k][0], base, 0, 1000000000)
+                    if t != none:
+                        cls.append([t[0], t[1][0]])
+                k += 1
+        return out
+    var s = scope
+    var first = true
+    while s >= 0:
+        let sc = ix["scopes"][s]
+        if first or sc[0] != "class":
+            for b in ix["binds"]:
+                if b[1] == s and (s == 0 or b[2] <= line or b[4] == "fn"):
+                    out.append(b)
+        first = false
+        s = sc[2]
+    for m in ix["mods"]:
+        if m[2] and m[1] != none:
+            let mix = file_index(m[1])
+            if mix != none:
+                for x in mix["binds"]:
+                    if x[1] == 0 and not x[0].startswith("_") and x[4] != "module" and x[4] != "import":
+                        out.append(x)
+    return out
+
+fn symbols(path):
+    # the definitions of a file as a tree: [bind, [children]]
+    let ix = file_index(path)
+    if ix == none:
+        return []
+    var out = []
+    for b in ix["binds"]:
+        if b[1] == 0 and b[4] != "import" and b[4] != "module":
+            var kids = []
+            if b[4] == "class" or b[4] == "struct":
+                var i = 0
+                for sc in ix["scopes"]:
+                    if sc[0] == "class" and sc[1] == b[0] and sc[3] == b[2]:
+                        kids = lx_members(ix, i)
+                    i += 1
+            out.append([b, kids])
+    return out
+
+fn end_of(ix, b):
+    # the last line of a definition (its scope's last line for a function or a class)
+    for sc in ix["scopes"]:
+        if sc[1] == b[0] and sc[3] == b[2] and (sc[0] == "fn" or sc[0] == "class"):
+            return sc[4]
+    return b[2]
+
+fn workspace_symbols(query):
+    let q = query.lower()
+    var out = []
+    for f in project_files():
+        let ix = file_index(f)
+        if ix == none:
+            continue
+        for b in ix["binds"]:
+            let top = b[1] == 0
+            let member = b[1] > 0 and ix["scopes"][b[1]][0] == "class"
+            if (top or member) and b[4] != "import" and b[4] != "module" and (q == "" or q in b[0].lower()):
+                out.append([f, b, ix["scopes"][b[1]][1] if member else ""])
+                if len(out) >= 500:
+                    return out
+    return out

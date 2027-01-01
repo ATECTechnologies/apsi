@@ -771,19 +771,36 @@ char *a_big_format(AV v, const char *spec) {                 /* "", "d", ",", "_
     if (p[0] && (p[1] == '<' || p[1] == '>' || p[1] == '^' || p[1] == '=')) { fill = p[0]; align = p[1]; p += 2; }
     else if (*p == '<' || *p == '>' || *p == '^' || *p == '=') align = *p++;
     if (*p == '+' || *p == '-' || *p == ' ') sgn = *p++;
+    int alt = 0; if (*p == '#') { alt = 1; p++; }
     int zero = 0; if (*p == '0') { zero = 1; p++; }
     while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0');
     if (*p == ',' || *p == '_') grp = *p++;
-    if (*p && *p != 'd' && *p != 'n') { double d = a_big_float(v); free(t); AV r = a_format(a_float(d), spec); return strdup(((AStr *)r.o)->s); }
-    int neg = t[0] == '-'; const char *dg = t + neg; int64_t L = (int64_t)strlen(dg);
+    char *rad = NULL; const char *pre = "";
+    if (*p == 'x' || *p == 'X' || *p == 'o' || *p == 'b') {   /* hexadecimal, octal, binary: exactly, from the bits */
+        int shift = *p == 'o' ? 3 : *p == 'b' ? 1 : 4; const char *digs = *p == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
+        if (alt) pre = *p == 'x' ? "0x" : *p == 'X' ? "0X" : *p == 'o' ? "0o" : "0b";
+        DV x; dv_init(&x); big_load(&x, v); uint32_t *w; int64_t nw; big_bits(&x, &w, &nw); dv_free(&x);
+        int64_t nbits = nw * 32, nd = (nbits + shift - 1) / shift; rad = (char *)malloc((size_t)nd + 2); int64_t k = 0;
+        for (int64_t d = nd - 1; d >= 0; d--) {
+            int val = 0;
+            for (int bi = shift - 1; bi >= 0; bi--) { int64_t bit = d * shift + bi; int on = bit < nbits && ((w[bit / 32] >> (bit % 32)) & 1); val = val * 2 + on; }
+            if (k == 0 && val == 0 && d > 0) continue;            /* (no leading zeros) */
+            rad[k++] = digs[val];
+        }
+        if (k == 0) rad[k++] = '0';
+        rad[k] = 0; free(w); p++;
+    }
+    if (*p && *p != 'd' && *p != 'n') { double d = a_big_float(v); free(t); free(rad); AV r = a_format(a_float(d), spec); return strdup(((AStr *)r.o)->s); }
+    int neg = t[0] == '-'; const char *dg = rad ? rad : t + neg; int64_t L = (int64_t)strlen(dg);
     DSB b = {0};
     for (int64_t i = 0; i < L; i++) { if (grp && i && (L - i) % 3 == 0) ds_put(&b, &grp, 1); ds_put(&b, dg + i, 1); }
-    const char *sign = neg ? "-" : sgn == '+' ? "+" : sgn == ' ' ? " " : "";
+    char sbuf[8]; snprintf(sbuf, sizeof sbuf, "%s%s", neg ? "-" : sgn == '+' ? "+" : sgn == ' ' ? " " : "", pre);
+    const char *sign = sbuf;
     int64_t blen = b.n + (int64_t)strlen(sign), pad = width > blen ? width - blen : 0;
     if (zero && !align) { align = '='; fill = '0'; }
     if (!align) align = '>';
     DSB o = {0};
     if (align == '=') { ds_puts(&o, sign); for (int64_t i = 0; i < pad; i++) ds_put(&o, &fill, 1); ds_put(&o, b.p, b.n); }
     else { int64_t lp = align == '<' ? 0 : align == '^' ? pad / 2 : pad; for (int64_t i = 0; i < lp; i++) ds_put(&o, &fill, 1); ds_puts(&o, sign); ds_put(&o, b.p, b.n); for (int64_t i = 0; i < pad - lp; i++) ds_put(&o, &fill, 1); }
-    free(t); free(b.p); return o.p ? o.p : strdup("");
+    free(t); free(rad); free(b.p); return o.p ? o.p : strdup("");
 }

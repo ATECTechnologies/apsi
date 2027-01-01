@@ -1,0 +1,241 @@
+# Python's fractions for programs converted from Python (pyimport("fractions") / pyfrom in native programs):
+# Fraction, an exact rational number with Int numerator and denominator (denominator > 0, in lowest terms).
+
+fn _gcd(a, b):
+    var x = a if a >= 0 else -a
+    var y = b if b >= 0 else -b
+    while y != 0:
+        let t = x % y
+        x = y
+        y = t
+    return x
+
+fn _float_parts(x):
+    # [numerator, denominator] of a finite Float, exactly (doubling is exact, so the loop ends with an Int)
+    if x != x or x == x + 1.0 and x != 0.0:
+        raise ValueError(f"cannot convert {x} to a Fraction")
+    var v = x
+    var d = 1
+    var k = 0
+    while v != floor(v) and k < 1100:
+        v = v * 2.0
+        d = d * 2
+        k += 1
+    return [int(v), d]
+
+fn _parse(s):
+    # "3", "-3/4", "1.25", "1e-3", " 2 / 3 " -> [numerator, denominator]
+    let t = s.strip().replace("_", "")
+    if "/" in t:
+        let parts = t.split("/")
+        if len(parts) != 2:
+            raise ValueError(f"invalid literal for Fraction: {repr(s)}")
+        return [int(parts[0].strip()), int(parts[1].strip())]
+    var mant = t
+    var exp = 0
+    let e = max(t.find("e"), t.find("E"))
+    if e >= 0:
+        mant = t[:e]
+        exp = int(t[e + 1:])
+    var sign = 1
+    if mant.startswith("-"):
+        sign = -1
+        mant = mant[1:]
+    elif mant.startswith("+"):
+        mant = mant[1:]
+    var num = 0
+    var den = 1
+    if "." in mant:
+        let ip = mant.split(".")[0]
+        let fp = mant.split(".")[1]
+        num = int((ip if ip != "" else "0") + fp) if (ip + fp) != "" else 0
+        den = 10 ** len(fp)
+    else:
+        if mant == "" or not all([c >= "0" and c <= "9" for c in mant]):
+            raise ValueError(f"invalid literal for Fraction: {repr(s)}")
+        num = int(mant)
+    if exp > 0:
+        num = num * 10 ** exp
+    elif exp < 0:
+        den = den * 10 ** (-exp)
+    return [sign * num, den]
+
+fn _is_int(x) = type(x) == type(0) or type(x) == type(true)
+
+class Fraction:
+    fn __init__(self, numerator=0, denominator=none):
+        var n = 0
+        var d = 1
+        if denominator == none:
+            if isinstance(numerator, Fraction):
+                n = numerator.numerator
+                d = numerator.denominator
+            elif _is_int(numerator):
+                n = int(numerator)
+            elif type(numerator) == type(0.5):
+                let p = _float_parts(numerator)
+                n = p[0]
+                d = p[1]
+            elif type(numerator) == type(""):
+                let p = _parse(numerator)
+                n = p[0]
+                d = p[1]
+            else:
+                raise TypeError("Fraction() takes an Int, a Float, a string or a Fraction")
+        else:
+            let a = Fraction(numerator)
+            let b = Fraction(denominator)
+            n = a.numerator * b.denominator
+            d = a.denominator * b.numerator
+        if d == 0:
+            raise ZeroDivisionError(f"Fraction({n}, 0)")
+        if d < 0:
+            n = -n
+            d = -d
+        let g = _gcd(n, d)
+        if g > 1:
+            n = n // g
+            d = d // g
+        self.numerator = n
+        self.denominator = d
+
+    fn _of(self, o):
+        if isinstance(o, Fraction):
+            return o
+        if _is_int(o):
+            return Fraction(int(o))
+        return none
+
+    fn __add__(self, o):
+        let f = self._of(o)
+        if f == none:
+            return float(self) + o
+        return Fraction(self.numerator * f.denominator + f.numerator * self.denominator, self.denominator * f.denominator)
+    fn __radd__(self, o) = self.__add__(o)
+    fn __sub__(self, o):
+        let f = self._of(o)
+        if f == none:
+            return float(self) - o
+        return Fraction(self.numerator * f.denominator - f.numerator * self.denominator, self.denominator * f.denominator)
+    fn __rsub__(self, o):
+        let f = self._of(o)
+        if f == none:
+            return o - float(self)
+        return f.__sub__(self)
+    fn __mul__(self, o):
+        let f = self._of(o)
+        if f == none:
+            return float(self) * o
+        return Fraction(self.numerator * f.numerator, self.denominator * f.denominator)
+    fn __rmul__(self, o) = self.__mul__(o)
+    fn __truediv__(self, o):
+        let f = self._of(o)
+        if f == none:
+            return float(self) / o
+        if f.numerator == 0:
+            raise ZeroDivisionError("Fraction division by zero")
+        return Fraction(self.numerator * f.denominator, self.denominator * f.numerator)
+    fn __rtruediv__(self, o):
+        let f = self._of(o)
+        if f == none:
+            return o / float(self)
+        return f.__truediv__(self)
+    fn __floordiv__(self, o):
+        let q = self.__truediv__(o)
+        return floor(q) if type(q) == type(0.5) else q.numerator // q.denominator
+    fn __mod__(self, o):
+        let f = self._of(o)
+        if f == none:
+            return float(self) % o
+        return self - f * (self // f)
+    fn __neg__(self) = Fraction(-self.numerator, self.denominator)
+    fn __pos__(self) = self
+    fn __abs__(self) = Fraction(abs(self.numerator), self.denominator)
+    fn __pow__(self, p):
+        if _is_int(p):
+            let k = int(p)
+            if k >= 0:
+                return Fraction(self.numerator ** k, self.denominator ** k)
+            if self.numerator == 0:
+                raise ZeroDivisionError("Fraction(0) to a negative power")
+            return Fraction(self.denominator ** (-k), self.numerator ** (-k))
+        if isinstance(p, Fraction) and p.denominator == 1:
+            return self.__pow__(p.numerator)
+        return float(self) ** float(p)
+    fn __rpow__(self, b):
+        if self.denominator == 1:
+            return b ** self.numerator
+        return float(b) ** float(self)
+    fn _cmp(self, o):
+        let f = self._of(o)
+        if f == none:
+            let x = float(self)
+            return -1 if x < o else (1 if x > o else 0)
+        let a = self.numerator * f.denominator
+        let b = f.numerator * self.denominator
+        return -1 if a < b else (1 if a > b else 0)
+    fn __eq__(self, o):
+        if isinstance(o, Fraction) or _is_int(o) or type(o) == type(0.5):
+            return self._cmp(o) == 0
+        return false
+    fn __ne__(self, o) = not self.__eq__(o)
+    fn __lt__(self, o) = self._cmp(o) < 0
+    fn __le__(self, o) = self._cmp(o) <= 0
+    fn __gt__(self, o) = self._cmp(o) > 0
+    fn __ge__(self, o) = self._cmp(o) >= 0
+    fn __hash__(self) = hash(self.numerator) if self.denominator == 1 else hash((self.numerator, self.denominator))
+    fn __bool__(self) = self.numerator != 0
+    fn __float__(self) = self.numerator / self.denominator
+    fn __int__(self) = self.numerator // self.denominator if self.numerator >= 0 else -((-self.numerator) // self.denominator)
+    fn __trunc__(self) = self.__int__()
+    fn __floor__(self) = self.numerator // self.denominator
+    fn __ceil__(self) = -((-self.numerator) // self.denominator)
+    fn __round__(self, nd=none):
+        if nd == none:
+            let fl = self.numerator // self.denominator
+            let rem = self - fl
+            if rem < Fraction(1, 2):
+                return fl
+            if rem > Fraction(1, 2):
+                return fl + 1
+            return fl if fl % 2 == 0 else fl + 1
+        let s = 10 ** nd
+        return Fraction(round(self * s), s)
+    fn __repr__(self) = f"Fraction({self.numerator}, {self.denominator})"
+    fn __str__(self) = str(self.numerator) if self.denominator == 1 else f"{self.numerator}/{self.denominator}"
+    fn is_integer(self) = self.denominator == 1
+    fn as_integer_ratio(self) = (self.numerator, self.denominator)
+    fn limit_denominator(self, max_denominator=1000000):
+        # the closest Fraction with a denominator at most max_denominator (Python's algorithm)
+        if max_denominator < 1:
+            raise ValueError("max_denominator should be at least 1")
+        if self.denominator <= max_denominator:
+            return Fraction(self)
+        var p0 = 0
+        var q0 = 1
+        var p1 = 1
+        var q1 = 0
+        var n = self.numerator
+        var d = self.denominator
+        while true:
+            let a = n // d
+            let q2 = q0 + a * q1
+            if q2 > max_denominator:
+                break
+            let np = p0 + a * p1
+            p0 = p1
+            q0 = q1
+            p1 = np
+            q1 = q2
+            let t = n - a * d
+            n = d
+            d = t
+        let k = (max_denominator - q0) // q1
+        let b1 = Fraction(p0 + k * p1, q0 + k * q1)
+        let b2 = Fraction(p1, q1)
+        let e1 = b1 - self
+        let e2 = b2 - self
+        return b2 if (e2 if e2 >= 0 else -e2) <= (e1 if e1 >= 0 else -e1) else b1
+
+    @staticmethod
+    fn from_float(x) = Fraction(float(x))
