@@ -308,6 +308,9 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- 17,673 more generated cases (tests/matrix_extra.py, tests/test_matrix_extra.py): the matrix at eight times the
+  size with another seed, plus tensors, derivatives, units, sets, generators, number formats, nested data and
+  training loops; each on the bytecode engine (41 s here) and the own runtime (batches of 1,000).
 - Own runtime: `x == none` (or `== 3`, `== "a"`) for an object whose class has no `__eq__` answers without an
   attribute lookup (the class's `__eq__` is cached with its `__new__` / `__init__`, found again when a class
   changes). A 524,287-node tree check: 95 -> 70 ms here.

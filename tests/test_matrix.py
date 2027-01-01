@@ -43,7 +43,7 @@ _RESULTS = {}
 def _own_runtime(b, tmp_dir):
     if b not in _RESULTS:
         cs = CASES[b * BATCH:(b + 1) * BATCH]
-        p = os.path.join(tmp_dir, f"matrix_{b}.apsi")
+        p = os.path.join(tmp_dir, f"matrix_{len(CASES)}_{b}.apsi")
         with open(p, "w", encoding="utf-8") as fh:
             fh.write(_batch_source(cs))
         env = dict(os.environ, PYTHONPATH=ROOT)

@@ -65,7 +65,7 @@ def _c_quot(a, b):
     return q if (a < 0) == (b < 0) else -q
 
 
-def int_cases(rnd):
+def int_cases(rnd, k=1):
     vals = [0, 1, 2, 3, 7, 10, 13, 100, 255, 1024, 99991, 2 ** 31 - 1, 2 ** 31, 2 ** 62, 2 ** 63 - 1, 2 ** 64 + 5,
             10 ** 20, 3 ** 41]
     vals = vals + [-v for v in vals if v]
@@ -74,7 +74,7 @@ def int_cases(rnd):
            ("//", lambda a, b: a // b), ("%", lambda a, b: a % b)]
     for sym, f in ops:
         pairs = set()
-        while len(pairs) < 70:
+        while len(pairs) < 70 * k:
             a, b = rnd.choice(vals), rnd.choice(vals)
             if sym in ("//", "%") and b == 0:
                 continue
@@ -84,27 +84,27 @@ def int_cases(rnd):
     for a in (2, 3, -2, 10, 7):
         for e in (0, 1, 5, 31, 62, 63, 64, 100):
             out.append((f"pow_{a}_{e}", f"print({lit(a)} ^ {e})", rep(a ** e)))
-    for a, b in sorted({(rnd.choice(vals), rnd.choice([v for v in vals if v])) for _ in range(60)}):
+    for a, b in sorted({(rnd.choice(vals), rnd.choice([v for v in vals if v])) for _ in range(60 * k)}):
         out.append((f"quot_{a}_{b}", f"print(quot({lit(a)}, {lit(b)}), rem({lit(a)}, {lit(b)}))",
                      f"{_c_quot(a, b)} {a - b * _c_quot(a, b)}"))
     for a in vals[:20]:
         out.append((f"abs_{a}", f"print(abs({lit(a)}), -({lit(a)}), str({lit(a)}), len(str({lit(a)})))",
                      f"{abs(a)} {-a} {a} {len(str(a))}"))
-    for a, b in sorted({(rnd.choice(vals), rnd.choice(vals)) for _ in range(40)}):
+    for a, b in sorted({(rnd.choice(vals), rnd.choice(vals)) for _ in range(40 * k)}):
         out.append((f"cmp_{a}_{b}", f"print({lit(a)} < {lit(b)}, {lit(a)} == {lit(b)}, {lit(a)} >= {lit(b)}, "
                                     f"max({lit(a)}, {lit(b)}), min({lit(a)}, {lit(b)}))",
                      f"{rep(a < b)} {rep(a == b)} {rep(a >= b)} {max(a, b)} {min(a, b)}"))
     return out
 
 
-def float_cases(rnd):
+def float_cases(rnd, k=1):
     vals = [0.0, 0.5, 1.0, 1.5, 2.25, 3.141592653589793, 0.1, 0.2, 1e-9, 1e10, 123456.789, 2.0 ** 52, 7.0]
     vals = vals + [-v for v in vals if v]
     out = []
     for sym, f in (("+", lambda a, b: a + b), ("-", lambda a, b: a - b), ("*", lambda a, b: a * b),
                    ("/", lambda a, b: a / b)):
         pairs = set()
-        while len(pairs) < 45:
+        while len(pairs) < 45 * k:
             a, b = rnd.choice(vals), rnd.choice(vals)
             if sym == "/" and b == 0:
                 continue
@@ -126,9 +126,12 @@ WORDS = ["", "a", "abc", "Hello", "hello world", "  pad  ", "a,b,,c", "MiXeD", "
          "ünïcödé", "repeat repeat", "end."]
 
 
-def str_cases(rnd):
+def str_cases(rnd, k=1):
     out = []
-    for k, w in enumerate(WORDS):
+    words = list(WORDS)
+    while len(words) < len(WORDS) * k:
+        words.append("".join(rnd.choice("abcde ,.-XYZ\u00e9") for _ in range(rnd.randint(1, 14))))
+    for k, w in enumerate(words):
         L = lit(w)
         out.append((f"str_case_{k}", f"print({L}.upper(), {L}.lower(), len({L}))",
                      f"{w.upper()} {w.lower()} {len(w)}"))
@@ -151,9 +154,9 @@ def str_cases(rnd):
     return out
 
 
-def list_cases(rnd):
+def list_cases(rnd, k=1):
     out = []
-    for k in range(60):
+    for k in range(60 * k):
         xs = [rnd.randint(-50, 50) for _ in range(rnd.randint(0, 9))]
         L = lit(xs)
         out.append((f"list_sum_{k}", f"print(sum({L}), len({L}))", f"{sum(xs)} {len(xs)}"))
@@ -177,10 +180,10 @@ def list_cases(rnd):
     return out
 
 
-def dict_cases(rnd):
+def dict_cases(rnd, k=1):
     out = []
     keys = ["a", "b", "c", "dd", "e", "fff", "g"]
-    for k in range(40):
+    for k in range(40 * k):
         d = {rnd.choice(keys): rnd.randint(0, 9) for _ in range(rnd.randint(0, 6))}
         D = lit(d)
         out.append((f"dict_basic_{k}", f"let d = {D}\nprint(len(d), d.get(\"a\", -1), \"b\" in d)",
@@ -200,7 +203,7 @@ def dict_cases(rnd):
     return out
 
 
-def program_cases(rnd):
+def program_cases(rnd, k=1):
     out = []
     for n in range(0, 25):
         a, b = 0, 1
@@ -208,7 +211,7 @@ def program_cases(rnd):
             a, b = b, a + b
         out.append((f"fib_{n}", "fn fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n"
                                 f"print(fib({n}))", str(a)))
-    for a, b in sorted({(rnd.randint(1, 10 ** 6), rnd.randint(1, 10 ** 6)) for _ in range(30)}):
+    for a, b in sorted({(rnd.randint(1, 10 ** 6), rnd.randint(1, 10 ** 6)) for _ in range(30 * k)}):
         out.append((f"gcd_{a}_{b}", "fn g(a0, b0):\n    var a = a0\n    var b = b0\n    while b != 0:\n        let t = b\n"
                                     "        b = a % b\n        a = t\n    return a\n"
                                     f"print(g({a}, {b}))", str(math.gcd(a, b))))
@@ -243,11 +246,11 @@ def program_cases(rnd):
     return out
 
 
-def all_cases(seed=20270101):
+def all_cases(seed=20270101, k=1, prefix="", extra=()):
     rnd = random.Random(seed)
     cases = []
-    for g in (int_cases, float_cases, str_cases, list_cases, dict_cases, program_cases):
-        cases += g(rnd)
+    for g in (int_cases, float_cases, str_cases, list_cases, dict_cases, program_cases) + tuple(extra):
+        cases += [(prefix + c, s, w) for c, s, w in g(rnd, k)]
     seen, out = set(), []
     for cid, src, want in cases:
         cid = "".join(c if c.isalnum() or c in "_-." else "_" for c in cid)
