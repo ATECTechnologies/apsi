@@ -308,6 +308,8 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `use arena`: manual memory that stays safe (one block taken once, pieces handed out, reset in O(1); use after
+  reset, overruns and out-of-bounds are clear errors), on both engines.
 - `apsi vendor`: every locked library as a file in vendor/, so installs need no network or registry (checked
   against the lock's SHA-256; a changed file is not used).
 - `apsi build --wasm FILE`: the file's Int / Float / Bool functions as a WebAssembly module with an ES-module

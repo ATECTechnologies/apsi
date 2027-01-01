@@ -1,0 +1,78 @@
+# shared: use arena - memory you manage yourself, safely: one block taken once, handed out in pieces, freed at once
+#
+#   use arena
+#   let a = arena.Arena(1 << 20)              # 1 MiB of Float64 room (131,072 numbers), taken once
+#   for frame in range(1000):
+#       let pos = a.take(4096)                # a Block: .data is a tensor view into the arena, no allocation
+#       let vel = a.take(4096)
+#       ...
+#       a.reset()                             # every block of this frame is given back at once: O(1)
+#
+# What makes it safe: a block knows the arena's generation it was taken in. After reset() (or free()), using it is
+# a clear error ("used after the arena was reset"), never someone else's numbers; take() past the capacity is an
+# error, never an overrun; a block's .data covers exactly its own numbers. Games (per-frame scratch), parsers and
+# simulations use it to keep the garbage collector out of hot loops.
+
+class ArenaError(RuntimeError):
+    pass
+
+class Block:
+    fn __init__(self, arena, start, n, gen):
+        self._arena = arena
+        self.start = start
+        self.n = n
+        self._gen = gen
+        self._view = arena._buf[start:start + n]
+
+    fn _live(self):
+        if self._arena._gen != self._gen:
+            raise ArenaError(f"a block of {self.n} numbers used after the arena was reset")
+        return self._view
+
+    fn data(self) = self._live()
+    fn get(self, i):
+        if i < 0 or i >= self.n:
+            raise IndexError(f"index {i} is outside this block of {self.n}")
+        return self._live()[i]
+    fn set(self, i, v):
+        if i < 0 or i >= self.n:
+            raise IndexError(f"index {i} is outside this block of {self.n}")
+        self._live()[i] = v
+    fn fill(self, v):
+        let d = self._live()
+        for i in range(self.n):
+            d[i] = v
+    fn __len__(self) = self.n
+
+class Arena:
+    fn __init__(self, capacity_bytes):
+        self.capacity = int(capacity_bytes) // 8
+        self._buf = zeros(max(1, self.capacity))
+        self.used = 0
+        self.peak = 0
+        self._gen = 0
+        self.resets = 0
+
+    fn take(self, n):
+        let k = int(n)
+        if k < 0:
+            raise ArenaError("take() of a negative size")
+        if self.used + k > self.capacity:
+            raise ArenaError(f"the arena is full: {self.used} of {self.capacity} numbers used, {k} more asked")
+        let b = Block(self, self.used, k, self._gen)
+        self.used = self.used + k
+        self.peak = max(self.peak, self.used)
+        return b
+
+    fn reset(self):
+        # every block taken so far becomes invalid; the room is reused from the start (the numbers are not cleared)
+        self.used = 0
+        self._gen = self._gen + 1
+        self.resets = self.resets + 1
+
+    fn free(self):
+        self.reset()
+        self._buf = zeros(1)
+        self.capacity = 0
+
+    fn stats(self) = {"capacity": self.capacity, "used": self.used, "peak": self.peak, "resets": self.resets}

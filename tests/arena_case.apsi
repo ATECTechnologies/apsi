@@ -1,0 +1,30 @@
+use arena
+let a = arena.Arena(8 * 1000)
+let x = a.take(10)
+let y = a.take(5)
+x.fill(1.5)
+y.set(4, 7.0)
+print(len(x), x.get(3), y.get(4), float(sum(x.data())), a.stats())
+try:
+    y.set(5, 1.0)
+except IndexError as e:
+    print("index:", e)
+try:
+    a.take(990)
+except arena.ArenaError as e:
+    print("full:", e)
+a.reset()
+let z = a.take(3)
+z.set(0, 9.0)
+try:
+    print(x.get(0))
+except arena.ArenaError as e:
+    print("stale:", e)
+print(z.get(0), a.stats())
+var total = 0.0
+for frame in range(200):
+    let p = a.take(100)
+    p.fill(float(frame))
+    total += float(sum(p.data()))
+    a.reset()
+print(total, a.stats()["peak"])

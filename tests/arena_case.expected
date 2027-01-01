@@ -1,0 +1,6 @@
+10 1.5 7.0 15.0 {"capacity": 1000, "used": 15, "peak": 15, "resets": 0}
+index: index 5 is outside this block of 5
+full: the arena is full: 15 of 1000 numbers used, 990 more asked
+stale: a block of 10 numbers used after the arena was reset
+9.0 {"capacity": 1000, "used": 3, "peak": 15, "resets": 1}
+1990000.0 103

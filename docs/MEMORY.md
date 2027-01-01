@@ -173,3 +173,20 @@ means: [-0., 1., 2., 3.]
   the array is.
 * Writing into `block[:, :]` writes into `x` itself: the blocks are views, not copies.
 * `memory.free(x)` gives the RAM back, or deletes the spill file, at once instead of at the end of the program.
+
+## Memory you manage yourself, safely: `use arena`
+
+```apsi
+use arena
+let a = arena.Arena(1 << 20)          # 1 MiB of Float64 room, taken once
+for frame in range(1000):
+    let pos = a.take(4096)            # a block: pos.data() is a tensor view, no allocation
+    ...
+    a.reset()                         # every block of the frame given back at once
+```
+
+Manual memory without its dangers: a block used after `reset()` is an `ArenaError` ("used after the arena was
+reset"), never another block's numbers; `take()` past the capacity is an error, never an overrun; `get` / `set`
+check the block's own bounds. Per-frame scratch in games, parsers and simulations keep the garbage collector out
+of the hot loop this way. `stats()` gives capacity, used, peak and resets. Same on both engines.
+
