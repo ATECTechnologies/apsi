@@ -1007,6 +1007,14 @@ uint64_t a_hash(AV v) {
 }
 static int num(AV v) { return v.t == T_INT || v.t == T_BOOL || v.t == T_FLOAT; }
 static double fval(AV v) { return v.t == T_FLOAT ? v.f : (double)v.i; }
+static AV class_lookup(AClass *c, const char *name);
+/* a class's __new__, __init__ and __eq__, found again only when some class's attributes have changed */
+static void class_cache(AClass *c) {
+    c->c_new = (AObj *)c == a_object_cls.o ? (AV){.tw = 255} : class_lookup(c, "__new__");
+    c->c_init = class_lookup(c, "__init__");
+    c->c_eq = class_lookup(c, "__eq__");
+    c->c_epoch = a_cls_epoch;
+}
 int a_eq(AV a, AV b) {
     if (a.t == T_INT && b.t == T_INT) return a.i == b.i;                                  /* the common cases first */
     if (a.t == T_OBJ && b.t == T_OBJ && a.o->kind == O_STR && b.o->kind == O_STR) {
@@ -1034,7 +1042,11 @@ int a_eq(AV a, AV b) {
     if (!(a.t == T_OBJ && b.t == T_OBJ && a.o == b.o)) {   /* an instance's __eq__ decides against another kind of value */
         int ia = a.t == T_OBJ && a.o->kind == O_INST, ib = b.t == T_OBJ && b.o->kind == O_INST;
         if (ia != ib) {
-            AV x = ia ? a : b, y = ia ? b : a, eq = a_getattr(x, "__eq__");
+            AV x = ia ? a : b, y = ia ? b : a;
+            AClass *xc = ((AInst *)x.o)->cls;                 /* no __eq__ in its class (cached): not equal */
+            if (xc->c_epoch != a_cls_epoch) class_cache(xc);
+            if (xc->c_eq.t == 255) return 0;
+            AV eq = a_getattr(x, "__eq__");
             if (eq.t != 255) return a_truthy(a_call(eq, 1, &y, NULL));
             return 0;
         }
@@ -3140,10 +3152,7 @@ AV a_call_x(AV f, int n, AV *args, ADict *kw) {
     case O_CLASS: {
         AClass *c = (AClass *)f.o;
         AV self;
-        if (c->c_epoch != a_cls_epoch) {
-            c->c_new = (AObj *)c == a_object_cls.o ? (AV){.tw = 255} : class_lookup(c, "__new__");
-            c->c_init = class_lookup(c, "__init__"); c->c_epoch = a_cls_epoch;
-        }
+        if (c->c_epoch != a_cls_epoch) class_cache(c);
         AV nw = c->c_new;
         if (nw.t != 255 && !(a_is(nw, O_BUILTIN) && ((ABuiltin *)nw.o)->fn == b_object_new)) {
             /* as Python: C(...) is C.__new__(C, ...), and __init__ runs only when that gives a C */

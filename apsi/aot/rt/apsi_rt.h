@@ -61,7 +61,7 @@ typedef struct AFunc {
     int nreq;                             /* positional parameters without a default (-1: unknown) */
 } AFunc;
 typedef struct AClass { AObj h; AStr *name; struct AClass *base; ADict *attrs; int nfields; AStr **fields; int is_struct; int has_setattr; int has_descr;
-                       struct AClass **mro; struct AClass **bases; int nbases; int bkind; int dkind; uint64_t c_epoch; AV c_new, c_init;
+                       struct AClass **mro; struct AClass **bases; int nbases; int bkind; int dkind; uint64_t c_epoch; AV c_new, c_init, c_eq;
                        int ntmpl; AObj *tmpl[4]; int32_t tidx[8]; ADict *proto;
                        ADEnt *bp_e; int32_t *bp_idx; int64_t bp_n, bp_cap, bp_icap; } AClass;   /* bp_*: the same for 5 to 32 fields (entries and index copied) */   /* tmpl: the fields its objects get, in order (learnt from the first); proto: their dict as a new object's, copied */   /* dkind: descriptor kind + 1 (0: not known yet) */   /* bkind: O_DICT / O_LIST / O_SET for class C(dict) */   /* mro: Python's C3 order, this class first, NULL at the end */
 /* each class of c's method resolution order, c first (one base: c, its base, ...; several: C3, as Python) */

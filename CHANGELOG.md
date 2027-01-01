@@ -308,6 +308,9 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- Own runtime: `x == none` (or `== 3`, `== "a"`) for an object whose class has no `__eq__` answers without an
+  attribute lookup (the class's `__eq__` is cached with its `__new__` / `__init__`, found again when a class
+  changes). A 524,287-node tree check: 95 -> 70 ms here.
 - `use net` under `apsi run --python` has `get`, `post`, `request`, `Response` and `HTTPError` as the own runtime
   does (before: only `http_get` and `http_post_json` there).
 - A host name that does not resolve is a `ConnectionError` ("check the name and the network connection") on both
