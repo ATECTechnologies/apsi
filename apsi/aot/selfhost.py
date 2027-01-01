@@ -74,9 +74,8 @@ from .plan_gen import MARK, tree  # noqa: E402,F401  (the plan's C pieces: aot/p
 
 def plan(src, path, sources_out):
     """aot/plan_gen.py plan, with this compiler's @kernel shaders"""
-    from . import cgen as CG
-    from .plan_gen import plan as make
-    return make(src, path, sources_out, CG._gpu_shaders, CG.CGen.vk_wrapper)
+    from .plan_gen import plan as make, _gpu_shaders, vk_wrapper
+    return make(src, path, sources_out, _gpu_shaders, vk_wrapper)
 
 
 def _errors(rows):

@@ -4,17 +4,26 @@ use pycompat
 import "apsi/aot/plan_gen.apsi" as PG
 
 let argv = args()
+let os = pyimport("os")
+let sys = pyimport("sys")
+# the files the GPU parts read, next to this program (tools/native_anx.py puts them there): gpu_math.c, the
+# shader library
+let here = os.path.dirname(os.path.abspath(sys.argv[0]))
+if getenv("APSI_GPU_MATH_C") == none:
+    os.environ["APSI_GPU_MATH_C"] = os.path.join(here, "aot", "gpu", "gpu_math.c")
+if getenv("APSI_SHADER_LIB") == none:
+    os.environ["APSI_SHADER_LIB"] = os.path.join(here, "aot", "gpu", "shader_lib")
 if len(argv) < 2:
     print("usage: apsi_plan PROGRAM.apsi OUT.json")
     exit(2)
 var objs = []
 var out = {"plan": none, "objs": []}
 if getenv("APSI_PLAN_RAISE") != none:          # (the error with where it happened, for finding it)
-    out = {"plan": PG.plan(read_text(argv[0]), argv[0], objs), "objs": objs}
+    out = {"plan": PG.plan(read_text(argv[0]), argv[0], objs, PG._gpu_shaders, PG.vk_wrapper), "objs": objs}
 else:
     try:
         let src = read_text(argv[0])
-        let p = PG.plan(src, argv[0], objs)
+        let p = PG.plan(src, argv[0], objs, PG._gpu_shaders, PG.vk_wrapper)
         out = {"plan": p, "objs": objs}
     except Exception as e:
         out = {"plan": none, "objs": [], "error": f"{type(e).__name__}: {e}"}

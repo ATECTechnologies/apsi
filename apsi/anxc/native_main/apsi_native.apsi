@@ -15,6 +15,7 @@
 #   apsi_native debug FILE.apsi [ARGS ...]                      step, breakpoints, variables (commands: h)
 #   apsi_native eval CODE                                        run code; the value of a last expression is printed
 #   apsi_native repl                                             an interactive prompt (each entry is built and run)
+#   apsi_native ast FILE / tokens FILE                          the syntax tree / the tokens, as apsi ast / apsi tokens
 #   apsi_native version
 #
 # A program's machine code (@native and typed functions, `parallel for`) comes from apsi_plan next to this program
@@ -23,6 +24,7 @@ use parser
 use checker
 use cgen
 use lsp_index
+use lexer
 import "anxc/__init__.apsi" as anxc
 import "native/x64.apsi" as x64
 import "anxld/elf.apsi" as elf
@@ -51,6 +53,7 @@ fn usage():
     print("       apsi_native debug FILE.apsi [ARGS ...]")
     print("       apsi_native eval CODE")
     print("       apsi_native repl")
+    print("       apsi_native ast FILE | tokens FILE")
     print("       apsi_native version")
     sys.exit(2)
 
@@ -1177,6 +1180,133 @@ fn lsp(argv):
                 lsp_send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unsupported: {method}"}})
     sys.exit(0)
 
+# ------------------------------------------------------------------------------------------------ ast / tokens
+# as apsi ast / apsi tokens: the tree (apsi/ast.py's dump) and the tokens (apsi/lexer.py's Token repr)
+let AST_FIELDS = {"Num": ["value", "text", "unit"], "Str": ["value"], "FStr": ["parts"], "Bool": ["value"], "NoneLit": [], "Name": ["id"], "Unary": ["op", "operand"], "Binary": ["op", "left", "right"], "Logic": ["op", "left", "right"], "IfExpr": ["cond", "a", "b"], "Call": ["func", "args", "kwargs"], "Index": ["obj", "index"], "Slice": ["lo", "hi", "step"], "Attr": ["obj", "name", "ncol"], "ListLit": ["items"], "TupleLit": ["items"], "DictLit": ["pairs"], "ListComp": ["elem", "targets", "iter", "cond", "more"], "DictComp": ["key", "value", "targets", "iter", "cond", "more"], "Lambda": ["params", "body"], "Range": ["start", "end", "inclusive"], "As": ["expr", "unit"], "Bytes": ["value"], "SetLit": ["items"], "SetComp": ["elem", "targets", "iter", "cond", "more"], "GenExp": ["elem", "targets", "iter", "cond", "more"], "Chain": ["ops", "operands"], "NamedExpr": ["name", "value"], "Await": ["value"], "YieldExpr": ["value", "from_"], "TName": ["name", "args"], "TUnit": ["text", "scale", "dim"], "Param": ["name", "type", "default", "star"], "Spread": ["value", "double"], "Let": ["targets", "type", "value", "mutable"], "Assign": ["target", "value", "more"], "AugAssign": ["target", "op", "value"], "ExprStmt": ["expr"], "FnDef": ["name", "shape_params", "params", "ret", "body", "is_expr", "decorators", "is_async"], "StructDef": ["name", "fields", "methods"], "If": ["branches", "else_body"], "While": ["cond", "body", "else_body"], "For": ["targets", "iter", "body", "parallel", "else_body", "is_async", "tpos"], "Return": ["value"], "Break": [], "Continue": [], "Pass": [], "Use": ["path", "alias", "names", "py"], "Import": ["path", "alias", "names"], "Test": ["name", "body"], "Assert": ["cond", "msg"], "Evolve": ["states", "tvar", "range", "step", "method", "every", "into", "body", "tol"], "Deriv": ["name", "expr"], "Try": ["body", "handlers", "else_body", "final_body", "star", "kpos"], "Raise": ["value", "cause"], "Yield": ["value", "from_"], "ClassDef": ["name", "bases", "kwargs", "body", "decorators"], "FieldDef": ["name", "annotation", "value"], "With": ["items", "body", "is_async"], "Del": ["targets"], "Global": ["names", "nonlocal_"], "Match": ["subject", "cases"], "AsyncIter": ["value"], "Declare": ["names"], "Program": ["body"]}
+
+fn py_str_repr(s, prefix=""):
+    # Python's repr of a str (prefix "b": of bytes, the characters being the bytes)
+    let q = "\"" if ("'" in s and not ("\"" in s)) else "'"
+    var out = [prefix, q]
+    for ch in s:
+        let o = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == q:
+            out.append("\\" + q)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif o < 32 or o == 127 or (prefix == "b" and o > 127):
+            out.append("\\x" + "0123456789abcdef"[o // 16] + "0123456789abcdef"[o % 16])
+        else:
+            out.append(ch)
+    out.append(q)
+    return "".join(out)
+
+fn py_repr(v):
+    if v == none:
+        return "None"
+    if v == true and type(v) == type(true):
+        return "True"
+    if v == false and type(v) == type(false):
+        return "False"
+    if type(v) == type(""):
+        return py_str_repr(v)
+    if is_list(v):
+        if len(v) > 0 and v[0] == "$t":
+            let items = [py_repr(x) for x in v[1:]]
+            return "(" + ", ".join(items) + ("," if len(items) == 1 else "") + ")"
+        if is_pl(v):
+            return "[" + ", ".join([py_repr(x) for x in pl_items(v)]) + "]"
+        return "[" + ", ".join([py_repr(x) for x in v]) + "]"
+    return repr(v)
+
+fn ast_short(kind, f, v):
+    # a unit (its text): [m/s]
+    if (f == "unit") and v != none:
+        if type(v) == type(""):
+            return "[" + v + "]"
+        if is_list(v) and len(v) > 1 and v[0] == "$t" and type(v[1]) == type(""):
+            return "[" + v[1] + "]"
+    return py_repr(v)
+
+fn ast_is_listy(v) = is_list(v) and not is_node(v) and not (len(v) > 0 and v[0] == "$t")
+
+fn ast_dump(node, indent):
+    let pad = "  " * indent
+    if ast_is_listy(node):
+        let items = pl_items(node) if is_pl(node) else node
+        if len(items) == 0:
+            return pad + "[]"
+        return "\n".join([ast_dump(n, indent) for n in items])
+    if not is_node(node):
+        return pad + py_repr(node)
+    let kind = node[0]
+    let names = AST_FIELDS.get(kind) ?? []
+    var simple = []
+    for i in range(len(names)):
+        let v = node[i + 1]
+        if not is_node(v) and not ast_is_listy(v):
+            simple.append(names[i] + "=" + ast_short(kind, names[i], v))
+    var lines = [pad + kind + ("(" + ", ".join(simple) + ")" if len(simple) > 0 else "")]
+    for i in range(len(names)):
+        let v = node[i + 1]
+        let listy = ast_is_listy(v)
+        let items0 = (pl_items(v) if is_pl(v) else v) if listy else [v]
+        var show = is_node(v)
+        if listy:
+            for x in items0:
+                if is_node(x) or (is_list(x) and len(x) > 0 and x[0] == "$t"):
+                    show = true
+        if show:
+            lines.append(pad + "  ." + names[i] + ":")
+            for it in items0:
+                if is_list(it) and len(it) > 0 and it[0] == "$t":
+                    for sub in it[1:]:
+                        lines.append(ast_dump(sub, indent + 2) if (is_node(sub) or ast_is_listy(sub)) else "  " * (indent + 2) + py_repr(sub))
+                else:
+                    lines.append(ast_dump(it, indent + 2))
+    return "\n".join(lines)
+
+fn syntax_report(path, src, text):
+    # as apsi's error report (on standard error): FILE:LINE:COL: SyntaxError: MESSAGE, the line, a caret
+    let m = split_error(text)
+    var out = f"{path}:{m[1]}:{m[2]}: SyntaxError: {m[0]}" if m[1] != none else f"{path}: SyntaxError: {m[0]}"
+    let lines = src.splitlines()
+    if m[1] != none and m[1] > 0 and m[1] <= len(lines):
+        out += "\n    " + lines[m[1] - 1] + "\n    " + " " * max((m[2] ?? 1) - 1, 0) + "^"
+    let tty = sys.stderr.isatty() if hasattr(sys.stderr, "isatty") else false
+    sys.stderr.write(("\x1b[31m" + out + "\x1b[0m" if tty else out) + "\n")
+
+fn ast_cmd(argv):
+    if len(argv) < 2:
+        usage()
+    let src = read_text(argv[1])
+    try:
+        print(ast_dump(F(parse(src), 0), 0))
+    except ValueError as e:
+        syntax_report(argv[1], src, str(e))
+        sys.exit(1)
+
+fn tokens_cmd(argv):
+    if len(argv) < 2:
+        usage()
+    let src = read_text(argv[1])
+    var toks = []
+    try:
+        toks = tokenize(src)
+    except ValueError as e:
+        syntax_report(argv[1], src, str(e))
+        sys.exit(1)
+    for t in toks:
+        let u = f" [{t[4]}]" if t[4] != none and t[4] != "" else ""
+        let v = py_str_repr(t[1], "b") if t[0] == "BYTES" else py_repr(t[1])
+        print(f"{t[0]}({v}{u})@{t[2]}:{t[3]}")
+
 fn check_cmd(argv):
     if len(argv) < 2:
         usage()
@@ -1214,6 +1344,10 @@ elif cmd == "eval":
     eval_cmd(argv)
 elif cmd == "repl":
     repl(argv)
+elif cmd == "ast":
+    ast_cmd(argv)
+elif cmd == "tokens":
+    tokens_cmd(argv)
 elif cmd == "version" or cmd == "--version":
     print(f"Apsi {apsi_version()} (native: no Python)")
 else:

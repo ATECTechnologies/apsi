@@ -76,7 +76,7 @@ def build(fd, table, kinds=None):
     if kinds is None:
         return None
     try:
-        from ..native import compiler as C, gpu as G
+        from ..native import compiler as C, gpu_build as G
         from ..units import DIMLESS
         from .llvm_native import _TopFn
         if C.ir is None:
@@ -140,7 +140,7 @@ def build_parts(fd, table):
     has several (apsi.native.gpu.split_parts). None: the ordinary body runs."""
     if gpu_options(fd) is None or fd.is_expr:
         return None
-    from ..native.gpu import split_parts
+    from ..native.gpu_build import split_parts
     subs = split_parts(fd)
     if not subs:
         one = build(fd, table)

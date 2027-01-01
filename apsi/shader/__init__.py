@@ -5,7 +5,7 @@ import os
 from .lang import Front, ShaderError, Stage, parse_program, link_stages
 from .spirv import compile_stage
 
-LIB = os.path.join(os.path.dirname(__file__), "lib")
+LIB = os.environ.get("APSI_SHADER_LIB") or os.path.join(os.path.dirname(__file__), "lib")   # (apsi_plan: its copy)
 
 
 def library_source():

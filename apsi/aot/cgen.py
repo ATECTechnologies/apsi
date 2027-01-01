@@ -29,11 +29,7 @@ class _BindPattern:
         self.pattern, self.item, self.line, self.col = pattern, item, line, col
 
 
-class NativeError(Exception):
-    def __init__(self, msg, node=None):
-        line = getattr(node, "line", 0) or 0
-        super().__init__(f"line {line}: {msg}" if line else msg)
-        self.line = line
+from .plan_gen import NativeError  # noqa: E402,F401  (the planner raises it too)
 
 
 _RT = os.path.join(os.path.dirname(__file__), "rt")
@@ -1977,42 +1973,9 @@ if {done}:
         return native_loop_table(self, nl)
 
     def vk_wrapper(self, s, vk):
-        """the C function of a @kernel: its SPIR-V through Vulkan (a_vk_kernel), the body per index otherwise"""
-        code, st = vk
-        from .plan_gen import _nth
-        k = _nth(self)
-        words = [int.from_bytes(code[i:i + 4], "little") for i in range(0, len(code), 4)]
-        from ..shader.types import size_align_std430
-        kinds, offs = [], []
-        off = 12
-        bufs = {b[0]: b for b in st.buffers}
-        for p in s.params[len(st.ids):]:
-            if p.name in bufs:
-                e = bufs[p.name][1]
-                if e.kind not in ("f32", "i32"):
-                    raise NativeError(f"GPU kernel {s.name}: Buffer[{e!r}] is not passed from Apsi yet", s)
-                kinds.append("F" if e.kind == "f32" else "I")
-                offs.append(0)
-                continue
-            t = dict(st.scalars).get(p.name)
-            if t is None or t.kind not in ("f32", "i32"):
-                raise NativeError(f"GPU kernel {s.name}: parameter {p.name} cannot be passed from Apsi yet", s)
-            sz, al = size_align_std430(t)
-            off = (off + al - 1) // al * al
-            kinds.append("f" if t.kind == "f32" else "i")
-            offs.append(off)
-            off += sz
-        written = "".join("1" if b[2] else "0" for b in st.buffers)
-        lines = [f"static const uint32_t vkc_{k}[] = {{" + ", ".join(f"0x{w:08x}u" for w in words) + "};",
-                 f"static const uint32_t vko_{k}[] = {{" + ", ".join(str(o) for o in offs or [0]) + "};",
-                 f"static const AVkMeta vkm_{k} = {{{cstr(s.name)}, vkc_{k}, {len(code)}, {len(st.ids)}, "
-                 f"{{{', '.join(str(x) for x in st.local_size)}}}, {off}, {len(kinds)}, {cstr(''.join(kinds))}, "
-                 f"vko_{k}, {cstr(written)}}};",
-                 f"static A_CC AV vkw_{k}(int n, AV *a, ADict *kw, AV self) {{",
-                 f"    (void)kw; return a_vk_kernel(&vkm_{k}, n, a, a_getitem(self, a_int(0)));",
-                 "}"]
-        self.thunks.append("\n".join(lines))
-        return f"vkw_{k}"
+        """the C function of a @kernel (aot/plan_gen.py)"""
+        from .plan_gen import vk_wrapper
+        return vk_wrapper(self, s, vk)
 
     def gpu_wrapper(self, s, parts):
         """the C of a @gpu function's kernels (aot/plan_gen.py)"""
@@ -3065,48 +3028,7 @@ def shape_syms(node):
     return out
 
 
-_SHADER_DECOS = ("kernel", "vertex", "fragment")
-
-
-def _shader_kind(fd):
-    for d in fd.decorators or []:
-        n = d.func.id if isinstance(d, A.Call) and isinstance(d.func, A.Name) else d.id if isinstance(d, A.Name) else None
-        if n in _SHADER_DECOS:
-            return n
-    return None
-
-
-def _gpu_shaders(prog):
-    """id(FnDef) -> (SPIR-V bytes, Stage) of the program's @kernel / @vertex / @fragment functions (apsi/shader)"""
-    fds = [st for st in prog.body if isinstance(st, A.FnDef) and _shader_kind(st)]
-    if not fds:
-        return {}
-    from ..shader import library_source, parse_program
-    from ..shader.lang import Front
-    from ..shader.spirv import compile_stage
-    lib = parse_program(library_source()).body if library_source().strip() else []
-    names = {st.name for st in prog.body if isinstance(st, A.FnDef)}
-    fr = Front(A.Program([st for st in prog.body if isinstance(st, (A.FnDef, A.StructDef))] +
-                         [x for x in lib if not (isinstance(x, A.FnDef) and x.name in names)]))
-    out, stages = {}, {}
-    for fd in fds:
-        try:
-            stages[id(fd)] = fr.stage(fd.name)
-        except Exception as e:                       # noqa: BLE001 - the error, where the function is
-            raise NativeError(f"GPU function {fd.name}: {e}", fd)
-    # drawing stages share one resource numbering across the program, so any @vertex goes with any @fragment
-    # (gfx.draw pairs them at run time; the same name is the same resource)
-    from ..shader.lang import link_numbering
-    try:
-        link_numbering([st for st in stages.values() if st.kind in ("vertex", "fragment")])
-    except Exception as e:                           # noqa: BLE001
-        raise NativeError(f"GPU functions: {e}", fds[0])
-    for fd in fds:
-        try:
-            out[id(fd)] = (compile_stage(stages[id(fd)]), stages[id(fd)])
-        except Exception as e:                       # noqa: BLE001 - the error, where the function is
-            raise NativeError(f"GPU function {fd.name}: {e}", fd)
-    return out
+from .plan_gen import _SHADER_DECOS, _shader_kind, _gpu_shaders  # noqa: E402,F401
 
 
 def machine_code_parts(prog, g, sources_out):

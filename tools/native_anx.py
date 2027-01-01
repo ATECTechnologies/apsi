@@ -103,6 +103,9 @@ def build_native(out, env):
     shutil.copy(os.path.join(APSI, "aot", "prelude.apsi"), os.path.join(dst, "aot"))
     copy_tree(os.path.join(APSI, "anxc", "support"), os.path.join(dst, "anxc", "support"))
     copy_tree(os.path.join(APSI, "anxc", "include"), os.path.join(dst, "anxc", "include"))
+    os.makedirs(os.path.join(dst, "aot", "gpu"), exist_ok=True)      # (apsi_plan's @gpu and @kernel parts)
+    shutil.copy(os.path.join(APSI, "native", "gpu_math.c"), os.path.join(dst, "aot", "gpu", "gpu_math.c"))
+    copy_tree(os.path.join(APSI, "shader", "lib"), os.path.join(dst, "aot", "gpu", "shader_lib"))
     import gzip                                     # the DLLs' export table, for Windows programs built elsewhere
     with gzip.open(os.path.join(APSI, "anxld", "win_exports.json.gz")) as fh, \
             open(os.path.join(dst, "win_exports.json"), "wb") as w:
@@ -112,8 +115,8 @@ def build_native(out, env):
 
 # the planner (aot/plan_gen.py) and the native compiler it drives: Python files converted for apsi_plan
 PLAN_FILES = ["ast.py", "errors.py", "units.py", "lexer.py", "parser.py", "idioms.py",
-              "aot/plan_gen.py", "aot/llvm_native.py", "aot/native_loops.py", "aot/hoist.py",
-              "native/compiler.py", "native/lower.py", "native/types.py", "native/records.py", "native/jam.py",
+              "aot/plan_gen.py", "aot/llvm_native.py", "aot/native_loops.py", "aot/hoist.py", "aot/gpu_kernels.py",
+              "native/gpu_build.py", "native/ptx.py", "native/compiler.py", "native/lower.py", "native/types.py", "native/records.py", "native/jam.py",
               "native/x64.py", "native/x64opt.py"]
 
 
@@ -138,6 +141,11 @@ def build_plan(out, env):
         os.makedirs(os.path.dirname(os.path.join(pkg, f)), exist_ok=True)
         shutil.copy(os.path.join(APSI, f), os.path.join(pkg, f))
     copy_tree(os.path.join(APSI, "ir"), os.path.join(pkg, "ir"))
+    copy_tree(os.path.join(APSI, "shader"), os.path.join(pkg, "shader"))        # (@kernel: SPIR-V)
+    shutil.rmtree(os.path.join(pkg, "shader", "lib"), ignore_errors=True)
+    copy_tree(os.path.join(APSI, "anxc"), os.path.join(pkg, "anxc"))            # (@gpu: gpu_math.c through ANX C)
+    for d in ("include", "support", "native_main"):
+        shutil.rmtree(os.path.join(pkg, "anxc", d), ignore_errors=True)
     copy_tree(os.path.join(APSI, "aot", "native_plan", "stubs"), pkg)
     for f in ("native/compiler.py", "native/lower.py", "native/types.py"):     # NumPy: the stand-ins
         p = os.path.join(pkg, f)
