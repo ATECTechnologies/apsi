@@ -308,6 +308,8 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `apsi check --json`: diagnostics as data (file, line, column, kind, message, the line, and the suggestion, fix
+  or hint the message carries) for editors, CI and AI tools.
 - `apsi bundle PROGRAM --format deb|tar|zip|app`: a native program as a .deb, .tar.gz, Windows .zip or macOS .app,
   packed by Apsi itself (checked here with dpkg-deb). MSI, DMG, APK and iOS are not made (they need the platforms'
   own tools and keys).

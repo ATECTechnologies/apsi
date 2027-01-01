@@ -759,6 +759,8 @@ def cmd_check(args):
     if not files:
         print("apsi check: no .apsi files found", file=sys.stderr)
         return 2
+    if getattr(args, "json", False):
+        return _check_json(files)
     for f in files:
         src = _read(f)
         try:
@@ -779,6 +781,45 @@ def cmd_check(args):
                 print(ln)
     if args.quiet and status == 0:
         print(f"✓ {len(files)} file{'s' if len(files) != 1 else ''}: no errors")
+    return status
+
+
+def _diagnostic(e, src, f):
+    """one error as data: what an editor or an AI tool needs to show it and fix it"""
+    import re as _re
+    from .errors import error_hint
+    lines = src.splitlines()
+    line = e.line or 0
+    d = {"file": f, "line": line, "column": e.col or 0, "kind": e.kind, "message": e.msg,
+         "source": lines[line - 1] if 0 < line <= len(lines) else None}
+    m = _re.search(r"did you mean '([^']+)'", e.msg)
+    if m:
+        d["suggestion"] = m.group(1)
+    m = _re.search(r"write `([^`]+)`", e.msg)
+    if m:
+        d["fix"] = m.group(1)
+    h = error_hint(f"{e.kind}: {e.msg}")
+    if h:
+        d["hint"] = h
+    return d
+
+
+def _check_json(files):
+    import json as _json
+    from .interpreter import Interpreter
+    from .checker import Checker
+    from .parser import parse
+    out, status = [], 0
+    for f in files:
+        src = _read(f)
+        try:
+            errs = Checker(Interpreter(), os.path.dirname(os.path.abspath(f))).check(parse(src))
+        except ApsiError as e:
+            errs = [e]
+        out += [_diagnostic(e, src, f) for e in errs]
+        if errs:
+            status = 1
+    print(_json.dumps({"files": len(files), "errors": len(out), "diagnostics": out}, ensure_ascii=False, indent=1))
     return status
 
 
@@ -1369,6 +1410,8 @@ def _parser(light=False):
     p = sub.add_parser("check", help="statically check files or folders without running them")
     p.add_argument("files", nargs="*", help="files or folders (default: current folder)")
     p.add_argument("-q", "--quiet", action="store_true", help="print only errors and a summary")
+    p.add_argument("--json", action="store_true", help="the diagnostics as JSON (editors, CI, AI tools): file, "
+                                                       "line, column, kind, message, the line, hint, suggestion")
     p.set_defaults(fn=cmd_check)
 
     p = sub.add_parser("test", help="run test blocks in files or folders")
