@@ -308,6 +308,11 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- Case matrix (tests/matrix_cases.py, tests/test_matrix.py): 1,892 generated programs - whole numbers up to
+  2^64 and beyond, floats and their formatting, quot / rem, strings, slices, lists, dicts, closures, classes,
+  recursion, errors, while-else, match - each with the output computed from Python's semantics, each run on the
+  bytecode engine and on the own runtime (3,784 tests; the runtime ones in batches of 320: 2 min 44 s here).
+- Native `save_model` of int4 models: one-byte codes of negative numbers (two's complement) were packed wrong.
 - `apsi convert` output for C, C++ and Fortran runs at machine speed, on every core where that is provably
   safe: number functions get `@native("unchecked")` (C's rules: no overflow / index / zero-division checks,
   strict IEEE floats), fixed-size arrays become tensors (0/1 flags one byte each), C's `/` and `%` become the new
