@@ -1634,16 +1634,28 @@ class FnGen:
             p_ = pos[k]
             if p_ in blk_of:
                 made_in.setdefault(id(blk_of[p_]), []).append(k)
+        # (per block: its calls sorted, each value checked against them with a binary search; the same answer as
+        # trying every call against every value of the block, which took seconds in a 33,000-instruction function)
+        import bisect as _bis
+        calls_in = {}
         for c in calls:
-            bb = blk_of[c]
-            b = id(bb)
-            for k in list(live_in[b]) + made_in.get(b, []):
+            calls_in.setdefault(id(blk_of[c]), []).append(c)
+        for b, cs in calls_in.items():
+            cs.sort()
+            li = live_in[b]
+            lout = live_out[b]
+            for k in set(li) | set(made_in.get(b, [])):
                 if k not in cand:
                     continue
-                alive_before = k in live_in[b] or (lo[k] < c and pos[k] >= start[b])
-                if not alive_before:
+                lu = last_use.get((b, k), -1)
+                if k in li:                           # alive before every call of the block
+                    if k in lout or (lu > cs[0]):
+                        across.add(k)
                     continue
-                if k in live_out[b] or last_use.get((b, k), -1) > c:
+                if pos[k] < start[b]:
+                    continue
+                j = _bis.bisect_right(cs, lo[k])      # the first call after the value is made
+                if j < len(cs) and (k in lout or lu > cs[j]):
                     across.add(k)
         # spill weight: uses, 8 times more for each loop around them, per unit of range length
         depth = {id(bb): 0 for bb in blocks}

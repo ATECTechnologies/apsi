@@ -227,10 +227,13 @@ def _spawn(argv):
     env = dict(os.environ)
     pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env["PYTHONPATH"] = pkg_parent + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    return subprocess.Popen([sys.executable, "-m", "apsi"] + argv, cwd=cwd, env=env,
+    # a background build gives way to what the user runs now (a lower CPU priority): the full -O3 build of the last
+    # program no longer competes with the quick build of the next one
+    pre = (lambda: os.nice(10)) if hasattr(os, "nice") else None
+    return subprocess.Popen([sys.executable, "-m", "apsi"] + argv, cwd=cwd, env=env, preexec_fn=pre,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True, close_fds=True,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+                            creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)) if os.name == "nt" else 0)
 
 
 def _runtime_missing():

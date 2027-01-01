@@ -308,6 +308,10 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- ANX x64: the register allocator compared every call of a block with every value of the block (quadratic); a
+  program's 33,000-instruction main function spent 13.7 s there. Calls are now found by binary search per value:
+  the same machine code, byte for byte; one 1,000-case program (1.9 MB of C, one process) 55 -> 43 s here.
+- `apsi run`'s background builds run at a lower CPU priority, so they no longer compete with what runs now.
 - Own runtime memory: generational collection with sticky mark bits and a write barrier; the old objects are
   marked incrementally, a step after each minor collection, with a short final step. Pauses no longer grow with the
   heap: a 524,287-node tree built three times went from 6 collections, longest 80 ms, to a longest pause of 2 ms;
