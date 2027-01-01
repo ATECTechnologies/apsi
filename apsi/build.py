@@ -350,6 +350,9 @@ def cmd_build(args):
     if getattr(args, "lib", False):
         from .aot.libexport import cmd_build_lib
         return cmd_build_lib(args)
+    if getattr(args, "wasm", False):
+        from .aot.libexport import cmd_build_wasm
+        return cmd_build_wasm(args)
     if not args.file or os.path.isdir(args.file):
         from .project import load_project
         if args.file:
@@ -620,6 +623,9 @@ def register(sub, perm_flags):
     p.add_argument("--list", action="store_true", help="list the program files that went in")
     p.add_argument("--windowed", action="store_true", help="Windows: no console window (GUI / server programs)")
     p.add_argument("-q", "--quiet", action="store_true")
+    p.add_argument("--wasm", action="store_true",
+                   help="the file's Int / Float / Bool functions as a WebAssembly module with an ES module loader "
+                        "(browsers, Node.js, Deno, edge workers)")
     p.add_argument("--lib", action="store_true",
                    help="a shared library of the file's Int / Float / Bool functions, with a C header, a Python "
                         "module (ctypes) and a Fortran module (bind(C)): other languages call Apsi directly")

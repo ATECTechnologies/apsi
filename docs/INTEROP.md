@@ -44,6 +44,22 @@ Functions with text, lists or objects are listed as left out.
 double h = hyp(3, 4);      // 5
 ```
 
+### WebAssembly: `apsi build --wasm`
+
+```
+apsi build --wasm physics.apsi      # physics-wasm/: physics.wasm and physics.js (an ES module)
+```
+
+```js
+import { load } from './physics-wasm/physics.js';
+const m = await load();             // browsers, Node.js, Deno, edge workers
+m.hyp(3, 4);                        // 5
+```
+
+The same functions as `--lib` (Int, Float and Bool parameters and results), through LLVM's wasm32 target and
+`wasm-ld`. Int results within 2^53 come back as JavaScript numbers, larger ones as BigInt; an error inside throws a
+RangeError that says what happened. The three-function example is 360 bytes of WebAssembly.
+
 ## PyTorch
 
 ```apsi

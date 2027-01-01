@@ -308,6 +308,8 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `apsi build --wasm FILE`: the file's Int / Float / Bool functions as a WebAssembly module with an ES-module
+  loader for browsers, Node.js, Deno and edge workers (run in Node.js here; needs wasm-ld).
 - `apsi iso FOLDER -o disk.iso [--boot IMG]`: ISO 9660 + Joliet images with an optional El Torito boot entry, and
   `--list` to read one. Not booted in a VM here (no QEMU); USB writing is left to the system's tools.
 - `apsi shader FILE`: each GPU function's instruction profile (arithmetic, transcendental, texture, memory,
