@@ -1650,6 +1650,17 @@ class Gen:
             self.b.call(f, [self.int_cast(self.expr(a[1]), I64, True)] +
                         [self.b.bitcast(self.expr(x), P8) for x in a[2:4]])
             return ir.Constant(I32, 0)
+        if name in ("__builtin_anx_movsb", "__builtin_anx_stosb"):   # (ANX x64: rep movsb / rep stosb)
+            k = name[-5:]
+            f = intr(f"llvm.anx.{k}", VOID, [P8, I64, I64])
+            second = self.b.ptrtoint(self.expr(a[1]), I64) if k == "movsb" else self.int_cast(self.expr(a[1]), I64, False)
+            self.b.call(f, [self.b.bitcast(self.expr(a[0]), P8), second, self.int_cast(self.expr(a[2]), I64, False)])
+            return ir.Constant(I32, 0)
+        if name == "__builtin_anx_syscall":                      # (ANX x64, Linux: the kernel called directly,
+            f = intr("llvm.anx.syscall", I64, [I64] * 7)         # number and up to six words; no C library)
+            args = [self.int_cast(self.expr(x), I64, True) for x in a[:7]]
+            args += [ir.Constant(I64, 0)] * (7 - len(args))
+            return self.b.call(f, args)
         if name == "__builtin_anx_cpuid":                        # (ANX x64 only: cpuid into four words)
             f = intr("llvm.anx.cpuid", VOID, [I32, I32, P8])
             self.b.call(f, [self.int_cast(self.expr(a[0]), I32, False), self.int_cast(self.expr(a[1]), I32, False),
@@ -1673,6 +1684,9 @@ class Gen:
         if name == "__builtin_anx_pause":                       # (ANX x64: the spin-wait hint)
             self.b.call(intr("llvm.anx.pause", VOID, []), [])
             return ir.Constant(I32, 0)
+        if name == "__builtin_anx_readfs":                       # (ANX x64, Linux: a word at fs:[offset])
+            f = intr("llvm.anx.readfs", I64, [I32])
+            return self.b.call(f, [self.int_cast(self.expr(a[0]), I32, False)])
         if name == "__builtin_anx_readgs":                       # (ANX x64 only: a word at gs:[offset])
             f = intr("llvm.anx.readgs", I64, [I32])
             return self.b.call(f, [self.int_cast(self.expr(a[0]), I32, False)])

@@ -487,15 +487,8 @@ def _build(path, out, opt, keep_c, target, perms):
                 return out
             except AB.AnxUnsupported as e:
                 why = str(e)
-        if os.environ.get("APSI_BACKEND"):              # ANX asked for by name: no other compiler instead
-            shutil.rmtree(work, ignore_errors=True)
-            raise NativeError(f"ANX cannot build this: {why}")
-        try:
-            find_cc()
-        except NativeError:
-            shutil.rmtree(work, ignore_errors=True)
-            raise NativeError(f"ANX cannot build this: {why} (and there is no C compiler to use instead)")
-        LAST_REPORT.append((f"ANX: {why[:300]}; the C compiler instead", "note", 0.0))
+        shutil.rmtree(work, ignore_errors=True)         # (Apsi's own tools, or nothing: no other compiler instead)
+        raise NativeError(f"ANX cannot build this: {why}")
     cc = find_cc()
     cross_gcc = None
     if target and not os.environ.get("APSI_CC"):

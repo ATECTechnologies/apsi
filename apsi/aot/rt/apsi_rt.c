@@ -207,6 +207,22 @@ static void gc_report(void) { fprintf(stderr, "[apsi gc] %ld collections (%ld mi
    the last one, so the total work stays in proportion to what the program allocates. APSI_GC_VERIFY=1 checks every
    minor collection against a full walk (a missing barrier is reported, with the kind of object that lacked it). */
 static AObj *a_old = NULL; static size_t old_n = 0, old_n_major = 0;
+/* the old objects' bytes too (a tensor's buffer with it): a few big objects that die old start a major collection
+   as surely as a million small ones */
+static size_t old_bytes = 0, old_bytes_major = 0;
+size_t a_tensor_bytes(AObj *o);
+static size_t obj_bytes(AObj *o) {
+    size_t b = o->pool ? (size_t)o->pool * 16 : 64;
+    switch (o->kind) {
+    case O_STR: case O_BYTES: if (!o->pool) b = sizeof(AStr) + (size_t)((AStr *)o)->len; break;
+    case O_LIST: case O_TUPLE: b += sizeof(AV) * (size_t)((AList *)o)->cap; break;
+    case O_DICT: case O_SET: { ADict *d = (ADict *)o; if (d->e != d->ie) b += sizeof(ADEnt) * (size_t)d->cap; break; }
+    case O_INST: { ADict *d = ((AInst *)o)->attrs; if (d && d->owner == o && d->e != d->ie) b += sizeof(ADEnt) * (size_t)d->cap; break; }
+    case O_TENSOR: b += a_tensor_bytes(o); break;
+    default: break;
+    }
+    return b;
+}
 static AObj **rem_set = NULL; static size_t rem_n = 0, rem_cap = 0;
 static AObj **sticky_set = NULL; static size_t st_n = 0, st_cap = 0;
 static int gc_verify = -1;
@@ -287,7 +303,7 @@ void a_tensor_each(AObj *o, void (*f)(AV));
 static void gen_each(struct AGen *g, AVisit f);
 static void gen_callers_each(AVisit f);
 static void promote(AObj *o) {
-    o->mark = (uint8_t)(1 | (o->mark & 8)); o->gcnext = a_old; a_old = o; old_n++;
+    o->mark = (uint8_t)(1 | (o->mark & 8)); o->gcnext = a_old; a_old = o; old_n++; old_bytes += obj_bytes(o);
     if (a_major_on) a_shade(o);                       /* (promoted while the old objects are being marked: live) */
     if (sticky_kind(o->kind)) push_obj(&sticky_set, &st_n, &st_cap, o);
 }
@@ -340,10 +356,10 @@ static void a_collect_major(void) {
         AObj *t = a_old; while (t->gcnext) t = t->gcnext;
         t->gcnext = a_objects; a_objects = a_old; a_old = NULL;
     }
-    old_n = 0;
+    old_n = 0; old_bytes = 0;
     mark_roots();
     sweep_young();
-    old_n_major = old_n; gc_major++;
+    old_n_major = old_n; old_bytes_major = old_bytes; gc_major++;
 }
 static void shade_children(AObj *o) {
     if (o->kind == O_GEN) gen_each((struct AGen *)o, shade_v);
@@ -370,7 +386,8 @@ static void major_finish(void) {
     /* the final step, with the young generation just swept (every object is old now): the roots and the objects
        written without a barrier once more, then what that reaches; every old object not reached is garbage */
     shade_roots();
-    for (size_t i = 0; i < st_n; i++) a_shade(sticky_set[i]), shade_children(sticky_set[i]);
+    for (size_t i = 0; i < st_n; i++)                  /* a marked one (only: the others are garbage) may have been */
+        if (sticky_set[i]->mark & 8) shade_children(sticky_set[i]);   /* given new values since its scan */
     drain_gray((size_t)-1);
     if (gc_verify) {                                   /* everything reachable must be marked now */
         vf_n = 0; long bad = 0;
@@ -391,22 +408,23 @@ static void major_finish(void) {
         free(seen);
         if (bad) { fprintf(stderr, "[apsi gc verify] %ld live objects missed\n", bad); abort(); }
     }
-    AObj *o = a_old; a_old = NULL; old_n = 0; st_n = 0;
+    AObj *o = a_old; a_old = NULL; old_n = 0; old_bytes = 0; st_n = 0;
     while (o) {
         AObj *nx = o->gcnext;
         if (o->mark & 8) {
-            o->mark = 1; o->gcnext = a_old; a_old = o; old_n++;
+            o->mark = 1; o->gcnext = a_old; a_old = o; old_n++; old_bytes += obj_bytes(o);
             if (sticky_kind(o->kind)) push_obj(&sticky_set, &st_n, &st_cap, o);
         } else free_obj(o);
         o = nx;
     }
-    a_major_on = 0; old_n_major = old_n; gc_major++;
+    a_major_on = 0; old_n_major = old_n; old_bytes_major = old_bytes; gc_major++;
 }
 static void a_collect(void) {
     if (gc_stats < 0) { const char *e = getenv("APSI_GC_STATS"); gc_stats = e && *e && *e != '0'; if (gc_stats) atexit(gc_report); }
     if (gc_verify < 0) { const char *e = getenv("APSI_GC_VERIFY"); gc_verify = e && *e && *e != '0'; }
     double gc_t0 = gc_stats ? gc_now_s() : 0;
-    if (!a_major_on && old_n > 2 * old_n_major + 1000000) {   /* the old objects doubled (and a million more): */
+    if (!a_major_on && (old_n > 2 * old_n_major + 1000000 ||   /* the old objects doubled (and a million more), */
+                        old_bytes > 2 * old_bytes_major + 16 * a_threshold)) {   /* or their bytes did (and 16 nurseries more): */
         a_major_on = 1;                                      /* their marking starts, in steps from now on */
         shade_roots();
     }
@@ -1897,7 +1915,7 @@ static AV qty_builtin(ABuiltin *f, int n, AV *a, ADict *kw) {
     if ((!strcmp(nm, "stack") || !strcmp(nm, "concat") || !strcmp(nm, "tensor")) && n >= 1 && (a_is(a[0], O_LIST) || a_is(a[0], O_TUPLE))) {
         AList *l = LIST(a[0]); if (!l->len || !a_is(l->v[0], O_QTY)) return A_NONE;
         int sp = a_ntmp; AV vals = a_list(l->len, l->v); A_PUSH(vals);
-        for (int64_t i = 0; i < l->len; i++) { same_or_fail(l->v[0], l->v[i], "join"); LIST(vals)->v[i] = qval(l->v[i]); }
+        for (int64_t i = 0; i < l->len; i++) { same_or_fail(l->v[0], l->v[i], "join"); { AV a_wv_ = qval(l->v[i]); A_WB(LIST(vals), a_wv_); LIST(vals)->v[i] = a_wv_; } }
         AV args[8]; args[0] = vals; for (int i = 1; i < n && i < 8; i++) args[i] = a[i];
         AV r = f->fn(n, args, kw, f->self); A_PUSH(r);
         r = a_qty_make(r, QTY(l->v[0])->dim); a_ntmp = sp; return r;
@@ -3659,7 +3677,7 @@ BA_READ(m_bytes_count) BA_READ(m_bytes_index) BA_MAKE(m_bytes_join) BA_MAKE(m_by
 BA_MAKE(m_bytes_upper) BA_MAKE(m_bytes_lower)
 static A_CC AV m_bytes_split_ba(int n, AV *a, ADict *kw, AV s) {
     AV r = m_bytes_split(n, a, kw, ba_bytes(s)); int sp = a_ntmp; A_PUSH(r);
-    for (int64_t i = 0; i < LIST(r)->len; i++) LIST(r)->v[i] = ba_from(LIST(r)->v[i]);
+    for (int64_t i = 0; i < LIST(r)->len; i++) { AV a_wv_ = ba_from(LIST(r)->v[i]); A_WB(LIST(r), a_wv_); LIST(r)->v[i] = a_wv_; }
     a_ntmp = sp; return r;
 }
 static int ba_byte(AV v) {
@@ -4114,7 +4132,7 @@ static void sort_list(AList *l, AV key, int rev) {
     int sp = a_ntmp; A_PUSH(a_obj(l));
     AList *keys = new_list(n, O_LIST); A_PUSH(a_obj(keys));     /* keys survive the key calls */
     for (int64_t i = 0; i < n; i++) keys->v[i] = A_NONE;
-    for (int64_t i = 0; i < n; i++) keys->v[i] = key.t == T_NONE ? l->v[i] : a_call(key, 1, &l->v[i], NULL);
+    for (int64_t i = 0; i < n; i++) { AV a_wv_ = key.t == T_NONE ? l->v[i] : a_call(key, 1, &l->v[i], NULL); A_WB(keys, a_wv_); keys->v[i] = a_wv_; }
     AV *tk = (AV *)xmalloc(sizeof(AV) * (size_t)(n ? n : 1)), *tv = (AV *)xmalloc(sizeof(AV) * (size_t)(n ? n : 1));
     AV sk = sort_keyfn; int sr = sort_rev; sort_keyfn = key; sort_rev = rev;
     int kind = typed_kind(keys->v, n);
@@ -4602,7 +4620,7 @@ static A_CC AV b_sum(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0]))
 static A_CC AV b_sorted(int n, AV *a, ADict *kw, AV self) { (void)n; (void)self; AV l = collect(a[0]); sort_list(LIST(l), kwarg(kw, "key", A_NONE), a_truthy(kwarg(kw, "reverse", a_bool(0)))); return l; }
 static A_CC AV b_reversed(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; AV l = (a_is(a[0], O_LIST) || a_is(a[0], O_TUPLE)) ? a[0] : collect(a[0]); AV it = new_iter(IT_REV, l); ((AIter *)it.o)->pos = LIST(l)->len - 1; return it; }
 static A_CC AV b_enumerate(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV src = a_iter(a[0]); AV it = new_iter(IT_ENUM, a[0]); ((AIter *)it.o)->aux = src; AV st; ((AIter *)it.o)->pos = n > 1 ? a[1].i : (kw && a_dict_get(kw, a_str("start"), &st) && st.t == T_INT) ? st.i : 0; return it; }
-static A_CC AV b_zip(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AList *its = new_list(n, O_LIST); int sp = a_ntmp; A_PUSH(a_obj(its)); for (int i = 0; i < n; i++) its->v[i] = A_NONE; for (int i = 0; i < n; i++) its->v[i] = a_iter(a[i]); a_ntmp = sp; AV it = new_iter(IT_ZIP, A_NONE); ((AIter *)it.o)->aux = a_obj(its); return it; }
+static A_CC AV b_zip(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AList *its = new_list(n, O_LIST); int sp = a_ntmp; A_PUSH(a_obj(its)); for (int i = 0; i < n; i++) its->v[i] = A_NONE; for (int i = 0; i < n; i++) { AV a_wv_ = a_iter(a[i]); A_WB(its, a_wv_); its->v[i] = a_wv_; } a_ntmp = sp; AV it = new_iter(IT_ZIP, A_NONE); ((AIter *)it.o)->aux = a_obj(its); return it; }
 static A_CC AV b_zip(int n, AV *a, ADict *kw, AV self);
 static A_CC AV b_map(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self;
     if (n > 2) { int sp = a_ntmp; AV z = b_zip(n - 1, a + 1, NULL, A_NONE); A_PUSH(z); AV it = new_iter(IT_SMAP, a[0]); ((AIter *)it.o)->aux = z; a_ntmp = sp; return it; }

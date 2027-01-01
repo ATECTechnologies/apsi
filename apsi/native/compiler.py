@@ -30,13 +30,10 @@ from ..errors import UnitError, TypeCheckError
 from ..units import Quantity, DIMLESS, DIM_NAMES, dim_name
 from .engine import NCHUNKS
 
-try:
-    import llvmlite.ir as ir
-except ImportError:                                    # pragma: no cover - the copy in apsi/_vendor (pure Python):
-    try:                                               # builds then make objects with clang (aot/llvm_native.py)
-        from .._vendor import llvmlite_ir as ir
-    except ImportError:
-        ir = None
+try:                                                   # the IR builder Apsi carries (pure Python; ANX x64 reads it)
+    from .._vendor import llvmlite_ir as ir
+except ImportError:                                    # pragma: no cover
+    ir = None
 
 
 class Unsupported(Exception):
@@ -234,12 +231,12 @@ class ModuleCtx:
     def declare_fn(self, s):
         if s.fn is not None:
             return s.fn
-        params = []
-        for a in s.args:
-            params.append(lltype(a.t))
-        params = [lltype(a.t) for a in s.args] + [i1t() for a in s.args if a.npv is DYN]
-        fnty = ir.FunctionType(ret_ll(s), params)
+        params = [pt for a in s.args for pt, _ in _flat(lltype(a.t))] + [i1t() for a in s.args if a.npv is DYN]
+        rt = ret_ll(s)
+        sret = ret_in_memory(rt)
+        fnty = ir.FunctionType(ir.VoidType() if sret else rt, ([rt.as_pointer()] if sret else []) + params)
         s.fn = ir.Function(self.module, fnty, name=s.name)
+        s.fn._apsi_sret = rt if sret else None
         s.fn.linkage = "internal"
         s.fn.attributes.add("nounwind")
         return s.fn
@@ -442,6 +439,56 @@ def arr_ll(e, nd):
                                  ir.ArrayType(i64t(), nd)])
 
 
+def _flat(t, path=()):
+    """an IR type's scalar parts, with their index paths (a struct or array: its elements, recursively)"""
+    tn = type(t).__name__
+    if tn in ("LiteralStructType", "IdentifiedStructType"):
+        out = []
+        for k, el in enumerate(t.elements):
+            out += _flat(el, path + (k,))
+        return out
+    if tn == "ArrayType":
+        out = []
+        for k in range(t.count):
+            out += _flat(t.element, path + (k,))
+        return out
+    return [(t, path)]
+
+
+def ret_in_memory(t):
+    """a result ANX x64 returns through a pointer: an aggregate larger than two registers' worth (the C rule)"""
+    tn = type(t).__name__
+    if tn not in ("LiteralStructType", "IdentifiedStructType", "ArrayType"):
+        return False
+    if tn == "LiteralStructType" and len(t.elements) <= 2 and \
+            all(type(e).__name__ not in ("LiteralStructType", "IdentifiedStructType", "ArrayType") for e in t.elements):
+        return False
+    return True
+
+
+def call_spec(bd, fn, vals, entry_b=None):
+    """a call of one of the module's functions: aggregates as scalars; a large result through a pointer"""
+    args = flat_values(bd, vals)
+    if getattr(fn, "_apsi_sret", None) is not None:
+        rt = fn._apsi_sret
+        slot = (entry_b or bd).alloca(rt)
+        bd.call(fn, [slot] + args)
+        return bd.load(slot)
+    return bd.call(fn, args)
+
+
+def flat_values(bd, vals):
+    """call arguments with every aggregate as its scalars (how the module's own functions take them)"""
+    out = []
+    for v in vals:
+        parts = _flat(v.type)
+        if len(parts) == 1 and parts[0][1] == ():
+            out.append(v)
+        else:
+            out += [bd.extract_value(v, list(path)) for _, path in parts]
+    return out
+
+
 def lltype(t):
     if t == I64:
         return i64t()
@@ -615,14 +662,25 @@ class FnEmitter:
             fn.attributes.add("nounwind")
             self.f = new_frame(fn)
         self.scopes = [{}]
-        nflag = len(s.args)
+        first = 1 if (not self.dry and getattr(s.fn, "_apsi_sret", None) is not None) else 0
+        nflag = first + sum(len(_flat(lltype(a.t))) for a in s.args)
+        pos = first
         for i, (p, a) in enumerate(zip(fd.params, s.args)):
             key = ("param", i)
             self._set_slot(key, a.t, a.d, p, a.npv)
             self.scopes[-1][p.name] = key
+            parts = _flat(lltype(a.t))
             if not self.dry:
                 ptr = self._alloca(key)
-                self.f.b.store(s.fn.args[i], ptr)
+                if len(parts) == 1 and parts[0][1] == ():
+                    v = s.fn.args[pos]
+                else:                                   # (an aggregate comes as its scalars: put back together)
+                    v = ir.Constant(lltype(a.t), ir.Undefined)
+                    for k, (_, path) in enumerate(parts):
+                        v = self.f.b.insert_value(v, s.fn.args[pos + k], list(path))
+                self.f.b.store(v, ptr)
+            pos += len(parts)
+            if not self.dry:
                 if a.npv is DYN:
                     self.store_np(key, s.fn.args[nflag])
                     nflag += 1
@@ -1108,11 +1166,20 @@ class FnEmitter:
             if it is not None:
                 self.free_arena(it, keep)
         self.free_arena(self.f.arena, keep)
+        sret = getattr(self.f.fn, "_apsi_sret", None) is not None
         if sp.ret.npv is DYN:                       # the result's origin travels with it
             st = ir.Constant(ret_ll(sp), ir.Undefined)
             st = bd.insert_value(st, v.v, 0)
             st = bd.insert_value(st, self.np_i1(npv if npv is not DYN else False), 1)
-            bd.ret(st)
+            if sret:
+                bd.store(st, self.f.fn.args[0])
+                bd.ret_void()
+            else:
+                bd.ret(st)
+            return
+        if sret:                                    # (a large aggregate: through the caller's pointer)
+            bd.store(v.v, self.f.fn.args[0])
+            bd.ret_void()
             return
         bd.ret(v.v)
 
@@ -2925,9 +2992,8 @@ class FnEmitter:
         if npv is not None:
             self.check(bd.fcmp_unordered("!=", b.v, z), E_ZERODIV, node)
         sfx = "f64" if t == F64 else "f32"
-        # `frem` is C's fmod with IEEE semantics fixed by the IR (NaN in -> NaN out); a call to the libm function
-        # lets the optimiser assume things about NaN arguments that are not true for Python/NumPy values
-        mod = bd.frem(a.v, b.v)
+        # C's fmod (Apsi's C library: exact), NaN in -> NaN out
+        mod = bd.call(self.mc.decl("fmod" if t == F64 else "fmodf", ft, [ft, ft]), [a.v, b.v])
         if op == "%":
             # CPython tests `if (mod)`: NaN counts as true, hence the unordered comparisons
             fix = bd.and_(bd.fcmp_unordered("!=", mod, z),
@@ -3204,7 +3270,7 @@ class FnEmitter:
         bd = self.f.b
         fn = self.mc.declare_fn(spec)
         flags = [a.npv for a, ta in zip(args, targs) if ta.npv is DYN]
-        r = bd.call(fn, [a.v for a in args] + flags)
+        r = call_spec(bd, fn, [a.v for a in args] + flags, self.f.entry_b)
         if spec.may_fail:
             self.check_err_flag()
         if spec.ret.t == NONE:
@@ -3438,7 +3504,7 @@ class FnEmitter:
         if not self.fast:
             self.check(bd.fcmp_unordered("!=", b.v, ir.Constant(lltype(F64), 0.0)), E_ZERODIV, e)
         if name == "rem":
-            return Val(F64, bd.frem(a.v, b.v), d)
+            return Val(F64, bd.call(self.mc.decl("fmod", lltype(F64), [lltype(F64), lltype(F64)]), [a.v, b.v]), d)
         tr = self.mc.decl("llvm.trunc.f64", lltype(F64), [lltype(F64)])
         return Val(F64, bd.call(tr, [bd.fdiv(a.v, b.v)]), d)
 

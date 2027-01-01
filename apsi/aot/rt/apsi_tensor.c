@@ -1060,7 +1060,7 @@ static AV t_concat(AV items, int ax, int stack) {
     for (int64_t i = 0; i < l->len; i++) if (on_dev(l->v[i])) any = 1;
     if (!any) return t_concat_host(items, ax, stack);
     int sp = a_ntmp; AV hs = a_list(l->len, l->v); A_PUSH(hs);
-    for (int64_t i = 0; i < l->len; i++) ((AList *)hs.o)->v[i] = to_host(l->v[i]);
+    for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = to_host(l->v[i]); A_WB(hs.o, a_wv_); ((AList *)hs.o)->v[i] = a_wv_; }
     AV r = t_concat_host(hs, ax, stack); A_PUSH(r); r = to_dev(r); a_ntmp = sp; return r;
 }
 static AV t_concat_host(AV items, int ax, int stack) {
@@ -1070,7 +1070,7 @@ static AV t_concat_host(AV items, int ax, int stack) {
     AList *ts = (AList *)a_list(l->len, l->v).o; A_PUSH(a_obj(ts));
     int dt = DT_BOOL;
     for (int64_t i = 0; i < l->len; i++) {
-        ts->v[i] = as_tensor(l->v[i]);
+        { AV a_wv_ = as_tensor(l->v[i]); A_WB(ts, a_wv_); ts->v[i] = a_wv_; }
         int d = TT(ts->v[i])->dt;
         if (d == DT_F64 || (d == DT_F32 && dt != DT_F64)) dt = d; else if (d == DT_I64 && dt == DT_BOOL) dt = d;
     }
@@ -1213,7 +1213,7 @@ static AV host_index(AV index) {
         for (int64_t i = 0; i < l->len; i++) if (on_dev(l->v[i])) any = 1;
         if (!any) return index;
         AV out = a_tuple(l->len, l->v); int sp = a_ntmp; A_PUSH(out);
-        for (int64_t i = 0; i < l->len; i++) ((AList *)out.o)->v[i] = to_host(l->v[i]);
+        for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = to_host(l->v[i]); A_WB(out.o, a_wv_); ((AList *)out.o)->v[i] = a_wv_; }
         a_ntmp = sp; return out;
     }
     return index;
@@ -2331,11 +2331,11 @@ static AV join(int n, AV *a, ADict *kw, int stack) {
     for (int64_t i = 0; i < l->len; i++) if (is_n(l->v[i])) { if (L >= 0 && lvl_of(l->v[i]) != L) mixed = 1; if (lvl_of(l->v[i]) > L) L = lvl_of(l->v[i]); }
     if (mixed) {
         AV lifted = a_list(l->len, l->v); A_PUSH(lifted);
-        for (int64_t i = 0; i < l->len; i++) ((AList *)lifted.o)->v[i] = lift(l->v[i], L);
+        for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = lift(l->v[i], L); A_WB(lifted.o, a_wv_); ((AList *)lifted.o)->v[i] = a_wv_; }
         items = lifted; l = (AList *)items.o;
     }
     AV vals = a_list(l->len, l->v); A_PUSH(vals);
-    for (int64_t i = 0; i < l->len; i++) ((AList *)vals.o)->v[i] = val_of(l->v[i]);
+    for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = val_of(l->v[i]); A_WB(vals.o, a_wv_); ((AList *)vals.o)->v[i] = a_wv_; }
     AV v = join(2, (AV[]){vals, a_int(axi)}, NULL, stack); A_PUSH(v);
     AV keep = a_list(l->len, l->v); A_PUSH(keep);
     AV r = node_new(v, stack ? N_STACK : N_CONCAT, keep, A_NONE, a_int(axi)); a_ntmp = sp; return r;
@@ -2668,7 +2668,7 @@ static AV wrap_tree(AV v, AList *leaves) {           /* every number and tensor 
     if (a_is(v, O_LIST) || a_is(v, O_TUPLE)) {
         AList *l = (AList *)v.o; AV out = a_obj(v.o->kind == O_LIST ? (AList *)a_list(l->len, l->v).o : (AList *)a_tuple(l->len, l->v).o);
         int sp = a_ntmp; A_PUSH(out);
-        for (int64_t i = 0; i < l->len; i++) ((AList *)out.o)->v[i] = wrap_tree(l->v[i], leaves);
+        for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = wrap_tree(l->v[i], leaves); A_WB(out.o, a_wv_); ((AList *)out.o)->v[i] = a_wv_; }
         a_ntmp = sp; return out;
     }
     if (a_is(v, O_DICT)) {
@@ -2697,7 +2697,7 @@ static AV grads_tree(AV v) {                         /* the same structure, with
     if (a_is(v, O_LIST) || a_is(v, O_TUPLE)) {
         AList *l = (AList *)v.o; AV out = v.o->kind == O_LIST ? a_list(l->len, l->v) : a_tuple(l->len, l->v);
         int sp = a_ntmp; A_PUSH(out);
-        for (int64_t i = 0; i < l->len; i++) ((AList *)out.o)->v[i] = grads_tree(l->v[i]);
+        for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = grads_tree(l->v[i]); A_WB(out.o, a_wv_); ((AList *)out.o)->v[i] = a_wv_; }
         a_ntmp = sp; return out;
     }
     if (a_is(v, O_DICT)) {
@@ -2792,7 +2792,7 @@ static AV tree_map_rec(AV f, int k, AV *trees) {
                             a_is(trees[j], O_LIST) || a_is(trees[j], O_TUPLE) ? "a list of another length" : "something that is not a list");
                 sub[j] = ((AList *)trees[j].o)->v[i];
             }
-            ((AList *)out.o)->v[i] = tree_map_rec(f, k, sub);
+            { AV a_wv_ = tree_map_rec(f, k, sub); A_WB(out.o, a_wv_); ((AList *)out.o)->v[i] = a_wv_; }
         }
         a_ntmp = sp; return out;
     }
@@ -3504,6 +3504,11 @@ void a_tensor_mark(AObj *o) {
 void a_tensor_each(AObj *o, void (*f)(AV)) {       /* its references, for the incremental old-object marking */
     if (o->kind == O_TENSOR) { if (((ATensor *)o)->base) f(a_obj(((ATensor *)o)->base)); return; }
     if (o->kind == O_NODE) { ANode *n = (ANode *)o; f(n->val); f(n->a); f(n->b); f(n->x); f(n->grad); }
+}
+size_t a_tensor_bytes(AObj *o) {   /* the host memory its own buffer holds (none when it shares one, or maps a file) */
+    ATensor *t = (ATensor *)o;
+    if (o->kind != O_TENSOR || t->base || t->dev || t->pad == 2) return 0;
+    return (size_t)t->n * (size_t)dt_size[t->dt];
 }
 void a_tensor_free(AObj *o) { if (o->kind == O_TENSOR) tfree(o); }
 void a_tensor_init(void) { a_tensor_random = t_random; (void)tmark; }

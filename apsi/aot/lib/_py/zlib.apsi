@@ -1,5 +1,5 @@
-# Python's zlib for native programs: the system's zlib when there is one (the same bytes as Python), else Apsi's
-# own deflate and inflate (rt/apsi_zlib.c)
+# Python's zlib for native programs: Apsi's
+# own deflate and inflate (rt/apsi_zlib.c), on every system
 let MAX_WBITS = 15
 let DEFLATED = 8
 let DEF_MEM_LEVEL = 8

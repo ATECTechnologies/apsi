@@ -322,6 +322,9 @@ class NativeFunction:
                 STATS["fallbacks"] += 1
                 msg = str(e) if isinstance(e, (Unsupported, _eng.NativeUnavailable)) else \
                     f"internal compiler error: {type(e).__name__}: {e}"
+                if os.environ.get("APSI_NATIVE_TRACEBACK"):
+                    import traceback
+                    traceback.print_exc()
                 if self.options.get("strict"):
                     err = RuntimeErr(f"@native(strict): {self.name}() cannot be compiled: {msg}",
                                      getattr(e, "line", None), getattr(e, "col", None))
@@ -423,7 +426,7 @@ class Specialization:
     def __init__(self, nf, full_key):
         from . import compiler as C
         if C.ir is None:
-            raise _eng.NativeUnavailable("the native compiler needs llvmlite (pip install llvmlite)")
+            raise _eng.NativeUnavailable("the native compiler's IR builder is missing")
         eng = _eng.engine()
         opts = dict(nf.options)
         self.nf = nf
@@ -460,10 +463,10 @@ class Specialization:
         with _compile_lock:
             prior = _LOADED.get(tag)
             if prior is None:
-                names = [f"apsi_entry_{tag}"] + ([f"apsi_direct_{tag}"] if self.direct_types else [])
-                addrs = eng.compile(text, names)
-                gtab = eng.ee.get_global_value_address(f"apsi_gtab_{tag}")
-                sites = eng.ee.get_global_value_address(f"apsi_sites_{tag}")
+                names = ["apsi_entry_HASH"] + (["apsi_direct_HASH"] if self.direct_types else [])
+                got = eng.load_module(mc.module, text, names, ["apsi_gtab_HASH", "apsi_sites_HASH"])
+                addrs = {n.replace("HASH", tag): a for n, a in got.items()}
+                gtab, sites = addrs[f"apsi_gtab_{tag}"], addrs[f"apsi_sites_{tag}"]
                 base = len(_eng.PRINT_SITES)
                 for items, sep, end, res in mc.print_sites:
                     _eng.PRINT_SITES.append(_make_printer(items, sep, end, res))
@@ -503,7 +506,7 @@ class Specialization:
             pos[0] += 1
             return b.load(p)
         vals = [_unpack(b, t, slot, C) for t, _ in self.arg_layout]
-        r = b.call(root.fn, vals)
+        r = C.call_spec(b, root.fn, vals)
         if root.ret.t != C.NONE:
             out = [0]
 
@@ -568,7 +571,7 @@ class Specialization:
                 vals.append(st)
             else:
                 vals.append(arg)
-        r = b.call(root.fn, vals)
+        r = C.call_spec(b, root.fn, vals)
         if rt == C.NONE:
             b.ret_void()
         elif rt == C.BOOL:

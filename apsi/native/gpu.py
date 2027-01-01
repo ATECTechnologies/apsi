@@ -562,7 +562,7 @@ def build_kernel(gf, key):
         return b.load(p, align=8)
     from . import _unpack
     vals = [_unpack(b, t, slot, C) for t, _ in [(a.t, a.d) for a in targs]]
-    b.call(root.fn, vals)
+    C.call_spec(b, root.fn, vals)
     b.ret_void()
     mc.seal()
     text, math_used = _gpu_math_names(str(mc.module))

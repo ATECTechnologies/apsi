@@ -725,7 +725,8 @@ _CFUN = {"pow": "pow", "exp": "exp", "log": "log", "log10": "log10", "log2": "lo
          "nearbyint": "nearbyint", "minnum": "fmin", "maxnum": "fmax", "fma": "fma", "exp2": "exp2",
          "copysign": "copysign", "tan": "tan", "atan": "atan", "atan2": "atan2", "tanh": "tanh", "sinh": "sinh",
          "cosh": "cosh", "asin": "asin", "acos": "acos", "expm1": "expm1", "log1p": "log1p", "cbrt": "cbrt",
-         "hypot": "hypot", "fmod": "fmod", "erf": "erf", "erfc": "erfc"}
+         "hypot": "hypot", "fmod": "fmod", "erf": "erf", "erfc": "erfc", "roundeven": "rint",
+         "minimum": "fminimum", "maximum": "fmaximum"}
 
 
 # -------------------------------------------------------------------------------------------------- functions
@@ -4317,7 +4318,7 @@ class FnGen:
                     mem.append((o, x, 16))
                 continue
             if not (_is_fp(x.type) or _scalar_int(x.type)):
-                raise Unsupported("a C call with a struct argument")
+                raise Unsupported(f"a C call with a struct argument ({name or 'a pointer'}: {x.type})")
             if self.win:
                 if k >= 4:
                     stack.append((32 + 8 * (k - 4), x))
@@ -5909,11 +5910,36 @@ class FnGen:
             return self.vector_mem(name, args)
         if base == "anx" and name == "llvm.anx.sha256":
             return self.sha256_kernel(ins, args)
+        if base == "anx" and name in ("llvm.anx.movsb", "llvm.anx.stosb"):   # rdi, rsi (or al), rcx
+            self.int_into(RDI, args[0])
+            if name.endswith("movsb"):
+                self.int_into(RSI, args[1])
+            else:
+                self.int_into(RAX, args[1])
+            self.int_into(RCX, args[2])
+            if a.pending is not None:
+                a.flush()
+            a.e(0xF3, 0xA4) if name.endswith("movsb") else a.e(0xF3, 0xAA)
+            return
+        if base == "anx" and name == "llvm.anx.syscall":      # rax = number; rdi rsi rdx r10 r8 r9 (the
+            for r, v in zip((RDI, RSI, RDX, 10, 8, 9), args[1:7]):   # kernel's order); rcx and r11 are lost
+                self.int_into(r, v)
+            self.int_into(RAX, args[0])
+            if a.pending is not None:
+                a.flush()
+            a.e(0x0F, 0x05)                                   # syscall
+            return self.put_int(ins)
         if base == "anx" and name == "llvm.anx.pause":
             if a.pending is not None:
                 a.flush()
             a.b.extend([0xF3, 0x90])                          # pause
             return
+        if base == "anx" and name == "llvm.anx.readfs":
+            off = int(args[0].constant)
+            if a.pending is not None:
+                a.flush()
+            a.b.extend([0x64, 0x48, 0x8B, 0x04, 0x25]); a.b.extend(struct.pack("<i", off))   # mov rax, fs:[off]
+            return self.put_int(ins)
         if base == "anx" and name == "llvm.anx.readgs":
             off = int(args[0].constant)
             if a.pending is not None:

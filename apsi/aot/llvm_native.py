@@ -1,8 +1,8 @@
 """@native functions in programs built with Apsi's own runtime: typed machine code, as under the Python host.
 
-The native compiler of the host (apsi/native/compiler.py: checked Apsi AST -> typed LLVM IR) is run at build time on
-each top-level @native function whose parameters are all annotated Int, Float or Bool; llvmlite turns the IR into
-an object file that is linked into the program. The program calls it directly with unboxed numbers when the
+The native compiler of the host (apsi/native/compiler.py: checked Apsi AST -> typed IR) is run at build time on
+each top-level @native function whose parameters are all annotated Int, Float or Bool; ANX (Apsi's own back end)
+turns the IR into an object file that is linked into the program. The program calls it directly with unboxed numbers when the
 arguments have those types, and runs the ordinary compiled body otherwise, so @native never changes what a
 program does. Functions the native compiler does not take (it says why under `apsi run --python`) keep the
 ordinary body: this file only makes them faster.
@@ -408,7 +408,6 @@ def _compile_function(fd, cache_dir, auto=False, table=None, guess=None, par=Non
     try:
         from ..native import compiler as C
         from ..native.lower import lower
-        from ..native import engine as E  # noqa: F401 - loads llvmlite into the compiler (C.ir)
         from ..units import DIMLESS
         if C.ir is None:
             return None
@@ -556,40 +555,11 @@ def error_codes():
             C.E_CONVERT: "cannot convert NaN or infinity (or a too large number) to Int"}
 
 
-def _clang():
-    """The C compiler apsi build uses, when it is clang (it reads LLVM IR): the object maker without llvmlite."""
-    from .build import find_cc
-    import subprocess
-    try:
-        cc = find_cc()
-    except Exception:                            # noqa: BLE001
-        return None
-    if cc.lower().endswith("cl.exe"):
-        return None
-    try:
-        v = subprocess.run([cc, "--version"], capture_output=True, text=True, timeout=30).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return (cc, v.splitlines()[0] if v else "") if "clang" in v.lower() else None
-
-
 def backend_choice():
-    """The back end that makes machine code: APSI_NATIVE_OBJ, else apsi.toml [build] backend, else ANX (Apsi Native
-    eXecution, Apsi's own; named "anx", or "apsi" as before; on x86-64). "llvm" (llvmlite's LLVM, then clang) and "clang" are the second choice a user can pick; on other
-    processors (ARM) LLVM is used, as Apsi's own back end makes x86-64 code only."""
-    w = os.environ.get("APSI_NATIVE_OBJ", "").strip().lower()
-    if not w:
-        try:
-            from ..project import load_project
-            _root, cfg = load_project()
-            w = str(((cfg or {}).get("build", {}) if isinstance(cfg, dict) else {}).get("backend", "")).lower()
-        except BaseException:                    # noqa: BLE001 - no project: the default
-            w = ""
-    if w in ("", "auto", "anx", "apsi", "own"):              # ANX (Apsi Native eXecution): Apsi's own back end
-        if target_arch() in ANX_ARCHES:
-            return "apsi"
-        return "llvm"
-    return "clang" if w == "clang" else "llvm"
+    """The back end that makes machine code: always ANX (Apsi Native eXecution, Apsi's own: x86-64 and AArch64)."""
+    if target_arch() in ANX_ARCHES:
+        return "apsi"
+    raise RuntimeError(f"ANX makes machine code for x86-64 and AArch64; not for {target_arch()}")
 
 
 ANX_ARCHES = ("x86_64", "aarch64")
@@ -613,24 +583,8 @@ def target_arch():
 
 def target_id():
     """What an object's code depends on besides its IR: the back end that makes it and the processor."""
-    choice = backend_choice()
-    if choice == "apsi":
-        return ("apsi", ("apsi-" + target_arch(), "1"), None)
-    if choice != "clang":
-        try:
-            from ..native import engine as E
-            eng = E.engine()
-            triple = "x86_64-w64-windows-gnu" if os.name == "nt" and eng.triple.startswith("x86_64") else eng.triple
-            return ("llvmlite", triple, eng)
-        except Exception:                        # noqa: BLE001 - no llvmlite binary: clang reads the IR
-            pass
-    c = _clang()
-    if c is None:
-        import platform
-        if platform.machine().lower() in ("x86_64", "amd64"):
-            return ("apsi", ("apsi-x64", "1"), None)        # Apsi's own x86-64 back end (apsi/native/x64.py)
-        raise RuntimeError("no llvmlite and no clang to make machine code")
-    return ("clang", c, None)
+    backend_choice()
+    return ("apsi", ("apsi-" + target_arch(), "1"), None)
 
 
 _X64V = []
@@ -649,8 +603,7 @@ def _x64_version():
 
 
 def emit_object(text, cache_dir, prefix, module=None, rename=None):
-    """The object file of LLVM IR text (cached): with llvmlite's LLVM when installed, otherwise with the clang that
-    builds the program (llvm-mingw on Windows, the system clang elsewhere), so llvmlite is not needed for builds."""
+    """The object file of an IR module (cached by its text): ANX x64 or ANX AArch64, Apsi's own back ends."""
     how, info, eng = target_id()
     if how == "apsi" and target_arch() == "aarch64":
         if module is None:
@@ -699,45 +652,5 @@ def emit_object(text, cache_dir, prefix, module=None, rename=None):
                 fh.write(data)
             os.replace(tmp, obj)
         return obj
-    if how == "llvmlite":
-        ident = info + eng.cpu + eng.features + eng.llvm_version
-    else:
-        ident = info[0] + info[1] + ("" if os.environ.get("APSI_PORTABLE") else "native")
-    key = hashlib.sha256((text + how + ident).encode()).hexdigest()[:24]
-    os.makedirs(cache_dir, exist_ok=True)
-    obj = os.path.join(cache_dir, f"{prefix}-{key}.o")
-    if os.path.exists(obj):
-        return obj
-    tmp = obj + f".{os.getpid()}.tmp"
-    if how == "llvmlite":
-        llvm = eng.llvm
-        mod = llvm.parse_assembly(text)
-        mod.triple = info
-        tm = llvm.Target.from_triple(info).create_target_machine(cpu=eng.cpu, features=eng.features, opt=3,
-                                                                 reloc="pic", codemodel="default")
-        mod.data_layout = str(tm.target_data)
-        mod.verify()
-        eng.optimize(mod)
-        with open(tmp, "wb") as fh:
-            fh.write(tm.emit_object(mod))
-    else:
-        import subprocess
-        ll = tmp + ".ll"
-        text = "\n".join(l for l in text.splitlines()
-                         if not l.startswith(("target triple", "target datalayout")))
-        with open(ll, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        cmd = [info[0], "-O3", "-w", "-fPIC", "-c", "-x", "ir", ll, "-o", tmp]
-        if not os.environ.get("APSI_PORTABLE"):
-            cmd[1:1] = ["-march=native"]
-        if os.name == "nt":
-            cmd.remove("-fPIC")
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        try:
-            os.remove(ll)
-        except OSError:
-            pass
-        if r.returncode != 0:
-            raise RuntimeError("clang could not compile the IR: " + r.stderr[-500:])
-    os.replace(tmp, obj)
-    return obj
+    raise RuntimeError(f"no back end for {how}")
+

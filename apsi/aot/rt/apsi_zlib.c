@@ -1,19 +1,16 @@
 /* zlib for native programs (lib/_py/zlib.apsi, gzip.apsi). Included at the end of apsi_tensor.c.
-   The system's zlib is used when there is one (libz.so.1, libz.dylib, zlib1.dll): the bytes are then the same as
-   Python's, which uses that library too. Without it, Apsi's own deflate and inflate (RFC 1950 / 1951 / 1952) below:
-   the streams are valid and Python reads them, but compressed bytes can differ from zlib's.
+   Apsi's own deflate and inflate (RFC 1950 / 1951 / 1952) below, on every system (no zlib library is loaded):
+   the streams are valid and every zlib reads them; the compressed bytes can differ from zlib's own.
      __zlib("compress", data, level, wbits, memlevel, strategy) -> bytes
      __zlib("decompress", data, wbits, bufsize)                  -> bytes   (ValueError "zlib: ..." on bad data)
      __zlib("crc32", data, start)  __zlib("adler32", data, start) -> int
      __zlib("copen", level, wbits, memlevel, strategy) -> handle   __zlib("cfeed", h, data, flush) -> bytes
      __zlib("dopen", wbits) -> handle   __zlib("dfeed", h, data, max_length) -> [out, eof, unused, tail]
      __zlib("close", h)   __zlib("version") -> "1.3.1" (the system's) or "apsi"   __zlib("system") -> bool */
-#ifdef _WIN32
-#else
-#include <dlfcn.h>
+#ifndef _WIN32
+#include <dlfcn.h>                                  /* (for the files included after this one: apsi_pcm.c, apsi_sqlite.c) */
 #endif
-
-/* ---- the system's zlib, loaded when first needed */
+/* ---- (the system's zlib is not used: Apsi's own deflate and inflate below, everywhere) */
 typedef struct {
     const uint8_t *next_in; unsigned int avail_in; unsigned long total_in;
     uint8_t *next_out; unsigned int avail_out; unsigned long total_out;
@@ -32,41 +29,7 @@ static struct {
     unsigned long (*crc32)(unsigned long, const uint8_t *, unsigned int);
     unsigned long (*adler32)(unsigned long, const uint8_t *, unsigned int);
 } zsys;
-static int zsys_load(void) {
-    if (zsys.tried) return zsys.ok;
-    zsys.tried = 1;
-    if (getenv("APSI_OWN_ZLIB")) return 0;                       /* tests: Apsi's own deflate and inflate */
-#ifdef _WIN32
-    static const char *names[] = {"zlib1.dll", "zlib.dll", NULL};
-    HMODULE lib = NULL;
-    for (int i = 0; names[i] && !lib; i++) lib = LoadLibraryA(names[i]);
-#define ZSYM(f) (void *)GetProcAddress(lib, f)
-#elif defined(__APPLE__)
-    static const char *names[] = {"libz.1.dylib", "libz.dylib", "/usr/lib/libz.1.dylib", NULL};
-    void *lib = NULL;
-    for (int i = 0; names[i] && !lib; i++) lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
-#define ZSYM(f) dlsym(lib, f)
-#else
-    static const char *names[] = {"libz.so.1", "libz.so", NULL};
-    void *lib = NULL;
-    for (int i = 0; names[i] && !lib; i++) lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
-#define ZSYM(f) dlsym(lib, f)
-#endif
-    if (!lib) return 0;
-    *(void **)&zsys.version = ZSYM("zlibVersion");
-    *(void **)&zsys.deflateInit2_ = ZSYM("deflateInit2_");
-    *(void **)&zsys.deflate = ZSYM("deflate");
-    *(void **)&zsys.deflateEnd = ZSYM("deflateEnd");
-    *(void **)&zsys.inflateInit2_ = ZSYM("inflateInit2_");
-    *(void **)&zsys.inflate = ZSYM("inflate");
-    *(void **)&zsys.inflateEnd = ZSYM("inflateEnd");
-    *(void **)&zsys.crc32 = ZSYM("crc32");
-    *(void **)&zsys.adler32 = ZSYM("adler32");
-#undef ZSYM
-    zsys.ok = zsys.version && zsys.deflateInit2_ && zsys.deflate && zsys.deflateEnd && zsys.inflateInit2_ &&
-              zsys.inflate && zsys.inflateEnd && zsys.crc32 && zsys.adler32;
-    return zsys.ok;
-}
+static int zsys_load(void) { return 0; }
 
 /* ---- a growing byte buffer and checksums */
 typedef struct { uint8_t *b; size_t n, cap; } ZBuf;

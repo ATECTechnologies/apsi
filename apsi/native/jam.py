@@ -40,7 +40,7 @@ LANES = int(os.environ.get("APSI_JAM_LANES", "4"))
 _LANES_SET = "APSI_JAM_LANES" in os.environ
 # set by the ANX build (apsi/aot/llvm_native.py): ANX keeps fewer values in registers than LLVM, so a nest whose
 # lanes each hold many values through the inner loop gets 2 lanes instead of 4 (kmeans: 205 -> 140 ms)
-FOR_ANX = False
+FOR_ANX = True                                   # (ANX x64 is the back end: the lanes and register budget for it)
 _ANX_REGS = 12                  # float registers ANX has for values held through a loop (xmm2-xmm15, less scratch)
 PURE = {"sqrt", "abs", "min", "max", "exp", "log", "log2", "log10", "sin", "cos", "tan", "tanh", "atan", "atan2",
         "floor", "ceil", "float", "int", "round", "len", "pow", "hypot", "sinh", "cosh", "asin", "acos", "erf"}

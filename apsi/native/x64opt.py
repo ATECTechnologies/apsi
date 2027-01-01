@@ -659,6 +659,7 @@ def split_slots(f):
                     if c is not None:
                         c.parent = blk
                         pre.append(c)
+                        users.setdefault(id(v), []).append(c)   # (v may be a load split later: replaced here too)
                         v = c
                     i.operands = [v, lane]
                 else:

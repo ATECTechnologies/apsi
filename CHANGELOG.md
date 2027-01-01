@@ -308,6 +308,33 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- **Programs with no C library at all (Linux x86-64)**: `apsi build` links a static program that needs only the
+  kernel: no ld-linux, no libc.so/libm.so/libpthread.so/libdl.so. Apsi's own C library (apsi/aot/rt/libc, about
+  4,200 lines of C over system calls): start-up and thread-local storage, malloc (per-thread size classes, mremap
+  for large blocks), strings, stdio, printf (ANX's exact formatter), scanf, strtod (correctly rounded, own big
+  integers), time zones from the TZif files, threads on clone and futexes, processes and posix_spawn, signals,
+  sockets, DNS (hosts file, UDP and TCP to the resolver), and a mathematics library computed in double-double and
+  rounded once. Checked against exact decimal arithmetic on 2,000 random arguments per function: in every case
+  where its result differs from glibc's (exp, log, sin, cos, tan, the inverse and hyperbolic functions, cbrt, erf,
+  erfc, expm1, log1p, lgamma, tgamma), ours is the correctly rounded one. The program's entry, setjmp/longjmp and
+  the context switches of generators are machine code written by apsi/anxld/startobj.py; the static ELF linker is
+  apsi/anxld/elf_static.py. A program that loads a system library while it runs (a GPU driver, OpenSSL, SQLite,
+  ALSA, Vulkan or X11, a C library through cload) is still linked dynamically; APSI_LINK=static|dynamic chooses.
+- **@native under apsi run without LLVM**: the IR goes through ANX x64 and ANX's in-process loader (the parallel
+  runtime is now C, apsi/native/jit_rt.c; the mathematics is Apsi's own, so apsi run and a built program print the
+  same digits). ANX x64 gained what LLVM had taken: fmod for float %, roundeven, fminimum/fmaximum, and the
+  compiler passes aggregates as their scalars and returns large ones through a pointer.
+- **Builds never fall back to a C compiler**: when ANX cannot build a program it says why and stops; builds of
+  @native functions make objects with ANX only (the llvmlite and clang paths are gone).
+- zlib: always Apsi's own deflate and inflate (the system's libz is no longer loaded).
+- ANX x64 fix: `split_slots` left a conversion pointing at a load it had replaced (a struct carried through a loop
+  with `break` computed garbage); found by the new mathematics library.
+- ANX C: `__builtin_anx_syscall`, `__builtin_anx_readfs`, `__builtin_anx_movsb` / `stosb` (rep movsb / stosb).
+- GC: missing write barriers (lists filled by C loops that allocate: tensor trees, lifting, sorting keys, zip);
+  a major collection also starts when the old generation's bytes double (a tensor-heavy training loop grew to
+  8 GB because only object counts were watched); the final step of a major collection rescans the sticky objects
+  that are marked, not all of them (the others kept dead autograd graphs alive). llm_chat: 9.7 s, the same output.
+- ANX builds: a processor takes the next file as soon as one finishes, the largest files first.
 - ANX x64: the register allocator compared every call of a block with every value of the block (quadratic); a
   program's 33,000-instruction main function spent 13.7 s there. Calls are now found by binary search per value:
   the same machine code, byte for byte; one 1,000-case program (1.9 MB of C, one process) 55 -> 43 s here.

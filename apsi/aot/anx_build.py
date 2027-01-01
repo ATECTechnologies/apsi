@@ -16,6 +16,7 @@ RT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rt")
 ANX = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUPPORT = os.path.join(ANX, "anxc", "support", "anx_support.c")
 RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c", "apsi_gemm_avx.c", "apsi_gemm_avx1.c"]
+LIBC = os.path.join(RT, "libc")                       # Apsi's own C library (Linux x86-64): a static program
 
 
 class AnxUnsupported(Exception):
@@ -186,15 +187,38 @@ def compile_c_file(path, out, defines=None, quick=False):
 def _runtime_plan(cache_root):
     """(objects, [(source, object) still to compile]) of the runtime for the current target"""
     h = hashlib.sha256(_tool_hash().encode())
-    for f in sorted(os.listdir(RT)):
-        if f.endswith((".c", ".h")):
-            with open(os.path.join(RT, f), "rb") as fh:
-                h.update(f.encode() + fh.read())
+    own_libc = static_target()
+    dirs = [RT] + ([LIBC] if own_libc else [])
+    for dr in dirs:
+        for f in sorted(os.listdir(dr)):
+            if f.endswith((".c", ".h")):
+                with open(os.path.join(dr, f), "rb") as fh:
+                    h.update(f.encode() + fh.read())
     d = os.path.join(cache_root, "anx-rt-" + h.hexdigest()[:16])
     os.makedirs(d, exist_ok=True)
     srcs = [os.path.join(RT, s) for s in RT_SRC] + [SUPPORT]
-    outs = [os.path.join(d, os.path.splitext(os.path.basename(s))[0] + ".o") for s in srcs]
+    if own_libc:
+        srcs += [os.path.join(LIBC, f) for f in sorted(os.listdir(LIBC)) if f.endswith(".c")]
+    outs = [os.path.join(d, ("libc_" if os.path.dirname(s) == LIBC else "") + os.path.splitext(os.path.basename(s))[0] + ".o")
+            for s in srcs]
     return outs, [(s, o) for s, o in zip(srcs, outs) if not os.path.isfile(o)]
+
+
+def static_target():
+    """programs for this target are linked statically, with Apsi's own C library (Linux x86-64)"""
+    return TARGET == "linux" and ARCH == "x86_64" and not WINDOWS and not MACOS
+
+
+# what a program may load from the system while it runs (a GPU driver, OpenSSL, zlib, SQLite, ALSA, Vulkan, X11,
+# a C library through cload): such a program is linked dynamically, as the system's libraries need its C library
+_NEEDS_SYSTEM = ("dlopen(", "a_gpu_", "\"cuda\"", "\"gpu\"", "cload")
+
+
+def wants_static(c_texts):
+    mode = os.environ.get("APSI_LINK", "").lower()
+    if mode in ("static", "dynamic"):
+        return mode == "static"
+    return static_target() and not any(m in t for t in c_texts for m in _NEEDS_SYSTEM)
 
 
 def prune_cache(cache_root, keep_runtimes=4, max_bytes=2 << 30):
@@ -304,7 +328,17 @@ def _compile_many(jobs, quick=False):
         width = min(width, int(os.environ["APSI_ANX_PROCS"]))   # (at most this many at once: large programs on
     if "APSI_X64_JOBS" not in os.environ:                        # small memory)                   # (each file's functions side by side too: the
         env["APSI_X64_JOBS"] = str(max(1, width // max(1, min(len(jobs), width))))   # processors shared out)
-    errs, full, running, todo = [], [], [], list(jobs)
+    import tempfile
+    import time
+    # the largest files first, and a free processor takes the next file as soon as any one is done (waiting for
+    # the oldest instead left a processor idle while the longest file compiled: a 1,000-case program 51 s -> see
+    # CHANGELOG)
+    def size(job):
+        try:
+            return os.path.getsize(job[0])
+        except OSError:
+            return 0
+    errs, full, running, todo = [], [], [], sorted(jobs, key=size, reverse=True)
     while todo or running:
         while todo and len(running) < width:
             job = todo.pop(0)
@@ -313,10 +347,17 @@ def _compile_many(jobs, quick=False):
             if len(job) > 2 and job[2].get("APSI_ANX_TARGET") == HOST:
                 e.pop("APSI_ANX_TARGET", None)
             cmd = [sys.executable, "-m", "apsi.aot.anx_build", "compile", src, obj] + (["quick"] if quick else [])
-            running.append((src, subprocess.Popen(cmd, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                                  text=True)))
-        src, p = running.pop(0)
-        _, err = p.communicate()
+            log = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")   # (a file: a pipe that
+            running.append((src, subprocess.Popen(cmd, env=e, stdout=subprocess.DEVNULL, stderr=log), log))   # fills stops it)
+        done = next((r for r in running if r[1].poll() is not None), None)
+        if done is None:
+            time.sleep(0.01)
+            continue
+        running.remove(done)
+        src, p, log = done
+        log.seek(0)
+        err = log.read()
+        log.close()
         if p.returncode != 0:
             lines = [ln for ln in err.strip().splitlines() if ln.strip()]
             errs.append(f"{os.path.basename(src)}: {lines[-1] if lines else 'exit code %d' % p.returncode}")
@@ -330,6 +371,10 @@ def _compile_many(jobs, quick=False):
         except OSError:
             pass
         raise AnxUnsupported("; ".join(errs))
+
+
+def _is_libc(path):
+    return os.path.basename(path).startswith("libc_")
 
 
 def build_exe(cfile, out, extra, cache_root, report=None, units=None, quick=False):
@@ -383,9 +428,20 @@ def build_exe(cfile, out, extra, cache_root, report=None, units=None, quick=Fals
             from ..anxld import pe
             pe.link(objs + ready + rt, out, exports=pe.dll_exports(cache=os.path.join(cache_root, "anx-dll-exports.json")))
         elif os.environ.get("APSI_ANX_LD"):
-            _link_outside(os.environ["APSI_ANX_LD"], objs + ready + rt, out)
+            _link_outside(os.environ["APSI_ANX_LD"], objs + ready + [o for o in rt if not _is_libc(o)], out)
         else:
-            link(objs + ready + rt, out)
+            texts = []
+            for s_ in srcs + list(extra):
+                try:
+                    with open(s_, encoding="utf-8", errors="replace") as fh:
+                        texts.append(fh.read())
+                except OSError:
+                    pass
+            if wants_static(texts):
+                from ..anxld import elf_static, startobj
+                elf_static.link(objs + ready + rt + [("start.o", startobj.object_bytes())], out)
+            else:
+                link(objs + ready + [o for o in rt if not _is_libc(o)], out)
     except LinkError as e:
         raise AnxUnsupported(str(e))
     return out

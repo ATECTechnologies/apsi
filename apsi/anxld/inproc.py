@@ -193,8 +193,9 @@ class Loaded:
         return f
 
 
-def load_objects(objects):
-    """objects: [(name, bytes)] -> Loaded"""
+def load_objects(objects, extra=None):
+    """objects: [(name, bytes)] -> Loaded; extra: {name: address} of what the objects may call outside (before
+    the host's own libraries are looked in)"""
     secs, syms, rels = [], {}, []
     for name, data in objects:
         s, y, r = (_coff_parts if data[:2] == b"\x64\x86" else _elf_parts)(data, name)
@@ -244,7 +245,9 @@ def load_objects(objects):
     addr = {}
     missing = []
     for i, n in enumerate(imports):
-        a = _resolve(n)
+        a = extra.get(n) if extra else None
+        if a is None:
+            a = _resolve(n)
         if a is None:
             missing.append(n)
             a = base + stubs + 16 * i + 14                                     # (ud2: a call to it stops here)
@@ -369,6 +372,31 @@ def load_c(path, cache_root=None, defines=None):
     lib = load_objects(objs)
     _LOADED[key] = lib
     return lib
+
+
+def load_c_many(paths, cache_root=None, defines=None, extra=None):
+    """several C files compiled with ANX (each kept by its text) and loaded together into this process"""
+    from ..aot import anx_build
+    if cache_root is None:
+        from ..compile_cache import cache_dir
+        cache_root = cache_dir()
+    d = os.path.join(cache_root, "anx-inproc")
+    os.makedirs(d, exist_ok=True)
+    objs = []
+    for path in paths:
+        key = hashlib.sha256(anx_build._tool_hash().encode() + _source_with_includes(path) +
+                             repr(sorted((defines or {}).items())).encode()).hexdigest()[:24]
+        obj = os.path.join(d, key + ".o")
+        if not os.path.isfile(obj):
+            anx_build.compile_c_file(path, obj, defines=defines)
+        with open(obj, "rb") as fh:
+            objs.append((os.path.basename(path), fh.read()))
+    sup = os.path.join(d, "anx_support-" + anx_build._tool_hash() + ".o")
+    if not os.path.isfile(sup):
+        anx_build.compile_c_file(anx_build.SUPPORT, sup, quick=True)
+    with open(sup, "rb") as fh:
+        objs.append(("anx_support.o", fh.read()))
+    return load_objects(objs, extra)
 
 
 def usable():
