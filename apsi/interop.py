@@ -610,6 +610,49 @@ def install(interp):
         "compute need no permission; others need --allow-python, and those that reach the rest of the computer "
         "(os, subprocess, socket …) and python.eval need --allow-python=all. "
         "Import it with `use python` (or `import python`).")
-    interp.modules["net"] = {"http_get": http_get, "http_post_json": http_post_json}
+    class HTTPError(ConnectionError):
+        """an answer of 400 or more (as `use net` in native programs): code, reason, headers, body"""
+
+    class Response:
+        def __init__(self, status, reason, headers, body, url):
+            self.status, self.reason, self.headers, self.body, self.url = status, reason, headers, body, url
+
+        def text(self):
+            return self.body.decode("utf-8", "replace")
+
+        def json(self):
+            return from_py(json.loads(self.body.decode("utf-8")))
+
+        def __str__(self):
+            return f"<Response [{self.status}]>"
+
+    def request(method, url, headers=None, body=None, timeout=30, what="request()"):
+        """request(method, url, headers=none, body=none, timeout=30) -> Response (status, reason, headers, body,
+    url, text(), json()); redirects followed (at most 5), an answer of 400 or more raises net.HTTPError"""
+        import urllib.request
+        import urllib.error
+        _check_url(url, what)
+        data = body.encode() if isinstance(body, str) else (bytes(body) if body is not None else None)
+        hs = {"User-Agent": f"apsi/{__import__('apsi').__version__}"}
+        for k, v in dict(to_py(headers) or {}).items():
+            hs[str(k)] = str(v)
+        req = urllib.request.Request(str(url), data, hs, method=str(method).upper())
+        try:
+            with _opener(what).open(req, timeout=float(timeout)) as r:
+                return Response(r.status, r.reason, dict(r.headers.items()), _read(r, what), r.geturl())
+        except urllib.error.HTTPError as e:
+            err = HTTPError(f"HTTP Error {e.code}: {e.reason}")
+            err.code, err.reason, err.headers = e.code, e.reason, dict(e.headers.items())
+            err.body = e.read(MAX_BODY) if e.fp is not None else b""
+            raise err from None
+
+    def get(url, headers=None, timeout=30):
+        return request("GET", url, headers, None, timeout, "get()")
+
+    def post(url, body=None, headers=None, timeout=30):
+        return request("POST", url, headers, body, timeout, "post()")
+
+    interp.modules["net"] = {"http_get": http_get, "http_post_json": http_post_json, "request": request,
+                             "get": get, "post": post, "HTTPError": HTTPError, "Response": Response}
     from .asyncio_host import MEMBERS as _asyncio_members
     interp.modules["asyncio"] = dict(_asyncio_members)          # use asyncio / import asyncio: Apsi's own

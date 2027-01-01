@@ -308,6 +308,11 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `use net` under `apsi run --python` has `get`, `post`, `request`, `Response` and `HTTPError` as the own runtime
+  does (before: only `http_get` and `http_post_json` there).
+- A host name that does not resolve is a `ConnectionError` ("check the name and the network connection") on both
+  engines, not a `PermissionError`: nothing was refused. Refusals keep naming the flag and the
+  `apsi security unlock` command (tests/test_security_ux.py).
 - Case matrix (tests/matrix_cases.py, tests/test_matrix.py): 1,892 generated programs - whole numbers up to
   2^64 and beyond, floats and their formatting, quot / rem, strings, slices, lists, dicts, closures, classes,
   recursion, errors, while-else, match - each with the output computed from Python's semantics, each run on the

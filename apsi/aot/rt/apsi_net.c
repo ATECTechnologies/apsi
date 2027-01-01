@@ -493,9 +493,9 @@ static void net_guard(const char *host, int64_t port, const char *what) {
     int rc = getaddrinfo(host, ps, &hints, &ai);
     if (rc || !ai) {                                                 /* as security.resolve_checked */
 #ifdef _WIN32
-        a_error("PermissionError", "%s: cannot resolve '%s' ([Errno %d] getaddrinfo failed)", what, host, WSAGetLastError());
+        a_error("ConnectionError", "%s: cannot resolve the host name '%s' ([Errno %d] getaddrinfo failed); check the name and the network connection", what, host, WSAGetLastError());
 #else
-        a_error("PermissionError", "%s: cannot resolve '%s' ([Errno %d] %s)", what, host, rc, gai_strerror(rc));
+        a_error("ConnectionError", "%s: cannot resolve the host name '%s' ([Errno %d] %s); check the name and the network connection", what, host, rc, gai_strerror(rc));
 #endif
     }
     struct { int ll, pv; char ip[64]; } got[32]; int ng = 0;

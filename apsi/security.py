@@ -287,7 +287,9 @@ def resolve_checked(interp, host, port, what="network access"):
     try:
         infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
     except socket.gaierror as e:
-        raise PermissionErr(f"{what}: cannot resolve '{host}' ({e})")
+        # not a refusal: the name does not resolve (offline, no DNS, a typo)
+        raise ConnectionError(f"{what}: cannot resolve the host name '{host}' ({e}); check the name and the "
+                              f"network connection") from None
     ips = sorted({i[4][0] for i in infos})
     for ip in ips:
         why = _ip_blocked(ip.split("%")[0])
