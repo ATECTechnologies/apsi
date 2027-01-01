@@ -9,6 +9,11 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- ANX x64's cache of compiled functions: the key now holds the initial contents of every global a function uses,
+  constant or not. A C string literal is such a global: two programs with the same function text and other
+  strings shared one cached machine code, so `open()` of a built program could look up another name than "File"
+  and recurse (found by test_error_parity; the same cause explains earlier failures that went away when caches
+  were cleared).
 - Sound out on Linux through the kernel's own PCM interface first (`/dev/snd/pcmC<card>D<device>p`, ioctls, no
   library; `APSI_AUDIO_DEVICE=hw:C,D`); the system's libasound only when a sound server holds the device
   (PipeWire, PulseAudio) or `APSI_AUDIO_LIBASOUND` is set. Not tested here: this machine has no sound device.

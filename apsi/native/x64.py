@@ -6228,7 +6228,7 @@ class _FnCache:
                             ctx.add(f"{o.name}:{tn}:{getattr(o, 'linkage', '')}:{bool(getattr(o, 'blocks', None))}:"
                                     f"{getattr(o, 'value_type', '')}:{getattr(o, 'align', '')}:"
                                     f"{ini is not None}:{getattr(o, 'global_constant', False)}:"
-                                    f"{str(ini) if ini is not None and getattr(o, 'global_constant', False) else ''}")
+                                    f"{self._init_text(o, ini)}")
         h = self.h.sha256(self.base.encode())
         h.update(parts[0].encode())
         for t in sorted(parts[1:]):
@@ -6238,6 +6238,18 @@ class _FnCache:
         h.update(self._types(parts, f).encode())
         k = self.key1[id(f)] = h.hexdigest()[:32]
         return k
+
+    def _init_text(self, o, ini):
+        """a global's initial contents: they are in the code's key whether or not the global is marked constant
+        (a C string literal, a table: the same text with other contents is other code)"""
+        data = getattr(o, "_anx_data", None)
+        if data is not None:
+            return self.h.sha256(bytes(data)).hexdigest()[:16] + repr(getattr(o, "_anx_relocs", None) and
+                                                                     [(a, getattr(t, "name", ""), c) for a, t, c in o._anx_relocs])
+        if ini is None:
+            return ""
+        t = str(ini)
+        return t if len(t) < 256 else self.h.sha256(t.encode()).hexdigest()[:16]
 
     def _types(self, parts, f):
         """the bodies of the named structs the texts use (a struct that changed while a function's text did not:
