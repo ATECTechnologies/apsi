@@ -308,6 +308,8 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- Own runtime: `float()` of a quantity is the UnitError the Python host gives ("cannot convert Time [s] to Float;
+  use x.magnitude"), not "float() of object".
 - `use frametime`: average fps, 1% and 0.1% lows, p99 / p99.9 / max frame time, hitches and a histogram for games,
   on both engines.
 - The first `apsi run` after installing or updating Apsi answers at once on the Python host while ANX compiles

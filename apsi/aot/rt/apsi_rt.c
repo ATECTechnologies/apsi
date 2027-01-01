@@ -4343,6 +4343,7 @@ static A_CC AV b_float(int n, AV *a, ADict *kw, AV self) {
     }
     if (a_is_tn(v)) return a_float(a_tensor_float(v));
     if (a_is(v, O_INST)) { AV f = a_getattr(v, "__float__"); if (f.t != 255) return b_float(1, (AV[]){a_call(f, 0, NULL, NULL)}, NULL, A_NONE); }
+    if (a_is(v, O_QTY)) { char x[160]; a_error("UnitError", "cannot convert %s to Float; use x.magnitude", dim_desc(QTY(v)->dim, x, sizeof x)); }
     a_error("TypeError", "float() of %s", tname(v));
 }
 static A_CC AV b_bool(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; return a_bool(n && a_truthy(a[0])); }
