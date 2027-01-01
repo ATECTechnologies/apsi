@@ -6157,8 +6157,12 @@ def _merge_asm(asm, sub):
         asm.cfix.extend((p + o, bits) for p, bits in cf)
 
 
-_FNCACHE_DIR = os.environ.get("APSI_X64_FNCACHE", os.path.join(os.path.expanduser("~"), ".apsi", "native-cache",
-                                                                "fn")) if os.environ.get("APSI_X64_FNCACHE", "1") != "0" else ""
+# off unless asked for (APSI_X64_FNCACHE=1 or a folder): its key has missed a dependency more than once (a struct's
+# layout, a string literal's contents, and one more not found yet: tests/test_x64.py seed 7 got another program's
+# code); the program's parts and whole programs are still cached by their full text
+_FNCACHE_DIR = (os.path.join(os.path.expanduser("~"), ".apsi", "native-cache", "fn")
+                if os.environ.get("APSI_X64_FNCACHE", "0") == "1" else
+                os.environ["APSI_X64_FNCACHE"] if os.environ.get("APSI_X64_FNCACHE", "0") not in ("0", "1") else "")
 _SRC_HASH = None
 
 

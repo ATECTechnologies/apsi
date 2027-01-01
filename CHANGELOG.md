@@ -9,6 +9,10 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- ANX x64's cache of single compiled functions is off by default (`APSI_X64_FNCACHE=1` turns it on): its key
+  missed dependencies three times (struct layouts, string contents, and a third not found: test_x64 seed 7 and
+  the native model-file tests got another program's code from it). Program parts and whole programs stay cached
+  by their full text. Measured here: test_x64 and test_model_files_native 18 of 18 pass with it off.
 - Fix: built programs that draw (gfx), play sound or open SQLite were linked as static programs, where nothing
   can be loaded from the system ("Vulkan: no loader"): the link now looks for those modules too.
 - Fix: `apsi build` of a `match` with a dotted pattern (`case Color.RED`) failed (`'set' object is not callable`):
