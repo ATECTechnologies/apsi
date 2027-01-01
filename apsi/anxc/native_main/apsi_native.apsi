@@ -12,6 +12,7 @@
 #   apsi_native test FILE.apsi ...                              the files' test blocks, as apsi test
 #   apsi_native fmt [--check] FILE|FOLDER ...                   apsi fmt's layout (the syntax tree stays the same)
 #   apsi_native lsp                                             the language server (stdio), as apsi lsp
+#   apsi_native debug FILE.apsi [ARGS ...]                      step, breakpoints, variables (commands: h)
 #   apsi_native eval CODE                                        run code; the value of a last expression is printed
 #   apsi_native repl                                             an interactive prompt (each entry is built and run)
 #   apsi_native version
@@ -44,6 +45,7 @@ fn usage():
     print("       apsi_native test FILE.apsi ...")
     print("       apsi_native fmt [--check] FILE|FOLDER ...")
     print("       apsi_native lsp")
+    print("       apsi_native debug FILE.apsi [ARGS ...]")
     print("       apsi_native eval CODE")
     print("       apsi_native repl")
     print("       apsi_native version")
@@ -299,7 +301,7 @@ fn check_file(path, aot, shown=none):
         print(f"{name}:{e[2]}:{e[3]}: {e[0]}: {e[1]}")
     return len(errs) == 0
 
-fn make_exe(path, out, target, perms, here, aot, cache, keep_c, quiet, shown=none):
+fn make_exe(path, out, target, perms, here, aot, cache, keep_c, quiet, shown=none, debug=false):
     # FILE.apsi -> the executable out; exit codes as apsi build's: 2 errors in the program, 3 not native
     let stem = os.path.splitext(os.path.basename(path))[0]
     let src = read_text(path)
@@ -307,11 +309,13 @@ fn make_exe(path, out, target, perms, here, aot, cache, keep_c, quiet, shown=non
         sys.exit(2)
     let t0 = time.time()
     var c = ""
+    set_debug(debug)
     try:
         c = compile_c(src, path, aot, false)
     except ValueError as e:
         print("apsi_native: this program does not compile natively:", str(e))
         sys.exit(3)
+    set_debug(false)
     let init = "\n    a_init(argc, argv);\n"
     c = c.replace(init, f"\n    a_perm = {perms};{init}", 1)
     if len(c_sources()) > 0:
@@ -383,11 +387,11 @@ fn file_digest(p):
     except Exception:
         return "-"
 
-fn cached_exe(path, perms, s, shown=none):
+fn cached_exe(path, perms, s, shown=none, debug=false):
     # the program built once and kept while its sources stay the same: [the executable, built now]
     # (the key: this tool, the program's path and permissions; a manifest of every file it read checks the rest)
     let me = file_digest(os.path.abspath(sys.argv[0]))
-    let key = hashlib.sha256(f"{me}\n{os.path.abspath(path)}\n{perms}".encode()).hexdigest()[:24]
+    let key = hashlib.sha256(f"{me}\n{os.path.abspath(path)}\n{perms}\n{debug}".encode()).hexdigest()[:24]
     let dir = os.path.join(s[2], "programs", key)
     let exe = os.path.join(dir, "program.exe" if HOST == "windows" else "program")
     let man = os.path.join(dir, "sources.json")
@@ -401,13 +405,23 @@ fn cached_exe(path, perms, s, shown=none):
         if same:
             return [exe, false]
     os.makedirs(dir, exist_ok=true)
-    make_exe(path, exe, HOST, perms, s[0], s[1], s[2], false, true, shown)
+    make_exe(path, exe, HOST, perms, s[0], s[1], s[2], false, true, shown, debug)
     var files = {}
     files[os.path.abspath(path)] = file_digest(path)
     for f in module_files():
         files[f] = file_digest(f)
     write_text(man, json_str(files))
     return [exe, true]
+
+fn debug_cmd(argv):
+    # apsi_native debug FILE [ARGS ...]: the program with the debugger's hooks, stopped at its first statement
+    if len(argv) < 2:
+        usage()
+    let words = strip_opts(argv)
+    let s = setup(argv)
+    let r = cached_exe(words[1], perms_of(""), s, none, true)
+    os.environ["APSI_DEBUG"] = "1"
+    sys.exit(os.spawnv(os.P_WAIT, r[0], [r[0]] + words[2:]))
 
 fn run(argv):
     # apsi_native run FILE [--permissions P] [ARGS ...]: the arguments after FILE go to the program
@@ -914,6 +928,8 @@ elif cmd == "fmt":
     fmt_cmd(argv)
 elif cmd == "lsp":
     lsp(argv)
+elif cmd == "debug":
+    debug_cmd(argv)
 elif cmd == "eval":
     eval_cmd(argv)
 elif cmd == "repl":

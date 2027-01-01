@@ -124,5 +124,12 @@ def test_build_run_check_eval_repl(tool, tmp_path):
     labels = [x["label"] for x in got[6]["result"]]
     assert "add" in labels and "while" in labels and "sqrt" in labels
     assert got[7]["result"] is None and r.returncode == 0
+    # debug: a breakpoint in a function, its variables, the frames, stepping, the globals
+    (tmp_path / "d.apsi").write_text("fn sq(v):\n    let w = v * v\n    return w\nvar x = 3\nlet y = sq(x)\nprint(\"y\", y)\n")
+    r = sh(tool, ["debug", "d.apsi"], env, tmp_path, stdin="b 2\nc\np v\nn\np w\nw\nl\no\ng\nc\n")
+    assert r.stdout == "y 9\n", r.stdout + r.stderr
+    e = r.stderr
+    assert "d.apsi:1 in <module>" in e and "d.apsi:2 in sq" in e and "v = 3" in e and "d.apsi:3 in sq" in e, e
+    assert "w = 9" in e and "d.apsi:5 in <module>" in e and "x = 3" in e, e
     r = sh(tool, ["version"], env, tmp_path)
     assert r.stdout.startswith("Apsi ") and "no Python" in r.stdout

@@ -912,6 +912,139 @@ static const char **mod_files, **mod_srcs; static const unsigned char *mod_lib; 
 void a_modules(const char **files, const char **sources, const unsigned char *internal, int n) { mod_files = files; mod_srcs = sources; mod_lib = internal; mod_n = n; }
 static AV class_lookup(AClass *c, const char *name);
 static int frame_internal(const AFrame *f) { return f->mod > 0 && f->mod < mod_n && mod_lib[f->mod]; }
+
+/* ---- the debugger (apsi_native debug): a prompt on standard error, commands from standard input */
+int a_dbg_on;
+typedef struct { const char *fname; int mod; const char *const *names; int n; } ADbgFn;
+static ADbgFn dbg_fns[4096]; static int dbg_nfns;
+static AV *dbg_g; static const char *const *dbg_gnames; static const int *dbg_gmods; static int dbg_ng;
+enum { DBG_RUN, DBG_STEP, DBG_NEXT, DBG_OUT };
+static int dbg_mode = DBG_STEP, dbg_depth, dbg_started;
+static struct { int mod, line; } dbg_bp[64]; static int dbg_nbp;
+void a_dbg_fn(AFrame *fr, const char *const *names, int n) {
+    for (int i = 0; i < dbg_nfns; i++) if (dbg_fns[i].fname == fr->name && dbg_fns[i].mod == fr->mod) return;
+    if (dbg_nfns < 4096) { dbg_fns[dbg_nfns].fname = fr->name; dbg_fns[dbg_nfns].mod = fr->mod; dbg_fns[dbg_nfns].names = names; dbg_fns[dbg_nfns].n = n; dbg_nfns++; }
+}
+void a_dbg_globals(AV *g, const char *const *names, const int *mods, int n) {
+    dbg_g = g; dbg_gnames = names; dbg_gmods = mods; dbg_ng = n;
+    if (getenv("APSI_DEBUG")) a_dbg_on = 1;
+}
+static const ADbgFn *dbg_names_of(const AFrame *fr) {
+    for (int i = 0; i < dbg_nfns; i++) if (dbg_fns[i].fname == fr->name && dbg_fns[i].mod == fr->mod) return &dbg_fns[i];
+    return NULL;
+}
+static int dbg_frames(const AFrame *f) { int d = 0; for (; f; f = f->prev) d++; return d; }
+static const char *dbg_file(int mod) { return mod == 0 ? a_file : (mod < mod_n && mod_files && mod_files[mod] ? mod_files[mod] : "?"); }
+static const char *dbg_src(int mod) { return mod == 0 ? a_source : (mod < mod_n && mod_srcs ? mod_srcs[mod] : NULL); }
+static void dbg_show_line(int mod, int line, int mark) {
+    const char *p = dbg_src(mod); int l = 1;
+    if (!p) return;
+    while (*p && l < line) { if (*p == '\n') l++; p++; }
+    if (!*p && l < line) return;
+    const char *e = strchr(p, '\n'); int n = e ? (int)(e - p) : (int)strlen(p);
+    fprintf(stderr, "%s%4d  %.*s\n", mark ? "->" : "  ", line, n, p);
+}
+static void dbg_print_value(const char *name, AV v) {
+    if (v.t == 255) { fprintf(stderr, "  %s: (not set yet)\n", name); return; }
+    AV r = a_repr(v); int sp = a_ntmp; A_PUSH(r);
+    fprintf(stderr, "  %s = %s\n", name, STR(r)->s);
+    a_ntmp = sp;
+}
+static int dbg_lookup(AFrame *fr, const char *name, int show) {   /* a local of the frame, else a global of its file */
+    const ADbgFn *d = dbg_names_of(fr);
+    if (d) for (int i = 1; i < d->n && i < fr->n; i++) if (d->names[i] && !strcmp(d->names[i], name)) {
+        AV v = fr->slots[i];
+        if (a_is(v, O_CELL)) v = ((ACell *)v.o)->v;
+        if (show) dbg_print_value(name, v);
+        return 1;
+    }
+    for (int i = 0; i < dbg_ng; i++) if (dbg_gnames[i] && dbg_gmods[i] == fr->mod && !strcmp(dbg_gnames[i], name)) {
+        if (show) dbg_print_value(name, dbg_g[i]);
+        return 1;
+    }
+    return 0;
+}
+static void dbg_locals(AFrame *fr) {
+    const ADbgFn *d = dbg_names_of(fr); int any = 0;
+    if (d && strcmp(fr->name, "<module>") != 0)
+        for (int i = 1; i < d->n && i < fr->n; i++) if (d->names[i]) {
+            AV v = fr->slots[i]; if (a_is(v, O_CELL)) v = ((ACell *)v.o)->v;
+            if (v.t == 0 && v.i == 0) continue;                       /* (a slot not reached yet) */
+            dbg_print_value(d->names[i], v); any = 1;
+        }
+    if (!any) fprintf(stderr, "  (no local variables)\n");
+}
+static void dbg_globals_of(int mod) {
+    int any = 0;
+    for (int i = 0; i < dbg_ng; i++) if (dbg_gnames[i] && dbg_gmods[i] == mod && dbg_g[i].t != 255) {
+        AV v = dbg_g[i];
+        if (a_is(v, O_FUNC) || a_is(v, O_CLASS)) continue;           /* (the functions and classes themselves) */
+        dbg_print_value(dbg_gnames[i], v); any = 1;
+    }
+    if (!any) fprintf(stderr, "  (no global variables)\n");
+}
+void a_dbg_stop(AFrame *fr) {
+    int line = fr->pos >> 12, mod = fr->mod;
+    if (mod > 0 && mod < mod_n && mod_lib && mod_lib[mod]) return;   /* (the standard library: stepped over) */
+    int stop = dbg_mode == DBG_STEP;
+    if (dbg_mode == DBG_NEXT && dbg_frames(fr) <= dbg_depth) stop = 1;
+    if (dbg_mode == DBG_OUT && dbg_frames(fr) < dbg_depth) stop = 1;
+    for (int i = 0; i < dbg_nbp && !stop; i++) if (dbg_bp[i].line == line && dbg_bp[i].mod == mod) stop = 1;
+    if (!stop) return;
+    int saved_on = a_dbg_on; a_dbg_on = 0;                            /* (printing values runs Apsi code) */
+    if (!dbg_started) {
+        dbg_started = 1;
+        fprintf(stderr, "apsi debug: s step, n next, o out, c continue, b [FILE:]LINE, d LINE, p NAME, l locals, g globals,\n"
+                        "            w where, ls source, q quit\n");
+    }
+    fprintf(stderr, "> %s:%d in %s\n", dbg_file(mod), line, fr->name);
+    dbg_show_line(mod, line, 1);
+    char cmd[512];
+    for (;;) {
+        fprintf(stderr, "(apsi) "); fflush(stderr); fflush(stdout);
+        if (!fgets(cmd, sizeof cmd, stdin)) { dbg_mode = DBG_RUN; dbg_nbp = 0; break; }
+        size_t k = strlen(cmd); while (k && (cmd[k - 1] == '\n' || cmd[k - 1] == '\r' || cmd[k - 1] == ' ')) cmd[--k] = 0;
+        char *arg = strchr(cmd, ' '); if (arg) { *arg++ = 0; while (*arg == ' ') arg++; }
+        if (!*cmd || !strcmp(cmd, "s") || !strcmp(cmd, "step")) { dbg_mode = DBG_STEP; break; }
+        if (!strcmp(cmd, "n") || !strcmp(cmd, "next")) { dbg_mode = DBG_NEXT; dbg_depth = dbg_frames(fr); break; }
+        if (!strcmp(cmd, "o") || !strcmp(cmd, "out") || !strcmp(cmd, "finish")) { dbg_mode = DBG_OUT; dbg_depth = dbg_frames(fr); break; }
+        if (!strcmp(cmd, "c") || !strcmp(cmd, "continue")) { dbg_mode = DBG_RUN; break; }
+        if (!strcmp(cmd, "q") || !strcmp(cmd, "quit")) { fflush(stdout); exit(1); }
+        if ((!strcmp(cmd, "b") || !strcmp(cmd, "break")) && arg && *arg) {
+            int bm = mod; char *colon = strrchr(arg, ':');
+            if (colon) {                                              /* FILE:LINE: the file by its name's end */
+                *colon = 0; bm = -1;
+                for (int m = 0; m < (mod_n > 1 ? mod_n : 1); m++) {
+                    const char *f = dbg_file(m); size_t fl = strlen(f), al = strlen(arg);
+                    if (fl >= al && !strcmp(f + fl - al, arg)) { bm = m; break; }
+                }
+                arg = colon + 1;
+                if (bm < 0) { fprintf(stderr, "  no such file\n"); continue; }
+            }
+            if (dbg_nbp < 64) { dbg_bp[dbg_nbp].mod = bm; dbg_bp[dbg_nbp].line = atoi(arg); dbg_nbp++; }
+            fprintf(stderr, "  breakpoint at %s:%d\n", dbg_file(bm), atoi(arg));
+            continue;
+        }
+        if ((!strcmp(cmd, "d") || !strcmp(cmd, "delete")) && arg) {
+            int ln = atoi(arg), w = 0;
+            for (int i = 0; i < dbg_nbp; i++) if (dbg_bp[i].line != ln) dbg_bp[w++] = dbg_bp[i];
+            dbg_nbp = w; continue;
+        }
+        if ((!strcmp(cmd, "p") || !strcmp(cmd, "print")) && arg) { if (!dbg_lookup(fr, arg, 1)) fprintf(stderr, "  '%s' is not a variable here\n", arg); continue; }
+        if (!strcmp(cmd, "l") || !strcmp(cmd, "locals")) { dbg_locals(fr); continue; }
+        if (!strcmp(cmd, "g") || !strcmp(cmd, "globals")) { dbg_globals_of(mod); continue; }
+        if (!strcmp(cmd, "w") || !strcmp(cmd, "where") || !strcmp(cmd, "bt")) {
+            for (AFrame *f = fr; f; f = f->prev) fprintf(stderr, "  %s:%d in %s\n", dbg_file(f->mod), f->pos >> 12, f->name);
+            continue;
+        }
+        if (!strcmp(cmd, "ls") || !strcmp(cmd, "list")) {
+            for (int l = line - 3 > 1 ? line - 3 : 1; l <= line + 3; l++) dbg_show_line(mod, l, l == line);
+            continue;
+        }
+        fprintf(stderr, "  commands: s n o c b [FILE:]LINE d LINE p NAME l g w ls q\n");
+    }
+    a_dbg_on = saved_on;
+}
 static void print_line_of(const char *src, int line, int col) {
     if (!src) return;
     const char *p = src; int l = 1;

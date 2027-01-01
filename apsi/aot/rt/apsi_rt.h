@@ -142,6 +142,12 @@ static inline int a_is(AV v, AKind k) { return v.t == T_OBJ && v.o->kind == k; }
 typedef struct AFrame { struct AFrame *prev; int n; AV *slots; const char *name; int pos; int mod; } AFrame;   /* pos: line << 12 | column; mod: the file (0: the program) */
 A_CC void a_modules(const char **files, const char **sources, const unsigned char *internal, int n);
 extern A_LOCAL AFrame *a_frame;
+/* apsi_native debug: the program built with a hook after each statement's place (A_DBG), names of the frames'
+   slots and of the globals; the debugger's prompt is a_dbg_stop's (apsi_rt.c) */
+extern int a_dbg_on;
+A_CC void a_dbg_stop(AFrame *fr); A_CC void a_dbg_fn(AFrame *fr, const char *const *names, int n);
+A_CC void a_dbg_globals(AV *g, const char *const *names, const int *mods, int n);
+#define A_DBG() do { if (a_dbg_on) a_dbg_stop(&fr); } while (0)
 extern int a_unpack_from_dict;
 A_CC int a_exc_matches_named(AV exc, AV cls, const char *name, int pos);
 extern A_LOCAL size_t a_allocated, a_threshold, a_dev_since, a_dev_limit;

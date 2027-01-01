@@ -1174,6 +1174,12 @@ fn fn_local(f, name):
         f["nlocal"] += 1
     return f["slots"][name]
 
+# apsi_native debug: a hook after each statement's place, the names of the slots and globals (off: the same C as
+# the Python front end)
+var G_debug = false
+fn set_debug(on):
+    G_debug = on
+
 var G_filename = "<program>"
 var G_source = ""
 var G_fns = []
@@ -1697,6 +1703,15 @@ fn program(prog0):
     out.append(f"    a_dim_names(dn, {len(dn)});")
     out.append(f"    for (int i = 0; i < {ng}; i++) {{ G[i].tw = 255; G[i].i = 0; }}")
     out.append(f"    a_root(G, {ng});")
+    if G_debug:
+        var gn = ["NULL"] * ng
+        var gm = ["0"] * ng
+        for key in G_globals:
+            let bar = key.find("|")
+            gn[G_globals[key]] = cstr(key[bar + 1:])
+            gm[G_globals[key]] = key[0:bar]
+        out.append(f"    static const char *const dgn[] = {{{', '.join(gn)}}}; static const int dgm[] = {{{', '.join(gm)}}};")
+        out.append(f"    a_dbg_globals(G, dgn, dgm, {ng});")
     out.append(f"    a_root(K, {max(1, len(G_consts))});")
     if G_uses_mo:
         out.append(f"    a_root(MO, {G_n_mods + 1});")
@@ -1760,6 +1775,8 @@ fn function_body(cname, scope, name, params, body, expr_body):
         if LN(expr_body) != 0:
             G_stmt_pos = pos_of(LN(expr_body), CL(expr_body))
             emit(f"fr.pos = {G_stmt_pos};")
+            if G_debug:
+                emit("A_DBG();")
         let v = expr(expr_body)
         G_stmt_pos = saved
         ret(v)
@@ -1774,6 +1791,11 @@ fn function_body(cname, scope, name, params, body, expr_body):
                 "    if (self) S[0] = a_obj(self);",
                 f"    AFrame fr = {{a_frame, {nslots}, S, {cstr(name)}, 0, {f['mod']}}}; a_frame = &fr; A_STACK_CHECK(&fr);",
                 "    (void)n; (void)args; (void)kw;"]
+    if G_debug:
+        var dn = ["NULL"] * f["nlocal"]
+        for nm in f["slots"]:
+            dn[f["slots"][nm]] = cstr(nm)
+        head.append(f"    static const char *const dbgn[] = {{{', '.join(dn)}}}; if (a_dbg_on) a_dbg_fn(&fr, dbgn, {f['nlocal']});")
     f["text"] = head + f["lines"] + ["}"]
     G_fn = outer
     return f
@@ -1888,6 +1910,8 @@ fn stmt(s):
     if LN(s) != 0:
         G_stmt_pos = pos_of(LN(s), CL(s))
         emit(f"fr.pos = {G_stmt_pos};")
+        if G_debug:
+            emit("A_DBG();")
     let k = s[0]
     if k == "Pass" or k == "Test" or k == "Declare" or k == "Global":
         pass

@@ -9,6 +9,12 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- `apsi_native debug FILE`: a debugger with no Python. The self-hosted front end writes, for this build only, a
+  hook after each statement's place and the names of every function's slots and of the globals (the ordinary C
+  is unchanged: test_selfhost's comparison holds); the runtime's prompt (apsi_rt.c a_dbg_stop) steps (s, n, o),
+  stops at breakpoints ([FILE:]LINE), prints a variable, the locals, the globals, the frames and the source around.
+  The standard library is stepped over. tests/test_apsi_native.py drives a session (breakpoint in a function,
+  stepping, variables, frames): 1 passed (484 s with the runtime built once).
 - `apsi_native lsp`: the language server with no Python (diagnostics from the self-hosted parser and checker,
   formatting, document symbols, hover and go-to-definition of the file's own definitions, completion of keywords,
   built-ins and the file's names). Native programs get `sys.stdin.buffer.read(n)` / `readline()` (`__stdin_read`),
