@@ -111,3 +111,18 @@ ApsiSetup-3.12.2-x64.exe --silent [--dir PATH] [--profile sandbox|strict|standar
                          [--with-transformers]
 ApsiSetup-3.12.2-x64.exe --silent --uninstall
 ```
+
+## Installers for your own programs: `apsi bundle`
+
+```
+apsi bundle app.apsi --format deb --version 1.2.0 --add assets    # dist/app_1.2.0_amd64.deb (dpkg -i / apt install ./...)
+apsi bundle app.apsi --format tar                                 # dist/app-1.0.0-linux-x86_64.tar.gz
+apsi bundle app.apsi --format zip --target x86_64-pc-windows-gnu  # dist/app-1.0.0-windows-x86_64.zip with app.exe
+apsi bundle app.apsi --format app --target x86_64-apple-darwin    # dist/app-1.0.0-macos.zip with App.app
+```
+
+The program is built with `apsi build --native` (one file, no Python inside) and packed by Apsi itself: no
+dpkg, WiX or Xcode needed. A hello-world package is 1.4 MB here (the program 5.2 MB unpacked). A .deb installs the
+program in /usr/lib/NAME with a `NAME` command in /usr/bin. MSI, DMG, signed macOS apps, APK and iOS packages need
+each platform's own tools and signing keys and are not made by this command.
+

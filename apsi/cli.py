@@ -1573,6 +1573,8 @@ def _parser(light=False):
     _build.register(sub, perm_flags)
     from . import loadtest as _loadtest
     _loadtest.register(sub)
+    from . import bundle as _bundle
+    _bundle.register(sub)
     return ap, sub
 
 

@@ -308,6 +308,9 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- `apsi bundle PROGRAM --format deb|tar|zip|app`: a native program as a .deb, .tar.gz, Windows .zip or macOS .app,
+  packed by Apsi itself (checked here with dpkg-deb). MSI, DMG, APK and iOS are not made (they need the platforms'
+  own tools and keys).
 - `use admin`: a database admin page for a web app (tables, rows, search, add, edit, delete), token or local-only,
   names checked, values as parameters, on both engines (tests/test_admin.py).
 - Native `req.host` is the attribute the Python host has (it was a method there only natively).
