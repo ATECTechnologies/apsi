@@ -140,6 +140,22 @@ that domain (and `www.`) plus localhost, and https enforced. `cloudflare=true` b
 address ranges (`CF-Connecting-IP`) and a tunnel on this machine (`X-Forwarded-For` from 127.0.0.1), so rate
 limits and logs see each visitor and `req.scheme` says `"https"`.
 
+`app.production()` with no domain takes it from `APSI_DOMAIN`, and `app.run()` with no port listens on `PORT`
+(else 8080), so one program runs unchanged on a laptop, in a container and behind a platform that sets them.
+Both work the same in native programs (`apsi run`, `apsi build --native`) and on the Python host.
+
+**Measuring it: `apsi loadtest`.**
+
+```
+apsi loadtest http://127.0.0.1:8080/ -c 64 -d 10        # 64 keep-alive connections for 10 seconds
+apsi loadtest http://127.0.0.1:8080/api -m POST -b '{"a": 1}' -H "Content-Type: application/json" --json
+```
+
+It prints requests per second, MB/s, answers by status, errors by kind, mean / stdev / min / max and p50, p75,
+p90, p95, p99, p99.9 and p99.99 of the latency, and a histogram on a doubling scale. Measured here (2-core cloud VM,
+the server and the load on the same machine, 32 connections, one load process, `{"ok": true}` from a native
+server): 99,531 requests/s, p50 0.256 ms, p99 1.081 ms, p99.9 1.704 ms, max 3.440 ms.
+
 **Without opening a port: Cloudflare Tunnel.** `apsi tunnel` runs Cloudflare's `cloudflared`
 (`winget install --id Cloudflare.cloudflared` on Windows, `brew install cloudflared` on macOS):
 

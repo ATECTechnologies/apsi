@@ -1571,6 +1571,8 @@ def _parser(light=False):
                                  else ap.print_help()) or 0)
     from . import build as _build
     _build.register(sub, perm_flags)
+    from . import loadtest as _loadtest
+    _loadtest.register(sub)
     return ap, sub
 
 

@@ -524,6 +524,8 @@ class App:
         that domain (and its www.) with https enforced. cloudflare=True trusts Cloudflare's ranges and a local
         tunnel (cloudflared) for the visitor's address and scheme."""
         self.security_headers = True
+        if not domain:                               # the domain can also come from APSI_DOMAIN
+            domain = os.environ.get("APSI_DOMAIN") or None
         if cloudflare:
             self.trust_proxy("cloudflare", "local")
         if domain:
@@ -813,11 +815,13 @@ class App:
         return Record(status=resp.status, body=data, headers=dict(resp.headers))
 
     # ------------------------------------------------------------- network server
-    def run(self, host="127.0.0.1", port=8080, tls_cert=None, tls_key=None, processes=1, workers=None, shed_after=0.5,
+    def run(self, host="127.0.0.1", port=None, tls_cert=None, tls_key=None, processes=1, workers=None, shed_after=0.5,
             max_per_client=1000):   # shed_after, max_per_client: the native server (SERVER.md)
         """Start serving (blocks). processes > 1 forks workers sharing the port (Linux, macOS); processes="auto"
         uses one per CPU this process may run on. Each process has its own memory: share state through a
         database, memory.store() or rooms only within one process."""
+        if port is None:                              # PORT (a platform's, a container's), else 8080
+            port = int(os.environ.get("PORT") or 8080)
         if self.interp is not None:
             from .security import check_listen
             check_listen(self.interp, host, int(port), "app.run() (listening)")

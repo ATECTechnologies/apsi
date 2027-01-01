@@ -308,6 +308,12 @@
   one run each). The shared stack slots are given out in a fixed order (the same object file every time).
 
 ### New in this round
+- Native web servers: `app.production()`, `app.force_https()`, `app.compress()` and `trust_proxy("cloudflare",
+  "local", "10.0.0.0/8")` with address ranges (IPv4 and IPv6) as on the Python host (before: only exact
+  addresses, no production / gzip / https redirect natively). The domain can come from `APSI_DOMAIN` and the port
+  from `PORT` on both engines.
+- `apsi loadtest URL`: keep-alive HTTP load over worker processes; requests/s, errors, p50 ... p99.99, max, a
+  latency histogram, or `--json`. Here: 99,531 requests/s, p99 1.081 ms against a native server on the same VM.
 - `apsi build --lib FILE`: the file's Int / Float / Bool functions as a shared library with a C/C++ header, a
   Python ctypes module and a Fortran bind(C) module, so C, C++, Fortran and Python call Apsi directly (the other
   way round from cload). Errors inside set NAME_last_error(). Checked from C, C++ and Python here; gfortran was

@@ -21,6 +21,78 @@ fn _merge_security(resp):
 
 var _ids = 0
 
+# ---- addresses and ranges (trust_proxy): as apsi run's web module
+let CLOUDFLARE_RANGES = ["173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
+    "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
+    "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29",
+    "2c0f:f248::/32"]
+let LOCAL_RANGES = ["127.0.0.0/8", "::1/128"]
+
+fn _ip_num(s):
+    # [4 or 6, the address as a number], or none when s is not an address
+    let t = str(s).strip().lower()
+    if t.startswith("::ffff:") and t.count(".") == 3:
+        return _ip_num(t[7:])
+    if t.count(".") == 3 and ":" not in t:
+        var v = 0
+        for part in t.split("."):
+            if part == "" or not part.isdigit() or int(part) > 255:
+                return none
+            v = v * 256 + int(part)
+        return [4, v]
+    if ":" not in t or t.count("::") > 1:
+        return none
+    var groups = []
+    if "::" in t:
+        let halves = t.split("::")
+        let left = [g for g in halves[0].split(":") if g != ""]
+        let right = [g for g in halves[1].split(":") if g != ""]
+        if len(left) + len(right) > 7:
+            return none
+        groups = left + ["0"] * (8 - len(left) - len(right)) + right
+    else:
+        groups = t.split(":")
+    if len(groups) != 8:
+        return none
+    var v = 0
+    for g in groups:
+        if len(g) == 0 or len(g) > 4:
+            return none
+        for ch in g:
+            if ch not in "0123456789abcdef":
+                return none
+        v = v * 65536 + int(g, 16)
+    return [6, v]
+
+fn _net(cidr):
+    let parts = str(cidr).strip().split("/")
+    let ip = _ip_num(parts[0])
+    if ip == none:
+        raise ValueError(f"trust_proxy: {cidr!r} is not an address or a range")
+    let bits = 32 if ip[0] == 4 else 128
+    let pre = int(parts[1]) if len(parts) > 1 else bits
+    return [ip[0], ip[1] // (2 ^ (bits - pre)), bits - pre]
+
+fn _in_nets(addr, nets):
+    let ip = _ip_num(addr)
+    if ip == none:
+        return false
+    for n in nets:
+        if n[0] == ip[0] and ip[1] // (2 ^ n[2]) == n[1]:
+            return true
+    return false
+
+fn _accepts_gzip(req):
+    for p in req.headers.get("accept-encoding", "").lower().split(","):
+        let q = p.replace(" ", "")
+        if q.split(";")[0] == "gzip" and not q.endswith(";q=0"):
+            return true
+    return false
+
+let _COMPRESSIBLE = ["text/", "application/json", "application/javascript", "application/xml", "image/svg+xml",
+                     "application/ld+json", "application/manifest+json"]
+
 class HTTPError(Exception):
     fn __init__(self, status, message, headers=none):
         self.status = status
@@ -348,6 +420,10 @@ class App:
         self.static_dirs = []
         self.static_cache = {}          # file -> [checked at, mtime, size, body, ETag, Content-Type]
         self.limiter = none
+        self.trusted_nets = none
+        self.force_https_on = false
+        self.hsts = false
+        self.gzip = none
         self.hosts = none
         self.trusted = none
         self.t0 = __time()
@@ -393,7 +469,52 @@ class App:
         return self
 
     fn trust_proxy(self, *proxies):
-        self.trusted = list(proxies) if len(proxies) > 0 else ["127.0.0.1", "::1"]
+        # "cloudflare" (Cloudflare's ranges, CF-Connecting-IP), "local" (a proxy or tunnel on this machine), or
+        # ranges such as "10.0.0.0/8": only a request whose TCP peer is in them is believed
+        var nets = list(self.trusted_nets) if self.trusted_nets != none else []
+        let ps = list(proxies) if len(proxies) > 0 else ["local"]
+        for p0 in ps:
+            let p = str(p0).strip().lower()
+            let ranges = CLOUDFLARE_RANGES if p == "cloudflare" else (LOCAL_RANGES if p == "local" or p == "loopback" else [p])
+            for r in ranges:
+                nets.append(_net(r))
+        self.trusted_nets = nets
+        self.trusted = none
+        return self
+
+    fn force_https(self, hsts=true):
+        # plain-http requests go to https (308); https answers get Strict-Transport-Security
+        self.force_https_on = true
+        self.hsts = bool(hsts)
+        return self
+
+    fn compress(self, min_size=1024, level=5):
+        # gzip for clients that accept it: text, HTML, JSON, JavaScript, CSS, XML and SVG of min_size bytes or more
+        self.gzip = [max(0, int(min_size)), min(9, max(1, int(level)))]
+        return self
+
+    fn production(self, domain=none, cloudflare=false, rate=none, per=1.0, compress=true):
+        # one call for a public server; the domain can also come from APSI_DOMAIN
+        self.security_headers = true
+        var d = domain
+        if d == none or d == "":
+            d = __getenv("APSI_DOMAIN", none)
+        if cloudflare:
+            self.trust_proxy("cloudflare", "local")
+        if d != none and d != "":
+            let dd = str(d).lower().strip()
+            self.allowed_hosts(dd, dd[4:] if dd.startswith("www.") else "www." + dd, "localhost", "127.0.0.1")
+            self.force_https()
+        if self.limiter == none:
+            let r = rate if rate != none else 50
+            self.rate_limit(r, per, r * 2)
+        if compress and self.gzip == none:
+            self.compress()
+        var names = [rt.pattern for rt in self.routes]
+        if "/health" not in names:
+            self.health()
+        if "/ready" not in names:
+            self.ready()
         return self
 
     fn cors(self, origins="*"):
@@ -480,6 +601,24 @@ class App:
                     req.client = fwd.split(",")[0].strip()
                 if req.headers.get("x-forwarded-proto", "") == "https":
                     req.scheme = "https"
+            if self.trusted_nets != none and _in_nets(req.peer, self.trusted_nets):
+                let h = req.headers
+                var real = h.get("cf-connecting-ip", "") or h.get("true-client-ip", "")
+                if real == "":
+                    let fwd = [x.strip() for x in h.get("x-forwarded-for", "").split(",") if x.strip() != ""]
+                    var k = len(fwd) - 1
+                    while k >= 0:                 # the right-most address that is not a trusted proxy
+                        if _ip_num(fwd[k]) == none:
+                            break
+                        real = fwd[k]
+                        if not _in_nets(fwd[k], self.trusted_nets):
+                            break
+                        k = k - 1
+                if real != "" and _ip_num(real) != none:
+                    req.client = real.strip()
+                let proto = h.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+                if proto == "https" or (proto == "" and "https" in h.get("cf-visitor", "")):
+                    req.scheme = "https"
             if self.hosts != none:
                 let host = req.host()
                 var ok = false
@@ -488,6 +627,10 @@ class App:
                         ok = true
                 if not ok:
                     raise HTTPError(421, "this server does not answer for that host name")
+            if self.force_https_on and req.scheme != "https" and req.host() not in ["localhost", "127.0.0.1", "::1"]:
+                let q = "&".join([f"{k}={req.query[k]}" for k in req.query]) if len(req.query) > 0 else ""
+                let loc = "https://" + req.headers.get("host", "") + req.path + ("?" + q if q != "" else "")
+                return self._finish(req, Response("", 308, {"Location": loc}))
             if self.limiter != none:
                 let r = self.limiter.allow(req.client)
                 if not r[0]:
@@ -545,6 +688,10 @@ class App:
             _merge_security(resp)                 # the hooks see every header
         if "X-Request-Id" not in resp.headers:
             resp.headers["X-Request-Id"] = req.id
+        if self.hsts and req.scheme == "https" and "Strict-Transport-Security" not in resp.headers:
+            resp.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
+        if self.gzip != none:
+            self._maybe_gzip(req, resp)
         for hook in self.after_hooks:
             try:
                 hook(req, resp)
@@ -559,6 +706,39 @@ class App:
         if self.log:
             print(f"{req.client} {req.method} {req.path} {resp.status} {dt * 1000:.1f}ms")
         return resp
+
+    fn _maybe_gzip(self, req, resp):
+        var body = resp.body
+        if isinstance(body, str):
+            body = body.encode()
+        if not isinstance(body, bytes) or len(body) < self.gzip[0] or resp.status == 204 or resp.status == 206 or resp.status == 304 or req.method == "HEAD":
+            return
+        for k in resp.headers:
+            if k.lower() == "content-encoding":
+                return
+        var ctype = ""
+        for k in resp.headers:
+            if k.lower() == "content-type":
+                ctype = str(resp.headers[k]).lower()
+        var ok = false
+        for c in _COMPRESSIBLE:
+            if ctype.startswith(c):
+                ok = true
+        if not ok or not _accepts_gzip(req):
+            return
+        let data = __zlib("compress", body, self.gzip[1], 31)
+        if len(data) >= len(body):
+            return
+        resp.body = data
+        resp.headers["Content-Encoding"] = "gzip"
+        var vary = none
+        for k in resp.headers:
+            if k.lower() == "vary":
+                vary = k
+        if vary == none:
+            resp.headers["Vary"] = "Accept-Encoding"
+        elif "accept-encoding" not in str(resp.headers[vary]).lower():
+            resp.headers[vary] = str(resp.headers[vary]) + ", Accept-Encoding"
 
     fn handle(self, method, path, body=none, headers=none, client="127.0.0.1"):
         var b = ""
@@ -674,7 +854,7 @@ class App:
             hs.append([k, resp.headers[k]])
         return (resp.status, hs, resp.body)
 
-    fn run(self, host="127.0.0.1", port=8080, tls_cert=none, tls_key=none, processes=1, workers=none, shed_after=0.5,
+    fn run(self, host="127.0.0.1", port=none, tls_cert=none, tls_key=none, processes=1, workers=none, shed_after=0.5,
            max_per_client=1000):
         let opts = {"max_body": self.max_body, "header_timeout": float(self.header_timeout), "body_timeout": float(self.body_timeout),
                     "keepalive_timeout": float(self.keepalive_timeout), "max_connections": self.max_connections, "log": false,
@@ -692,7 +872,10 @@ class App:
             opts["ws"] = fn(kind, num, data) => self._ws_event(kind, num, data)
             opts["ping"] = min([r.options["ping"] for r in self.ws_routes])
             opts["max_message"] = max([r.options["max_message"] for r in self.ws_routes])
-        return __http_serve(host, int(port), fn(raw) => self._serve_one(raw), opts)
+        var p = port
+        if p == none:                             # PORT (a platform's, a container's), else 8080
+            p = int(__getenv("PORT", "8080") or "8080")
+        return __http_serve(host, int(p), fn(raw) => self._serve_one(raw), opts)
 
 fn server(name="apsi", max_body=1048576, workers=none, max_connections=10000, log=true, handler_timeout=60.0,
           header_timeout=10.0, body_timeout=30.0, keepalive_timeout=15.0, security_headers=true) = App(name, max_body, max_connections, log, header_timeout, body_timeout, keepalive_timeout, security_headers)
