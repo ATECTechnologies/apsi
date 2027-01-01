@@ -118,17 +118,86 @@ static int al_load(void) {
     if (!(al.open && al.set && al.avail && al.writei && al.recover && al.close)) { al.open = NULL; return 0; }
     return 1;
 }
+/* the kernel's own PCM interface first (/dev/snd/pcmC<card>D<device>p through ioctls: no library); when the device
+   is held by a sound server (PipeWire, PulseAudio) or missing, the system's libasound, which reaches the server */
+#include <sys/ioctl.h>
+#include <fcntl.h>
+typedef struct { unsigned int bits[8]; } kp_mask;
+typedef struct { unsigned int min, max; unsigned int flags; } kp_interval;     /* openmin:1 openmax:1 integer:1 empty:1 */
+typedef struct { unsigned int flags; kp_mask masks[3]; kp_mask mres[5]; kp_interval intervals[12]; kp_interval ires[9];
+                 unsigned int rmask, cmask, info, msbits, rate_num, rate_den; unsigned long fifo_size; unsigned char reserved[64]; } kp_hw_params;
+typedef struct { long result; void *buf; unsigned long frames; } kp_xferi;
+#define KP_HW_PARAMS 0xC2604111u
+#define KP_PREPARE 0x4140u
+#define KP_DRAIN 0x4144u
+#define KP_STATUS 0x80984120u
+#define KP_WRITEI 0x40184150u
+_Static_assert(sizeof(kp_hw_params) == 608, "snd_pcm_hw_params is 608 bytes on 64-bit Linux");
+static struct { int fd; int ch; } kp_dev[AO_MAX];
+static int kp_open(int64_t rate, int64_t ch, int64_t latency) {
+    const char *dev = getenv("APSI_AUDIO_DEVICE");
+    int card = 0, device = 0;
+    if (dev && *dev) { if (sscanf(dev, "hw:%d,%d", &card, &device) < 1) return -1; }    /* (another name: libasound's) */
+    char path[64]; snprintf(path, sizeof path, "/dev/snd/pcmC%dD%dp", card, device);
+    int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+    kp_hw_params hp; memset(&hp, 0, sizeof hp);
+    for (int i = 0; i < 3; i++) memset(hp.masks[i].bits, 0, sizeof hp.masks[i].bits);
+    hp.masks[0].bits[0] = 1u << 3;                      /* access: RW_INTERLEAVED */
+    hp.masks[1].bits[0] = 1u << 2;                      /* format: S16_LE */
+    hp.masks[2].bits[0] = 1u << 0;                      /* subformat: STD */
+    for (int i = 0; i < 12; i++) { hp.intervals[i].min = 0; hp.intervals[i].max = ~0u; }
+    hp.intervals[8 - 8].min = hp.intervals[8 - 8].max = 16;                                   /* sample bits */
+    hp.intervals[9 - 8].min = hp.intervals[9 - 8].max = (unsigned)(16 * ch);                  /* frame bits */
+    hp.intervals[10 - 8].min = hp.intervals[10 - 8].max = (unsigned)ch;                       /* channels */
+    hp.intervals[11 - 8].min = hp.intervals[11 - 8].max = (unsigned)rate;                     /* rate */
+    hp.intervals[15 - 8].min = 2;                                                            /* periods: 2 or more */
+    unsigned want = (unsigned)(latency > 0 ? latency : 2048);
+    hp.intervals[17 - 8].min = want / 2 > 64 ? want / 2 : 64; hp.intervals[17 - 8].max = want * 4;   /* buffer size */
+    hp.rmask = ~0u;
+    if (ioctl(fd, KP_HW_PARAMS, &hp) < 0 || ioctl(fd, KP_PREPARE) < 0) { close(fd); return -1; }
+    int s = 1; while (s < AO_MAX && (ao_dev[s].h || kp_dev[s].fd)) s++;
+    if (s >= AO_MAX) { close(fd); return 0; }
+    kp_dev[s].fd = fd + 1; kp_dev[s].ch = (int)ch;      /* (fd + 1: 0 means unused) */
+    ao_dev[s].h = (void *)(intptr_t)-1; ao_dev[s].ch = (int)ch;
+    return s;
+}
+static int64_t kp_space(int s) {
+    unsigned char st[152];
+    if (ioctl(kp_dev[s].fd - 1, KP_STATUS, st) < 0) return 0;
+    int state; memcpy(&state, st, 4);
+    if (state == 4) { ioctl(kp_dev[s].fd - 1, KP_PREPARE); if (ioctl(kp_dev[s].fd - 1, KP_STATUS, st) < 0) return 0; }   /* XRUN */
+    unsigned long avail; memcpy(&avail, st + 64, 8);
+    return (int64_t)avail;
+}
+static int64_t kp_write(int s, const char *p, int64_t frames) {
+    int fd = kp_dev[s].fd - 1; int64_t done = 0;
+    while (done < frames) {
+        kp_xferi x = {0, (void *)(p + done * kp_dev[s].ch * 2), (unsigned long)(frames - done)};
+        if (ioctl(fd, KP_WRITEI, &x) < 0) {
+            if (errno == EAGAIN) break;
+            if (errno == EPIPE || errno == 86 /* ESTRPIPE: suspended */) { if (ioctl(fd, KP_PREPARE) < 0) break; continue; }   /* underrun */
+            break;
+        }
+        done += x.result > 0 ? x.result : 0;
+        if (x.result <= 0) break;
+    }
+    return done;
+}
 static int ao_open(int64_t rate, int64_t ch, int64_t latency) {
+    int k = getenv("APSI_AUDIO_LIBASOUND") ? -1 : kp_open(rate, ch, latency);
+    if (k >= 0) return k;
     if (!al_load()) return 0;
-    int s = 1; while (s < AO_MAX && ao_dev[s].h) s++; if (s >= AO_MAX) return 0;
+    int s = 1; while (s < AO_MAX && (ao_dev[s].h || kp_dev[s].fd)) s++; if (s >= AO_MAX) return 0;
     const char *dev = getenv("APSI_AUDIO_DEVICE"); void *h = NULL;
     if (al.open(&h, dev && *dev ? dev : "default", 0 /* PLAYBACK */, 1 /* NONBLOCK */) < 0) return 0;
     unsigned lat_us = (unsigned)(latency * 1000000 / (rate > 0 ? rate : 48000));
     if (al.set(h, 2 /* S16_LE */, 3 /* RW_INTERLEAVED */, (unsigned)ch, (unsigned)rate, 1, lat_us) < 0) { al.close(h); return 0; }
     ao_dev[s].h = h; ao_dev[s].ch = (int)ch; return s;
 }
-static int64_t ao_space(int s) { long k = al.avail(ao_dev[s].h); if (k < 0) { al.recover(ao_dev[s].h, (int)k, 1); k = al.avail(ao_dev[s].h); } return k < 0 ? 0 : k; }
+static int64_t ao_space(int s) { if (kp_dev[s].fd) return kp_space(s); long k = al.avail(ao_dev[s].h); if (k < 0) { al.recover(ao_dev[s].h, (int)k, 1); k = al.avail(ao_dev[s].h); } return k < 0 ? 0 : k; }
 static int64_t ao_write(int s, const char *p, int64_t frames) {
+    if (kp_dev[s].fd) return kp_write(s, p, frames);
     int64_t done = 0;
     while (done < frames) {
         long k = al.writei(ao_dev[s].h, p + done * ao_dev[s].ch * 2, (unsigned long)(frames - done));
@@ -138,7 +207,13 @@ static int64_t ao_write(int s, const char *p, int64_t frames) {
     }
     return done;
 }
-static void ao_close(int s) { if (al.drain) al.drain(ao_dev[s].h); al.close(ao_dev[s].h); ao_dev[s].h = NULL; }
+static void ao_close(int s) {
+    if (kp_dev[s].fd) {                                  /* (the rest played: blocking, then drained) */
+        int fd = kp_dev[s].fd - 1; int fl = fcntl(fd, F_GETFL); fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+        ioctl(fd, KP_DRAIN); close(fd); kp_dev[s].fd = 0; ao_dev[s].h = NULL; return;
+    }
+    if (al.drain) al.drain(ao_dev[s].h); al.close(ao_dev[s].h); ao_dev[s].h = NULL;
+}
 #endif
 static int ao_ok(AV v) { return v.t == T_INT && v.i > 0 && v.i < AO_MAX && ao_dev[v.i].h; }
 BI(tb_audio_out) {   /* audio_device("open", rate, ch, latency) / ("space", h) / ("write", h, bytes) / ("close", h) */

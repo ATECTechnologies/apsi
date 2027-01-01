@@ -9,6 +9,9 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- Sound out on Linux through the kernel's own PCM interface first (`/dev/snd/pcmC<card>D<device>p`, ioctls, no
+  library; `APSI_AUDIO_DEVICE=hw:C,D`); the system's libasound only when a sound server holds the device
+  (PipeWire, PulseAudio) or `APSI_AUDIO_LIBASOUND` is set. Not tested here: this machine has no sound device.
 - Apsi's own TLS 1.3 (`aot/rt/apsi_tls.c`, `apsi_tls_crypto.c`) replaces OpenSSL in native programs, client and server:
   AES-128/256-GCM and ChaCha20-Poly1305, x25519 and P-256 key exchange (HelloRetryRequest), ECDSA P-256 / P-384
   and RSA-PSS signatures, X.509 chains against the system's trust store (PEM bundles; the Windows root store
