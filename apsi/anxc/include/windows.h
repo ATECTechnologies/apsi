@@ -203,6 +203,8 @@ BOOL SleepConditionVariableCS(PCONDITION_VARIABLE, PCRITICAL_SECTION, DWORD);
 BOOL SleepConditionVariableSRW(PCONDITION_VARIABLE, PSRWLOCK, DWORD, ULONG);
 BOOL QueryPerformanceCounter(LARGE_INTEGER *); BOOL QueryPerformanceFrequency(LARGE_INTEGER *);
 void GetSystemTimePreciseAsFileTime(LPFILETIME); void GetSystemTimeAsFileTime(LPFILETIME); ULONGLONG GetTickCount64(void);
+DWORD GetTickCount(void); void ExitProcess(UINT) __attribute__((noreturn)); HANDLE OpenProcess(DWORD, BOOL, DWORD);
+BOOL GetFileSizeEx(HANDLE, PLARGE_INTEGER);
 void GetSystemInfo(LPSYSTEM_INFO); BOOL GlobalMemoryStatusEx(LPMEMORYSTATUSEX);
 BOOL GetLogicalProcessorInformation(PSYSTEM_LOGICAL_PROCESSOR_INFORMATION, PDWORD);
 SIZE_T VirtualQuery(LPCVOID, PMEMORY_BASIC_INFORMATION, SIZE_T);

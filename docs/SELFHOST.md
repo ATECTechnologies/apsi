@@ -22,6 +22,8 @@ anyone else's; `file` says "statically linked"). It does the everyday commands:
 apsi_native run app.apsi [ARGS ...]      # built once and kept while its sources stay the same, then run
 apsi_native build app.apsi -o app        # [--target linux|windows] [--permissions all|sandbox|env,net,ffi]
 apsi_native check app.apsi ...           # FILE:LINE:COL: KIND: MESSAGE, exit 1 when there are errors
+apsi_native test app.apsi ...            # the test blocks (after the file's own code), as apsi test reports them
+apsi_native fmt [--check] FILE|FOLDER    # apsi fmt's layout (apsi/fmt_text.py converted), only if the tree stays
 apsi_native eval "let x = 6; x * 7"      # the value of a last expression is printed
 apsi_native repl                         # each entry is built and run
 apsi_native version
@@ -33,7 +35,7 @@ the system's C library, which the drivers need. The first build makes the runtim
 minutes on the 2-core test machine; `--prebuild linux,windows` ships them with the tool); `APSI_NATIVE_CACHE`
 or `--cache` says where they are kept.
 
-What it does not do (yet): the debugger, `apsi test`, `fmt`, the LSP and the other tools of the Python CLI;
+What it does not do (yet): the debugger, the LSP and the other tools of the Python CLI;
 @native functions and `parallel for` loops run as ordinary compiled code (their machine code comes from the
 Python compilers); the REPL builds each entry with the definitions before it, so a definition's side effects
 (a `print` in a `let`) happen again on each entry; `cload` of C files.

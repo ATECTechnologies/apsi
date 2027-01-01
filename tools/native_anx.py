@@ -85,6 +85,12 @@ def build_native(out, env):
     for f in os.listdir(os.path.join(APSI, "selfhost")):
         if f.endswith(".apsi") and not f.endswith("dump.apsi") and f != "apsic.apsi":
             shutil.copy(os.path.join(APSI, "selfhost", f), conv)
+    fsrc, fconv = os.path.join(out, "src", "fmt"), os.path.join(out, "conv", "fmt")   # apsi fmt's text part
+    shutil.rmtree(fsrc, ignore_errors=True)
+    os.makedirs(fsrc)
+    shutil.copy(os.path.join(APSI, "fmt_text.py"), fsrc)
+    run("convert", fsrc, "-o", fconv, "--force")
+    shutil.copy(os.path.join(fconv, "fmt_text.apsi"), conv)
     shutil.copy(os.path.join(APSI, "anxc", "native_main", "apsi_native.apsi"), conv)
     run("build", "--native", os.path.join(conv, "apsi_native.apsi"), "-o", os.path.join(out, "build", "native"),
         "--allow-python=all", "--allow-all", env=env)
@@ -113,8 +119,10 @@ def _rt_sources(aot, target="linux"):
     srcs = [os.path.join(rt, f) for f in RT_SRC] + [os.path.join(aot, "..", "anxc", "support", "anx_support.c")]
     hdrs = [os.path.join(rt, f) for f in os.listdir(rt) if f.endswith(".h")]
     libc = os.path.join(rt, "libc")
-    if target == "linux" and os.path.isdir(libc):
-        srcs += [os.path.join(libc, f) for f in sorted(os.listdir(libc)) if f.endswith(".c") and not f.startswith("wasm_")]
+    win_libc = ("math.c", "string.c", "stdlib.c", "time.c", "win_crt.c")     # (as anx_build.WIN_LIBC)
+    if os.path.isdir(libc):
+        srcs += [os.path.join(libc, f) for f in sorted(os.listdir(libc)) if f.endswith(".c") and not f.startswith("wasm_")
+                 and ((f in win_libc) if target == "windows" else not f.startswith("win_"))]
         hdrs += [os.path.join(libc, f) for f in os.listdir(libc) if f.endswith(".h")]
     return srcs, sorted(hdrs)
 

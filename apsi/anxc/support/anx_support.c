@@ -205,8 +205,9 @@ void *__anx_tls_addr(AnxTls *d) {
 #endif
 
 #if defined(_WIN32)
-/* Windows: what the Universal C Runtime keeps in its headers (printf and friends are inline functions over
-   __stdio_common_*), thread-local variables, the fiber of the thread, directories (dirent), and the entry point. */
+/* Windows: printf and friends (UCRT's headers made them inline functions over __stdio_common_*; Apsi's own C library,
+   apsi/aot/rt/libc/win_crt.c, gives the rest of C's functions: no ucrtbase.dll), thread-local variables, the fiber of
+   the thread, directories (dirent), and the entry point. */
 #include <stdarg.h>
 #include <stddef.h>
 typedef struct _ANX_FILE FILE;
@@ -268,9 +269,7 @@ void *__anx_current_fiber(void) { return (void *)__builtin_anx_readgs(0x20); }
 
 int _crt_atexit(void (*)(void));
 int atexit(void (*f)(void)) { return _crt_atexit(f); }
-float fabsf(float x) { union { float f; unsigned u; } v; v.f = x; v.u &= 0x7fffffffu; return v.f; }
-size_t strnlen(const char *s, size_t n) { size_t k = 0; while (k < n && s[k]) k++; return k; }
-void sincos(double x, double *s, double *c) { double sin(double), cos(double); *s = sin(x); *c = cos(x); }
+/* (fabsf, strnlen, sincos: Apsi's own C library, apsi/aot/rt/libc, as everything else of C's) */
 
 /* directories: opendir / readdir / closedir over FindFirstFileA */
 typedef struct { unsigned long attr; unsigned long t[6]; unsigned long sh, sl, r0, r1; char name[260]; char alt[14];

@@ -1,0 +1,47 @@
+# Apsi's own C library on Windows (apsi/aot/rt/libc/win_crt.c): what a program does through it, printed the same
+# way on every system (tests/test_windows_wine.py compares it with the Linux build's output)
+let os = pyimport("os")
+let time = pyimport("time")
+write_text("crt_a.txt", "one\ntwo\nthree\n")
+print(read_text("crt_a.txt").split("\n"))
+print(len(read_text("crt_a.txt")))
+write_bytes("crt_b.bin", b"\x00\x01\r\n\xff")
+print(list(read_bytes("crt_b.bin")))
+print(os.path.isfile("crt_a.txt"), os.path.isdir("crt_a.txt"), os.path.getsize("crt_b.bin"))
+os.makedirs("crt_dir/sub", exist_ok=true)
+write_text("crt_dir/sub/x.txt", "x")
+print(sorted(os.listdir("crt_dir")), os.path.isdir("crt_dir/sub"), os.path.exists("crt_dir/none"))
+os.remove("crt_dir/sub/x.txt")
+os.rmdir("crt_dir/sub")
+os.rmdir("crt_dir")
+print(os.path.exists("crt_dir"))
+try:
+    read_text("crt_missing.txt")
+except Exception as e:
+    print("missing:", type(e).__name__)
+os.remove("crt_a.txt")
+os.remove("crt_b.bin")
+print(int("-123") * 2, int("0x1f", 16), float("1e-3"), float("  2.5 "), 0.1 + 0.2, 1.0 / 3, 2 ** 64, -7 // 2)
+print(f"{3.14159:.2f} {1234567.891:,.1f} {255:x} {255:08b} {1e21} {-0.0} {12345678901234567890}")
+print(sqrt(2.0), exp(1.0), log(10.0), sin(1.0), atan2(1.0, 2.0), floor(-2.5), ceil(2.1), round(2.675, 2))
+print(sorted([5, 3, 9, 1, 7], reverse=true), sorted(["b", "A", "c"]), max([2, 8, 3]))
+print(time.time() > 1.7e9, time.monotonic() >= 0, time.process_time() >= 0)
+os.environ["APSI_CRT_CHECK"] = "set"
+print(os.environ.get("APSI_CRT_CHECK"), getenv("APSI_CRT_CHECK"))
+var caught = []
+for k in range(3):
+    try:
+        if k == 1:
+            raise ValueError("v")
+        caught.append(10 // (k - 2))
+    except ZeroDivisionError:
+        caught.append("zero")
+    except ValueError as e:
+        caught.append(str(e))
+print(caught)
+fn gen(n):
+    for i in range(n):
+        yield i * i
+print(list(gen(5)), sum(gen(1000)))
+print("é ñ 日本", len("日本"), "日本".encode("utf-8"))
+print(repr("tab\there"), "a,b,,c".split(","), " x ".strip())

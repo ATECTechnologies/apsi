@@ -7,6 +7,7 @@ void *memcpy(void *, const void *, size_t); size_t strlen(const char *); int str
 int strncmp(const char *, const char *, size_t); char *getenv(const char *); void *malloc(size_t); void free(void *);
 int snprintf(char *, size_t, const char *, ...);
 
+#ifndef _WIN32
 /* ---- the vDSO's clock_gettime: found by name in its dynamic symbols */
 typedef int (*cgt_fn)(int, struct timespec *);
 static cgt_fn vdso_cgt;
@@ -81,6 +82,39 @@ unsigned sleep(unsigned s) {
     if (nanosleep(&ts, &rem)) return (unsigned)rem.tv_sec;
     return 0;
 }
+#else
+/* ---- Windows: the clocks of kernel32 (time.h names time _time64 and so on there: UCRT's names) */
+typedef struct { unsigned long lo, hi; } tc_FT;
+void GetSystemTimePreciseAsFileTime(tc_FT *); int QueryPerformanceCounter(long long *); int QueryPerformanceFrequency(long long *);
+void *GetCurrentProcess(void); int GetProcessTimes(void *, tc_FT *, tc_FT *, tc_FT *, tc_FT *);
+void GetSystemTimeAsFileTime(tc_FT *);
+static long long ft64(tc_FT t) { return (long long)(((unsigned long long)t.hi << 32) | t.lo); }
+static long long qpc_hz;
+int clock_gettime(int c, struct timespec *ts) {
+    if (c == 0) {                                                   /* CLOCK_REALTIME */
+        tc_FT ft; GetSystemTimePreciseAsFileTime(&ft);
+        long long v = ft64(ft) - 116444736000000000LL;              /* (100 ns since 1601) */
+        ts->tv_sec = v / 10000000; ts->tv_nsec = (long)(v % 10000000) * 100;
+        return 0;
+    }
+    if (!qpc_hz) QueryPerformanceFrequency(&qpc_hz);
+    long long t; QueryPerformanceCounter(&t);
+    ts->tv_sec = t / qpc_hz; ts->tv_nsec = (long)((t % qpc_hz) * 1000000000LL / qpc_hz);
+    return 0;
+}
+time_t time(time_t *t) {
+    struct timespec ts; clock_gettime(0, &ts);
+    if (t) *t = ts.tv_sec;
+    return ts.tv_sec;
+}
+int timespec_get(struct timespec *ts, int base) { if (base != 1) return 0; clock_gettime(0, ts); return base; }
+clock_t clock(void) {                                               /* (UCRT's: milliseconds since the process began) */
+    tc_FT c, e, k, u, now;
+    if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return (clock_t)-1;
+    GetSystemTimeAsFileTime(&now);
+    return (clock_t)((ft64(now) - ft64(c)) / 10000);
+}
+#endif
 double difftime(time_t a, time_t b) { return (double)a - (double)b; }
 
 /* ---- the calendar (days from 1970-01-01, proleptic Gregorian) */
@@ -114,10 +148,20 @@ static void fill_tm(long long t, long off, int isdst, const char *zone, struct t
     tm->tm_hour = (int)(rem / 3600); tm->tm_min = (int)(rem / 60 % 60); tm->tm_sec = (int)(rem % 60);
     tm->tm_wday = (int)((days % 7 + 11) % 7);                          /* (1970-01-01 was a Thursday) */
     tm->tm_yday = (int)(days - days_from_civil(y, 1, 1));
-    tm->tm_isdst = isdst; tm->tm_gmtoff = off; tm->tm_zone = zone;
+    tm->tm_isdst = isdst;
+#ifndef _WIN32
+    tm->tm_gmtoff = off; tm->tm_zone = zone;
+#else
+    (void)zone;
+#endif
 }
 struct tm *gmtime_r(const time_t *t, struct tm *tm) { fill_tm(*t, 0, 0, "GMT", tm); return tm; }
 struct tm *gmtime(const time_t *t) { static __thread struct tm r; return gmtime_r(t, &r); }
+struct tm *gmtime_r(const time_t *t, struct tm *tm);
+time_t timegm(struct tm *tm);
+#ifdef _WIN32
+time_t _mkgmtime64(struct tm *tm) { return timegm(tm); }
+#endif
 time_t timegm(struct tm *tm) {
     long y = tm->tm_year + 1900L + tm->tm_mon / 12; int mo = tm->tm_mon % 12;
     if (mo < 0) { mo += 12; y--; }
@@ -133,6 +177,12 @@ static long *tz_off; static unsigned char *tz_dst; static char *tz_abbr; static 
 static int tz_loaded; static volatile int tz_lock;
 static long tz_fixed; static char tz_fixed_name[16] = "UTC";
 static unsigned long be(const unsigned char *p, int n) { unsigned long v = 0; for (int k = 0; k < n; k++) v = (v << 8) | p[k]; return v; }
+#ifdef _WIN32
+static int tz_read(const char *path) { (void)path; return 0; }     /* (no TZif files: the system's zone, below) */
+typedef struct { long bias; unsigned short sname[32]; unsigned short sdate[8]; long sbias; unsigned short dname[32];
+                 unsigned short ddate[8]; long dbias; } tc_TZI;
+unsigned long GetTimeZoneInformation(tc_TZI *);
+#else
 static int tz_read(const char *path) {
     long fd = __sc4(SYS_openat, -100, path, 02000000, 0);
     if (fd < 0) return 0;
@@ -176,6 +226,7 @@ static int tz_read(const char *path) {
     tz_n = (int)timec; tz_nt = (int)typec;
     return 1;
 }
+#endif
 void tzset(void) {
     __lock(&tz_lock);
     if (!tz_loaded) {
@@ -199,7 +250,16 @@ void tzset(void) {
                 if (*q == ':') { q++; while (*q >= '0' && *q <= '9') mm = mm * 10 + (*q++ - '0'); }
                 tz_fixed = -sign * (hh * 3600 + mm * 60);   /* (POSIX: west of Greenwich is positive) */
             }
-        } else tz_read("/etc/localtime");
+        } else {
+#ifdef _WIN32
+            /* the system's zone now (its summer time too, when it is in it): one offset for every date */
+            tc_TZI z; unsigned long r = GetTimeZoneInformation(&z);
+            if (r != 0xFFFFFFFFul) tz_fixed = -60L * (z.bias + (r == 2 ? z.dbias : z.sbias));
+            tz_fixed_name[0] = 0;
+#else
+            tz_read("/etc/localtime");
+#endif
+        }
     }
     __unlock(&tz_lock);
 }
@@ -317,9 +377,15 @@ size_t strftime(char *s, size_t max, const char *f, const struct tm *tm) {
             case 'X': snprintf(tmp, sizeof tmp, "%02d:%02d:%02d", tm->tm_hour, tm->tm_min, tm->tm_sec); break;
             case 'y': snprintf(tmp, sizeof tmp, "%02d", (tm->tm_year + 1900) % 100); break;
             case 'Y': snprintf(tmp, sizeof tmp, "%d", tm->tm_year + 1900); break;
+#ifdef _WIN32
+            case 'z': { tzset(); long o = tz_fixed; char sg = o < 0 ? '-' : '+'; if (o < 0) o = -o;
+                        snprintf(tmp, sizeof tmp, "%c%02ld%02ld", sg, o / 3600, o / 60 % 60); break; }
+            case 'Z': tzset(); add = tz_fixed_name; break;
+#else
             case 'z': { long o = tm->tm_gmtoff; char sg = o < 0 ? '-' : '+'; if (o < 0) o = -o;
                         snprintf(tmp, sizeof tmp, "%c%02ld%02ld", sg, o / 3600, o / 60 % 60); break; }
             case 'Z': add = tm->tm_zone ? tm->tm_zone : ""; break;
+#endif
             case '%': add = "%"; break;
             case 0: f--; add = ""; break;
             default: tmp[0] = '%'; tmp[1] = *f; tmp[2] = 0;

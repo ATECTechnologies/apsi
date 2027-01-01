@@ -261,7 +261,8 @@ int iswpunct(wint_t c) { return c < 128 ? ispunct((int)c) : 0; }
 int iswcntrl(wint_t c) { return c < 32 || (c >= 127 && c < 160); }
 int iswxdigit(wint_t c) { return c < 128 && isxdigit((int)c); }
 
-/* ---- error texts (Linux's numbers) */
+/* ---- error texts (Linux's numbers; Windows' are win_crt.c's) */
+#ifndef _WIN32
 static const char *const err_text[] = {
     "Success", "Operation not permitted", "No such file or directory", "No such process", "Interrupted system call",
     "Input/output error", "No such device or address", "Argument list too long", "Exec format error",
@@ -297,4 +298,6 @@ char *strerror(int e) {
     memmove(buf + 14, p, strlen(p) + 1);
     return buf;
 }
+#endif
+char *strerror(int);
 int strerror_r(int e, char *b, size_t n) { const char *t = strerror(e); size_t k = strlen(t); if (k >= n) k = n ? n - 1 : 0; if (n) { memcpy(b, t, k); b[k] = 0; } return 0; }

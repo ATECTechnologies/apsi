@@ -9,6 +9,24 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- **Windows programs without ucrtbase.dll**: Apsi's own C library for Windows (apsi/aot/rt/libc/win_crt.c, with
+  math.c, string.c, stdlib.c and time.c compiled for Windows too; setjmp / longjmp as machine code in
+  apsi/anxld/winobj.py) gives the 127 C functions Windows programs imported from ucrtbase.dll, over kernel32
+  only: the start (the command line and the environment in UTF-8), exit and atexit, errno, the heap, FILE streams
+  with UCRT's text mode, scanf, stat / mkdir / rmdir / access / chmod, getenv / _putenv_s, the 64-bit time
+  functions. ucrtbase.dll is no longer among the DLLs a program may import. Measured here under Wine 9.0 (not on
+  Windows itself): tests/test_windows_wine.py, the 59 programs of tests/native_aot with an .expected output each
+  print it exactly, and tests/native_win/crt_check.apsi prints byte for byte what the Linux build prints.
+- Fix: machine-code functions that call themselves ran past a generator's stack on Windows (the recursion limit
+  they check was the main thread's): a generator now gives them its own limit (seen under Wine with
+  deep_recursion.apsi's generator case, which now reports RecursionError as the ordinary code does).
+- Windows' headers (anxc/include/windows.h): GetTickCount, ExitProcess, OpenProcess and GetFileSizeEx were used by
+  the runtime without a declaration, so the Windows runtime did not compile.
+- `apsi_native test FILE ...` (the files' test blocks, reported as `apsi test` reports them) and `apsi_native fmt
+  [--check]` (apsi/fmt_text.py, the formatter's text part, converted to Apsi; the self-hosted parser checks that
+  the tree stays the same). tests/test_apsi_native.py with both: 1 passed (523 s, the runtime built once inside).
+  Rerun after these changes: test_native_aot 134 passed, 2 failed (C++), 2 skipped; test_matrix_extra's
+  own-runtime half 17,673 of 17,673; test_windows_wine 60 of 60.
 - `apsi_native` (tools/native_anx.py --only native) now does `run`, `build`, `check`, `eval`, `repl` and
   `version` with no Python anywhere, and is itself linked statically with Apsi's own C library. `run` keeps the
   built program while the program and every module it uses stay the same (a manifest of their SHA-256).

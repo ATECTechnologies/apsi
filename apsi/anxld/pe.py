@@ -16,7 +16,8 @@ from .elf import LinkError
 IMAGE_BASE = 0x140000000
 SECT_ALIGN = 0x1000
 FILE_ALIGN = 0x200
-DLLS = ["kernel32.dll", "ucrtbase.dll", "ws2_32.dll", "bcrypt.dll", "winhttp.dll", "advapi32.dll", "user32.dll",
+# the system's own DLLs (no C runtime: Apsi's own C library, apsi/aot/rt/libc/win_crt.c, gives C's functions)
+DLLS = ["kernel32.dll", "ws2_32.dll", "bcrypt.dll", "winhttp.dll", "advapi32.dll", "user32.dll",
         "gdi32.dll", "shell32.dll", "ole32.dll", "ntdll.dll"]
 
 # COFF relocation types (AMD64)

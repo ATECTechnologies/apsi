@@ -2598,9 +2598,11 @@ typedef struct AGen {
     ucontext_t ctx, caller; char *stack;
 #endif
     char *stack_lo, *caller_lo;
+    uintptr_t floor, caller_floor;            /* machine code's recursion limit on its stack (apsi_native_stack_floor) */
     AV *tmp, *caller_tmp; int ntmp, tmpcap, caller_tmpcap;   /* each generator has its own temporary roots */
 } AGen;
 static AGen *a_cur_gen = NULL;
+extern uintptr_t apsi_native_stack_floor;
 static const char *gen_name(AObj *o) { return ((AGen *)o)->fn ? ((AGen *)o)->fn->name : "task"; }
 #define GEN_STACK (512 * 1024)
 
@@ -2645,6 +2647,10 @@ static void gen_run(AGen *g) {
     g->base = NULL;
     g->stack_lo = (char *)&h - (GEN_STACK - 96 * 1024);       /* this generator's own stack */
     a_stack_lo = g->stack_lo;
+    /* machine code's recursion gives the call to the ordinary code 64 KB above where that one stops (the main
+       thread's limit said nothing of this stack: machine code ran past the generator's stack on Windows) */
+    g->floor = (uintptr_t)g->stack_lo + ((uintptr_t)64 << 10);
+    apsi_native_stack_floor = g->floor;
     if (!A_TRY(h)) {
         AV r = g->body(g->fn, (int)LIST(g->args)->len, LIST(g->args)->v, g->kw.t == T_NONE ? NULL : DICT(g->kw));
         g->ret = r;
@@ -2675,6 +2681,7 @@ static int gen_resume(AGen *g, AV send, AV *out) {
     g->caller_tmp = a_tmp; g->caller_tmpcap = a_tmpcap; g->caller_ntmp = a_ntmp;
     a_tmp = g->tmp; a_tmpcap = g->tmpcap; a_ntmp = g->ntmp;
     g->caller_lo = a_stack_lo; if (g->state != 0) a_stack_lo = g->stack_lo;
+    g->caller_floor = apsi_native_stack_floor; if (g->state != 0) apsi_native_stack_floor = g->floor;
     g->outer = a_cur_gen; a_cur_gen = g;
     g->value = send;
     if (g->state == 0) {
@@ -2708,6 +2715,7 @@ static int gen_resume(AGen *g, AV send, AV *out) {
     }
     a_cur_gen = g->outer;
     a_stack_lo = g->caller_lo;
+    apsi_native_stack_floor = g->caller_floor;
     g->tmp = a_tmp; g->tmpcap = a_tmpcap; g->ntmp = a_ntmp;
     a_tmp = g->caller_tmp; a_tmpcap = g->caller_tmpcap;
     a_frame = g->caller_frame; a_handler = g->caller_handler; a_ntmp = g->caller_ntmp;

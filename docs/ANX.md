@@ -12,7 +12,8 @@ runtime C sources (compiled once per machine, cached) -> ANX C -> ANX x64 -----+
 |---|---|---|
 | ANX C | `apsi/anxc` | C11 with GNU extensions: preprocessor, parser, C types and both x86-64 calling conventions (System V, Windows), `_Complex`, `__int128`, vector types, atomics, thread-local variables, VLAs, wide strings. Its own headers (`apsi/anxc/include`) for Linux, macOS and Windows; structure layouts are checked against glibc and the Windows SDK. |
 | ANX x64 | `apsi/native/x64.py`, `x64opt.py` | The optimizer (inlining, mem2reg, value numbering, loop-invariant code motion, if-conversion, 64-bit twins of 32-bit loop counters, scaled addressing ...) and the code generator: register allocation (integers, doubles and floats), whole-vector SSE / AVX code for GCC vector types, register-blocked micro-kernels for the matrix and dot products, ELF and COFF objects. |
-| Support library | `apsi/anxc/support/anx_support.c` | What a compiler's helper library gives: 128-bit division and conversions, CPU feature checks; on Windows the entry point, printf over the Universal C Runtime, thread-local storage, directory listing. Compiled by ANX C. |
+| Support library | `apsi/anxc/support/anx_support.c` | What a compiler's helper library gives: 128-bit division and conversions, CPU feature checks; on Windows the entry point, printf (ANX's own formatting), thread-local storage, directory listing. Compiled by ANX C. |
+| C library | `apsi/aot/rt/libc` | Apsi's own C library. Linux x86-64: over the kernel's system calls only; programs are linked statically unless they load a system library (the GPU driver, cload, gfx, audio, sqlite). Windows x64: `win_crt.c` with the portable files (`math.c`, `string.c`, `stdlib.c`, `time.c`) over kernel32 only, in place of ucrtbase.dll; setjmp / longjmp are `apsi/anxld/winobj.py`'s machine code. |
 | ANX linker | `apsi/anxld` | ELF (Linux x86-64): a position-independent executable loaded by the system's loader, with a symbol table for debuggers. PE (Windows x64): imports resolved from the system's DLLs, no other linker. |
 
 ## Choosing another tool chain
@@ -34,7 +35,7 @@ function: faster builds), `APSI_X64_TRACE=1` (each function's name as it is comp
 | Platform | Status |
 |---|---|
 | Linux x86-64 | ANX end to end: the runtime and programs compile and link with ANX. |
-| Windows x64 | ANX end to end, built and checked structurally on Linux (the PE file's headers and imports); to be run on Windows. |
+| Windows x64 | ANX end to end with Apsi's own C library (no ucrtbase.dll: a program imports kernel32, ws2_32, bcrypt and other system DLLs only). Built on Linux and run under Wine 9.0 there (`tests/test_windows_wine.py`: the 59 programs of `tests/native_aot` with an `.expected` output, and `tests/native_win/crt_check.apsi` against the Linux build); not yet run on Windows itself with this library. |
 | macOS | Not yet: a Mach-O linker is next. Builds use the C compiler there. |
 | ARM64 | ANX's AArch64 back end compiles Apsi's machine-code functions; whole C programs are not yet compiled by it. |
 

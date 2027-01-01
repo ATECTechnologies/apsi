@@ -203,16 +203,29 @@ def _runtime_plan(cache_root):
     if os.environ.get("APSI_GPU_EMU_BUILD"):
         srcs.append(os.path.join(RT, "kernels.c"))            # (the card's kernels, for the processor)
     if own_libc:
-        srcs += [os.path.join(LIBC, f) for f in sorted(os.listdir(LIBC))
-                 if f.endswith(".c") and not f.startswith("wasm_")]      # (wasm_rt.c: apsi build --wasm only)
+        srcs += libc_sources()
     outs = [os.path.join(d, ("libc_" if os.path.dirname(s) == LIBC else "") + os.path.splitext(os.path.basename(s))[0] + ".o")
             for s in srcs]
     return outs, [(s, o) for s, o in zip(srcs, outs) if not os.path.isfile(o)]
 
 
 def static_target():
-    """programs for this target are linked statically, with Apsi's own C library (Linux x86-64)"""
-    return TARGET == "linux" and ARCH == "x86_64" and not WINDOWS and not MACOS
+    """programs for this target are built with Apsi's own C library: Linux x86-64 (linked statically) and Windows
+    x64 (win_crt.c and the portable files: no ucrtbase.dll)"""
+    return ARCH == "x86_64" and (WINDOWS or (TARGET == "linux" and not MACOS))
+
+
+# Apsi's own C library for Windows: the portable files and win_crt.c (the rest of the folder is Linux's)
+WIN_LIBC = ("math.c", "string.c", "stdlib.c", "time.c", "win_crt.c")
+
+
+def libc_sources(windows=None):
+    """the C library's files for the target (wasm_rt.c: apsi build --wasm only)"""
+    windows = WINDOWS if windows is None else windows
+    names = sorted(f for f in os.listdir(LIBC) if f.endswith(".c") and not f.startswith("wasm_"))
+    if windows:
+        return [os.path.join(LIBC, f) for f in names if f in WIN_LIBC]
+    return [os.path.join(LIBC, f) for f in names if not f.startswith("win_")]
 
 
 # what a program may load from the system while it runs (a GPU driver, zlib, SQLite, ALSA, Vulkan, X11,
@@ -434,8 +447,9 @@ def build_exe(cfile, out, extra, cache_root, report=None, units=None, quick=Fals
             from ..anxld import macho
             macho.link(objs + ready + rt, out)
         elif WINDOWS:
-            from ..anxld import pe
-            pe.link(objs + ready + rt, out, exports=pe.dll_exports(cache=os.path.join(cache_root, "anx-dll-exports.json")))
+            from ..anxld import pe, winobj
+            pe.link(objs + ready + rt + [("setjmp.obj", winobj.object_bytes())], out,
+                    exports=pe.dll_exports(cache=os.path.join(cache_root, "anx-dll-exports.json")))
         elif os.environ.get("APSI_ANX_LD"):
             _link_outside(os.environ["APSI_ANX_LD"], objs + ready + [o for o in rt if not _is_libc(o)], out)
         else:

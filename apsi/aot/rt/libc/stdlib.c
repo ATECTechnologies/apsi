@@ -273,14 +273,34 @@ long long strtoll(const char *s, char **end, int base) {
     }
     return neg ? (long long)(0 - v) : (long long)v;
 }
+#ifdef _WIN32                                          /* (long is 32 bits there) */
+long strtol(const char *s, char **end, int base) {
+    long long v = strtoll(s, end, base);
+    if (v > 2147483647LL) { *__errno_location() = 34; return 2147483647L; }
+    if (v < -2147483647LL - 1) { *__errno_location() = 34; return -2147483647L - 1; }
+    return (long)v;
+}
+#else
 long strtol(const char *s, char **end, int base) { return (long)strtoll(s, end, base); }
+#endif
 long long strtoimax(const char *s, char **end, int base) { return strtoll(s, end, base); }
 unsigned long long strtoull(const char *s, char **end, int base) {
     int neg, over; u64 v = to_u(s, end, base, &neg, &over);
     if (over) { *__errno_location() = 34; return ~0ULL; }
     return neg ? 0 - v : v;
 }
+#ifdef _WIN32
+unsigned long strtoul(const char *s, char **end, int base) {
+    const char *t = s; while (*t == ' ' || (unsigned)*t - '\t' < 5) t++;
+    int neg = *t == '-';
+    unsigned long long v = strtoull(s, end, base);
+    unsigned long long m = neg ? (unsigned long long)-(long long)v : v;
+    if (m > 4294967295ULL && !(neg && (long long)v >= -4294967295LL)) { *__errno_location() = 34; return 4294967295UL; }
+    return (unsigned long)v;
+}
+#else
 unsigned long strtoul(const char *s, char **end, int base) { return (unsigned long)strtoull(s, end, base); }
+#endif
 unsigned long long strtoumax(const char *s, char **end, int base) { return strtoull(s, end, base); }
 int atoi(const char *s) { return (int)strtol(s, 0, 10); }
 long atol(const char *s) { return strtol(s, 0, 10); }
@@ -390,6 +410,7 @@ void srand48(long s) { d48 = ((u64)(unsigned)s << 16) | 0x330E; }
 long lrand48(void) { d48 = (d48 * 0x5DEECE66DULL + 0xB) & 0xFFFFFFFFFFFFULL; return (long)(d48 >> 17); }
 
 /* ---- paths and commands */
+#ifndef _WIN32                                         /* (Linux's: the kernel's paths and processes) */
 char *realpath(const char *path, char *resolved) {
     long fd = __sc4(SYS_openat, -100, path, 010000000 | 02000000, 0);   /* O_PATH | O_CLOEXEC */
     if (fd < 0) { *__errno_location() = (int)-fd; return 0; }
@@ -455,3 +476,4 @@ int system(const char *cmd) {
     while (waitpid(pid, &st, 0) < 0 && *__errno_location() == 4) ;
     return st;
 }
+#endif

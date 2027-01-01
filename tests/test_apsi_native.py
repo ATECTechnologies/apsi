@@ -73,5 +73,20 @@ def test_build_run_check_eval_repl(tool, tmp_path):
     # repl: definitions stay for the entries after them
     r = sh(tool, ["repl"], env, tmp_path, stdin='let k = 5\nfn sq(v):\n    return v * v\n\nsq(k) + 1\n"done"\n:quit\n')
     assert "26" in r.stdout and '"done"' in r.stdout, r.stdout + r.stderr
+    # test: the test blocks, as apsi test reports them
+    (tmp_path / "t.apsi").write_text('use helper\ntest "thrice":\n    assert twice(2) == 6\n'
+                                     'test "wrong":\n    assert twice(2) == 7, "no"\n')
+    r = sh(tool, ["test", "t.apsi"], env, tmp_path)
+    assert r.returncode == 1 and "\u2713 thrice" in r.stdout and "\u2717 wrong" in r.stdout, r.stdout + r.stderr
+    assert "AssertionError: no" in r.stdout and "1 passed, 1 failed" in r.stdout
+    # fmt: apsi fmt's layout, the same text as the Python formatter writes
+    messy = "let x=1\nfn f(a,b):\n  return a+b\nprint( f(x,2) )\n"
+    (tmp_path / "m.apsi").write_text(messy)
+    r = sh(tool, ["fmt", "--check", "m.apsi"], env, tmp_path)
+    assert r.returncode == 1 and "would reformat m.apsi" in r.stdout, r.stdout + r.stderr
+    r = sh(tool, ["fmt", "m.apsi"], env, tmp_path)
+    sys.path.insert(0, ROOT)
+    from apsi.formatter import format_checked
+    assert r.returncode == 0 and (tmp_path / "m.apsi").read_text() == format_checked(messy)[0], r.stdout + r.stderr
     r = sh(tool, ["version"], env, tmp_path)
     assert r.stdout.startswith("Apsi ") and "no Python" in r.stdout

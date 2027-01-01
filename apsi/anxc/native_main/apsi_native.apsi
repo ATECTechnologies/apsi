@@ -9,6 +9,8 @@
 #     --cache   where the runtime's objects are kept (built once per target): ~/.apsi/native-cache by default
 #   apsi_native run FILE.apsi [--permissions ...] [ARGS ...]   build (kept while the sources stay the same) and run
 #   apsi_native check FILE.apsi ...                             parse and check, without running
+#   apsi_native test FILE.apsi ...                              the files' test blocks, as apsi test
+#   apsi_native fmt [--check] FILE|FOLDER ...                   apsi fmt's layout (the syntax tree stays the same)
 #   apsi_native eval CODE                                        run code; the value of a last expression is printed
 #   apsi_native repl                                             an interactive prompt (each entry is built and run)
 #   apsi_native version
@@ -23,7 +25,9 @@ import "anxld/elf.apsi" as elf
 import "anxld/elf_static.apsi" as elf_static
 import "anxld/startobj.apsi" as startobj
 import "anxld/pe.apsi" as pe
+import "anxld/winobj.apsi" as winobj
 import "anxc/ctype.apsi" as ctype
+import "fmt_text.apsi" as fmtx
 let os = pyimport("os")
 let sys = pyimport("sys")
 let time = pyimport("time")
@@ -36,6 +40,8 @@ fn usage():
     print("usage: apsi_native build FILE.apsi [-o OUT] [--target linux|windows] [--permissions all|sandbox|env,net,ffi] [--aot DIR] [--cache DIR] [--keep-c]")
     print("       apsi_native run FILE.apsi [--permissions ...] [ARGS ...]")
     print("       apsi_native check FILE.apsi ...")
+    print("       apsi_native test FILE.apsi ...")
+    print("       apsi_native fmt [--check] FILE|FOLDER ...")
     print("       apsi_native eval CODE")
     print("       apsi_native repl")
     print("       apsi_native version")
@@ -90,6 +96,13 @@ fn obj_name(src):
 
 fn is_libc(o) = os.path.basename(o).startswith("libc_")
 
+# Apsi's own C library: for Windows the portable files and win_crt.c, for Linux the rest (as anx_build.libc_sources)
+let WIN_LIBC = ["math.c", "string.c", "stdlib.c", "time.c", "win_crt.c"]
+fn libc_file(f, target):
+    if not f.endswith(".c") or f.startswith("wasm_"):
+        return false
+    return (f in WIN_LIBC) if target == "windows" else not f.startswith("win_")
+
 # what a program may load from the system while it runs (as apsi/aot/anx_build._NEEDS_SYSTEM): such a program is
 # linked with the system's C library; every other one statically, with Apsi's own (no library of anyone else's)
 let NEEDS_SYSTEM = ["dlopen(", "a_gpu_", "apsi: needs-system", "cload", "a_module(\"gfx\"", "a_module(\"audio\"",
@@ -110,8 +123,8 @@ fn runtime(aot, cache, target):
     var srcs = [os.path.join(rt, f) for f in RT_SRC] + [os.path.join(aot, "..", "anxc", "support", "anx_support.c")]
     var hdrs = [os.path.join(rt, f) for f in os.listdir(rt) if f.endswith(".h")]
     let libc = os.path.join(rt, "libc")
-    if target == "linux" and os.path.isdir(libc):
-        srcs = srcs + [os.path.join(libc, f) for f in sorted(os.listdir(libc)) if f.endswith(".c") and not f.startswith("wasm_")]
+    if os.path.isdir(libc):
+        srcs = srcs + [os.path.join(libc, f) for f in sorted(os.listdir(libc)) if libc_file(f, target)]
         hdrs = hdrs + [os.path.join(libc, f) for f in os.listdir(libc) if f.endswith(".h")]
     let key = target + "-rt-" + stamp(srcs + sorted(hdrs))
     # objects that came with this program (tools/native_anx.py --prebuild): no runtime to build at all
@@ -335,7 +348,7 @@ fn make_exe(path, out, target, perms, here, aot, cache, keep_c, quiet, shown=non
         print(f"  program: {time.time() - t1:.1f} s", flush=true)
     let t2 = time.time()
     if target == "windows":
-        pe.link(pobjs + objs, out, exports=win_exports(here, cache))
+        pe.link(pobjs + objs + [("setjmp.obj", winobj.object_bytes())], out, exports=win_exports(here, cache))
     elif wants_static(c):
         elf_static.link(pobjs + objs + [("start.o", startobj.object_bytes())], out)
     else:
@@ -518,6 +531,130 @@ fn repl(argv):
         if code == 0 and defines(entry):
             kept.append(entry)
 
+fn test_source(src):
+    # a file's `test "name":` blocks as functions, and a runner after the file's own code: as apsi test prints
+    let lines = src.split("\n")
+    var out = ["var __apsi_tests = []"]
+    var k = 0
+    var n = 0
+    var open_test = none
+    for ln in lines:
+        let top = ln != "" and ln[0] != " " and ln[0] != "\t" and not ln.startswith("#")
+        if top and open_test != none:
+            out.append(open_test)
+            open_test = none
+        if top and ln.startswith("test \"") and ln.rstrip().endswith(":"):
+            n += 1
+            let name = ln[5:ln.rstrip().rfind(":")].strip()
+            out.append(f"fn __apsi_test_{n}():")
+            open_test = f"__apsi_tests.append([{name}, __apsi_test_{n}])"
+        else:
+            out.append(ln)
+    if open_test != none:
+        out.append(open_test)
+    out = out + ["var __apsi_failed = 0",
+                 "let __apsi_t0 = clock()",
+                 "for __apsi_t in __apsi_tests:",
+                 "    let __apsi_s = clock()",
+                 "    try:",
+                 "        __apsi_t[1]()",
+                 "        print(f\"  \u2713 {__apsi_t[0]}  ({(clock() - __apsi_s) / 1ms:.1f} ms)\")",
+                 "    except Exception as __apsi_e:",
+                 "        __apsi_failed += 1",
+                 "        print(f\"  \u2717 {__apsi_t[0]}\")",
+                 "        print(f\"      {type(__apsi_e).__name__}: {__apsi_e}\")",
+                 "print(\"\")",
+                 "print(f\"{len(__apsi_tests) - __apsi_failed} passed, {__apsi_failed} failed in {(clock() - __apsi_t0) / 1s:.2f}s\")",
+                 "exit(1 if __apsi_failed > 0 else 0)"]
+    return "\n".join(out)
+
+fn test_cmd(argv):
+    # apsi_native test FILE ...: each file's test blocks, built and run
+    let s = setup(argv)
+    var bad = 0
+    for p in strip_opts(argv)[1:]:
+        print(f"\u25cf {p}", flush=true)
+        if not check_file(p, s[1]):
+            bad += 1
+            continue
+        let src = test_source(read_text(p))
+        # (the file's folder: its `use` of modules next to it)
+        let path = os.path.join(os.path.dirname(os.path.abspath(p)), ".apsi_test_" + os.path.basename(p))
+        write_text(path, src)
+        let r = cached_exe(path, 3, s, p)
+        os.remove(path)
+        if os.spawnv(os.P_WAIT, r[0], [r[0]]) != 0:
+            bad += 1
+    sys.exit(1 if bad > 0 else 0)
+
+fn hidden_name(x):
+    # the parser's own names (__d3, __p4, __q5): numbered per parse
+    if len(x) < 4 or not x.startswith("__") or not (x[2] in ("d", "p", "q")):
+        return false
+    for ch in x[3:]:
+        if ch < "0" or ch > "9":
+            return false
+    return true
+
+fn fmt_tree(n, hidden):
+    # the syntax tree without places (lines, columns) and with the hidden names in order: what apsi fmt keeps
+    if type(n) == type(""):
+        if hidden_name(n):
+            if not (n in hidden):
+                hidden[n] = f"__hidden{len(hidden)}"
+            return hidden[n]
+        return n
+    if is_node(n):
+        return [n[0]] + [fmt_tree(x, hidden) for x in n[1:len(n) - 2]]
+    if is_pl(n):
+        return ["$p"] + [fmt_tree(x, hidden) for x in n[3:]]
+    if is_list(n):
+        return [fmt_tree(x, hidden) for x in n]
+    return n
+
+fn apsi_files(paths):
+    # the .apsi files of the paths given (folders: every one under them, as apsi fmt)
+    var out = []
+    for p in paths:
+        if os.path.isdir(p):
+            for root, dirs, files in os.walk(p):
+                for f in sorted(files):
+                    if f.endswith(".apsi") and not ("node_modules" in root) and not ("/." in root.replace("\\", "/")):
+                        out.append(os.path.join(root, f))
+        else:
+            out.append(p)
+    return out
+
+fn fmt_cmd(argv):
+    # apsi_native fmt [--check] FILE|FOLDER ...: apsi fmt's canonical layout, only when the tree stays the same
+    let check = "--check" in argv
+    var status = 0
+    for f in apsi_files([a for a in strip_opts(argv)[1:] if a != "--check"]):
+        let src = read_text(f)
+        var before = none
+        try:
+            before = fmt_tree(parse(src), {})
+        except ValueError as e:
+            let m = split_error(str(e))
+            print(f"{f}:{m[1] ?? 0}:{m[2] ?? 0}: SyntaxError: {m[0]}")
+            status = 1
+            continue
+        let new = fmtx.format_source(src)
+        var same = false
+        try:
+            same = fmt_tree(parse(new), {}) == before
+        except ValueError:
+            same = false
+        if not same or new == src:
+            continue
+        if check:
+            print(f"would reformat {f}")
+            status = 1
+        else:
+            write_text(f, new)
+            print(f"formatted {f}")
+    sys.exit(status)
+
 fn check_cmd(argv):
     if len(argv) < 2:
         usage()
@@ -540,6 +677,10 @@ elif cmd == "run":
     run(argv)
 elif cmd == "check":
     check_cmd(argv)
+elif cmd == "test":
+    test_cmd(argv)
+elif cmd == "fmt":
+    fmt_cmd(argv)
 elif cmd == "eval":
     eval_cmd(argv)
 elif cmd == "repl":
