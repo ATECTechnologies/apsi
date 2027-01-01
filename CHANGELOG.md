@@ -9,6 +9,12 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- `apsi_native lsp`: the language server with no Python (diagnostics from the self-hosted parser and checker,
+  formatting, document symbols, hover and go-to-definition of the file's own definitions, completion of keywords,
+  built-ins and the file's names). Native programs get `sys.stdin.buffer.read(n)` / `readline()` (`__stdin_read`),
+  and `sys.stdout.flush()` now flushes.
+- Fix: apsi_native kept a runtime built from older sources when only a file the runtime includes changed
+  (apsi_lib.c, apsi_tls.c ...): its key now covers every .c and .h of the runtime and the C library.
 - **Windows programs without ucrtbase.dll**: Apsi's own C library for Windows (apsi/aot/rt/libc/win_crt.c, with
   math.c, string.c, stdlib.c and time.c compiled for Windows too; setjmp / longjmp as machine code in
   apsi/anxld/winobj.py) gives the 127 C functions Windows programs imported from ucrtbase.dll, over kernel32

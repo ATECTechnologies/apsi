@@ -88,5 +88,41 @@ def test_build_run_check_eval_repl(tool, tmp_path):
     sys.path.insert(0, ROOT)
     from apsi.formatter import format_checked
     assert r.returncode == 0 and (tmp_path / "m.apsi").read_text() == format_checked(messy)[0], r.stdout + r.stderr
+    # lsp: a session as an editor has it (diagnostics, symbols, hover, definition, formatting, completion)
+    import json
+
+    def msg(o):
+        data = json.dumps(o).encode()
+        return b"Content-Length: %d\r\n\r\n" % len(data) + data
+    uri = (tmp_path / "l s.apsi").as_uri()
+    text = "fn add(a, b) = a + b\nlet x=add(1,2)\nprint(y)\n"
+    at = {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 9}}
+    inp = b"".join(msg(m) for m in [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "text": text}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": uri}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": at},
+        {"jsonrpc": "2.0", "id": 4, "method": "textDocument/definition", "params": at},
+        {"jsonrpc": "2.0", "id": 5, "method": "textDocument/formatting", "params": {"textDocument": {"uri": uri}}},
+        {"jsonrpc": "2.0", "id": 6, "method": "textDocument/completion", "params": at},
+        {"jsonrpc": "2.0", "id": 7, "method": "shutdown"}, {"jsonrpc": "2.0", "method": "exit"}])
+    r = subprocess.run([tool, "lsp"], input=inp, capture_output=True, env=env, cwd=tmp_path, timeout=120)
+    out, got = r.stdout, {}
+    while out:
+        head, _, rest = out.partition(b"\r\n\r\n")
+        n = int(head.split(b":")[1])
+        m = json.loads(rest[:n])
+        got[m.get("id", m.get("method"))] = m
+        out = rest[n:]
+    diags = got["textDocument/publishDiagnostics"]["params"]["diagnostics"]
+    assert [d["message"] for d in diags] == ["NameError: 'y' is not defined"] and diags[0]["range"]["start"] == {"line": 2, "character": 6}
+    assert got[1]["result"]["capabilities"]["documentFormattingProvider"]
+    assert [x["name"] for x in got[2]["result"]] == ["add", "x"]
+    assert "fn add(a, b)" in got[3]["result"]["contents"]["value"]
+    assert got[4]["result"]["range"]["start"] == {"line": 0, "character": 0}
+    assert got[5]["result"][0]["newText"] == format_checked(text)[0]
+    labels = [x["label"] for x in got[6]["result"]]
+    assert "add" in labels and "while" in labels and "sqrt" in labels
+    assert got[7]["result"] is None and r.returncode == 0
     r = sh(tool, ["version"], env, tmp_path)
     assert r.stdout.startswith("Apsi ") and "no Python" in r.stdout

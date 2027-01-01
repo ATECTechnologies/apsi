@@ -117,13 +117,14 @@ def _rt_sources(aot, target="linux"):
     """as apsi_native.apsi's runtime(): for Linux Apsi's own C library too"""
     rt = os.path.join(aot, "rt")
     srcs = [os.path.join(rt, f) for f in RT_SRC] + [os.path.join(aot, "..", "anxc", "support", "anx_support.c")]
-    hdrs = [os.path.join(rt, f) for f in os.listdir(rt) if f.endswith(".h")]
+    hdrs = [os.path.join(rt, f) for f in os.listdir(rt) if f.endswith(".h") or (f.endswith(".c") and f not in RT_SRC)]
     libc = os.path.join(rt, "libc")
     win_libc = ("math.c", "string.c", "stdlib.c", "time.c", "win_crt.c")     # (as anx_build.WIN_LIBC)
     if os.path.isdir(libc):
         srcs += [os.path.join(libc, f) for f in sorted(os.listdir(libc)) if f.endswith(".c") and not f.startswith("wasm_")
                  and ((f in win_libc) if target == "windows" else not f.startswith("win_"))]
-        hdrs += [os.path.join(libc, f) for f in os.listdir(libc) if f.endswith(".h")]
+        hdrs += [os.path.join(libc, f) for f in os.listdir(libc) if f.endswith(".h") or
+                 (f.endswith(".c") and os.path.join(libc, f) not in srcs)]
     return srcs, sorted(hdrs)
 
 

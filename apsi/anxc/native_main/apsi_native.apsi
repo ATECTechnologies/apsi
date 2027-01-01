@@ -11,6 +11,7 @@
 #   apsi_native check FILE.apsi ...                             parse and check, without running
 #   apsi_native test FILE.apsi ...                              the files' test blocks, as apsi test
 #   apsi_native fmt [--check] FILE|FOLDER ...                   apsi fmt's layout (the syntax tree stays the same)
+#   apsi_native lsp                                             the language server (stdio), as apsi lsp
 #   apsi_native eval CODE                                        run code; the value of a last expression is printed
 #   apsi_native repl                                             an interactive prompt (each entry is built and run)
 #   apsi_native version
@@ -42,6 +43,7 @@ fn usage():
     print("       apsi_native check FILE.apsi ...")
     print("       apsi_native test FILE.apsi ...")
     print("       apsi_native fmt [--check] FILE|FOLDER ...")
+    print("       apsi_native lsp")
     print("       apsi_native eval CODE")
     print("       apsi_native repl")
     print("       apsi_native version")
@@ -121,11 +123,12 @@ fn runtime(aot, cache, target):
     # the runtime's objects; for Linux also Apsi's own C library (libc_*.o), for programs linked statically
     let rt = os.path.join(aot, "rt")
     var srcs = [os.path.join(rt, f) for f in RT_SRC] + [os.path.join(aot, "..", "anxc", "support", "anx_support.c")]
-    var hdrs = [os.path.join(rt, f) for f in os.listdir(rt) if f.endswith(".h")]
+    # (the key: every .c and .h of the runtime, the files the compiled ones include too: apsi_lib.c, apsi_tls.c ...)
+    var hdrs = [os.path.join(rt, f) for f in os.listdir(rt) if (f.endswith(".h") or f.endswith(".c")) and not (f in RT_SRC)]
     let libc = os.path.join(rt, "libc")
     if os.path.isdir(libc):
         srcs = srcs + [os.path.join(libc, f) for f in sorted(os.listdir(libc)) if libc_file(f, target)]
-        hdrs = hdrs + [os.path.join(libc, f) for f in os.listdir(libc) if f.endswith(".h")]
+        hdrs = hdrs + [os.path.join(libc, f) for f in os.listdir(libc) if f.endswith(".h") or (f.endswith(".c") and not libc_file(f, target))]
     let key = target + "-rt-" + stamp(srcs + sorted(hdrs))
     # objects that came with this program (tools/native_anx.py --prebuild): no runtime to build at all
     let shipped = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "runtime", key)
@@ -655,6 +658,234 @@ fn fmt_cmd(argv):
             print(f"formatted {f}")
     sys.exit(status)
 
+# ---------------------------------------------------------------------------------------------- the language server
+# apsi_native lsp: the Language Server Protocol over standard input and output, as apsi lsp: diagnostics from the
+# self-hosted parser and checker, formatting (fmt's), document symbols, go-to-definition and hover for the file's
+# own functions, completion of keywords, built-ins and the file's names
+# the keywords (lexer.apsi's and the soft ones of apsi/lsp.py)
+let LSP_WORDS = ["let", "var", "fn", "return", "if", "elif", "else", "while", "for", "in", "break", "continue", "struct",
+                 "true", "false", "none", "and", "or", "not", "use", "import", "assert", "evolve", "as", "pass", "test",
+                 "over", "step", "using", "record", "every", "into", "tol", "try", "except", "finally", "raise",
+                 "class", "enum", "type", "match", "case", "with", "yield", "async", "await", "lambda", "nonlocal",
+                 "global", "del", "from", "parallel"]
+
+fn lsp_read():
+    # one message: headers up to an empty line, then Content-Length bytes of JSON (none at the end of input)
+    var n = -1
+    while true:
+        let line = sys.stdin.buffer.readline()
+        if len(line) == 0:
+            return none
+        let t = line.decode("utf-8").strip()
+        if t == "":
+            if n >= 0:
+                break
+            continue
+        if t.lower().startswith("content-length:"):
+            n = int(t[15:].strip())
+    var body = b""
+    while len(body) < n:
+        let more = sys.stdin.buffer.read(n - len(body))
+        if len(more) == 0:
+            return none
+        body = body + more
+    return json_parse(body.decode("utf-8"))
+
+fn lsp_send(msg):
+    let data = json_str(msg)
+    sys.stdout.write(f"Content-Length: {len(data.encode('utf-8'))}\r\n\r\n" + data)
+    sys.stdout.flush()
+
+fn uri_path(uri):
+    # file:///home/a/b%20c.apsi -> /home/a/b c.apsi (file:///C:/x -> C:/x)
+    var p = uri[7:] if uri.startswith("file://") else uri
+    var out = []
+    var i = 0
+    while i < len(p):
+        if p[i] == "%" and i + 2 < len(p):
+            out.append(chr(int(p[i + 1:i + 3], 16)))
+            i += 3
+        else:
+            out.append(p[i])
+            i += 1
+    let q = "".join(out)
+    return q[1:] if len(q) > 2 and q[0] == "/" and q[2] == ":" else q
+
+fn lsp_range(line, col, end):
+    return {"start": {"line": line, "character": col}, "end": {"line": line, "character": end}}
+
+fn lsp_diag(kind, msg, line, col, text):
+    let l = max((line ?? 1) - 1, 0)
+    let c = max((col ?? 1) - 1, 0)
+    let lines = text.split("\n")
+    var e = c + 1
+    if l < len(lines):
+        let src = lines[l]
+        var j = c
+        while j < len(src) and (word_ch(src[j]) or src[j] in "[]./^"):
+            j += 1
+        e = max(j, c + 1)
+    return {"range": lsp_range(l, c, e), "severity": 1, "source": "apsi", "message": f"{kind}: {msg}"}
+
+fn lsp_analyse(docs, uri, aot):
+    let text = docs[uri]["text"]
+    var diags = []
+    docs[uri]["prog"] = none
+    try:
+        let prog = parse(text)
+        docs[uri]["prog"] = prog
+        let path = uri_path(uri)
+        let base = os.path.dirname(path) if path != "" else os.getcwd()
+        for e in check_program(prog, base, os.path.join(aot, "lib")):
+            diags.append(lsp_diag(e[0], e[1], e[2], e[3], text))
+    except ValueError as err:
+        let m = split_error(str(err))
+        diags.append(lsp_diag("SyntaxError", m[0], m[1], m[2], text))
+    lsp_send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": diags}})
+
+fn lsp_defs(prog):
+    # [name, kind, line, col, detail] of the top level (and the methods of structs and classes)
+    var out = []
+    if prog == none:
+        return out
+    for st in F(prog, 0):
+        if K(st, "FnDef"):
+            var ps = []
+            for q in F(st, 2):
+                if is_node(q) and F(q, 0) != none:
+                    ps.append(F(q, 0))
+            out.append([F(st, 0), 12, LN(st), CL(st), "fn " + F(st, 0) + "(" + ", ".join(ps) + ")"])
+        elif K(st, "StructDef") or K(st, "ClassDef"):
+            out.append([F(st, 0), 23, LN(st), CL(st), ("struct " if K(st, "StructDef") else "class ") + F(st, 0)])
+            let inner = F(st, 2) if K(st, "StructDef") else F(st, 3)
+            for m in inner ?? []:
+                if K(m, "FnDef"):
+                    out.append([F(m, 0), 6, LN(m), CL(m), "fn " + F(st, 0) + "." + F(m, 0)])
+        elif K(st, "Let"):
+            let names = F(st, 0)
+            for nm in (names if is_list(names) else [names]):
+                if type(nm) == type(""):
+                    out.append([nm, 13 if F(st, 3) else 14, LN(st), CL(st), ("var " if F(st, 3) else "let ") + nm])
+        elif K(st, "Test"):
+            out.append([f'test "{F(st, 0)}"', 24, LN(st), CL(st), "test"])
+    return out
+
+fn word_at(text, pos):
+    let lines = text.split("\n")
+    if pos["line"] >= len(lines):
+        return ""
+    let src = lines[pos["line"]]
+    var a = min(pos["character"], len(src))
+    var b = a
+    while a > 0 and word_ch(src[a - 1]):
+        a -= 1
+    while b < len(src) and word_ch(src[b]):
+        b += 1
+    return src[a:b]
+
+fn lsp(argv):
+    let s = setup(argv)
+    var docs = {}
+    var running = true
+    while running:
+        let msg = lsp_read()
+        if msg == none:
+            break
+        let method = msg.get("method") ?? ""
+        let mid = msg.get("id")
+        let p = msg.get("params") ?? {}
+        var result = none
+        var known = true
+        try:
+            if method == "initialize":
+                result = {"capabilities": {"textDocumentSync": 1, "hoverProvider": true, "definitionProvider": true,
+                                           "completionProvider": {"triggerCharacters": ["."]},
+                                           "documentFormattingProvider": true, "documentSymbolProvider": true},
+                          "serverInfo": {"name": "apsi-lsp", "version": apsi_version() + " (native)"}}
+            elif method == "initialized" or method == "shutdown" or method.startswith("$/"):
+                result = none
+            elif method == "exit":
+                running = false
+            elif method == "textDocument/didOpen":
+                let d = p["textDocument"]
+                docs[d["uri"]] = {"text": d["text"], "prog": none}
+                lsp_analyse(docs, d["uri"], s[1])
+            elif method == "textDocument/didChange":
+                let ch = p.get("contentChanges") ?? []
+                if len(ch) > 0:
+                    docs[p["textDocument"]["uri"]] = {"text": ch[len(ch) - 1]["text"], "prog": none}
+                    lsp_analyse(docs, p["textDocument"]["uri"], s[1])
+            elif method == "textDocument/didSave":
+                if p["textDocument"]["uri"] in docs:
+                    lsp_analyse(docs, p["textDocument"]["uri"], s[1])
+            elif method == "textDocument/didClose":
+                let uri = p["textDocument"]["uri"]
+                if uri in docs:
+                    docs.pop(uri)
+                lsp_send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": []}})
+            elif method == "textDocument/formatting":
+                let uri = p["textDocument"]["uri"]
+                result = []
+                if uri in docs:
+                    let text = docs[uri]["text"]
+                    let new = fmtx.format_source(text)
+                    var same = false
+                    try:
+                        same = fmt_tree(parse(new), {}) == fmt_tree(parse(text), {})
+                    except ValueError:
+                        same = false
+                    if same and new != text:
+                        result = [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": len(text.split("\n")) + 1, "character": 0}}, "newText": new}]
+            elif method == "textDocument/documentSymbol":
+                let uri = p["textDocument"]["uri"]
+                result = []
+                if uri in docs:
+                    for d in lsp_defs(docs[uri]["prog"]):
+                        let r = lsp_range(d[2] - 1, 0, 0)
+                        result.append({"name": d[0], "kind": d[1], "range": r, "selectionRange": r})
+            elif method == "textDocument/definition" or method == "textDocument/hover":
+                let uri = p["textDocument"]["uri"]
+                if uri in docs:
+                    let w = word_at(docs[uri]["text"], p["position"])
+                    for d in lsp_defs(docs[uri]["prog"]):
+                        if d[0] == w:
+                            if method == "textDocument/definition":
+                                result = {"uri": uri, "range": lsp_range(d[2] - 1, d[3] - 1, d[3] - 1)}
+                            else:
+                                result = {"contents": {"kind": "markdown", "value": "```apsi\n" + d[4] + "\n```"}}
+                    if result == none and method == "textDocument/hover" and w in CG_BUILTINS:
+                        result = {"contents": {"kind": "markdown", "value": f"**{w}** (builtin)"}}
+            elif method == "textDocument/completion":
+                let uri = p["textDocument"]["uri"]
+                var items = []
+                var seen = set()
+                if uri in docs:
+                    for d in lsp_defs(docs[uri]["prog"]):
+                        if not (d[0] in seen):
+                            seen.add(d[0])
+                            items.append({"label": d[0], "kind": 3 if d[1] == 12 else 6, "detail": d[4]})
+                for k in sorted(LSP_WORDS):
+                    if not (k in seen):
+                        seen.add(k)
+                        items.append({"label": k, "kind": 14})
+                for b in sorted(CG_BUILTINS):
+                    if not b.startswith("_") and not (b in seen):
+                        seen.add(b)
+                        items.append({"label": b, "kind": 3})
+                result = items
+            else:
+                known = false
+        except Exception as e:
+            if mid != none:
+                lsp_send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(e)}})
+            continue
+        if mid != none:
+            if known:
+                lsp_send({"jsonrpc": "2.0", "id": mid, "result": result})
+            else:
+                lsp_send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unsupported: {method}"}})
+    sys.exit(0)
+
 fn check_cmd(argv):
     if len(argv) < 2:
         usage()
@@ -681,6 +912,8 @@ elif cmd == "test":
     test_cmd(argv)
 elif cmd == "fmt":
     fmt_cmd(argv)
+elif cmd == "lsp":
+    lsp(argv)
 elif cmd == "eval":
     eval_cmd(argv)
 elif cmd == "repl":

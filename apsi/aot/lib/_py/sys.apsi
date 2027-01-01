@@ -24,7 +24,8 @@ class _Stream:
         for l in lines:
             self.write(l)
     fn flush(self):
-        pass
+        if not self.err:
+            flush_out()
     fn isatty(self) = __isatty(2 if self.err else 1)
     fn fileno(self) = 2 if self.err else 1
     fn readable(self) = false
@@ -34,7 +35,22 @@ let stderr = _Stream(true)
 let __stdout__ = stdout
 let __stderr__ = stderr
 
+class _StdinBytes:                 # sys.stdin.buffer
+    fn read(self, n=-1):
+        if n < 0:
+            var parts = []
+            while true:
+                let b = __stdin_read(65536)
+                if len(b) == 0:
+                    break
+                parts.append(b)
+            return b"".join(parts)
+        return __stdin_read(n)
+    fn readline(self) = __stdin_read(-1)
+
 class _Stdin:
+    fn __init__(self):
+        self.buffer = _StdinBytes()
     fn readline(self):
         try:
             return input() + "\n"
