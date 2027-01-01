@@ -217,7 +217,8 @@ def static_target():
 
 # what a program may load from the system while it runs (a GPU driver, zlib, SQLite, ALSA, Vulkan, X11,
 # a C library through cload): such a program is linked dynamically, as the system's libraries need its C library
-_NEEDS_SYSTEM = ("dlopen(", "a_gpu_", "\"cuda\"", "\"gpu\"", "cload")
+_NEEDS_SYSTEM = ("dlopen(", "a_gpu_", "\"cuda\"", "\"gpu\"", "cload", "a_module(\"gfx\"", "a_module(\"audio\"",
+                 "a_module(\"sqlite", "a_module(\"db\"")      # (Vulkan / X11, libasound behind a sound server, SQLite)
 
 
 def wants_static(c_texts):
@@ -439,6 +440,10 @@ def build_exe(cfile, out, extra, cache_root, report=None, units=None, quick=Fals
             texts = []
             for s_ in srcs + list(extra):
                 try:
+                    if s_.lower().endswith((".o", ".obj", ".a")):       # (an object that loads a system library:
+                        with open(s_, "rb") as fh:                       # Vulkan, X11 ... : a dynamic program)
+                            texts.append("dlopen(" if b"dlopen\0" in fh.read() else "")
+                        continue
                     with open(s_, encoding="utf-8", errors="replace") as fh:
                         texts.append(fh.read())
                 except OSError:
