@@ -187,12 +187,32 @@ class NamedMetaData:
         self.operands.append(md)
 
 
-class _AttrSet(set):
+class _AttrSet:
+    """A set of attribute names, written sorted (a plain class: the Apsi converter makes no subclass of set)"""
+
+    def __init__(self, items=()):
+        self.items = set(items or ())
+
     def add(self, name):
-        set.add(self, name)
+        self.items.add(name)
+
+    def discard(self, name):
+        self.items.discard(name)
+
+    def __contains__(self, name):
+        return name in self.items
+
+    def __iter__(self):
+        return iter(self.items)
+
+    def __len__(self):
+        return len(self.items)
+
+    def __bool__(self):
+        return len(self.items) > 0
 
     def __str__(self):
-        return " ".join(sorted(self))
+        return " ".join(sorted(self.items))
 
 
 class GlobalValue(_ConstOps, Value):

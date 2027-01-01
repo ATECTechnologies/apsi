@@ -9,6 +9,9 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- ANX's C compiler converted to Apsi and built natively again (tools/native_anx.py): Apsi's own IR held
+  attributes in a subclass of `set`, which the converter cannot make; it is a plain class now. Measured here:
+  test_anxld_native 2 of 2 (the native linker and the native C compiler give byte-identical output).
 - Fix: the garbage collector freed a young object that a write barrier had put on the incremental marking's
   stack (written into another young object while the old objects were being marked, then dead): the marking
   then read freed memory. Built programs that allocate a lot crashed in `a_shade` (the self-hosted front-end on
