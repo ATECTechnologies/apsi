@@ -125,12 +125,12 @@ class Handshakes(unittest.TestCase):
             s.close()
         return got
 
-    def s_server(self, kind, *extra):
+    def s_server(self, kind, *extra, version="-tls1_3"):
         with socket.socket() as s0:
             s0.bind(("127.0.0.1", 0))
             port = s0.getsockname()[1]
         p = subprocess.Popen(["openssl", "s_server", "-accept", str(port), "-cert", os.path.join(self.d, f"{kind}.pem"),
-                              "-key", os.path.join(self.d, f"{kind}.key"), "-www", "-tls1_3", *extra],
+                              "-key", os.path.join(self.d, f"{kind}.key"), "-www", version, *extra],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             try:
@@ -153,8 +153,33 @@ class Handshakes(unittest.TestCase):
                 p.terminate()
                 p.wait()
 
+    def test_client_against_openssl_tls12(self):
+        for kind, extra in (("ec", ()), ("rsa", ()), ("ec384", ()),
+                            ("ec", ("-cipher", "ECDHE-ECDSA-CHACHA20-POLY1305")), ("rsa", ("-cipher", "ECDHE-RSA-CHACHA20-POLY1305")),
+                            ("rsa", ("-cipher", "ECDHE-RSA-AES256-GCM-SHA384")), ("ec", ("-cipher", "ECDHE-ECDSA-AES128-GCM-SHA256")),
+                            ("ec", ("-groups", "P-256")), ("rsa", ("-groups", "P-384")),
+                            ("rsa", ("-sigalgs", "RSA-PSS+SHA256"))):
+            p, port = self.s_server(kind, *extra, version="-tls1_2")
+            try:
+                got = self.client_over(port)
+                self.assertTrue(isinstance(got, bytes) and got.startswith(b"HTTP/1.0 200 ok"), (kind, extra, got))
+                self.assertIn(b"TLSv1.2", got)
+                bad = self.client_over(port, "127.0.0.2.example")
+                self.assertIn("does not name this host", bad)
+            finally:
+                p.terminate()
+                p.wait()
+
     def test_server_against_python(self):
-        for kind in ("ec", "rsa", "ec384"):
+        self.serve_python(ssl.TLSVersion.TLSv1_3)
+
+    def test_server_against_python_tls12(self):
+        self.serve_python(ssl.TLSVersion.TLSv1_2)
+        for cipher in ("ECDHE-RSA-CHACHA20-POLY1305", "ECDHE-RSA-AES256-GCM-SHA384"):
+            self.serve_python(ssl.TLSVersion.TLSv1_2, ("rsa",), cipher)
+
+    def serve_python(self, version, kinds=("ec", "rsa", "ec384"), cipher=None):
+        for kind in kinds:
             self.assertEqual(self.creds(os.path.join(self.d, f"{kind}.pem").encode(),
                                         os.path.join(self.d, f"{kind}.key").encode()), b"")
             ls = socket.socket()
@@ -188,8 +213,12 @@ class Handshakes(unittest.TestCase):
             th = threading.Thread(target=serve)
             th.start()
             ctx = ssl.create_default_context(cafile=self.cas)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            ctx.minimum_version = version
+            ctx.maximum_version = version
+            if cipher:
+                ctx.set_ciphers(cipher)
             with socket.create_connection(ls.getsockname()) as s, ctx.wrap_socket(s, server_hostname="localhost") as ss:
+                self.assertEqual(ss.version(), "TLSv1.3" if version == ssl.TLSVersion.TLSv1_3 else "TLSv1.2")
                 ss.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 data = b""
                 while True:

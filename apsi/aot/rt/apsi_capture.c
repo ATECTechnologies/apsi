@@ -5,7 +5,8 @@
      __rt_cap_open(args, width, height, every_frame) -> handle   (args: the ffmpeg command line)
      __rt_cap_read(handle, timeout_s)       -> [frame or none, t_ns, ended, dropped]
      __rt_cap_close(handle)
-     __rt_run(args)                         -> [exit code, output text]   (stdout and stderr together; for probes) */
+     __rt_run(args)                         -> [exit code, output text]   (stdout and stderr together; for probes)
+     __rt_exec(args)                        -> exit code  (the program in the foreground, on this one's terminal) */
 #define RT_CAPS 16
 typedef struct {
     int used, ended, closing, lossless;
@@ -383,6 +384,33 @@ BI(tb_rt_readline) {
     }
     if (c->len) { AV r = a_strn(c->buf, (int64_t)c->len); c->len = 0; return r; }
     return A_NONE;
+}
+/* __rt_exec(args) -> exit code: a program run with this one's standard input, output and error, waited for
+   (apsi_native run: the built program in the foreground; -1 when it did not start) */
+BI(tb_rt_exec) {
+    UNUSED;
+    a_need(A_PERM_FFI, "running another program");
+    int argc_; char **argv = rt_argv(a[0], &argc_);
+    int code = -1;
+    fflush(NULL);
+#ifdef _WIN32
+    STARTUPINFOA si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof si); si.cb = sizeof si;
+    char *cmd = rt_cmdline(argv, argc_);
+    if (CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread); WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD ec = 0; GetExitCodeProcess(pi.hProcess, &ec); CloseHandle(pi.hProcess); code = (int)ec;
+    }
+    free(cmd);
+#else
+    pid_t pid;
+    if (argc_ > 0 && posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ) == 0) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        code = WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : -1;
+    }
+#endif
+    rt_argv_free(argv, argc_);
+    return a_int(code);
 }
 /* os.getpid() and os.kill(pid, sig) of native programs (lib/_py/os.apsi) */
 BI(tb_os_pid) {

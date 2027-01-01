@@ -1,12 +1,17 @@
-# apsi-native: builds an Apsi program into an executable with no Python anywhere: the self-hosted front end
-# (apsi/selfhost: parse, check, write C), ANX's C compiler and ANX's linker, all in this one native program
-# (tools/native_anx.py --only native puts it together).
+# apsi-native: Apsi with no Python anywhere: the self-hosted front end (apsi/selfhost: parse, check, write C),
+# ANX's C compiler and ANX's linker, all in this one native program (tools/native_anx.py --only native puts it
+# together).
 #
 #   apsi_native build FILE.apsi [-o OUT] [--target linux|windows] [--aot DIR] [--cache DIR] [--keep-c]
 #                     [--permissions all | sandbox | env,net,ffi]   (what the program may do; default: files, internet)
 #     --target  the system the program is for (this one by default): x86-64 Linux (ELF) or Windows (PE, .exe)
 #     --aot     apsi/aot (prelude.apsi, lib/, rt/): next to this program by default (aot/)
 #     --cache   where the runtime's objects are kept (built once per target): ~/.apsi/native-cache by default
+#   apsi_native run FILE.apsi [--permissions ...] [ARGS ...]   build (kept while the sources stay the same) and run
+#   apsi_native check FILE.apsi ...                             parse and check, without running
+#   apsi_native eval CODE                                        run code; the value of a last expression is printed
+#   apsi_native repl                                             an interactive prompt (each entry is built and run)
+#   apsi_native version
 #
 # The program's @native functions take the plain compiled path (no LLVM here).
 use parser
@@ -15,6 +20,8 @@ use cgen
 import "anxc/__init__.apsi" as anxc
 import "native/x64.apsi" as x64
 import "anxld/elf.apsi" as elf
+import "anxld/elf_static.apsi" as elf_static
+import "anxld/startobj.apsi" as startobj
 import "anxld/pe.apsi" as pe
 import "anxc/ctype.apsi" as ctype
 let os = pyimport("os")
@@ -27,6 +34,11 @@ let RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c", "apsi_g
 
 fn usage():
     print("usage: apsi_native build FILE.apsi [-o OUT] [--target linux|windows] [--permissions all|sandbox|env,net,ffi] [--aot DIR] [--cache DIR] [--keep-c]")
+    print("       apsi_native run FILE.apsi [--permissions ...] [ARGS ...]")
+    print("       apsi_native check FILE.apsi ...")
+    print("       apsi_native eval CODE")
+    print("       apsi_native repl")
+    print("       apsi_native version")
     sys.exit(2)
 
 fn opt(argv, name, default):
@@ -71,25 +83,51 @@ fn stamp(paths):
         h.update(read_bytes(p))
     return h.hexdigest()[:16]
 
+fn obj_name(src):
+    # libc/stdio.c -> libc_stdio.o (the C library's files beside the runtime's)
+    let b = os.path.basename(src)[:-2] + ".o"
+    return ("libc_" + b) if os.path.basename(os.path.dirname(src)) == "libc" else b
+
+fn is_libc(o) = os.path.basename(o).startswith("libc_")
+
+# what a program may load from the system while it runs (as apsi/aot/anx_build._NEEDS_SYSTEM): such a program is
+# linked with the system's C library; every other one statically, with Apsi's own (no library of anyone else's)
+let NEEDS_SYSTEM = ["dlopen(", "a_gpu_", "apsi: needs-system", "cload", "a_module(\"gfx\"", "a_module(\"audio\"",
+                    "a_module(\"sqlite", "a_module(\"db\""]
+
+fn wants_static(c):
+    let mode = (os.environ.get("APSI_LINK") or "").lower()
+    if mode == "static" or mode == "dynamic":
+        return mode == "static"
+    for m in NEEDS_SYSTEM:
+        if m in c:
+            return false
+    return true
+
 fn runtime(aot, cache, target):
+    # the runtime's objects; for Linux also Apsi's own C library (libc_*.o), for programs linked statically
     let rt = os.path.join(aot, "rt")
-    let srcs = [os.path.join(rt, f) for f in RT_SRC] + [os.path.join(aot, "..", "anxc", "support", "anx_support.c")]
-    let hdrs = [os.path.join(rt, f) for f in os.listdir(rt) if f.endswith(".h")]
+    var srcs = [os.path.join(rt, f) for f in RT_SRC] + [os.path.join(aot, "..", "anxc", "support", "anx_support.c")]
+    var hdrs = [os.path.join(rt, f) for f in os.listdir(rt) if f.endswith(".h")]
+    let libc = os.path.join(rt, "libc")
+    if target == "linux" and os.path.isdir(libc):
+        srcs = srcs + [os.path.join(libc, f) for f in sorted(os.listdir(libc)) if f.endswith(".c") and not f.startswith("wasm_")]
+        hdrs = hdrs + [os.path.join(libc, f) for f in os.listdir(libc) if f.endswith(".h")]
     let key = target + "-rt-" + stamp(srcs + sorted(hdrs))
     # objects that came with this program (tools/native_anx.py --prebuild): no runtime to build at all
     let shipped = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "runtime", key)
-    if all(os.path.isfile(os.path.join(shipped, os.path.basename(s)[:-2] + ".o")) for s in srcs):
-        return [os.path.join(shipped, os.path.basename(s)[:-2] + ".o") for s in srcs]
+    if all(os.path.isfile(os.path.join(shipped, obj_name(s))) for s in srcs):
+        return [os.path.join(shipped, obj_name(s)) for s in srcs]
     let dir = os.path.join(cache, key)
     os.makedirs(dir, exist_ok=true)
     var objs = []
     for s in srcs:
-        let o = os.path.join(dir, os.path.basename(s)[:-2] + ".o")
+        let o = os.path.join(dir, obj_name(s))
         if not os.path.isfile(o):
             let t0 = time.time()
-            print(f"  runtime {os.path.basename(s)} ...", flush=true)
+            sys.stderr.write(f"  runtime {os.path.basename(s)} (built once) ...\n")
             compile_c_file(s, o, [rt, os.path.dirname(s)], true, target)
-            print(f"  runtime {os.path.basename(s)}: {time.time() - t0:.1f} s", flush=true)
+            sys.stderr.write(f"  runtime {os.path.basename(s)}: {time.time() - t0:.1f} s\n")
         objs.append(o)
     return objs
 
@@ -196,12 +234,9 @@ fn win_exports(here, cache):
                 out[n] = dll
     return out
 
-fn build(argv):
-    if len(argv) < 2:
-        usage()
-    let path = argv[1]
+fn setup(argv):
+    # [here, aot, cache]: ANX's C headers, the Apsi library and runtime, and the cache, next to this program
     let here = os.path.dirname(os.path.abspath(sys.argv[0]))
-    # ANX's own C headers: the ones that came with this program
     for inc in [os.path.join(here, "anxc", "include"), os.path.join(here, "include")]:
         if os.path.isfile(os.path.join(inc, "stdint.h")) and len(ANX_INC) == 0:
             ANX_INC.append(inc)
@@ -211,38 +246,12 @@ fn build(argv):
         sys.exit(2)
     let aot = opt(argv, "--aot", os.path.join(here, "aot"))
     let home = os.environ.get("HOME") or os.environ.get("USERPROFILE") or "."   # (Windows: USERPROFILE)
-    let cache = opt(argv, "--cache", os.path.join(home, ".apsi", "native-cache"))
-    let stem = os.path.splitext(os.path.basename(path))[0]
-    let target = opt(argv, "--target", HOST)
-    if target not in ("linux", "windows"):
-        print("apsi_native: --target linux or windows")
-        sys.exit(2)
-    var out = opt(argv, "-o", stem)
-    if target == "windows" and not out.lower().endswith(".exe"):
-        out = out + ".exe"
-    let src = read_text(path)
-    var prog = none
-    try:
-        prog = parse(src)
-    except ValueError as e:
-        print("SyntaxError:", str(e))
-        sys.exit(2)
-    let base = os.path.dirname(os.path.abspath(path))
-    let errs = check_program(prog, base, os.path.join(aot, "lib"))
-    if len(errs) > 0:
-        for e in errs:
-            print(f"{path}:{e[2]}:{e[3]}: {e[0]}: {e[1]}")
-        sys.exit(2)
-    let t0 = time.time()
-    var c = ""
-    try:
-        c = compile_c(src, path, aot, false)
-    except ValueError as e:
-        print("apsi_native: this program does not compile natively:", str(e))
-        sys.exit(3)
+    let cache = opt(argv, "--cache", os.environ.get("APSI_NATIVE_CACHE") or os.path.join(home, ".apsi", "native-cache"))
+    return [here, aot, cache]
+
+fn perms_of(want):
     # the permissions the program starts with, as apsi build's: files and the internet by default
     # (--permissions, not --allow-*: a native program takes those for itself when it starts)
-    let want = opt(argv, "--permissions", "")
     var perms = 0 if want == "sandbox" else 3
     for w in want.split(","):
         if w == "all":
@@ -256,6 +265,37 @@ fn build(argv):
         elif w != "" and w != "sandbox":
             print(f"apsi_native: --permissions all, sandbox, or a list of env, net, ffi (not '{w}')")
             sys.exit(2)
+    return perms
+
+fn check_file(path, aot, shown=none):
+    # the program's errors, printed as FILE:LINE:COL: KIND: MESSAGE; true when there are none
+    let name = shown ?? path
+    let src = read_text(path)
+    var prog = none
+    try:
+        prog = parse(src)
+    except ValueError as e:
+        let m = split_error(str(e))
+        print(f"{name}:{m[1] ?? 0}:{m[2] ?? 0}: SyntaxError: {m[0]}")
+        return false
+    let errs = check_program(prog, os.path.dirname(os.path.abspath(path)), os.path.join(aot, "lib"))
+    for e in errs:
+        print(f"{name}:{e[2]}:{e[3]}: {e[0]}: {e[1]}")
+    return len(errs) == 0
+
+fn make_exe(path, out, target, perms, here, aot, cache, keep_c, quiet, shown=none):
+    # FILE.apsi -> the executable out; exit codes as apsi build's: 2 errors in the program, 3 not native
+    let stem = os.path.splitext(os.path.basename(path))[0]
+    let src = read_text(path)
+    if not check_file(path, aot, shown):
+        sys.exit(2)
+    let t0 = time.time()
+    var c = ""
+    try:
+        c = compile_c(src, path, aot, false)
+    except ValueError as e:
+        print("apsi_native: this program does not compile natively:", str(e))
+        sys.exit(3)
     let init = "\n    a_init(argc, argv);\n"
     c = c.replace(init, f"\n    a_perm = {perms};{init}", 1)
     if len(c_sources()) > 0:
@@ -264,7 +304,8 @@ fn build(argv):
     os.makedirs(cache, exist_ok=true)
     let cfile = os.path.join(cache, stem + ".c")
     write_text(cfile, c)
-    print(f"  C code: {time.time() - t0:.1f} s", flush=true)
+    if not quiet:
+        print(f"  C code: {time.time() - t0:.1f} s", flush=true)
     let objs = runtime(aot, cache, target)
     let t1 = time.time()
     # a large program in parts (each compiled alone, kept by its text: an edit rebuilds only its part)
@@ -288,19 +329,222 @@ fn build(argv):
                 os.remove(uc)
                 rebuilt += 1
             pobjs.append(o)
-        print(f"  program: {len(units)} parts, {rebuilt} rebuilt", flush=true)
-    print(f"  program: {time.time() - t1:.1f} s", flush=true)
+        if not quiet:
+            print(f"  program: {len(units)} parts, {rebuilt} rebuilt", flush=true)
+    if not quiet:
+        print(f"  program: {time.time() - t1:.1f} s", flush=true)
     let t2 = time.time()
     if target == "windows":
         pe.link(pobjs + objs, out, exports=win_exports(here, cache))
+    elif wants_static(c):
+        elf_static.link(pobjs + objs + [("start.o", startobj.object_bytes())], out)
     else:
-        elf.link(pobjs + objs, out)
-    print(f"  link: {time.time() - t2:.1f} s", flush=true)
-    if not ("--keep-c" in argv):
+        elf.link(pobjs + [o for o in objs if not is_libc(o)], out)
+    if not quiet:
+        print(f"  link: {time.time() - t2:.1f} s", flush=true)
+    if not keep_c:
         os.remove(cfile)
+
+fn build(argv):
+    if len(argv) < 2:
+        usage()
+    let path = argv[1]
+    let s = setup(argv)
+    let stem = os.path.splitext(os.path.basename(path))[0]
+    let target = opt(argv, "--target", HOST)
+    if target not in ("linux", "windows"):
+        print("apsi_native: --target linux or windows")
+        sys.exit(2)
+    var out = opt(argv, "-o", stem)
+    if target == "windows" and not out.lower().endswith(".exe"):
+        out = out + ".exe"
+    make_exe(path, out, target, perms_of(opt(argv, "--permissions", "")), s[0], s[1], s[2], "--keep-c" in argv, false)
     print("built", out)
 
+fn file_digest(p):
+    try:
+        return hashlib.sha256(read_bytes(p)).hexdigest()
+    except Exception:
+        return "-"
+
+fn cached_exe(path, perms, s, shown=none):
+    # the program built once and kept while its sources stay the same: [the executable, built now]
+    # (the key: this tool, the program's path and permissions; a manifest of every file it read checks the rest)
+    let me = file_digest(os.path.abspath(sys.argv[0]))
+    let key = hashlib.sha256(f"{me}\n{os.path.abspath(path)}\n{perms}".encode()).hexdigest()[:24]
+    let dir = os.path.join(s[2], "programs", key)
+    let exe = os.path.join(dir, "program.exe" if HOST == "windows" else "program")
+    let man = os.path.join(dir, "sources.json")
+    if os.path.isfile(exe) and os.path.isfile(man):
+        var same = true
+        let files = json_parse(read_text(man))
+        for f in files:
+            if file_digest(f) != files[f]:
+                same = false
+                break
+        if same:
+            return [exe, false]
+    os.makedirs(dir, exist_ok=true)
+    make_exe(path, exe, HOST, perms, s[0], s[1], s[2], false, true, shown)
+    var files = {}
+    files[os.path.abspath(path)] = file_digest(path)
+    for f in module_files():
+        files[f] = file_digest(f)
+    write_text(man, json_str(files))
+    return [exe, true]
+
+fn run(argv):
+    # apsi_native run FILE [--permissions P] [ARGS ...]: the arguments after FILE go to the program
+    if len(argv) < 2:
+        usage()
+    var k = 1
+    var want = ""
+    var mine = ["run"]
+    while k < len(argv) and argv[k].startswith("--") and argv[k] in ("--permissions", "--aot", "--cache"):
+        if argv[k] == "--permissions":
+            want = argv[k + 1]
+        mine = mine + [argv[k], argv[k + 1]]
+        k += 2
+    if k >= len(argv):
+        usage()
+    let path = argv[k]
+    let s = setup(mine)
+    let r = cached_exe(path, perms_of(want), s)
+    sys.exit(os.spawnv(os.P_WAIT, r[0], [r[0]] + argv[k + 1:]))
+
+fn apsi_version():
+    let v = sys.version
+    let i = v.find("native Apsi ")
+    return v[i + 12:len(v) - 1] if i >= 0 else v
+
+let STMT_WORDS = ["let", "var", "fn", "if", "elif", "else", "for", "while", "use", "import", "from", "return",
+                  "class", "struct", "enum", "try", "except", "finally", "with", "match", "case", "raise", "del",
+                  "break", "continue", "pass", "assert", "async", "await", "type", "test", "@", "global"]
+
+fn word_ch(c) = (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_"
+
+fn first_word(line):
+    let t = line.strip()
+    if t.startswith("@"):
+        return "@"
+    var i = 0
+    while i < len(t) and word_ch(t[i]):
+        i += 1
+    return t[0:i]
+
+fn echo_last(src):
+    # the code with its last line shown, when that line is an expression at the top level: as apsi eval
+    let lines = src.rstrip().split("\n")
+    let last = lines[len(lines) - 1]
+    if last == "" or last[0] == " " or last[0] == "\t" or first_word(last) in STMT_WORDS:
+        return src
+    let t = "\n".join(lines[0:len(lines) - 1] + ["let __apsi_v = (" + last + ")",
+                                                  "if __apsi_v != none:", "    print(repr(__apsi_v))"])
+    try:
+        parse(t)
+        return t
+    except ValueError:
+        return src
+
+fn run_source(src, s, name):
+    # code given as text: built (kept by its text) and run; its exit code
+    let dir = os.path.join(s[2], "eval")
+    os.makedirs(dir, exist_ok=true)
+    let path = os.path.join(dir, "e" + hashlib.sha256(src.encode()).hexdigest()[:16] + ".apsi")
+    if not os.path.isfile(path):
+        write_text(path, src + "\n")
+    let r = cached_exe(path, 3, s, name)
+    return os.spawnv(os.P_WAIT, r[0], [r[0]])
+
+fn strip_opts(argv):
+    # the words of argv without --aot DIR and --cache DIR
+    var out = []
+    var k = 0
+    while k < len(argv):
+        if argv[k] in ("--aot", "--cache") and k + 1 < len(argv):
+            k += 2
+            continue
+        out.append(argv[k])
+        k += 1
+    return out
+
+fn eval_cmd(argv):
+    let words = strip_opts(argv)
+    if len(words) < 2:
+        usage()
+    var src = " ".join(words[1:])
+    if not ("\n" in src) and "\\n" in src:
+        src = src.replace("\\n", "\n")
+    sys.exit(run_source(echo_last(src.replace("; ", "\n")), setup(argv), "<eval>"))
+
+fn defines(entry):
+    # an entry the prompt keeps for the ones after it: definitions and assignments
+    let w = first_word(entry)
+    if w in ("let", "var", "fn", "use", "import", "from", "class", "struct", "enum", "type", "@"):
+        return true
+    let line = entry.strip()
+    let eq = line.find("=")
+    return eq > 0 and not (line[eq + 1:eq + 2] == "=") and not (line[eq - 1:eq] in ("!", "<", ">", "=")) and \
+        all(word_ch(ch) or ch in " .[]\"'" for ch in line[0:eq])
+
+fn repl(argv):
+    # each entry is built with the definitions before it and run (definitions run again each time)
+    let s = setup(argv)
+    print(f"Apsi {apsi_version()} (native: no Python); :quit to leave")
+    var kept = []
+    while true:
+        var entry = ""
+        try:
+            entry = input(">>> ")
+        except EOFError:
+            print("")
+            break
+        if entry.strip() in (":quit", ":q", "exit()", "quit()"):
+            break
+        if entry.strip() == "":
+            continue
+        if entry.rstrip().endswith(":"):
+            while true:
+                var more = ""
+                try:
+                    more = input("... ")
+                except EOFError:
+                    break
+                if more.strip() == "":
+                    break
+                entry = entry + "\n" + more
+        let src = "\n".join(kept + [echo_last(entry)])
+        let code = run_source(src, s, "<repl>")
+        if code == 0 and defines(entry):
+            kept.append(entry)
+
+fn check_cmd(argv):
+    if len(argv) < 2:
+        usage()
+    let s = setup(argv)
+    var ok = true
+    for p in strip_opts(argv)[1:]:
+        if not check_file(p, s[1]):
+            ok = false
+    if ok:
+        print("no errors")
+    sys.exit(0 if ok else 1)
+
 let argv = sys.argv[1:]
-if len(argv) == 0 or argv[0] != "build":
+if len(argv) == 0:
     usage()
-build(argv)
+let cmd = argv[0]
+if cmd == "build":
+    build(argv)
+elif cmd == "run":
+    run(argv)
+elif cmd == "check":
+    check_cmd(argv)
+elif cmd == "eval":
+    eval_cmd(argv)
+elif cmd == "repl":
+    repl(argv)
+elif cmd == "version" or cmd == "--version":
+    print(f"Apsi {apsi_version()} (native: no Python)")
+else:
+    usage()

@@ -1,0 +1,77 @@
+"""apsi_native: Apsi with no Python (tools/native_anx.py --only native). Builds the tool once (long: about half an
+hour on the 2-core test machine), or takes one already built: APSI_NATIVE_TOOL=/path/to/bin/apsi_native.
+The commands are checked with no Python on the PATH and the Python bridge pointed at nothing, so a step that
+still needed Python would fail here."""
+import os
+import subprocess
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+@pytest.fixture(scope="module")
+def tool(tmp_path_factory):
+    exe = os.environ.get("APSI_NATIVE_TOOL")
+    if not exe:
+        if not os.environ.get("APSI_BUILD_NATIVE_TOOL"):
+            pytest.skip("set APSI_NATIVE_TOOL (a built apsi_native) or APSI_BUILD_NATIVE_TOOL=1 (build it: slow)")
+        out = str(tmp_path_factory.mktemp("native-anx"))
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "native_anx.py"), "-o", out, "--only", "native"],
+                           cwd=ROOT, capture_output=True, text=True, timeout=7200)
+        assert r.returncode == 0, r.stdout + r.stderr
+        exe = os.path.join(out, "bin", "apsi_native")
+    return exe
+
+
+def no_python_env(tmp):
+    """PATH without any Python, the bridge's Python a program that does not exist, a new cache"""
+    bindir = os.path.join(tmp, "nobin")
+    os.makedirs(bindir, exist_ok=True)
+    env = dict(PATH=bindir, HOME=str(tmp), APSI_PYTHON=os.path.join(bindir, "no-python"), LANG="C.UTF-8")
+    if os.environ.get("APSI_NATIVE_CACHE"):                # (the runtime's objects kept from an earlier run)
+        env["APSI_NATIVE_CACHE"] = os.environ["APSI_NATIVE_CACHE"]
+    return env
+
+
+def sh(tool, args, env, cwd, stdin=None, timeout=900):
+    return subprocess.run([tool, *args], env=env, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout)
+
+
+def test_build_run_check_eval_repl(tool, tmp_path):
+    env = no_python_env(tmp_path)
+    (tmp_path / "helper.apsi").write_text("fn twice(x) = 2 * x\n")
+    (tmp_path / "prog.apsi").write_text(
+        'use helper\nlet a = args()\nprint("hello", twice(21), a)\n'
+        'var t = 0\nfor i in range(1000000):\n    t += i\nprint(t)\nexit(3)\n')
+    r = sh(tool, ["run", "prog.apsi", "x", "y"], env, tmp_path)
+    assert r.stdout == "hello 42 [\"x\", \"y\"]\n499999500000\n" and r.returncode == 3, r.stdout + r.stderr
+    # the second run uses the kept program; a change to a module it uses builds it again
+    r = sh(tool, ["run", "prog.apsi"], env, tmp_path)
+    assert r.stdout.startswith("hello 42 []") and r.returncode == 3, r.stdout + r.stderr
+    (tmp_path / "helper.apsi").write_text("fn twice(x) = 3 * x\n")
+    r = sh(tool, ["run", "prog.apsi"], env, tmp_path)
+    assert r.stdout.startswith("hello 63 []"), r.stdout + r.stderr
+    # build: a static program (no library of anyone else's)
+    r = sh(tool, ["build", "prog.apsi", "-o", "prog"], env, tmp_path)
+    assert r.returncode == 0 and os.path.isfile(tmp_path / "prog"), r.stdout + r.stderr
+    with open(tmp_path / "prog", "rb") as fh:
+        elf = fh.read()
+    assert b"libc.so" not in elf and b"ld-linux" not in elf
+    r = subprocess.run([str(tmp_path / "prog")], capture_output=True, text=True, env=env)
+    assert r.stdout.startswith("hello 63 []") and r.returncode == 3
+    # check: the errors, with their places
+    (tmp_path / "bad.apsi").write_text("let x = 1\nprint(y)\n")
+    r = sh(tool, ["check", "bad.apsi"], env, tmp_path)
+    assert r.returncode == 1 and "bad.apsi:2:7: NameError" in r.stdout, r.stdout + r.stderr
+    r = sh(tool, ["check", "prog.apsi"], env, tmp_path)
+    assert r.returncode == 0, r.stdout
+    # eval: the value of the last expression
+    r = sh(tool, ["eval", "let x = 6; x * 7"], env, tmp_path)
+    assert r.stdout == "42\n", r.stdout + r.stderr
+    # repl: definitions stay for the entries after them
+    r = sh(tool, ["repl"], env, tmp_path, stdin='let k = 5\nfn sq(v):\n    return v * v\n\nsq(k) + 1\n"done"\n:quit\n')
+    assert "26" in r.stdout and '"done"' in r.stdout, r.stdout + r.stderr
+    r = sh(tool, ["version"], env, tmp_path)
+    assert r.stdout.startswith("Apsi ") and "no Python" in r.stdout

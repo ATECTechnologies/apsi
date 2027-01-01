@@ -3433,6 +3433,23 @@ def _add_obj(sources_out, o):
         sources_out.append(o)
 
 
+_AOT_DIR = os.path.dirname(os.path.abspath(__file__))     # (the prelude and the standard library)
+
+
+def needs_gpu(src, modules):
+    """the program's own code (not the prelude or the standard library) names the GPU: it is linked with the
+    system's C library, which the GPU's driver needs; every other program statically, with Apsi's own"""
+    texts = [src]
+    for p in modules:
+        if not os.path.abspath(p).startswith(_AOT_DIR + os.sep):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    texts.append(fh.read())
+            except OSError:
+                pass
+    return any("gpu" in t or "cuda" in t for t in texts)
+
+
 def compile_c(src, filename="<program>", sources_out=None):
     _EV[0] = 0                               # evolve_deriv_1 … numbered per program: the same source, the same C
     prog = _own_parse(src)
@@ -3445,6 +3462,8 @@ def compile_c(src, filename="<program>", sources_out=None):
     c = g.program(prog)
     if g.py_needed:                       # read by build(): `apsi run` gives this program to the Python host
         c = f"/* apsi: needs-python {g.py_needed[0]} */\n" + c
+    if needs_gpu(src, g.local_mods):      # read by anx_build.wants_static: the GPU driver needs the system's C library
+        c = "/* apsi: needs-system gpu */\n" + c
     if sources_out is not None:
         sources_out.extend(g.c_sources)
     return c

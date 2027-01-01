@@ -1,12 +1,15 @@
-/* Apsi's own TLS 1.3 (RFC 8446), client and server, over apsi_tls_crypto.c: no OpenSSL.
-     cipher suites  TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256
-     key exchange   tl_x25519 (and secp256r1 when a server asks for it: HelloRetryRequest)
+/* Apsi's own TLS 1.3 (RFC 8446) and TLS 1.2 (RFC 5246), client and server, over apsi_tls_crypto.c: no OpenSSL.
+     cipher suites  TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256; with TLS 1.2
+                    ECDHE_(ECDSA|RSA)_WITH_AES_128_GCM_SHA256 / AES_256_GCM_SHA384 / CHACHA20_POLY1305_SHA256 (no RSA
+                    key transport, no CBC, no renegotiation; extended master secret when the peer has it;
+                    APSI_TLS_MIN=1.3 refuses 1.2)
+     key exchange   tl_x25519 (and secp256r1 / secp384r1 when a server asks for it: HelloRetryRequest, or TLS 1.2)
      signatures     ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, rsa_pss_rsae_sha256/384/512; in certificates
                     also rsa_pkcs1_sha256/384/512
      certificates   X.509 chains checked against the system's trust store (PEM bundles; APSI_CA_FILE, SSL_CERT_FILE),
                     host names (subjectAltName, wildcards of one label), dates, basicConstraints
    The engine is driven by bytes: feed what came from the network, send what it gives back; so the same code serves
-   blocking clients and the non-blocking server. TLS 1.2 is not spoken (a server without 1.3 gets a clear error). */
+   blocking clients and the non-blocking server. */
 #include "apsi_tls_crypto.c"
 #include <stdio.h>
 #include <time.h>
@@ -335,8 +338,9 @@ static void tl_buf_drop(tl_Buf *b, size_t n) { memmove(b->p, b->p + n, b->n - n)
 static void tl_buf_put16_at(tl_Buf *b, size_t at, size_t v) { b->p[at] = (uint8_t)(v >> 8); b->p[at + 1] = (uint8_t)v; }
 static void tl_buf_put24_at(tl_Buf *b, size_t at, size_t v) { b->p[at] = (uint8_t)(v >> 16); b->p[at + 1] = (uint8_t)(v >> 8); b->p[at + 2] = (uint8_t)v; }
 
-typedef struct { int suite, hid, klen; uint8_t key[32], iv[12]; uint64_t seq; tl_Gcm gcm; int on; } tl_Dir;
-enum { tl_ST_START, tl_ST_WAIT_SH, tl_ST_WAIT_EE, tl_ST_WAIT_CERT, tl_ST_WAIT_CV, tl_ST_WAIT_FIN, tl_ST_S_WAIT_CH, tl_ST_S_WAIT_FIN, ST_OPEN, ST_CLOSED, ST_ERROR };
+typedef struct { int suite, hid, klen; uint8_t key[32], iv[12]; uint64_t seq; tl_Gcm gcm; int on, v12; } tl_Dir;   /* v12: TLS 1.2 records */
+enum { tl_ST_START, tl_ST_WAIT_SH, tl_ST_WAIT_EE, tl_ST_WAIT_CERT, tl_ST_WAIT_CV, tl_ST_WAIT_FIN, tl_ST_S_WAIT_CH, tl_ST_S_WAIT_FIN, ST_OPEN, ST_CLOSED, ST_ERROR,
+       tl_ST_C12_CERT, tl_ST_C12_SKE, tl_ST_C12_SHD, tl_ST_C12_CCS, tl_ST_C12_FIN, tl_ST_S12_CKE, tl_ST_S12_CCS, tl_ST_S12_FIN };   /* (the numbers up to ST_ERROR stay) */
 /* the server's own credentials */
 typedef struct { uint8_t **certs; size_t *lens; int n; int kind; tl_RsaKey rsa; int curve; uint8_t ecpriv[48]; } TlsCreds;
 typedef struct ATls {
@@ -346,13 +350,18 @@ typedef struct ATls {
     tl_Buf in, out, plain, hs, ch;                               /* network in, network out, plaintext in, handshake bytes,
                                                                  the client's last ClientHello */
     tl_Hash th;                                                  /* the transcript */
-    uint8_t xpriv[32], ppriv[32], secret[64], hs_secret[64], c_hs[64], s_hs[64], c_ap[64], s_ap[64], master[64];
+    uint8_t xpriv[32], ppriv[48], secret[64], hs_secret[64], c_hs[64], s_hs[64], c_ap[64], s_ap[64], master[64];
     tl_Dir rd, wr;
     tl_Cert chain[10]; int nchain; uint8_t *chain_der[10];
     tl_PubKey leaf;
     const TlsCreds *creds;
     uint8_t session_id[32]; size_t sid_len;
     int ccs_sent, peer_closed;
+    /* TLS 1.2: the randoms, the master secret, extended master secret, the keys that the peer's
+       ChangeCipherSpec turns on, the group and signature scheme of the key exchange */
+    int v12, ems, reneg, kx_group, kx_scheme; size_t pmsn;
+    uint8_t cr[32], sr[32], ms[48];
+    tl_Dir rd_next, wr_next;
 } ATls;
 
 static void tls_fail(ATls *t, const char *msg) {
@@ -392,6 +401,19 @@ static void tl_send_record(ATls *t, int type, const uint8_t *p, size_t n) {
         if (!t->wr.on) {
             uint8_t h[5] = {(uint8_t)type, 3, 3, (uint8_t)(k >> 8), (uint8_t)k};
             tl_buf_add(&t->out, h, 5); tl_buf_add(&t->out, p, k);
+        } else if (t->wr.v12) {                          /* TLS 1.2: the type outside, the sequence in the AAD */
+            int cc = t->wr.suite == 0x1303; size_t ex = cc ? 0 : 8, clen = ex + k + 16;
+            uint8_t h[5] = {(uint8_t)type, 3, 3, (uint8_t)(clen >> 8), (uint8_t)clen}, aad[13], nonce[12], tag[16];
+            for (int i = 0; i < 8; i++) aad[i] = (uint8_t)(t->wr.seq >> (56 - 8 * i));
+            aad[8] = (uint8_t)type; aad[9] = 3; aad[10] = 3; aad[11] = (uint8_t)(k >> 8); aad[12] = (uint8_t)k;
+            if (cc) tl_nonce_for(&t->wr, nonce); else { memcpy(nonce, t->wr.iv, 4); memcpy(nonce + 4, aad, 8); }
+            uint8_t *ct = malloc(k + 1);
+            if (cc) tl_chachapoly_crypt(t->wr.key, nonce, aad, 13, p, k, ct, tag, 1);
+            else tl_gcm_crypt(&t->wr.gcm, nonce, aad, 13, p, k, ct, tag, 1);
+            t->wr.seq++;
+            tl_buf_add(&t->out, h, 5); if (ex) tl_buf_add(&t->out, aad, 8);
+            tl_buf_add(&t->out, ct, k); tl_buf_add(&t->out, tag, 16);
+            free(ct);
         } else {
             size_t clen = k + 1 + 16;
             uint8_t h[5] = {23, 3, 3, (uint8_t)(clen >> 8), (uint8_t)clen};
@@ -415,6 +437,7 @@ static void tl_send_alert(ATls *t, int desc) { uint8_t a[2] = {(uint8_t)(desc ==
 /* ---- the client's messages */
 static void tl_ext_begin(tl_Buf *b, int type, size_t *at) { tl_buf_u16(b, type); *at = b->n; tl_buf_u16(b, 0); }
 static void tl_ext_end(tl_Buf *b, size_t at) { tl_buf_put16_at(b, at, b->n - at - 2); }
+static int tl_kx_gen(ATls *t, int group, uint8_t *pub, size_t *pubn);
 static void tl_client_hello(ATls *t) {
     tl_Buf b = {0}; size_t at, ext, len_at;
     uint8_t rnd[32]; tls_random(rnd, 32);
@@ -422,36 +445,33 @@ static void tl_client_hello(ATls *t) {
     tl_buf_u16(&b, 0x0303); tl_buf_add(&b, rnd, 32);
     if (!t->sid_len) { t->sid_len = 32; tls_random(t->session_id, 32); }       /* (middlebox compatibility) */
     tl_buf_u8(&b, (int)t->sid_len); tl_buf_add(&b, t->session_id, t->sid_len);
-    tl_buf_u16(&b, 6); tl_buf_u16(&b, 0x1301); tl_buf_u16(&b, 0x1303); tl_buf_u16(&b, 0x1302);
+    /* TLS 1.3's suites, then TLS 1.2's with ECDHE and an AEAD */
+    static const int suites[] = {0x1301, 0x1303, 0x1302, 0xC02B, 0xC02F, 0xCCA9, 0xCCA8, 0xC02C, 0xC030};
+    tl_buf_u16(&b, 2 * 9); for (int i = 0; i < 9; i++) tl_buf_u16(&b, suites[i]);
     tl_buf_u8(&b, 1); tl_buf_u8(&b, 0);
     ext = b.n; tl_buf_u16(&b, 0);
     if (t->host[0] && !(t->host[0] >= '0' && t->host[0] <= '9')) {            /* SNI (not for an IP address) */
         size_t hl = strlen(t->host);
         tl_ext_begin(&b, 0, &at); tl_buf_u16(&b, (int)hl + 3); tl_buf_u8(&b, 0); tl_buf_u16(&b, (int)hl); tl_buf_add(&b, t->host, hl); tl_ext_end(&b, at);
     }
-    tl_ext_begin(&b, 10, &at); tl_buf_u16(&b, 4); tl_buf_u16(&b, 0x001d); tl_buf_u16(&b, 0x0017); tl_ext_end(&b, at);      /* groups */
+    tl_ext_begin(&b, 10, &at); tl_buf_u16(&b, 6); tl_buf_u16(&b, 0x001d); tl_buf_u16(&b, 0x0017); tl_buf_u16(&b, 0x0018); tl_ext_end(&b, at);  /* groups */
+    tl_ext_begin(&b, 11, &at); tl_buf_u8(&b, 1); tl_buf_u8(&b, 0); tl_ext_end(&b, at);                          /* points: uncompressed (1.2) */
+    tl_ext_begin(&b, 23, &at); tl_ext_end(&b, at);                                                            /* extended master secret (1.2) */
+    tl_ext_begin(&b, 0xff01, &at); tl_buf_u8(&b, 0); tl_ext_end(&b, at);                                      /* renegotiation info (1.2) */
     tl_ext_begin(&b, 13, &at);                                                                                   /* signatures */
-    static const int sigs[] = {0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601};
-    tl_buf_u16(&b, 2 * 8); for (int i = 0; i < 8; i++) tl_buf_u16(&b, sigs[i]); tl_ext_end(&b, at);
+    static const int sigs[] = {0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601};
+    tl_buf_u16(&b, 2 * 9); for (int i = 0; i < 9; i++) tl_buf_u16(&b, sigs[i]); tl_ext_end(&b, at);
     if (t->alpn_offer && *t->alpn_offer) {                                                                    /* ALPN */
         tl_ext_begin(&b, 16, &at); size_t l_at = b.n; tl_buf_u16(&b, 0);
         const char *s = t->alpn_offer;
         while (*s) { const char *e = strchr(s, ','); size_t l = e ? (size_t)(e - s) : strlen(s); tl_buf_u8(&b, (int)l); tl_buf_add(&b, s, l); s += l; if (*s) s++; }
         tl_buf_put16_at(&b, l_at, b.n - l_at - 2); tl_ext_end(&b, at);
     }
-    tl_ext_begin(&b, 43, &at); tl_buf_u8(&b, 2); tl_buf_u16(&b, 0x0304); tl_ext_end(&b, at);                              /* versions */
+    tl_ext_begin(&b, 43, &at); tl_buf_u8(&b, 4); tl_buf_u16(&b, 0x0304); tl_buf_u16(&b, 0x0303); tl_ext_end(&b, at);        /* versions */
     tl_ext_begin(&b, 45, &at); tl_buf_u8(&b, 1); tl_buf_u8(&b, 1); tl_ext_end(&b, at);                                    /* psk modes */
     tl_ext_begin(&b, 51, &at); size_t ks_at = b.n; tl_buf_u16(&b, 0);                                               /* key share */
-    if (t->group == 0x0017) {
-        uint8_t pub[65];
-        do tls_random(t->ppriv, 32); while (!(t->ppriv[0] | t->ppriv[1]));
-        t->ppriv[0] &= 0x7f;                                                  /* (below the order) */
-        tl_ec_public(0, t->ppriv, pub);
-        tl_buf_u16(&b, 0x0017); tl_buf_u16(&b, 65); tl_buf_add(&b, pub, 65);
-    } else {
-        uint8_t pub[32]; tls_random(t->xpriv, 32); tl_x25519_base(pub, t->xpriv);
-        tl_buf_u16(&b, 0x001d); tl_buf_u16(&b, 32); tl_buf_add(&b, pub, 32);
-    }
+    { uint8_t pub[97]; size_t pn; tl_kx_gen(t, t->group, pub, &pn);
+      tl_buf_u16(&b, t->group); tl_buf_u16(&b, (int)pn); tl_buf_add(&b, pub, pn); }
     tl_buf_put16_at(&b, ks_at, b.n - ks_at - 2); tl_ext_end(&b, at);
     tl_buf_put16_at(&b, ext, b.n - ext - 2);
     tl_buf_put24_at(&b, len_at, b.n - len_at - 3);
@@ -508,10 +528,179 @@ static int tl_verify_cv(ATls *t, int scheme, const uint8_t *sig, size_t sn) {
     }
     return 0;
 }
+/* ---- TLS 1.2 (RFC 5246, 7627, 5289, 7905): ECDHE key exchange, AES-GCM and ChaCha20-Poly1305 only */
+static int tl_is_suite12(int s) { return s == 0xC02B || s == 0xC02C || s == 0xC02F || s == 0xC030 || s == 0xCCA8 || s == 0xCCA9; }
+static int tl_suite12_auth(int s) { return s == 0xC02B || s == 0xC02C || s == 0xCCA9 ? 2 : 1; }     /* 2 ECDSA, 1 RSA */
+static int tl_suite12_hid(int s) { return s == 0xC02C || s == 0xC030 ? 1 : 0; }
+/* PRF(secret, label, seed) with P_hash over the suite's hash */
+static void tl_prf(int hid, const uint8_t *sec, size_t sn, const char *label, const uint8_t *seed, size_t seedn, uint8_t *out, size_t n) {
+    int L = tl_hash_len(hid); size_t ll = strlen(label);
+    uint8_t ls[200], a[64], buf[64 + 200], h[64];
+    memcpy(ls, label, ll); memcpy(ls + ll, seed, seedn);
+    tl_hmac(hid, sec, sn, ls, ll + seedn, a);                               /* A(1) */
+    while (n) {
+        memcpy(buf, a, L); memcpy(buf + L, ls, ll + seedn);
+        tl_hmac(hid, sec, sn, buf, L + ll + seedn, h);
+        size_t k = n < (size_t)L ? n : (size_t)L;
+        memcpy(out, h, k); out += k; n -= k;
+        tl_hmac(hid, sec, sn, a, L, a);
+    }
+}
+/* an ECDHE key for a group: x25519, P-256 or P-384 */
+static int tl_kx_gen(ATls *t, int group, uint8_t *pub, size_t *pubn) {
+    if (group == 0x001d) { tls_random(t->xpriv, 32); tl_x25519_base(pub, t->xpriv); *pubn = 32; return 1; }
+    if (group != 0x0017 && group != 0x0018) return 0;
+    int c = group == 0x0018, B = c ? 48 : 32;
+    do tls_random(t->ppriv, B); while (!(t->ppriv[0] | t->ppriv[1]));
+    t->ppriv[0] &= 0x7f;                                                      /* (below the order) */
+    tl_ec_public(c, t->ppriv, pub); *pubn = 1 + 2 * (size_t)B;
+    return 1;
+}
+static int tl_kx_shared(ATls *t, int group, const uint8_t *peer, size_t pn, uint8_t *out, size_t *on) {
+    if (group == 0x001d) {
+        if (pn != 32) return 0;
+        tl_x25519(out, t->xpriv, peer); *on = 32;
+        uint8_t z = 0; for (int i = 0; i < 32; i++) z |= out[i];
+        return z != 0;
+    }
+    if (group != 0x0017 && group != 0x0018) return 0;
+    int c = group == 0x0018;
+    if (pn != (c ? 97u : 65u) || !tl_ecdh(c, t->ppriv, peer, pn, out)) return 0;
+    *on = c ? 48 : 32;
+    return 1;
+}
+/* the master secret from the premaster secret, then both directions' keys (each side's read keys wait for the
+   peer's ChangeCipherSpec) */
+static void tl_keys12(ATls *t, const uint8_t *pms, size_t pn) {
+    uint8_t seed[64], kb[2 * 32 + 2 * 12];
+    if (t->ems) { uint8_t h[64]; tl_hash_copy_final(&t->th, h); tl_prf(t->hid, pms, pn, "extended master secret", h, tl_hash_len(t->hid), t->ms, 48); }
+    else { memcpy(seed, t->cr, 32); memcpy(seed + 32, t->sr, 32); tl_prf(t->hid, pms, pn, "master secret", seed, 64, t->ms, 48); }
+    memcpy(seed, t->sr, 32); memcpy(seed + 32, t->cr, 32);
+    int cc = t->suite == 0xCCA8 || t->suite == 0xCCA9, kl = cc || t->suite == 0xC02C || t->suite == 0xC030 ? 32 : 16, il = cc ? 12 : 4;
+    tl_prf(t->hid, t->ms, 48, "key expansion", seed, 64, kb, (size_t)(2 * kl + 2 * il));
+    tl_Dir c, s; memset(&c, 0, sizeof c); memset(&s, 0, sizeof s);
+    tl_Dir *d2[2] = {&c, &s};
+    for (int k = 0; k < 2; k++) {
+        tl_Dir *d = d2[k];
+        d->suite = cc ? 0x1303 : 0x1301; d->hid = t->hid; d->klen = kl; d->v12 = 1; d->on = 1;
+        memcpy(d->key, kb + k * kl, kl); memcpy(d->iv, kb + 2 * kl + k * il, il);
+        if (!cc) tl_gcm_setkey(&d->gcm, d->key, kl * 8);
+    }
+    if (t->server) { t->rd_next = c; t->wr_next = s; } else { t->wr_next = c; t->rd_next = s; }
+}
+static void tl_finished12(ATls *t, int server, uint8_t out[12]) {
+    uint8_t h[64]; tl_hash_copy_final(&t->th, h);
+    tl_prf(t->hid, t->ms, 48, server ? "server finished" : "client finished", h, tl_hash_len(t->hid), out, 12);
+}
+static void tl_send_ccs_and_finished12(ATls *t) {
+    uint8_t c = 1; tl_send_record(t, 20, &c, 1);
+    t->wr = t->wr_next;
+    uint8_t fin[16] = {20, 0, 0, 12}; tl_finished12(t, t->server, fin + 4);
+    tl_send_hs(t, fin, 16);
+}
+/* a TLS 1.2 signature over the key exchange: RSA PKCS#1 v1.5 or PSS, ECDSA, any of SHA-256/384/512 */
+static int tl_verify12(const tl_PubKey *k, int scheme, const uint8_t *content, size_t cn, const uint8_t *sig, size_t sn) {
+    uint8_t h[64]; int hb = scheme >> 8, lo = scheme & 0xff;
+    if (lo == 1 || lo == 3) {
+        int hid = hb == 4 ? 0 : hb == 5 ? 1 : hb == 6 ? 2 : -1;
+        if (hid < 0) return 0;
+        tl_hash_once(hid, content, cn, h);
+        if (lo == 1) return k->kind == 1 && tl_rsa_pkcs1_verify(&k->rsa, hid, h, sig, sn);
+        if (k->kind != 2) return 0;
+        tl_Der s = {sig, sn}, seq, r, ss;
+        if (!tl_der_expect(&s, 0x30, &seq) || !tl_der_expect(&seq, 0x02, &r) || !tl_der_expect(&seq, 0x02, &ss)) return 0;
+        return tl_ecdsa_verify(k->curve, k->pt, k->ptlen, h, tl_hash_len(hid), r.p, r.n, ss.p, ss.n);
+    }
+    if (scheme >= 0x0804 && scheme <= 0x0806 && k->kind == 1) {
+        int hid = scheme - 0x0804; tl_hash_once(hid, content, cn, h);
+        return tl_rsa_pss_verify(&k->rsa, hid, h, sig, sn);
+    }
+    return 0;
+}
+/* a Certificate message's list: TLS 1.3 has a context byte before it and extensions after each certificate */
+static int tl_read_chain(ATls *t, const uint8_t *m, size_t n, int v13) {
+    const uint8_t *p = m;
+    if (v13) { if (n < 1) return 0; p += 1 + m[0]; }
+    if (p + 3 > m + n) return 0;
+    size_t total = (size_t)(p[0] << 16 | p[1] << 8 | p[2]); p += 3;
+    const uint8_t *end = p + total;
+    if (end > m + n) return 0;
+    while (p + 3 <= end && t->nchain < 10) {
+        size_t len = (size_t)(p[0] << 16 | p[1] << 8 | p[2]); p += 3;
+        if (p + len > end) break;
+        uint8_t *der = malloc(len); memcpy(der, p, len);
+        t->chain_der[t->nchain] = der;
+        if (!tl_cert_parse(der, len, &t->chain[t->nchain])) return -1;
+        t->nchain++; p += len;
+        if (v13) { if (p + 2 > end) break; size_t el = (size_t)(p[0] << 8 | p[1]); p += 2 + el; }
+    }
+    return 1;
+}
+static int tl_check_chain(ATls *t) {
+    if (!t->nchain || !tl_spki_parse(t->chain[0].spki, &t->leaf)) { tls_fail(t, "TLS: the server's key is of a kind Apsi's TLS does not know"); return 0; }
+    if (t->verify) {
+        const char *why = tl_verify_chain(t->chain, t->nchain, t->host);
+        if (*why) { char m2[300]; snprintf(m2, sizeof m2, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: %s", why); tls_fail(t, m2); return 0; }
+    }
+    return 1;
+}
+static void tl_client_handle12(ATls *t, int type, const uint8_t *m, size_t n, const uint8_t *whole, size_t wn) {
+    if (t->state == tl_ST_C12_CERT) {
+        if (type != 11) { tls_fail(t, "TLS: no Certificate"); return; }
+        int r = tl_read_chain(t, m, n, 0);
+        if (r <= 0) { tls_fail(t, r < 0 ? "TLS: a certificate that cannot be read" : "TLS: a malformed Certificate"); return; }
+        if (!tl_check_chain(t)) return;
+        if (t->leaf.kind != tl_suite12_auth(t->suite)) { tls_fail(t, "TLS: the server's key does not fit its cipher suite"); return; }
+        tl_hash_update(&t->th, whole, wn); t->state = tl_ST_C12_SKE; return;
+    }
+    if (t->state == tl_ST_C12_SKE) {
+        if (type != 12 || n < 4 || m[0] != 3) { tls_fail(t, "TLS: no ECDHE ServerKeyExchange"); return; }
+        int group = m[1] << 8 | m[2]; size_t pl = m[3], params = 4 + pl;
+        if (params + 4 > n) { tls_fail(t, "TLS: a short ServerKeyExchange"); return; }
+        int scheme = m[params] << 8 | m[params + 1]; size_t sl = (size_t)(m[params + 2] << 8 | m[params + 3]);
+        if (params + 4 + sl > n) { tls_fail(t, "TLS: a short ServerKeyExchange"); return; }
+        uint8_t *content = malloc(64 + params);
+        memcpy(content, t->cr, 32); memcpy(content + 32, t->sr, 32); memcpy(content + 64, m, params);
+        int ok = tl_verify12(&t->leaf, scheme, content, 64 + params, m + params + 4, sl);
+        free(content);
+        if (!ok) { tls_fail(t, "TLS: the server's signature does not verify"); return; }
+        uint8_t pub[97], shared[48]; size_t pubn, sn;
+        if (!tl_kx_gen(t, group, pub, &pubn)) { tls_fail(t, "TLS: the server chose a group Apsi's TLS does not have"); return; }
+        if (!tl_kx_shared(t, group, m + 4, pl, shared, &sn)) { tls_fail(t, "TLS: a bad key share"); return; }
+        tl_hash_update(&t->th, whole, wn);
+        memcpy(t->secret, shared, sn); t->pmsn = sn;                   /* (the premaster secret until the keys) */
+        uint8_t *keep = malloc(pubn); memcpy(keep, pub, pubn);
+        free(t->ch.p); t->ch.p = keep; t->ch.n = pubn; t->ch.cap = pubn;   /* (our public key, sent after ServerHelloDone) */
+        t->state = tl_ST_C12_SHD; return;
+    }
+    if (t->state == tl_ST_C12_SHD) {
+        if (type == 13) { tls_fail(t, "TLS: the server asks for a client certificate (not supported)"); return; }
+        if (type != 14) { tls_fail(t, "TLS: no ServerHelloDone"); return; }
+        tl_hash_update(&t->th, whole, wn);
+        tl_Buf b = {0};
+        tl_buf_u8(&b, 16); tl_buf_u24(&b, 1 + t->ch.n); tl_buf_u8(&b, (int)t->ch.n); tl_buf_add(&b, t->ch.p, t->ch.n);
+        tl_send_hs(t, b.p, b.n); free(b.p);
+        tl_keys12(t, t->secret, t->pmsn);
+        memset(t->secret, 0, sizeof t->secret);
+        tl_send_ccs_and_finished12(t);
+        t->state = tl_ST_C12_CCS; return;
+    }
+    if (t->state == tl_ST_C12_FIN) {
+        uint8_t want[12];
+        if (type != 20 || n != 12) { tls_fail(t, "TLS: no Finished"); return; }
+        tl_finished12(t, 1, want);
+        uint8_t dd = 0; for (int i = 0; i < 12; i++) dd |= want[i] ^ m[i];
+        if (dd) { tls_fail(t, "TLS: the server's Finished does not match"); return; }
+        tl_hash_update(&t->th, whole, wn);
+        t->state = ST_OPEN; return;
+    }
+    if (t->state == ST_OPEN) { if (type == 0) return;                 /* HelloRequest: no renegotiation, ignored */
+        tls_fail(t, "TLS: an unexpected handshake message"); return; }
+    tls_fail(t, "TLS: a handshake message out of order");
+}
 /* ---- handshake messages in (client) */
 static void tl_client_handle(ATls *t, int type, const uint8_t *m, size_t n, const uint8_t *whole, size_t wn) {
-    tl_Der d = {m, n};
-    (void)d;
+    if (t->v12) { tl_client_handle12(t, type, m, n, whole, wn); return; }
     if (t->state == tl_ST_WAIT_SH) {
         if (type != 2) { tls_fail(t, "TLS: the server did not answer with a ServerHello"); return; }
         if (n < 38) { tls_fail(t, "TLS: a short ServerHello"); return; }
@@ -524,14 +713,29 @@ static void tl_client_handle(ATls *t, int type, const uint8_t *m, size_t n, cons
         while (e + 4 <= eend) {
             int et = e[0] << 8 | e[1]; size_t len = (size_t)(e[2] << 8 | e[3]); const uint8_t *v = e + 4;
             if (et == 43 && len >= 2) version = v[0] << 8 | v[1];
+            if (et == 23) t->ems = 1;
+            if (et == 0xff01) t->reneg = 1;
+            if (et == 16 && len >= 4 && v[2] < sizeof t->alpn) { memcpy(t->alpn, v + 3, v[2]); t->alpn[v[2]] = 0; }   /* (1.2) */
             if (et == 51) { group = v[0] << 8 | v[1]; if (!is_hrr && len >= 4) { share_n = (size_t)(v[2] << 8 | v[3]); share = v + 4; } }
             e = v + len;
         }
-        if (version != 0x0304) { tls_fail(t, "TLS: the server does not speak TLS 1.3 (Apsi's own TLS has no 1.2)"); return; }
+        if (version == 0x0303 && !is_hrr) {                                  /* TLS 1.2 */
+            const char *mn = getenv("APSI_TLS_MIN");
+            if (mn && !strcmp(mn, "1.3")) { tl_send_alert(t, 70); tls_fail(t, "TLS: the server does not speak TLS 1.3 (APSI_TLS_MIN=1.3)"); return; }
+            static const uint8_t down[8] = {'D', 'O', 'W', 'N', 'G', 'R', 'D', 1};
+            if (!memcmp(m + 2 + 24, down, 7) && (m[2 + 31] == 0 || m[2 + 31] == 1)) { tl_send_alert(t, 47); tls_fail(t, "TLS: the server was pushed down from TLS 1.3"); return; }
+            if (!tl_is_suite12(suite)) { tls_fail(t, "TLS: the server chose an unknown cipher suite"); return; }
+            t->v12 = 1; t->suite = suite; t->hid = tl_suite12_hid(suite);
+            memcpy(t->cr, t->ch.p + 6, 32); memcpy(t->sr, m + 2, 32);
+            tl_hash_init(&t->th, t->hid); tl_hash_update(&t->th, t->ch.p, t->ch.n); tl_hash_update(&t->th, whole, wn);
+            t->state = tl_ST_C12_CERT;
+            return;
+        }
+        if (version != 0x0304) { tls_fail(t, "TLS: the server speaks neither TLS 1.3 nor TLS 1.2"); return; }
         if (suite != 0x1301 && suite != 0x1302 && suite != 0x1303) { tls_fail(t, "TLS: the server chose an unknown cipher suite"); return; }
         t->suite = suite; t->hid = suite == 0x1302 ? 1 : 0;
         if (is_hrr) {
-            if (t->hrr || (group != 0x0017 && group != 0x001d)) { tls_fail(t, "TLS: the server's retry request names no group we have"); return; }
+            if (t->hrr || (group != 0x0017 && group != 0x001d && group != 0x0018)) { tls_fail(t, "TLS: the server's retry request names no group we have"); return; }
             t->hrr = 1; t->group = group;
             /* the transcript: message_hash(ClientHello1), the retry request, then the new ClientHello */
             uint8_t h1[64], msg[4 + 64];
@@ -547,10 +751,8 @@ static void tl_client_handle(ATls *t, int type, const uint8_t *m, size_t n, cons
         if (!t->hrr) { tl_hash_init(&t->th, t->hid); tl_hash_update(&t->th, t->ch.p, t->ch.n); }
         tl_hash_update(&t->th, whole, wn);
         uint8_t shared[48]; size_t sn;
-        if (group == 0x001d && share && share_n == 32) { tl_x25519(shared, t->xpriv, share); sn = 32;
-            uint8_t z = 0; for (int i = 0; i < 32; i++) z |= shared[i]; if (!z) { tls_fail(t, "TLS: a bad key share"); return; } }
-        else if (group == 0x0017 && share && share_n == 65) { if (!tl_ecdh(0, t->ppriv, share, 65, shared)) { tls_fail(t, "TLS: a bad key share"); return; } sn = 32; }
-        else { tls_fail(t, "TLS: the server's key share is missing"); return; }
+        if (!share || group != t->group) { tls_fail(t, "TLS: the server's key share is missing"); return; }
+        if (!tl_kx_shared(t, group, share, share_n, shared, &sn)) { tls_fail(t, "TLS: a bad key share"); return; }
         tl_key_schedule_hs(t, shared, sn);
         tl_set_keys(t, &t->rd, t->s_hs); tl_set_keys(t, &t->wr, t->c_hs);
         t->state = tl_ST_WAIT_EE;
@@ -633,8 +835,23 @@ static int tl_sign_cv(ATls *t, int scheme, uint8_t *sig, size_t *sn) {
 }
 static int tl_sign_content(const TlsCreds *c, int scheme, const uint8_t *content, size_t cn, uint8_t *sig, size_t *sn) {
     uint8_t h[64];
-    if (scheme == 0x0403 || scheme == 0x0503) {
-        int hid = scheme == 0x0403 ? 0 : 1;
+    if (scheme == 0x0401 || scheme == 0x0501 || scheme == 0x0601) {     /* RSA PKCS#1 v1.5 (TLS 1.2) */
+        int hid = (scheme >> 8) - 4, L = tl_hash_len(hid);
+        static const uint8_t di256[] = {0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20};
+        static const uint8_t di384[] = {0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30};
+        static const uint8_t di512[] = {0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40};
+        const uint8_t *di = hid == 0 ? di256 : hid == 1 ? di384 : di512; size_t dl = sizeof di256;
+        size_t k = (size_t)c->rsa.bytes, tl = dl + L;
+        uint8_t em[520];
+        if (k < tl + 11 || k > sizeof em) return 0;
+        tl_hash_once(hid, content, cn, h);
+        em[0] = 0; em[1] = 1; memset(em + 2, 0xff, k - tl - 3); em[k - tl - 1] = 0;
+        memcpy(em + k - tl, di, dl); memcpy(em + k - L, h, L);
+        tl_rsa_private(&c->rsa, em, sig); *sn = k;
+        return 1;
+    }
+    if (scheme == 0x0403 || scheme == 0x0503 || scheme == 0x0603) {
+        int hid = (scheme >> 8) - 4;
         uint8_t r[48], s[48]; int B = c->curve ? 48 : 32;
         tl_hash_once(hid, content, cn, h);
         if (!tl_ecdsa_sign(c->curve, c->ecpriv, hid, h, tl_hash_len(hid), r, s)) return 0;
@@ -662,7 +879,106 @@ static int tl_sign_content(const TlsCreds *c, int scheme, const uint8_t *content
     tl_rsa_private(&c->rsa, em, sig); *sn = (size_t)c->rsa.bytes;
     return 1;
 }
+/* TLS 1.2 on the server's side: for clients without TLS 1.3 */
+static void tl_alpn_pick(ATls *t, const uint8_t *alpn, size_t alpn_n) {
+    const char *pick = NULL;
+    for (size_t i = 0; i < alpn_n; ) { size_t l = alpn[i]; if (i + 1 + l > alpn_n) break;
+        if (l == 2 && !memcmp(alpn + i + 1, "h2", 2) && !getenv("APSI_NO_HTTP2")) { pick = "h2"; break; }
+        if (l == 8 && !memcmp(alpn + i + 1, "http/1.1", 8)) pick = "http/1.1";
+        i += 1 + l; }
+    if (pick) snprintf(t->alpn, sizeof t->alpn, "%s", pick);
+}
+static void tl_server_hello12(ATls *t, const uint8_t *m, size_t n, const uint8_t *whole, size_t wn) {
+    const uint8_t *p = m + 2, *end = m + n;
+    memcpy(t->cr, p, 32); p += 32;
+    p += 1 + *p;                                                   /* (no resumption: a new, empty session) */
+    size_t cl = (size_t)(p[0] << 8 | p[1]); const uint8_t *cs = p + 2; p += 2 + cl;
+    if (p > end) { tl_send_alert(t, 50); tls_fail(t, "TLS: a bad ClientHello"); return; }
+    int auth = t->creds->kind, suite = 0;
+    for (size_t i = 0; i + 1 < cl; i += 2) { int x = cs[i] << 8 | cs[i + 1];
+        if (x == 0x00ff) t->reneg = 1;
+        if (!suite && tl_is_suite12(x) && tl_suite12_auth(x) == auth) suite = x; }
+    p += 1 + *p;
+    int gx = 0, g256 = 0, g384 = 0, have_groups = 0, scheme = 0, sig_list = 0; const uint8_t *alpn = NULL; size_t alpn_n = 0;
+    if (p + 2 <= end) {
+        const uint8_t *e = p + 2, *eend = p + 2 + (size_t)(p[0] << 8 | p[1]);
+        if (eend > end) eend = end;
+        while (e + 4 <= eend) {
+            int et = e[0] << 8 | e[1]; size_t len = (size_t)(e[2] << 8 | e[3]); const uint8_t *v = e + 4;
+            if (v + len > eend) break;
+            if (et == 10) { have_groups = 1; for (size_t i = 2; i + 1 < len; i += 2) { int g = v[i] << 8 | v[i + 1];
+                if (g == 0x1d) gx = 1; if (g == 0x17) g256 = 1; if (g == 0x18) g384 = 1; } }
+            if (et == 13) { sig_list = 1; for (size_t i = 2; i + 1 < len; i += 2) { int x = v[i] << 8 | v[i + 1];
+                int fit = auth == 2 ? (x == 0x0403 || x == 0x0503 || x == 0x0603) : (x == 0x0401 || x == 0x0501 || x == 0x0601 || x == 0x0804);
+                if (fit && !scheme) scheme = x; } }
+            if (et == 23) t->ems = 1;
+            if (et == 0xff01) t->reneg = 1;
+            if (et == 16 && len >= 2) { alpn = v + 2; alpn_n = len - 2; }
+            e = v + len;
+        }
+    }
+    if (!sig_list) scheme = auth == 2 ? 0x0403 : 0x0401;           /* (none named: SHA-256 is as good as any today) */
+    if (!suite) { tl_send_alert(t, 40); tls_fail(t, "TLS: no common cipher suite (TLS 1.2: ECDHE with AES-GCM or ChaCha20)"); return; }
+    if (!scheme) { tl_send_alert(t, 40); tls_fail(t, "TLS: no common signature scheme"); return; }
+    int group = gx ? 0x1d : g256 ? 0x17 : g384 ? 0x18 : have_groups ? 0 : 0x17;
+    if (!group) { tl_send_alert(t, 40); tls_fail(t, "TLS: no common group"); return; }
+    if (alpn) tl_alpn_pick(t, alpn, alpn_n);
+    t->v12 = 1; t->suite = suite; t->hid = tl_suite12_hid(suite); t->kx_group = group;
+    tl_hash_init(&t->th, t->hid); tl_hash_update(&t->th, whole, wn);
+    /* ServerHello: a TLS 1.3 server that speaks 1.2 says so in its random's last bytes (RFC 8446 4.1.3) */
+    tl_Buf b = {0}; size_t at, ext, len_at;
+    tls_random(t->sr, 24); memcpy(t->sr + 24, "DOWNGRD\001", 8);
+    tl_buf_u8(&b, 2); len_at = b.n; tl_buf_u24(&b, 0); tl_buf_u16(&b, 0x0303); tl_buf_add(&b, t->sr, 32);
+    tl_buf_u8(&b, 0); tl_buf_u16(&b, suite); tl_buf_u8(&b, 0);
+    ext = b.n; tl_buf_u16(&b, 0);
+    if (t->ems) { tl_ext_begin(&b, 23, &at); tl_ext_end(&b, at); }
+    if (t->reneg) { tl_ext_begin(&b, 0xff01, &at); tl_buf_u8(&b, 0); tl_ext_end(&b, at); }
+    tl_ext_begin(&b, 11, &at); tl_buf_u8(&b, 1); tl_buf_u8(&b, 0); tl_ext_end(&b, at);
+    if (t->alpn[0]) { size_t l = strlen(t->alpn); tl_ext_begin(&b, 16, &at); tl_buf_u16(&b, (int)l + 1); tl_buf_u8(&b, (int)l); tl_buf_add(&b, t->alpn, l); tl_ext_end(&b, at); }
+    tl_buf_put16_at(&b, ext, b.n - ext - 2); tl_buf_put24_at(&b, len_at, b.n - len_at - 3);
+    tl_send_hs(t, b.p, b.n); b.n = 0;
+    /* Certificate (no context, no extensions) */
+    tl_buf_u8(&b, 11); len_at = b.n; tl_buf_u24(&b, 0); size_t list_at = b.n; tl_buf_u24(&b, 0);
+    for (int i = 0; i < t->creds->n; i++) { tl_buf_u24(&b, t->creds->lens[i]); tl_buf_add(&b, t->creds->certs[i], t->creds->lens[i]); }
+    tl_buf_put24_at(&b, list_at, b.n - list_at - 3); tl_buf_put24_at(&b, len_at, b.n - len_at - 3);
+    tl_send_hs(t, b.p, b.n); b.n = 0;
+    /* ServerKeyExchange: the ECDHE key, signed with the randoms */
+    uint8_t pub[97], content[64 + 4 + 97], sig[520]; size_t pubn, sn;
+    tl_kx_gen(t, group, pub, &pubn);
+    memcpy(content, t->cr, 32); memcpy(content + 32, t->sr, 32);
+    content[64] = 3; content[65] = (uint8_t)(group >> 8); content[66] = (uint8_t)group; content[67] = (uint8_t)pubn; memcpy(content + 68, pub, pubn);
+    if (!tl_sign_content(t->creds, scheme, content, 68 + pubn, sig, &sn)) { free(b.p); tls_fail(t, "TLS: cannot sign"); return; }
+    tl_buf_u8(&b, 12); tl_buf_u24(&b, 4 + pubn + 4 + sn); tl_buf_add(&b, content + 64, 4 + pubn);
+    tl_buf_u16(&b, scheme); tl_buf_u16(&b, (int)sn); tl_buf_add(&b, sig, sn);
+    tl_send_hs(t, b.p, b.n); b.n = 0;
+    uint8_t done[4] = {14, 0, 0, 0}; tl_send_hs(t, done, 4);
+    free(b.p);
+    t->state = tl_ST_S12_CKE;
+}
+static void tl_server_handle12(ATls *t, int type, const uint8_t *m, size_t n, const uint8_t *whole, size_t wn) {
+    if (t->state == tl_ST_S12_CKE) {
+        if (type != 16 || n < 1 || (size_t)m[0] + 1 != n) { tl_send_alert(t, 10); tls_fail(t, "TLS: no ClientKeyExchange"); return; }
+        uint8_t shared[48]; size_t sn;
+        if (!tl_kx_shared(t, t->kx_group, m + 1, m[0], shared, &sn)) { tl_send_alert(t, 47); tls_fail(t, "TLS: a bad key share"); return; }
+        tl_hash_update(&t->th, whole, wn);
+        tl_keys12(t, shared, sn); memset(shared, 0, sizeof shared);
+        t->state = tl_ST_S12_CCS; return;
+    }
+    if (t->state == tl_ST_S12_FIN) {
+        uint8_t want[12];
+        if (type != 20 || n != 12) { tl_send_alert(t, 10); tls_fail(t, "TLS: no client Finished"); return; }
+        tl_finished12(t, 0, want);
+        uint8_t dd = 0; for (int i = 0; i < 12; i++) dd |= want[i] ^ m[i];
+        if (dd) { tl_send_alert(t, 51); tls_fail(t, "TLS: the client's Finished does not match"); return; }
+        tl_hash_update(&t->th, whole, wn);
+        tl_send_ccs_and_finished12(t);
+        t->state = ST_OPEN; return;
+    }
+    if (t->state == ST_OPEN) { tl_send_alert(t, 100); return; }        /* (a renegotiation: refused, the connection stays) */
+    tl_send_alert(t, 10); tls_fail(t, "TLS: a handshake message out of order");
+}
 static void tl_server_handle(ATls *t, int type, const uint8_t *m, size_t n, const uint8_t *whole, size_t wn) {
+    if (t->v12) { tl_server_handle12(t, type, m, n, whole, wn); return; }
     if (t->state == tl_ST_S_WAIT_CH) {
         if (type != 1 || n < 40) { tls_fail(t, "TLS: no ClientHello"); return; }
         const uint8_t *p = m + 2 + 32, *end = m + n;
@@ -692,7 +1008,9 @@ static void tl_server_handle(ATls *t, int type, const uint8_t *m, size_t n, cons
                 e = v + len;
             }
         }
-        if (!v13) { tl_send_alert(t, 70); tls_fail(t, "TLS: the client does not speak TLS 1.3"); return; }
+        if (!v13) { const char *mn = getenv("APSI_TLS_MIN");
+            if (mn && !strcmp(mn, "1.3")) { tl_send_alert(t, 70); tls_fail(t, "TLS: the client does not speak TLS 1.3 (APSI_TLS_MIN=1.3)"); return; }
+            tl_server_hello12(t, m, n, whole, wn); return; }
         if (!suite) { tl_send_alert(t, 40); tls_fail(t, "TLS: no common cipher suite"); return; }
         int scheme = t->creds->kind == 2 ? (sigok_ec ? (t->creds->curve ? 0x0503 : 0x0403) : 0) : (sigok_pss ? 0x0804 : 0);
         if (!have_sig || !scheme) { tl_send_alert(t, 40); tls_fail(t, "TLS: no common signature scheme"); return; }
@@ -718,14 +1036,7 @@ static void tl_server_handle(ATls *t, int type, const uint8_t *m, size_t n, cons
         if (!t->hrr) tl_hash_init(&t->th, t->hid);
         tl_hash_update(&t->th, whole, wn);
         /* ALPN: h2 when offered (and not turned off), else http/1.1 */
-        if (alpn) {
-            const char *pick = NULL;
-            for (size_t i = 0; i < alpn_n; ) { size_t l = alpn[i]; if (i + 1 + l > alpn_n) break;
-                if (l == 2 && !memcmp(alpn + i + 1, "h2", 2) && !getenv("APSI_NO_HTTP2")) { pick = "h2"; break; }
-                if (l == 8 && !memcmp(alpn + i + 1, "http/1.1", 8)) pick = "http/1.1";
-                i += 1 + l; }
-            if (pick) snprintf(t->alpn, sizeof t->alpn, "%s", pick);
-        }
+        if (alpn) tl_alpn_pick(t, alpn, alpn_n);
         uint8_t shared[32], pub[65]; size_t pubn;
         if (share_group == 0x1d) {
             tls_random(t->xpriv, 32); tl_x25519_base(pub, t->xpriv); pubn = 32; tl_x25519(shared, t->xpriv, share);
@@ -804,7 +1115,11 @@ static void tl_handle_plain(ATls *t, int type, const uint8_t *p, size_t n) {
         if (t->state != ST_OPEN && t->state != ST_CLOSED) { tls_fail(t, "TLS: data before the handshake ended"); return; }
         tl_buf_add(&t->plain, p, n); return;
     }
-    if (type == 20) return;                                  /* change_cipher_spec: ignored */
+    if (type == 20) {                                        /* change_cipher_spec: TLS 1.3 ignores it */
+        if (!t->v12) return;
+        if (n != 1 || p[0] != 1 || (t->state != tl_ST_C12_CCS && t->state != tl_ST_S12_CCS) || t->hs.n) { tls_fail(t, "TLS: an unexpected ChangeCipherSpec"); return; }
+        t->rd = t->rd_next; t->state = t->state == tl_ST_C12_CCS ? tl_ST_C12_FIN : tl_ST_S12_FIN; return;
+    }
     if (type != 22) { tls_fail(t, "TLS: an unknown record type"); return; }
     tl_buf_add(&t->hs, p, n);
     while (t->state != ST_ERROR && t->hs.n >= 4) {
@@ -825,7 +1140,22 @@ static void tl_process_in(ATls *t) {
         if (len > 16384 + 256) { tls_fail(t, "TLS: a record too long"); return; }
         if (t->in.n < 5 + len) return;
         const uint8_t *body = t->in.p + 5;
-        if (t->rd.on && type == 23) {
+        if (t->rd.on && t->rd.v12 && type != 20) {             /* TLS 1.2 */
+            int cc = t->rd.suite == 0x1303; size_t ex = cc ? 0 : 8;
+            if (len < ex + 16) { tls_fail(t, "TLS: a short record"); return; }
+            size_t k = len - ex - 16;
+            uint8_t aad[13], nonce[12], *pt = malloc(k + 1);
+            for (int i = 0; i < 8; i++) aad[i] = (uint8_t)(t->rd.seq >> (56 - 8 * i));
+            aad[8] = (uint8_t)type; aad[9] = 3; aad[10] = 3; aad[11] = (uint8_t)(k >> 8); aad[12] = (uint8_t)k;
+            if (cc) tl_nonce_for(&t->rd, nonce); else { memcpy(nonce, t->rd.iv, 4); memcpy(nonce + 4, body, 8); }
+            int ok = cc ? tl_chachapoly_crypt(t->rd.key, nonce, aad, 13, body, k, pt, (uint8_t *)body + ex + k, 0)
+                        : tl_gcm_crypt(&t->rd.gcm, nonce, aad, 13, body + ex, k, pt, (uint8_t *)body + ex + k, 0);
+            t->rd.seq++;
+            if (!ok) { free(pt); tl_send_alert(t, 20); tls_fail(t, "TLS: a record failed its integrity check"); return; }
+            tl_buf_drop(&t->in, 5 + len);
+            tl_handle_plain(t, type, pt, k);
+            free(pt);
+        } else if (t->rd.on && type == 23) {
             if (len < 17) { tls_fail(t, "TLS: a short record"); return; }
             uint8_t *pt = malloc(len), nonce[12];
             tl_nonce_for(&t->rd, nonce);

@@ -341,6 +341,10 @@ def test_tls_server_native(tmp_path):
                 time.sleep(0.05)
         got = subprocess.run([cexe], env=env, capture_output=True, text=True, timeout=60)
         assert got.stdout == 'echo:over tls\n{"secure": true}\n', got.stderr
+        # a TLS 1.2 client (Apsi's own TLS speaks 1.2 too)
+        old = subprocess.run(["openssl", "s_client", "-connect", f"127.0.0.1:{port}", "-tls1_2", "-quiet", "-ign_eof"],
+                             input=b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n", capture_output=True, timeout=60)
+        assert b'{"secure": true}' in old.stdout, old.stderr
     finally:
         proc.terminate()
         proc.wait(timeout=10)

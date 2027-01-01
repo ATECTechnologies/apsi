@@ -6,30 +6,10 @@
      __zlib("crc32", data, start)  __zlib("adler32", data, start) -> int
      __zlib("copen", level, wbits, memlevel, strategy) -> handle   __zlib("cfeed", h, data, flush) -> bytes
      __zlib("dopen", wbits) -> handle   __zlib("dfeed", h, data, max_length) -> [out, eof, unused, tail]
-     __zlib("close", h)   __zlib("version") -> "1.3.1" (the system's) or "apsi"   __zlib("system") -> bool */
+     __zlib("close", h)   __zlib("version") -> "apsi"   __zlib("system") -> false (no zlib library is used) */
 #ifndef _WIN32
 #include <dlfcn.h>                                  /* (for the files included after this one: apsi_pcm.c, apsi_sqlite.c) */
 #endif
-/* ---- (the system's zlib is not used: Apsi's own deflate and inflate below, everywhere) */
-typedef struct {
-    const uint8_t *next_in; unsigned int avail_in; unsigned long total_in;
-    uint8_t *next_out; unsigned int avail_out; unsigned long total_out;
-    const char *msg; void *state; void *zalloc, *zfree, *opaque;
-    int data_type; unsigned long adler, reserved;
-} ZStream;
-static struct {
-    int tried, ok;
-    const char *(*version)(void);
-    int (*deflateInit2_)(ZStream *, int, int, int, int, int, const char *, int);
-    int (*deflate)(ZStream *, int);
-    int (*deflateEnd)(ZStream *);
-    int (*inflateInit2_)(ZStream *, int, const char *, int);
-    int (*inflate)(ZStream *, int);
-    int (*inflateEnd)(ZStream *);
-    unsigned long (*crc32)(unsigned long, const uint8_t *, unsigned int);
-    unsigned long (*adler32)(unsigned long, const uint8_t *, unsigned int);
-} zsys;
-static int zsys_load(void) { return 0; }
 
 /* ---- a growing byte buffer and checksums */
 typedef struct { uint8_t *b; size_t n, cap; } ZBuf;
@@ -402,75 +382,46 @@ static const char *z_decompress_own(const uint8_t *p, size_t n, int wbits, ZBuf 
 
 /* ---- streams: the system's zlib, or (without it) the input kept and done at the end */
 #define Z_STREAMS 64
-typedef struct { int used, comp, sys, done, level, wbits; ZStream zs; ZBuf in; } ZObj;
+typedef struct { int used, comp, done, level, wbits; ZBuf in; } ZObj;
 static ZObj z_objs[Z_STREAMS];
 static int z_new(void) { for (int i = 0; i < Z_STREAMS; i++) if (!z_objs[i].used) { memset(&z_objs[i], 0, sizeof z_objs[i]); z_objs[i].used = 1; return i; } a_error("RuntimeError", "zlib: too many open streams"); }
 static ZObj *z_get(AV h) { if (h.t != T_INT || h.i < 0 || h.i >= Z_STREAMS || !z_objs[h.i].used) a_error("ValueError", "zlib: the stream is closed"); return &z_objs[h.i]; }
-static void z_sys_error(const char *what, int code, ZStream *zs) {
-    a_error("ValueError", "zlib: Error %d while %s: %s", code, what, zs->msg ? zs->msg : code == -3 ? "invalid input data" : code == -5 ? "incomplete or truncated stream" : "error");
-}
 
 BI(tb_zlib) {
     (void)self; (void)kw;
     const char *op = lib_str(a[0], "zlib")->s;
-    if (!strcmp(op, "system")) return a_bool(zsys_load());
-    if (!strcmp(op, "version")) return zsys_load() ? a_str(zsys.version()) : a_str("apsi");
+    if (!strcmp(op, "system")) return a_bool(0);
+    if (!strcmp(op, "version")) return a_str("apsi");
     if (!strcmp(op, "crc32") || !strcmp(op, "adler32")) {
         AStr *d = lib_str(a[1], "zlib"); int crc = op[0] == 'c';
         uint32_t v = n > 2 && a[2].t == T_INT ? (uint32_t)a[2].i : crc ? 0 : 1;
         const uint8_t *p = (const uint8_t *)d->s; size_t k = (size_t)d->len;
-        if (zsys_load()) { while (k) { unsigned c = k > 1u << 30 ? 1u << 30 : (unsigned)k; v = (uint32_t)(crc ? zsys.crc32(v, p, c) : zsys.adler32(v, p, c)); p += c; k -= c; } }
-        else v = crc ? z_crc32(v, p, k) : z_adler32(v, p, k);
+        v = crc ? z_crc32(v, p, k) : z_adler32(v, p, k);
         return a_int((int64_t)v);
     }
     if (!strcmp(op, "compress")) {
         AStr *d = lib_str(a[1], "zlib.compress");
         int level = n > 2 ? (int)a[2].i : -1, wbits = n > 3 ? (int)a[3].i : 15, mem = n > 4 ? (int)a[4].i : 8, strat = n > 5 ? (int)a[5].i : 0;
         if (level < -1 || level > 9) a_error("ValueError", "zlib: Bad compression level");
-        if (!zsys_load()) return z_compress_own((const uint8_t *)d->s, (size_t)d->len, level, wbits);
-        ZStream zs; memset(&zs, 0, sizeof zs);
-        int rc = zsys.deflateInit2_(&zs, level, 8, wbits, mem, strat, zsys.version(), (int)sizeof zs);
-        if (rc) a_error("ValueError", "zlib: Error %d while compressing data: %s", rc, rc == -2 ? "Bad compression level" : "error");
-        ZBuf out = {0}; zs.next_in = (const uint8_t *)d->s; zs.avail_in = (unsigned)d->len;
-        do { zbuf_need(&out, 65536); zs.next_out = out.b + out.n; zs.avail_out = 65536; rc = zsys.deflate(&zs, 4); out.n = (size_t)(zs.next_out - out.b); } while (rc == 0);
-        zsys.deflateEnd(&zs);
-        if (rc != 1) { free(out.b); a_error("ValueError", "zlib: Error %d while compressing data", rc); }
-        return zbuf_bytes(&out);
+        (void)mem; (void)strat;
+        return z_compress_own((const uint8_t *)d->s, (size_t)d->len, level, wbits);
     }
     if (!strcmp(op, "decompress")) {
         AStr *d = lib_str(a[1], "zlib.decompress");
         int wbits = n > 2 ? (int)a[2].i : 15;
         ZBuf out = {0};
-        if (!zsys_load()) {
-            size_t used = 0; const char *e = z_decompress_own((const uint8_t *)d->s, (size_t)d->len, wbits, &out, &used);
-            if (e) { free(out.b); a_error("ValueError", "zlib: Error %d while decompressing data: %s", strstr(e, "truncated") ? -5 : -3, e); }
-            return zbuf_bytes(&out);
-        }
-        ZStream zs; memset(&zs, 0, sizeof zs);
-        int rc = zsys.inflateInit2_(&zs, wbits, zsys.version(), (int)sizeof zs);
-        if (rc) a_error("ValueError", "zlib: Error %d while preparing to decompress data", rc);
-        zs.next_in = (const uint8_t *)d->s; zs.avail_in = (unsigned)d->len;
-        do { zbuf_need(&out, 65536); zs.next_out = out.b + out.n; zs.avail_out = 65536; rc = zsys.inflate(&zs, 0); out.n = (size_t)(zs.next_out - out.b); } while (rc == 0 && (zs.avail_in || !zs.avail_out));
-        if (rc == 0) rc = -5;                                     /* the input ended before the stream did */
-        if (rc != 1) { ZStream c = zs; zsys.inflateEnd(&zs); free(out.b); z_sys_error("decompressing data", rc, &c); }
-        zsys.inflateEnd(&zs);
+        size_t used = 0; const char *e = z_decompress_own((const uint8_t *)d->s, (size_t)d->len, wbits, &out, &used);
+        if (e) { free(out.b); a_error("ValueError", "zlib: Error %d while decompressing data: %s", strstr(e, "truncated") ? -5 : -3, e); }
         return zbuf_bytes(&out);
     }
     if (!strcmp(op, "copen") || !strcmp(op, "dopen")) {
         int k = z_new(); ZObj *z = &z_objs[k]; z->comp = op[0] == 'c';
         z->level = z->comp && n > 1 ? (int)a[1].i : -1; z->wbits = z->comp ? (n > 2 ? (int)a[2].i : 15) : (n > 1 ? (int)a[1].i : 15);
-        if (zsys_load()) {
-            z->sys = 1;
-            int rc = z->comp ? zsys.deflateInit2_(&z->zs, z->level, 8, z->wbits, n > 3 ? (int)a[3].i : 8, n > 4 ? (int)a[4].i : 0, zsys.version(), (int)sizeof z->zs)
-                             : zsys.inflateInit2_(&z->zs, z->wbits, zsys.version(), (int)sizeof z->zs);
-            if (rc) { z->used = 0; a_error("ValueError", "zlib: Error %d while preparing the stream", rc); }
-        }
         return a_int(k);
     }
     if (!strcmp(op, "close")) {
         if (a[1].t == T_INT && a[1].i >= 0 && a[1].i < Z_STREAMS && z_objs[a[1].i].used) {
             ZObj *z = &z_objs[a[1].i];
-            if (z->sys) { if (z->comp) zsys.deflateEnd(&z->zs); else zsys.inflateEnd(&z->zs); }
             free(z->in.b); z->used = 0;
         }
         return A_NONE;
@@ -478,54 +429,26 @@ BI(tb_zlib) {
     if (!strcmp(op, "cfeed")) {                                  /* data, flush mode (0 none, 2 sync, 3 full, 4 finish) */
         ZObj *z = z_get(a[1]); AStr *d = lib_str(a[2], "compress"); int fl = n > 3 ? (int)a[3].i : 0;
         if (z->done) a_error("ValueError", "zlib: Error -2 while compressing data: inconsistent stream state");
-        if (!z->sys) {
-            zbuf_put(&z->in, (const uint8_t *)d->s, (size_t)d->len);
-            if (fl != 4) return a_bytes("", 0);                  /* (Apsi's own deflate: everything at the end) */
-            z->done = 1;
-            AV r = z_compress_own(z->in.b ? z->in.b : (const uint8_t *)"", z->in.n, z->level, z->wbits);
-            free(z->in.b); z->in.b = NULL; z->in.n = z->in.cap = 0; return r;
-        }
-        ZBuf out = {0}; int rc;
-        z->zs.next_in = (const uint8_t *)d->s; z->zs.avail_in = (unsigned)d->len;
-        do { zbuf_need(&out, 65536); z->zs.next_out = out.b + out.n; z->zs.avail_out = 65536; rc = zsys.deflate(&z->zs, fl); out.n = (size_t)(z->zs.next_out - out.b); }
-        while (rc == 0 && (z->zs.avail_in || !z->zs.avail_out || (fl == 4)));
-        if (rc == 1) z->done = 1;
-        else if (rc != 0 && rc != -5) { free(out.b); a_error("ValueError", "zlib: Error %d while compressing data", rc); }
-        return zbuf_bytes(&out);
+        zbuf_put(&z->in, (const uint8_t *)d->s, (size_t)d->len);
+        if (fl != 4) return a_bytes("", 0);                  /* (Apsi's own deflate: everything at the end) */
+        z->done = 1;
+        AV r = z_compress_own(z->in.b ? z->in.b : (const uint8_t *)"", z->in.n, z->level, z->wbits);
+        free(z->in.b); z->in.b = NULL; z->in.n = z->in.cap = 0; return r;
     }
     if (!strcmp(op, "dfeed")) {                                  /* -> [out, eof, unused data, unconsumed tail] */
-        ZObj *z = z_get(a[1]); AStr *d = lib_str(a[2], "decompress"); int64_t maxlen = n > 3 && a[3].t == T_INT ? a[3].i : 0;
+        ZObj *z = z_get(a[1]); AStr *d = lib_str(a[2], "decompress"); int64_t maxlen = n > 3 && a[3].t == T_INT ? a[3].i : 0; (void)maxlen;   /* (the whole output at once) */
         AV it[4];
         if (z->done) { it[0] = a_bytes("", 0); it[1] = a_bool(1); it[2] = a_bytes(d->s, d->len); it[3] = a_bytes("", 0); return a_list(4, it); }
-        if (!z->sys) {
-            zbuf_put(&z->in, (const uint8_t *)d->s, (size_t)d->len);
-            ZBuf out = {0}; size_t used = 0;
-            const char *e = z_decompress_own(z->in.b, z->in.n, z->wbits, &out, &used);
-            if (e && strstr(e, "truncated")) { free(out.b); it[0] = a_bytes("", 0); it[1] = a_bool(0); it[2] = a_bytes("", 0); it[3] = a_bytes("", 0); return a_list(4, it); }
-            if (e) { free(out.b); a_error("ValueError", "zlib: Error -3 while decompressing data: %s", e); }
-            z->done = 1;
-            it[2] = a_bytes((const char *)z->in.b + used, (int64_t)(z->in.n - used));
-            free(z->in.b); z->in.b = NULL; z->in.n = z->in.cap = 0;
-            int sp = a_ntmp; A_PUSH(it[2]);
-            it[0] = zbuf_bytes(&out); A_PUSH(it[0]); it[1] = a_bool(1); it[3] = a_bytes("", 0);
-            AV r = a_list(4, it); a_ntmp = sp; return r;
-        }
-        ZBuf out = {0}; int rc = 0;
-        z->zs.next_in = (const uint8_t *)d->s; z->zs.avail_in = (unsigned)d->len;
-        for (;;) {
-            size_t room = 65536; if (maxlen > 0 && out.n + room > (size_t)maxlen) room = (size_t)maxlen - out.n;
-            if (room == 0) break;
-            zbuf_need(&out, room); z->zs.next_out = out.b + out.n; z->zs.avail_out = (unsigned)room;
-            rc = zsys.inflate(&z->zs, 0); out.n = (size_t)(z->zs.next_out - out.b);
-            if (rc != 0 || (!z->zs.avail_in && z->zs.avail_out)) break;
-        }
-        if (rc == 1) z->done = 1;
-        else if (rc != 0 && rc != -5) { ZStream c = z->zs; free(out.b); z_sys_error("decompressing data", rc, &c); }
-        int sp = a_ntmp;
-        size_t left = z->zs.avail_in;
-        it[2] = z->done ? a_bytes((const char *)z->zs.next_in, (int64_t)left) : a_bytes("", 0); A_PUSH(it[2]);
-        it[3] = z->done ? a_bytes("", 0) : a_bytes((const char *)z->zs.next_in, (int64_t)left); A_PUSH(it[3]);
-        it[0] = zbuf_bytes(&out); A_PUSH(it[0]); it[1] = a_bool(z->done);
+        zbuf_put(&z->in, (const uint8_t *)d->s, (size_t)d->len);
+        ZBuf out = {0}; size_t used = 0;
+        const char *e = z_decompress_own(z->in.b, z->in.n, z->wbits, &out, &used);
+        if (e && strstr(e, "truncated")) { free(out.b); it[0] = a_bytes("", 0); it[1] = a_bool(0); it[2] = a_bytes("", 0); it[3] = a_bytes("", 0); return a_list(4, it); }
+        if (e) { free(out.b); a_error("ValueError", "zlib: Error -3 while decompressing data: %s", e); }
+        z->done = 1;
+        it[2] = a_bytes((const char *)z->in.b + used, (int64_t)(z->in.n - used));
+        free(z->in.b); z->in.b = NULL; z->in.n = z->in.cap = 0;
+        int sp = a_ntmp; A_PUSH(it[2]);
+        it[0] = zbuf_bytes(&out); A_PUSH(it[0]); it[1] = a_bool(1); it[3] = a_bytes("", 0);
         AV r = a_list(4, it); a_ntmp = sp; return r;
     }
     a_error("ValueError", "zlib: unknown operation '%s'", op);

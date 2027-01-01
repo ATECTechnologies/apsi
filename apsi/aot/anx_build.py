@@ -217,7 +217,9 @@ def static_target():
 
 # what a program may load from the system while it runs (a GPU driver, zlib, SQLite, ALSA, Vulkan, X11,
 # a C library through cload): such a program is linked dynamically, as the system's libraries need its C library
-_NEEDS_SYSTEM = ("dlopen(", "a_gpu_", "\"cuda\"", "\"gpu\"", "cload", "a_module(\"gfx\"", "a_module(\"audio\"",
+# ("needs-system gpu": cgen.needs_gpu, the program's own code names the GPU; "gpu" and "cuda" are in the prelude of
+# every program, so those words in the C said nothing)
+_NEEDS_SYSTEM = ("dlopen(", "a_gpu_", "apsi: needs-system", "cload", "a_module(\"gfx\"", "a_module(\"audio\"",
                  "a_module(\"sqlite", "a_module(\"db\"")      # (Vulkan / X11, libasound behind a sound server, SQLite)
 
 

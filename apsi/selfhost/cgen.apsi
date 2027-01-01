@@ -3769,7 +3769,23 @@ fn compile_c(src, filename, aot, typed=false, plan=none):
     var c = program(p)
     if len(G_py_needed) > 0:
         c = f"/* apsi: needs-python {G_py_needed[0]} */\n" + c
+    if needs_gpu(src):
+        c = "/* apsi: needs-system gpu */\n" + c
     return c
+
+# the program's own code (not the prelude or the standard library) names the GPU: it is linked with the system's
+# C library, which the GPU's driver needs (as apsi/aot/cgen.py needs_gpu)
+fn needs_gpu(src):
+    let lib = abspath(AOT) + SEP                 # (the prelude and the standard library)
+    var texts = [src]
+    for p in G_local_mods:
+        if not abspath(p).startswith(lib):
+            texts.append(read_text(p))
+    for t in texts:
+        if "gpu" in t or "cuda" in t:
+            return true
+    return false
 
 # the C / C++ files cload() builds into the last program
 fn c_sources() = G_c_sources
+fn module_files() = list(G_local_mods)      # (the modules the last compile_c read: for a cache key)

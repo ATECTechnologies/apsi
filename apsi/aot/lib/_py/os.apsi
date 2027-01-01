@@ -56,6 +56,13 @@ fn cpu_count() = __cpu_count()
 fn getpid() = __os_pid()
 fn kill(pid, sig):
     __os_kill(int(pid), int(sig))
+let P_WAIT = 0
+# os.spawnv(P_WAIT, path, args): the program run on this one's terminal and waited for; its exit code
+fn spawnv(mode, path, args):
+    if mode != P_WAIT:
+        raise NotImplementedError("os.spawnv: only P_WAIT in a native program")
+    return __rt_exec([str(path)] + [str(x) for x in list(args)[1:]])
+fn spawnvp(mode, file, args) = spawnv(mode, file, args)
 
 class stat_result:
     fn __init__(self, p):

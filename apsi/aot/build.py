@@ -413,7 +413,7 @@ def _build(path, out, opt, keep_c, target, perms):
             try:
                 rt_objs = AB.runtime_objects(_cache_root(), LAST_REPORT)
                 key = hashlib.sha256(c.encode() + opt.encode() + "|".join(rt_objs).encode() +
-                                     repr(AB._NEEDS_SYSTEM).encode() + b"".join(
+                                     repr(AB._NEEDS_SYSTEM).encode() + os.environ.get("APSI_LINK", "").encode() + b"".join(
                     open(x, "rb").read() for x in extra if os.path.isfile(x))).hexdigest()[:24]
                 cached = os.path.join(_cache_root(), "programs", "anx-" + key)
                 if os.path.isfile(cached):

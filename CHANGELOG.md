@@ -9,6 +9,28 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- `apsi_native` (tools/native_anx.py --only native) now does `run`, `build`, `check`, `eval`, `repl` and
+  `version` with no Python anywhere, and is itself linked statically with Apsi's own C library. `run` keeps the
+  built program while the program and every module it uses stay the same (a manifest of their SHA-256).
+  tests/test_apsi_native.py runs each command with no Python on the PATH and the Python bridge pointed at
+  nothing: 1 passed (7.6 s with the runtime already built; building the runtime once took about 8 minutes on the
+  2-core test machine). Not there yet: the debugger, `test`, `fmt`, the LSP; `@native` and `parallel for` run as
+  ordinary compiled code; the REPL runs the definitions before each entry again.
+- Fix: Linux programs were never linked statically with Apsi's own C library: the words "gpu" and "cuda" that
+  chose the system's C library are in the prelude of every program. Now the program's own code decides (it names
+  the GPU, or uses cload, gfx, audio, sqlite or db); a plain program is "statically linked" (`file`) and needs no
+  library of anyone else's. Both front ends mark it the same way (test_selfhost 10 of 10); with the change
+  test_native_aot gave 134 passed, 2 failed (the two C++ tests: ANX has no C++ compiler), 2 skipped, and
+  test_matrix_extra's own-runtime half 17,673 of 17,673.
+- `os.spawnv(os.P_WAIT, ...)` in native programs (the program on this one's terminal; `__rt_exec`).
+- Apsi's own TLS speaks TLS 1.2 too (client and server): ECDHE (X25519, P-256, P-384) with RSA or ECDSA
+  (PKCS#1 v1.5, PSS), AES-128/256-GCM and ChaCha20-Poly1305, extended master secret, the TLS 1.3 downgrade
+  sentinel both ways; no RSA key transport, no CBC, no renegotiation. `APSI_TLS_MIN=1.3` refuses 1.2. Measured
+  here: test_tls 6 of 6 (its client against `openssl s_server -tls1_2` in 10 setups, its server against Python's
+  ssl limited to TLS 1.2 with EC, RSA and P-384 keys and two more ciphers), and the native HTTPS server answers
+  `openssl s_client -tls1_2`. Not tested: a server without extended master secret (OpenSSL 3.0's s_server has no
+  switch for it).
+- zlib: the unused code for the system's zlib is gone from apsi_zlib.c (Apsi's own deflate and inflate only).
 - ANX's C compiler converted to Apsi and built natively again (tools/native_anx.py): Apsi's own IR held
   attributes in a subclass of `set`, which the converter cannot make; it is a plain class now. Measured here:
   test_anxld_native 2 of 2 (the native linker and the native C compiler give byte-identical output).

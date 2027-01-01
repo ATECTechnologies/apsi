@@ -107,11 +107,21 @@ def build_native(out, env):
 RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c", "apsi_gemm_avx.c", "apsi_gemm_avx1.c"]
 
 
-def _rt_sources(aot):
+def _rt_sources(aot, target="linux"):
+    """as apsi_native.apsi's runtime(): for Linux Apsi's own C library too"""
     rt = os.path.join(aot, "rt")
     srcs = [os.path.join(rt, f) for f in RT_SRC] + [os.path.join(aot, "..", "anxc", "support", "anx_support.c")]
-    hdrs = sorted(os.path.join(rt, f) for f in os.listdir(rt) if f.endswith(".h"))
-    return srcs, hdrs
+    hdrs = [os.path.join(rt, f) for f in os.listdir(rt) if f.endswith(".h")]
+    libc = os.path.join(rt, "libc")
+    if target == "linux" and os.path.isdir(libc):
+        srcs += [os.path.join(libc, f) for f in sorted(os.listdir(libc)) if f.endswith(".c") and not f.startswith("wasm_")]
+        hdrs += [os.path.join(libc, f) for f in os.listdir(libc) if f.endswith(".h")]
+    return srcs, sorted(hdrs)
+
+
+def _obj_name(src):
+    b = os.path.basename(src)[:-2] + ".o"
+    return ("libc_" + b) if os.path.basename(os.path.dirname(src)) == "libc" else b
 
 
 def _rt_key(target, paths):
@@ -149,13 +159,13 @@ def prebuild(out, targets):
     """the runtime's objects for each target, next to apsi_native (bin/runtime/KEY/): first builds need none"""
     import multiprocessing
     aot = os.path.join(out, "bin", "aot")
-    srcs, hdrs = _rt_sources(aot)
     jobs = []
     for t in targets:
+        srcs, hdrs = _rt_sources(aot, t)
         d = os.path.join(out, "bin", "runtime", _rt_key(t, srcs + hdrs))
         os.makedirs(d, exist_ok=True)
-        jobs += [(s, os.path.join(d, os.path.basename(s)[:-2] + ".o"), t, os.path.join(aot, "rt")) for s in srcs
-                 if not os.path.isfile(os.path.join(d, os.path.basename(s)[:-2] + ".o"))]
+        jobs += [(s, os.path.join(d, _obj_name(s)), t, os.path.join(aot, "rt")) for s in srcs
+                 if not os.path.isfile(os.path.join(d, _obj_name(s)))]
     jobs.sort(key=lambda j: -os.path.getsize(j[0]))             # the biggest first
     with multiprocessing.Pool(max(1, os.cpu_count() or 1)) as pool:
         for o in pool.imap_unordered(_compile_rt, jobs):
@@ -170,6 +180,7 @@ def main(argv=None):
     ap.add_argument("--prebuild", default="", help="runtime objects to ship with apsi_native: linux,windows")
     a = ap.parse_args(argv)
     env = dict(os.environ)
+    env.setdefault("APSI_LINK", "static")       # (the tools with Apsi's own C library: no library of anyone else's)
     if a.backend == "c":
         env["APSI_BACKEND"] = "c"
     os.makedirs(os.path.join(a.out, "bin"), exist_ok=True)

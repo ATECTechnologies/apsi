@@ -12,6 +12,33 @@ APSI_FRONTEND=selfhost apsi run app.apsi      # every native build, apsi run's i
 `apsic` is built the first time it is needed (by the Python front-end, once per Apsi version and runtime) and kept in
 the compile cache.
 
+## Apsi with no Python: apsi_native
+
+`tools/native_anx.py --only native` puts the self-hosted front-end, ANX's C compiler and ANX's linker into one
+program, `apsi_native`, built by Apsi and linked statically with Apsi's own C library (no Python, no C library of
+anyone else's; `file` says "statically linked"). It does the everyday commands:
+
+```
+apsi_native run app.apsi [ARGS ...]      # built once and kept while its sources stay the same, then run
+apsi_native build app.apsi -o app        # [--target linux|windows] [--permissions all|sandbox|env,net,ffi]
+apsi_native check app.apsi ...           # FILE:LINE:COL: KIND: MESSAGE, exit 1 when there are errors
+apsi_native eval "let x = 6; x * 7"      # the value of a last expression is printed
+apsi_native repl                         # each entry is built and run
+apsi_native version
+```
+
+Programs it builds for Linux are static too (Apsi's own C library) unless they load a system library: the GPU
+driver (the program's own code names `gpu` or `cuda`), `cload`, `gfx`, `audio`, `sqlite` / `db`; those link
+the system's C library, which the drivers need. The first build makes the runtime's objects once (about 8
+minutes on the 2-core test machine; `--prebuild linux,windows` ships them with the tool); `APSI_NATIVE_CACHE`
+or `--cache` says where they are kept.
+
+What it does not do (yet): the debugger, `apsi test`, `fmt`, the LSP and the other tools of the Python CLI;
+@native functions and `parallel for` loops run as ordinary compiled code (their machine code comes from the
+Python compilers); the REPL builds each entry with the definitions before it, so a definition's side effects
+(a `print` in a `let`) happen again on each entry; `cload` of C files.
+`tests/test_apsi_native.py` runs every command with no Python on the PATH.
+
 ## The same result as the Python front-end
 
 | part | file | checked against | how |
