@@ -3,15 +3,24 @@
    Every function is computed in double-double arithmetic (about 106 bits: a pair hi + lo of doubles) and rounded
    once to a double, so a result is the correctly rounded value except when the true value lies within about
    2^-100 of the middle between two doubles. π and 2/π are computed here (big-integer arithmetic, at the first
-   call that needs them); no table of anyone else's is used. */
+   call that needs them); no table of anyone else's is used.
+
+   The common functions (exp, exp2, expm1, log, log2, log10, log1p, pow, sin, cos, tan, atan, atan2, asin, acos,
+   sinh, cosh, tanh, erf) first try a fast way, Ziv's: small tables made here by the double-double functions at
+   the first call, a short series, and a bound on the error; when the bound leaves the rounding certain, that is
+   the same correctly rounded double, about 10 to 40 times sooner; otherwise the double-double way decides. */
 #include "sys.h"
 
 typedef unsigned long long u64;
 typedef struct { double hi, lo; } dd;
+/* __anx_math_set_slow(1): every function by its double-double way only (tests/test_libc_math.py compares the fast
+   ways against it: the same bits) */
+static int math_slow;
+void __anx_math_set_slow(int on) { math_slow = on; }
 int signgam;
 
-static double mk(u64 b) { double d; __builtin_memcpy(&d, &b, 8); return d; }
-static u64 bits(double d) { u64 b; __builtin_memcpy(&b, &d, 8); return b; }
+static double mk(u64 b) { union { u64 u; double d; } v; v.u = b; return v.d; }    /* (no call: a register move) */
+static u64 bits(double d) { union { u64 u; double d; } v; v.d = d; return v.u; }
 #define INF (mk(0x7ff0000000000000ULL))
 #define NAN_ (mk(0xfff8000000000000ULL))                 /* (the processor's own NaN for an invalid operation) */
 static int isnan_(double x) { return (bits(x) & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL; }
@@ -361,10 +370,60 @@ static dd cos_dd(dd x) {
     }
     return s;
 }
+/* the fast way (Ziv's): r = j/64 + t, |t| <= 1/128; sin and cos of j/64 from a table made here in double-double,
+   short series for t; the absolute errors kept (below 2^-67; the test allows 2^-66 or, for sin t alone, |t| 2^-66) */
+static double SC_T[52][4]; static volatile int sc_ready;
+static void sc_table(void) {
+    for (int j = 0; j < 52; j++) {
+        dd a = D((double)j / 64), sv = sin_dd(a), cv = cos_dd(a);
+        SC_T[j][0] = sv.hi; SC_T[j][1] = sv.lo; SC_T[j][2] = cv.hi; SC_T[j][3] = cv.lo;
+    }
+    __atomic_store_n(&sc_ready, 1, __ATOMIC_RELEASE);
+}
+/* sin r and cos r for a double-double |r| <= π/4 + a little: each as hi + lo with its absolute error bound */
+static void sincos_k(dd r, dd *so, double *es, dd *co, double *ec) {
+    if (!sc_ready) sc_table();
+    double sgn = r.hi < 0 ? -1 : 1;
+    double ah = fabs(r.hi), al = sgn * r.lo;                 /* |r| */
+    int j = (int)(ah * 64 + 0.5);
+    if (j > 51) j = 51;
+    double th = ah - (double)j / 64, tl = al;                /* (the first difference exact) */
+    double t2 = th * th;
+    double t3p = th * t2 * (-1.0 / 6 + t2 * (1.0 / 120 + t2 * (-1.0 / 5040 + t2 * (1.0 / 362880))));   /* sin t - t */
+    double c = t2 * (-0.5 + t2 * (1.0 / 24 + t2 * (-1.0 / 720 + t2 * (1.0 / 40320)))) - th * tl;        /* cos t - 1 */
+    double stl = tl + t3p;                                   /* sin t = th + stl */
+    double Sh = SC_T[j][0], Sl = SC_T[j][1], Ch = SC_T[j][2], Cl = SC_T[j][3];
+    if (j == 0) {
+        dd v = qts(th, stl);
+        so->hi = sgn * v.hi; so->lo = sgn * v.lo; *es = fabs(th) * 0x1p-66;
+        dd w = qts(1, c);
+        *co = w; *ec = 0x1p-66;
+        return;
+    }
+    dd P = two_prod(Ch, th), A = two_sum(Sh, P.hi);
+    dd sv = qts(A.hi, A.lo + (P.lo + Sl + Sh * c + Ch * stl + Cl * th));
+    dd P2 = two_prod(Sh, th), B = two_sum(Ch, -P2.hi);
+    dd cv = qts(B.hi, B.lo + (-P2.lo + Cl + Ch * c - Sh * stl - Sl * th));
+    so->hi = sgn * sv.hi; so->lo = sgn * sv.lo; *es = 0x1p-66;
+    *co = cv; *ec = 0x1p-66;
+}
+static int ziv(dd v, double e, double *out) {
+    double y1 = v.hi + (v.lo + e), y2 = v.hi + (v.lo - e);
+    if (y1 != y2) return 0;
+    *out = y1;
+    return 1;
+}
 double sin(double x) {
     if (!isfin(x)) { if (isinf_(x)) edom(); return x - x; }
     if (fabs(x) < 0x1p-26) return x == 0 ? x : x - x * x * x / 6;   /* (x itself, rounded, except for x's last bit) */
     dd r; int q = reduce(x, &r);
+    if (!math_slow) {
+        dd sv, cv; double es, ec, f;
+        sincos_k(r, &sv, &es, &cv, &ec);
+        dd v = (q & 1) ? cv : sv;
+        if (q & 2) v = neg(v);
+        if (ziv(v, (q & 1) ? ec : es, &f)) return f;
+    }
     dd v = (q & 1) ? cos_dd(r) : sin_dd(r);
     if (q & 2) v = neg(v);
     return rnd(v);
@@ -373,6 +432,13 @@ double cos(double x) {
     if (!isfin(x)) { if (isinf_(x)) edom(); return x - x; }
     if (fabs(x) < 0x1p-27) return 1.0;
     dd r; int q = reduce(x, &r);
+    if (!math_slow) {
+        dd sv, cv; double es, ec, f;
+        sincos_k(r, &sv, &es, &cv, &ec);
+        dd v = (q & 1) ? sv : cv;
+        if (q == 1 || q == 2) v = neg(v);
+        if (ziv(v, (q & 1) ? es : ec, &f)) return f;
+    }
     dd v = (q & 1) ? sin_dd(r) : cos_dd(r);
     if (q == 1 || q == 2) v = neg(v);
     return rnd(v);
@@ -382,6 +448,15 @@ double tan(double x) {
     if (!isfin(x)) { if (isinf_(x)) edom(); return x - x; }
     if (fabs(x) < 0x1p-27) return x;
     dd r; int q = reduce(x, &r);
+    if (!math_slow) {
+        dd sv, cv; double es, ec, f;
+        sincos_k(r, &sv, &es, &cv, &ec);
+        if (sv.hi != 0) {
+            dd t = (q & 1) ? neg(divv(cv, sv)) : divv(sv, cv);
+            double rel = es / fabs(sv.hi) + ec / fabs(cv.hi) + 0x1p-98;
+            if (ziv(t, fabs(t.hi) * rel * 1.01, &f)) return f;
+        }
+    }
     dd s = sin_dd(r), c = cos_dd(r);
     return rnd((q & 1) ? neg(divv(c, s)) : divv(s, c));
 }
@@ -436,11 +511,57 @@ static int exp_split(dd x, dd *m) {
     *m = exp_core(r);
     return (int)k;
 }
+/* the fast way first (Ziv's): 2^(j/128) from a table made here in double-double at the first call, a short
+   series for the rest, and the error bound checked: when the bound leaves no doubt about the rounding, that is the
+   correctly rounded result; otherwise (about one call in thirty) the double-double way above decides. The
+   results are the same as the double-double way's, about thirty times sooner. */
+static double EXP_T[128][2]; static double EXP_L1, EXP_L2; static volatile int exp_ready;
+static void exp_table(void) {
+    ln2_init();
+    for (int j = 0; j < 128; j++) {
+        dd t = addd(exp_core(muld(LN2, (double)j / 128)), 1);          /* 2^(j/128) */
+        EXP_T[j][0] = t.hi; EXP_T[j][1] = t.lo;
+    }
+    double l = LN2.hi / 128;
+    EXP_L1 = mk(bits(l) & 0xfffffffffc000000ULL);             /* 26 bits: N * EXP_L1 exact for |N| < 2^27 */
+    EXP_L2 = (l - EXP_L1) + LN2.lo / 128;
+    __atomic_store_n(&exp_ready, 1, __ATOMIC_RELEASE);
+}
+/* e^(xh + xl) as 2^m (hi + lo), relative error below 2^-64 + erel: 0 when out of the fast range */
+static int exp_k(double xh, double xl, int *mo, dd *v) {
+    if (!exp_ready) exp_table();
+    if (!(xh > -708 && xh < 709)) return 0;
+    double sh = xh * (128 / 0.6931471805599453) + 0x1.8p52;   /* (the nearest integer, in the low bits) */
+    double n = sh - 0x1.8p52;
+    int N = (int)(long long)bits(sh), j = N & 127, m = (N - j) / 128;
+    if (m < -1021 || m > 1022) return 0;                      /* (subnormal or near overflow: the careful way) */
+    double rh = xh - n * EXP_L1;                              /* exact */
+    dd rr = two_sum(rh, -(n * EXP_L2));                       /* r = rr.hi + rr.lo, |r| <= ln2 / 256 (+ |xl|) */
+    double r = rr.hi, rl = rr.lo + xl;
+    double q = r * r * (0.5 + r * (1.0 / 6 + r * (1.0 / 24 + r * (1.0 / 120 + r * (1.0 / 720)))));   /* e^r - 1 - r */
+    double th = EXP_T[j][0], tl = EXP_T[j][1];
+    dd P = two_prod(th, r);                                    /* th * r exactly */
+    dd S = two_sum(th, P.hi);
+    double rest = S.lo + (P.lo + th * (q + rl * (1 + r)) + tl * (1 + r + q));
+    *v = qts(S.hi, rest); *mo = m;
+    return 1;
+}
+static int exp_fast(double x, double *out) {
+    dd v; int m;
+    if (!exp_k(x, 0, &m, &v)) return 0;
+    double e = v.hi * 0x1p-64;                                /* (the error of the sum: far below; checked below) */
+    double y1 = v.hi + (v.lo + e), y2 = v.hi + (v.lo - e);
+    if (y1 != y2) return 0;
+    *out = y1 * pow2(m);
+    return 1;
+}
 double exp(double x) {
     if (isnan_(x)) return x;
     if (x > 709.782712893384) { erange(); return INF; }
     if (x < -745.1332191019412) { if (x == -INF) return 0; erange(); return 0; }
     if (fabs(x) < 0x1p-54) return 1 + x;
+    double f;
+    if (!math_slow && exp_fast(x, &f)) return f;
     dd m; int k = exp_split(D(x), &m);
     return scale_round(addd(m, 1), k);
 }
@@ -452,6 +573,16 @@ double exp2(double x) {
     double k = rint(x);
     if (k == x) return ldexp(1.0, (int)k);
     ln2_init();
+    if (!math_slow) {                                                        /* the fast way: e^((x - k) ln 2) by exp's kernel, times 2^k */
+        double f = x - k;                                    /* exact */
+        dd t = two_prod(f, LN2.hi); t.lo += f * LN2.lo;
+        dd v; int m;
+        if (exp_k(t.hi, t.lo, &m, &v) && m + (int)k >= -1021 && m + (int)k <= 1022) {
+            double e = v.hi * 0x1p-63;
+            double y1 = v.hi + (v.lo + e), y2 = v.hi + (v.lo - e);
+            if (y1 == y2) return y1 * pow2(m + (int)k);
+        }
+    }
     dd m = exp_core(muld(LN2, x - k));                     /* (x - k exact; |x-k| <= 0.5: e^(0.347) fits) */
     return scale_round(addd(m, 1), (int)k);
 }
@@ -460,6 +591,24 @@ double expm1(double x) {
     if (x > 709.782712893384) { erange(); return INF; }
     if (x < -40) return -1.0;
     if (fabs(x) < 0x1p-54) return x;
+    if (math_slow) {} else if (fabs(x) < 0.125) {                                   /* the series: x + x^2/2 (exact) + x^3 (...) */
+        dd h = two_prod(x, x); h.hi *= 0.5; h.lo *= 0.5;
+        double q3 = x * x * x * (1.0 / 6 + x * (1.0 / 24 + x * (1.0 / 120 + x * (1.0 / 720 + x * (1.0 / 5040 + x * (1.0 / 40320
+                    + x * (1.0 / 362880 + x * (1.0 / 3628800 + x * (1.0 / 39916800 + x * (1.0 / 479001600 + x * (1.0 / 6227020800.0)))))))))));
+        dd S = two_sum(x, h.hi);
+        double rest = S.lo + (h.lo + q3), e = fabs(x) * 0x1p-58;
+        double y1 = S.hi + (rest + e), y2 = S.hi + (rest - e);
+        if (y1 == y2) return y1;
+    } else {                                                 /* e^x - 1 from exp's kernel (no great loss from 0.125 on) */
+        dd v; int m;
+        if (exp_k(x, 0, &m, &v)) {
+            dd ev = {v.hi * pow2(m), v.lo * pow2(m)};
+            dd E = add(ev, D(-1));
+            double e = fabs(E.hi) * 0x1p-60;
+            double y1 = E.hi + (E.lo + e), y2 = E.hi + (E.lo - e);
+            if (y1 == y2) return y1;
+        }
+    }
     if (fabs(x) <= 0.36) return rnd(exp_core(D(x)));
     dd m; int k = exp_split(D(x), &m);
     dd e1 = addd(m, 1);
@@ -482,6 +631,54 @@ static dd log_dd(dd X) {
     dd t = mul(Xs, addd(m, 1));                              /* X e^-y0 */
     return add(D(y0), addd(t, -1));
 }
+/* the fast way first (Ziv's, as exp): x = 2^k m, m near the centre c of one of 128 steps of [1, 2): log x =
+   k ln 2 - log c + log1p(m / c - 1), with -log c from a table made here in double-double; near 1 the series of
+   log1p alone. Where the bound leaves the rounding in doubt, log_dd decides. */
+static double LOG_C[128]; static double LOG_T[128][2]; static volatile int log_ready;
+static void log_table(void) {
+    ln2_init();
+    for (int j = 0; j < 128; j++) {
+        double c = 1.0 / (1.0 + (j + 0.5) / 128);
+        dd l = log_dd(D(c));
+        LOG_C[j] = c; LOG_T[j][0] = -l.hi; LOG_T[j][1] = -l.lo;
+    }
+    __atomic_store_n(&log_ready, 1, __ATOMIC_RELEASE);
+}
+/* log x for a normal x > 0 as hi + lo, |error| <= *err */
+static dd log_k(double x, double *err) {
+    if (!log_ready) log_table();
+    u64 b = bits(x);
+    if (x > 1 - 1.0 / 64 && x < 1 + 1.0 / 64) {
+        double r = x - 1;                                     /* exact */
+        dd h = two_prod(r, r); h.hi *= -0.5; h.lo *= -0.5;    /* -r^2 / 2 exactly */
+        double q3 = r * r * r * (1.0 / 3 + r * (-0.25 + r * (0.2 + r * (-1.0 / 6 + r * (1.0 / 7 + r * (-0.125
+                    + r * (1.0 / 9 + r * (-0.1 + r * (1.0 / 11 + r * (-1.0 / 12 + r * (1.0 / 13)))))))))));
+        dd S = two_sum(r, h.hi);
+        *err = fabs(r) * 0x1p-63;                             /* (the error: below |r| 2^-66) */
+        return qts(S.hi, S.lo + (h.lo + q3));
+    }
+    int k = (int)((b >> 52) & 0x7ff) - 1023;
+    double m = mk((b & 0x000fffffffffffffULL) | 0x3ff0000000000000ULL);    /* [1, 2) */
+    int j = (int)((b >> 45) & 127);
+    double c = LOG_C[j];
+    dd t = two_prod(m, c);                                    /* m c, about 1: |m c - 1| < 2^-8 */
+    dd rr = two_sum(t.hi - 1, t.lo);                          /* (t.hi - 1 exact) */
+    double r = rr.hi;
+    double q = r * r * (-0.5 + r * (1.0 / 3 + r * (-0.25 + r * (0.2 + r * (-1.0 / 6 + r * (1.0 / 7 + r * (-0.125)))))));
+    dd K = two_prod((double)k, LN2.hi);
+    double Klo = (double)k * LN2.lo;
+    dd A = two_sum(K.hi, LOG_T[j][0]);
+    dd B = two_sum(A.hi, r);
+    *err = 0x1p-67;                                           /* (the error, absolute: below 2^-68) */
+    return qts(B.hi, B.lo + A.lo + (K.lo + Klo + LOG_T[j][1] + rr.lo + q));
+}
+static int log_fast(double x, double *out) {
+    double e; dd v = log_k(x, &e);
+    double y1 = v.hi + (v.lo + e), y2 = v.hi + (v.lo - e);
+    if (y1 != y2) return 0;
+    *out = y1;
+    return 1;
+}
 double log(double x) {
     if (isnan_(x)) return x;
     if (x < 0) { edom(); return NAN_; }
@@ -492,9 +689,22 @@ double log(double x) {
         ln2_init();
         return rnd(sub(log_dd(D(x * 0x1p60)), muld(LN2, 60)));
     }
+    double f;
+    if (!math_slow && log_fast(x, &f)) return f;
     return rnd(log_dd(D(x)));
 }
 float logf(float x) { return (float)log(x); }
+/* log x / C for a double-double C (ln 2, ln 10), Ziv's test on the bound: 0 when in doubt */
+static int log_scaled(double x, dd C, double *out) {
+    double el; dd L = log_k(x, &el);
+    if (L.hi == 0) return 0;
+    dd q = divv(L, C);
+    double e = fabs(q.hi) * (el / fabs(L.hi) * 1.001 + 0x1p-98);
+    double y1 = q.hi + (q.lo + e), y2 = q.hi + (q.lo - e);
+    if (y1 != y2) return 0;
+    *out = y1;
+    return 1;
+}
 double log2(double x) {
     if (isnan_(x)) return x;
     if (x < 0) { edom(); return NAN_; }
@@ -503,6 +713,9 @@ double log2(double x) {
     int e; double m = frexp(x, &e);
     if (m == 0.5) return (double)(e - 1);                     /* a power of two: exact */
     ln2_init();
+    if (!math_slow && (bits(x) & 0x7ff0000000000000ULL)) {                    /* the fast way: log x / ln 2, the error bound kept */
+        double f; if (log_scaled(x, LN2, &f)) return f;
+    }
     dd l = (bits(x) & 0x7ff0000000000000ULL) ? log_dd(D(x)) : sub(log_dd(D(x * 0x1p60)), muld(LN2, 60));
     return rnd(divv(l, LN2));
 }
@@ -515,6 +728,7 @@ double log10(double x) {
     if (isinf_(x)) return x;
     if (!ln10_ready) { LN10 = log_dd(D(10)); __atomic_store_n(&ln10_ready, 1, __ATOMIC_RELEASE); }
     ln2_init();
+    if (!math_slow && (bits(x) & 0x7ff0000000000000ULL)) { double f; if (log_scaled(x, LN10, &f)) return f; }
     dd l = (bits(x) & 0x7ff0000000000000ULL) ? log_dd(D(x)) : sub(log_dd(D(x * 0x1p60)), muld(LN2, 60));
     return rnd(divv(l, LN10));
 }
@@ -525,6 +739,23 @@ double log1p(double x) {
     if (isinf_(x)) return x;
     if (fabs(x) < 0x1p-54) return x;
     dd X = two_sum(1.0, x);
+    if (math_slow) {} else if (fabs(x) < 1.0 / 64) {                                /* the series of log1p: x exact (as log's near 1) */
+        double r = x;
+        dd h = two_prod(r, r); h.hi *= -0.5; h.lo *= -0.5;
+        double q3 = r * r * r * (1.0 / 3 + r * (-0.25 + r * (0.2 + r * (-1.0 / 6 + r * (1.0 / 7 + r * (-0.125
+                    + r * (1.0 / 9 + r * (-0.1 + r * (1.0 / 11 + r * (-1.0 / 12 + r * (1.0 / 13)))))))))));
+        dd S = two_sum(r, h.hi);
+        double rest = S.lo + (h.lo + q3), e = fabs(r) * 0x1p-63;
+        double y1 = S.hi + (rest + e), y2 = S.hi + (rest - e);
+        if (y1 == y2) return y1;
+    } else if (bits(X.hi) & 0x7ff0000000000000ULL) {         /* log(X.hi) + log1p(X.lo / X.hi), the second tiny */
+        double el; dd L = log_k(X.hi, &el);
+        double c = X.lo / X.hi;
+        dd v = qts(L.hi, L.lo + c);
+        double e = el + fabs(c) * 0x1p-50;
+        double y1 = v.hi + (v.lo + e), y2 = v.hi + (v.lo - e);
+        if (y1 == y2) return y1;
+    }
     return rnd(log_dd(X));
 }
 float log10f(float x) { return (float)log10(x); }
@@ -566,6 +797,17 @@ double pow(double x, double y) {
     }
     if (y == 2) { double r = x * x; if (!isfin(r)) erange(); return sign * r; }   /* (one multiply: rounded once) */
     if (y == 0.5) return sign * __builtin_sqrt(x);
+    if (!math_slow && (bits(x) & 0x7ff0000000000000ULL) != 0) {              /* the fast way (Ziv's): e^(y log x), the error bound kept */
+        double el; dd L = log_k(x, &el);
+        dd P = two_prod(y, L.hi); P.lo += y * L.lo; P = qts(P.hi, P.lo);
+        double erel = fabs(y) * el + fabs(P.hi) * 0x1p-100 + 0x1p-64;     /* (as a share of the result) */
+        dd v; int m;
+        if (erel < 0x1p-56 && exp_k(P.hi, P.lo, &m, &v)) {
+            double e = v.hi * erel;
+            double y1 = v.hi + (v.lo + e), y2 = v.hi + (v.lo - e);
+            if (y1 == y2) return sign * (y1 * pow2(m));
+        }
+    }
     /* e^(y ln x) in double-double */
     dd l;
     ln2_init();
@@ -640,11 +882,48 @@ static dd atan_full(dd x) {                                   /* any x */
     dd r = sub(PI2, atan_dd(divv(D(1), ax)));                 /* atan x = π/2 - atan(1/x) */
     return x.hi < 0 ? neg(r) : r;
 }
+/* the fast way (Ziv's): atan x = atan a + atan((x - a) / (1 + x a)), a = j/64 the nearest, atan a from a table
+   made here in double-double, a short series for the rest (|u| <= 1/128); the absolute error kept */
+static double AT_T[65][2]; static volatile int at_ready;
+static void at_table(void) {
+    for (int j = 0; j <= 64; j++) { dd v = atan_dd(D((double)j / 64)); AT_T[j][0] = v.hi; AT_T[j][1] = v.lo; }
+    __atomic_store_n(&at_ready, 1, __ATOMIC_RELEASE);
+}
+static dd atan_k(dd X, double *err) {                          /* |X| <= 1 */
+    if (!at_ready) at_table();
+    double sgn = X.hi < 0 ? -1 : 1, xh = fabs(X.hi), xl = sgn * X.lo;
+    int j = (int)(xh * 64 + 0.5);
+    double a = (double)j / 64;
+    dd N = two_sum(xh - a, xl);                                /* (xh - a exact) */
+    dd P = two_prod(xh, a), Dn = two_sum(1, P.hi);
+    Dn = qts(Dn.hi, Dn.lo + P.lo + xl * a);
+    double uh = N.hi / Dn.hi;
+    dd t = two_prod(uh, Dn.hi);
+    double ul = (((N.hi - t.hi) - t.lo) + N.lo - uh * Dn.lo) / Dn.hi;
+    double u2 = uh * uh;
+    double pl = uh * u2 * (-1.0 / 3 + u2 * (0.2 + u2 * (-1.0 / 7 + u2 * (1.0 / 9 + u2 * (-1.0 / 11)))));
+    dd S = two_sum(AT_T[j][0], uh);
+    dd v = qts(S.hi, S.lo + (AT_T[j][1] + ul + pl));
+    *err = j == 0 ? xh * 0x1p-66 : 0x1p-70;
+    v.hi *= sgn; v.lo *= sgn;
+    return v;
+}
 double atan(double x) {
     if (isnan_(x)) return x;
     consts();
     if (isinf_(x)) return copysign(rnd(PI2), x);
     if (fabs(x) < 0x1p-27) return x;
+    if (!math_slow) {
+        double e, f;
+        if (fabs(x) <= 1) { dd v = atan_k(D(x), &e); if (ziv(v, e, &f)) return f; }
+        else {
+            double ax = fabs(x), qh = 1 / ax;
+            dd t = two_prod(qh, ax);
+            dd q = qts(qh, ((1 - t.hi) - t.lo) / ax);
+            dd v = sub(PI2, atan_k(q, &e));
+            if (ziv(v, e + 0x1p-100, &f)) return copysign(f, x);
+        }
+    }
     return rnd(atan_full(D(x)));
 }
 double atan2(double y, double x) {
@@ -664,6 +943,12 @@ double atan2(double y, double x) {
     int e; frexp(ax > ay ? ax : ay, &e);
     double sxv = ldexp(ax, -e), syv = ldexp(ay, -e);
     dd a;
+    if (!math_slow) {
+        double er, f;
+        dd v = (syv <= sxv) ? atan_k(divv(D(syv), D(sxv)), &er) : sub(PI2, atan_k(divv(D(sxv), D(syv)), &er));
+        if (sx) v = sub(PI, v);
+        if (ziv(v, er + fabs(v.hi) * 0x1p-100, &f)) return sy ? -f : f;
+    }
     if (syv <= sxv) a = atan_dd(divv(D(syv), D(sxv)));
     else a = sub(PI2, atan_dd(divv(D(sxv), D(syv))));
     if (sx) a = sub(PI, a);
@@ -677,6 +962,11 @@ double asin(double x) {
     if (fabs(x) == 1) return copysign(rnd(PI2), x);
     dd X = D(fabs(x));
     dd c = ddsqrt(mul(addd(neg(X), 1), addd(X, 1)));       /* sqrt(1 - x^2) = sqrt((1-x)(1+x)) */
+    if (!math_slow) {
+        double er, f;
+        dd v = (X.hi <= c.hi) ? atan_k(divv(X, c), &er) : sub(PI2, atan_k(divv(c, X), &er));
+        if (ziv(v, er + fabs(v.hi) * 0x1p-98, &f)) return copysign(f, x);
+    }
     dd a = (X.hi <= c.hi) ? atan_dd(divv(X, c)) : sub(PI2, atan_dd(divv(c, X)));
     return copysign(rnd(a), x);
 }
@@ -688,6 +978,12 @@ double acos(double x) {
     if (x == -1) return rnd(PI);
     dd X = D(fabs(x));
     dd s = ddsqrt(mul(addd(neg(X), 1), addd(X, 1)));       /* sin of the angle */
+    if (!math_slow) {
+        double er, f;
+        dd v = (s.hi <= X.hi) ? atan_k(divv(s, X), &er) : sub(PI2, atan_k(divv(X, s), &er));
+        if (x < 0) v = sub(PI, v);
+        if (ziv(v, er + fabs(v.hi) * 0x1p-98, &f)) return f;
+    }
     dd a = (s.hi <= X.hi) ? atan_dd(divv(s, X)) : sub(PI2, atan_dd(divv(X, s)));   /* angle for |x| */
     if (x < 0) a = sub(PI, a);
     return rnd(a);
@@ -703,6 +999,22 @@ double sinh(double x) {
     double ax = fabs(x);
     if (ax < 0x1p-27) return x;
     if (ax > 710.475860073944) { erange(); return copysign(INF, x); }
+    if (!math_slow) {                                        /* the fast way (Ziv's) */
+        double f;
+        if (ax < 0.0625) {                                   /* x + x^3/6 + ... (the rest below |x| 2^-61) */
+            double z = x * x;
+            double t = x * z * (1.0 / 6 + z * (1.0 / 120 + z * (1.0 / 5040 + z * (1.0 / 362880 + z * (1.0 / 39916800)))));
+            if (ziv(qts(x, t), ax * 0x1p-60, &f)) return f;
+        } else if (ax < 708) {                               /* (e^a - e^-a) / 2 */
+            dd v; int m;
+            if (exp_k(ax, 0, &m, &v)) {
+                dd ev = {v.hi * pow2(m), v.lo * pow2(m)};
+                dd r = muld(sub(ev, divv(D(1), ev)), 0.5);
+                double e = fabs(r.hi) * 0x1p-58;             /* ((e^a + e^-a) / (e^a - e^-a) <= 16: 2^-64 each) */
+                if (ziv(r, e, &f)) return copysign(f, x);
+            }
+        }
+    }
     if (ax <= 0.36) {                                        /* (E + E/(E+1)) / 2, E = e^x - 1 */
         dd E = exp_core(D(ax));
         return copysign(rnd(muld(add(E, divv(E, addd(E, 1))), 0.5)), x);
@@ -720,6 +1032,14 @@ double cosh(double x) {
     if (isinf_(x)) return INF;
     if (ax < 0x1p-27) return 1;
     if (ax > 710.475860073944) { erange(); return INF; }
+    if (!math_slow && ax < 708) {                            /* the fast way: (e^a + e^-a) / 2, no cancellation */
+        dd v; int m; double f;
+        if (exp_k(ax, 0, &m, &v)) {
+            dd ev = {v.hi * pow2(m), v.lo * pow2(m)};
+            dd r = muld(add(ev, divv(D(1), ev)), 0.5);
+            if (ziv(r, r.hi * 0x1p-62, &f)) return f;
+        }
+    }
     if (ax <= 0.36) {                                        /* 1 + E^2 / (2 (E+1)) */
         dd E = exp_core(D(ax));
         return rnd(addd(divv(mul(E, E), muld(addd(E, 1), 2)), 1));
@@ -735,6 +1055,24 @@ double tanh(double x) {
     double ax = fabs(x);
     if (ax > 22) return copysign(1.0, x);
     if (ax < 0x1p-27) return x;
+    if (!math_slow && ax < 0.0625) {                                       /* the series: tanh x = x + x^3 g(x^2) */
+        double z = x * x;
+        double g = z * (-1.0 / 3 + z * (2.0 / 15 + z * (-17.0 / 315 + z * (62.0 / 2835 + z * (-1382.0 / 155925 + z * (21844.0 / 6081075
+                   + z * (-929569.0 / 638512875 + z * (6404582.0 / 10854718875.0))))))));
+        double e = ax * 0x1p-59;                             /* (the error: x^3/3 in doubles, below |x| 2^-61) */
+        double y1 = x + (x * g + e), y2 = x + (x * g - e);
+        if (y1 == y2) return y1;
+    } else if (!math_slow && ax < 18) {                                    /* E = e^(2|x|) - 1 (>= 0.13: no great loss), E / (E + 2) */
+        dd v; int m;
+        if (exp_k(2 * ax, 0, &m, &v)) {
+            dd ev = {v.hi * pow2(m), v.lo * pow2(m)};
+            dd E = add(ev, D(-1));
+            dd t = divv(E, addd(E, 2));
+            double e = t.hi * 0x1p-58;                       /* (e^a / (e^a - 1) <= 8.5 times 2^-64, and the division) */
+            double y1 = t.hi + (t.lo + e), y2 = t.hi + (t.lo - e);
+            if (y1 == y2) return copysign(y1, x);
+        }
+    }
     dd E;                                                    /* E = e^(2|x|) - 1; tanh = E / (E + 2) */
     if (ax <= 0.18) E = exp_core(D(2 * ax));
     else { dd m; int k = exp_split(D(2 * ax), &m); E = addd(muld(addd(m, 1), pow2(k)), -1); }
@@ -815,12 +1153,46 @@ static dd erfc_cf(double x) {                                /* e^(-x^2)/√π �
     dd r = {sc(v.hi, k), sc(v.lo, k)};
     return r;
 }
+/* the fast way (Ziv's): erf(a + t) = erf a + (2/√π) e^(-a^2) Σ (-1)^n H_n(a) t^(n+1) / (n+1)!, a = j/32 the
+   nearest, erf a and (2/√π) e^(-a^2) from a table made here in double-double; the error bound from the terms */
+static double ERF_T[193][4]; static volatile int erf_ready;
+static dd erf_dd_slow(double a) { return a < 3 ? erf_series(a) : addd(neg(erfc_cf(a)), 1); }
+static void erf_table(void) {
+    sqrtpi_init();
+    for (int j = 0; j <= 192; j++) {
+        double a = (double)j / 32;
+        dd E = j ? erf_dd_slow(a) : D(0);
+        dd g = divv(muld(exp_dd(D(-a * a)), 2), SQRTPI);      /* (a^2 exact) */
+        ERF_T[j][0] = E.hi; ERF_T[j][1] = E.lo; ERF_T[j][2] = g.hi; ERF_T[j][3] = g.lo;
+    }
+    __atomic_store_n(&erf_ready, 1, __ATOMIC_RELEASE);
+}
+static int erf_fast(double ax, double *out) {                  /* 0 <= ax <= 6 */
+    if (!erf_ready) erf_table();
+    int j = (int)(ax * 32 + 0.5);
+    double a = (double)j / 32, t = ax - a;                     /* exact, |t| <= 1/64 */
+    double h0 = 1, h1 = 2 * a, rest = 0, absum = 0, tp = t, fact = 1;   /* the terms after the first: n >= 1 */
+    for (int n = 1; n < 40; n++) {
+        tp *= t; fact *= (n + 1);
+        double term = ((n & 1) ? -h1 : h1) * tp / fact;
+        rest += term; absum += fabs(term);
+        if ((fabs(h1) + fabs(h0)) * fabs(tp) / fact < 0x1p-70 * (fabs(t) + 0x1p-1000)) break;   /* (H_n can be 0) */
+        double h2 = 2 * a * h1 - 2 * n * h0; h0 = h1; h1 = h2;
+    }
+    double gh = ERF_T[j][2], gl = ERF_T[j][3];
+    dd P = two_prod(gh, t);
+    dd S = two_sum(ERF_T[j][0], P.hi);
+    dd v = qts(S.hi, S.lo + (ERF_T[j][1] + P.lo + gl * t + gh * rest + gl * rest));
+    double e = gh * absum * 0x1p-48 + gh * fabs(t) * 0x1p-68 + 0x1p-104;   /* (roundings, and the tail left) */
+    return ziv(v, e, out);
+}
 double erf(double x) {
     if (isnan_(x)) return x;
     if (isinf_(x)) return copysign(1.0, x);
     double ax = fabs(x);
     if (ax < 0x1p-28) { sqrtpi_init(); return rnd(divv(muld(D(x), 2), SQRTPI)); }
     if (ax > 6) return copysign(1.0, x);
+    if (!math_slow) { double f; if (erf_fast(ax, &f)) return copysign(f, x); }
     if (ax >= 3) return copysign(rnd(addd(neg(erfc_cf(ax)), 1)), x);
     return copysign(rnd(erf_series(ax)), x);
 }

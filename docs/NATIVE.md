@@ -68,8 +68,11 @@ program's build compiles only the program.
 
 ### What you get
 
-- **One file.** On Windows the program is linked statically and needs nothing beside it. On Linux and macOS it
-  uses the system's C library.
+- **One file.** On Windows the program is linked statically and needs nothing beside it. On Linux x86-64 it is
+  linked statically with Apsi's own C library (apsi/aot/rt/libc) unless it loads a system library (the GPU driver,
+  `cload`, `gfx`, `audio`, `sqlite` / `db`); on macOS it uses libSystem. The mathematics of Apsi's C library is
+  correctly rounded (double-double, with a fast first try for the common functions: the same bits, 10 to 40 times
+  sooner; tests/test_libc_math.py).
 - **The same behaviour as `apsi run`.** Output, number formatting, error messages with their line and column, and
   the functions named in the traceback all match.
 - **Compiled for this machine.** Programs are built for the processor of the computer that builds them. To build one

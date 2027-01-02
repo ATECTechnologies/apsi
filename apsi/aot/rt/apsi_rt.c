@@ -3684,6 +3684,27 @@ static A_CC AV m_bytes_ljust_ba(int n, AV *a, ADict *kw, AV s) { (void)kw; AV r 
 static A_CC AV m_bytes_rjust_ba(int n, AV *a, ADict *kw, AV s) { (void)kw; AV r = bytes_pad(n, a, ((ABArr *)s.o)->data, 1); return ba_from(r); }
 static int64_t bytes_find(AStr *t, AStr *p, int64_t from) { for (int64_t i = from < 0 ? 0 : from; i + p->len <= t->len; i++) if (!memcmp(t->s + i, p->s, (size_t)p->len)) return i; return -1; }
 static A_CC AV m_bytes_find(int n, AV *a, ADict *kw, AV s) { (void)kw; return a_int(bytes_find(STR(s), need_bytes(a[0], "find"), n > 1 ? a[1].i : 0)); }
+static int64_t bytes_rfind(AStr *t, AStr *p, int64_t from, int64_t to) {   /* the last one in [from, to) */
+    if (from < 0) from = 0;
+    if (to > t->len) to = t->len;
+    for (int64_t i = to - p->len; i >= from; i--) if (!memcmp(t->s + i, p->s, (size_t)p->len)) return i;
+    return -1;
+}
+static void bytes_range(int n, AV *a, int64_t len, int64_t *from, int64_t *to) {   /* [start[, end]] as Python's */
+    *from = 0; *to = len;
+    if (n > 1 && a[1].t != T_NONE) { *from = a[1].i; if (*from < 0) *from += len; if (*from < 0) *from = 0; }
+    if (n > 2 && a[2].t != T_NONE) { *to = a[2].i; if (*to < 0) *to += len; if (*to > len) *to = len; }
+}
+static A_CC AV m_bytes_rfind(int n, AV *a, ADict *kw, AV s) {
+    (void)kw; int64_t f, t; bytes_range(n, a, STR(s)->len, &f, &t);
+    return a_int(bytes_rfind(STR(s), need_bytes(a[0], "rfind"), f, t));
+}
+static A_CC AV m_bytes_rindex(int n, AV *a, ADict *kw, AV s) {
+    (void)kw; int64_t f, t; bytes_range(n, a, STR(s)->len, &f, &t);
+    int64_t r = bytes_rfind(STR(s), need_bytes(a[0], "rindex"), f, t);
+    if (r < 0) a_error("ValueError", "subsection not found");
+    return a_int(r);
+}
 static A_CC AV m_bytes_index(int n, AV *a, ADict *kw, AV s) { (void)kw; int64_t r = bytes_find(STR(s), need_bytes(a[0], "index"), n > 1 ? a[1].i : 0); if (r < 0) a_error("ValueError", "subsection not found"); return a_int(r); }
 static A_CC AV m_bytes_count(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AStr *t = STR(s), *p = need_bytes(a[0], "count"); int64_t c = 0, i = 0; if (!p->len) return a_int(t->len + 1); while ((i = bytes_find(t, p, i)) >= 0) { c++; i += p->len; } return a_int(c); }
 static A_CC AV m_bytes_split(int n, AV *a, ADict *kw, AV s) {
@@ -3742,7 +3763,7 @@ static A_CC AV b_bytearray(int n, AV *a, ADict *kw, AV self) {
 #define BA_READ(f) static A_CC AV f##_ba(int n, AV *a, ADict *kw, AV s) { return f(n, a, kw, ba_bytes(s)); }
 #define BA_MAKE(f) static A_CC AV f##_ba(int n, AV *a, ADict *kw, AV s) { AV r = f(n, a, kw, ba_bytes(s)); int sp = a_ntmp; A_PUSH(r); r = ba_from(r); a_ntmp = sp; return r; }
 BA_READ(m_bytes_decode) BA_READ(m_bytes_hex) BA_READ(m_bytes_startswith) BA_READ(m_bytes_endswith) BA_READ(m_bytes_find)
-BA_READ(m_bytes_count) BA_READ(m_bytes_index) BA_MAKE(m_bytes_join) BA_MAKE(m_bytes_replace) BA_MAKE(m_bytes_strip) BA_MAKE(m_bytes_lstrip) BA_MAKE(m_bytes_rstrip)
+BA_READ(m_bytes_count) BA_READ(m_bytes_index) BA_READ(m_bytes_rfind) BA_READ(m_bytes_rindex) BA_MAKE(m_bytes_join) BA_MAKE(m_bytes_replace) BA_MAKE(m_bytes_strip) BA_MAKE(m_bytes_lstrip) BA_MAKE(m_bytes_rstrip)
 BA_MAKE(m_bytes_upper) BA_MAKE(m_bytes_lower)
 static A_CC AV m_bytes_split_ba(int n, AV *a, ADict *kw, AV s) {
     AV r = m_bytes_split(n, a, kw, ba_bytes(s)); int sp = a_ntmp; A_PUSH(r);
@@ -4465,12 +4486,14 @@ static AV method_of(AV o, const char *name) {
     case O_BYTES:
         M("decode", m_bytes_decode); M("hex", m_bytes_hex); M("startswith", m_bytes_startswith); M("endswith", m_bytes_endswith);
         M("find", m_bytes_find); M("count", m_bytes_count); M("index", m_bytes_index); M("split", m_bytes_split); M("join", m_bytes_join);
+        M("rfind", m_bytes_rfind); M("rindex", m_bytes_rindex);
         M("replace", m_bytes_replace); M("strip", m_bytes_strip); M("lstrip", m_bytes_lstrip); M("rstrip", m_bytes_rstrip); M("upper", m_bytes_upper); M("lower", m_bytes_lower);
         M("ljust", m_bytes_ljust); M("rjust", m_bytes_rjust); M("center", m_bytes_center);
         break;
     case O_BYTEARRAY:
         M("decode", m_bytes_decode_ba); M("hex", m_bytes_hex_ba); M("startswith", m_bytes_startswith_ba); M("endswith", m_bytes_endswith_ba);
         M("find", m_bytes_find_ba); M("count", m_bytes_count_ba); M("index", m_bytes_index_ba); M("split", m_bytes_split_ba); M("join", m_bytes_join_ba);
+        M("rfind", m_bytes_rfind_ba); M("rindex", m_bytes_rindex_ba);
         M("replace", m_bytes_replace_ba); M("strip", m_bytes_strip_ba); M("lstrip", m_bytes_lstrip_ba); M("rstrip", m_bytes_rstrip_ba); M("upper", m_bytes_upper_ba); M("lower", m_bytes_lower_ba);
         M("ljust", m_bytes_ljust_ba); M("rjust", m_bytes_rjust_ba);
         M("append", m_ba_append); M("extend", m_ba_extend); M("pop", m_ba_pop); M("insert", m_ba_insert); M("remove", m_ba_remove);

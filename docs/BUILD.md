@@ -122,6 +122,13 @@ apsi bundle app.apsi --format app --target x86_64-apple-darwin    # dist/app-1.0
 apsi bundle app.apsi --format sh                                  # dist/app-1.0.0.sh: one script carrying the program
 ```
 
+`apsi_native bundle --format setup` makes an installer program: `NAME-VERSION-setup.exe` for a Windows program
+(`setup.exe [--dir PATH] [--silent]` puts the files in `%LOCALAPPDATA%\Programs\NAME` with `uninstall.bat`;
+checked under Wine), or `NAME-VERSION-setup` for Linux (`~/.local/opt/NAME`, `uninstall.sh`). It is an Apsi
+program built for that system with the files in a zip after it. `--format dmg` puts `Name.app` in a read-only disc
+image of the kind hdiutil calls UDTO (ISO 9660 with Joliet names, as a `.cdr`), which macOS opens as a disk image;
+it was checked here by reading it back, not yet on a Mac. MSI, signed DMG, APK and iOS packages are not made.
+
 `apsi_native bundle` and `apsi_native iso` make the same files with no Python (apsi/selfhost/pack.apsi): the
 .tar.gz, .zip and .deb hold the same entries and bytes once unpacked as the Python tool's (the deflate streams
 differ: Apsi's own compressor), and the ISO image is byte-identical. `apsi_native bundle --format app` needs a

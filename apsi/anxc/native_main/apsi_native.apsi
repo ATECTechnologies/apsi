@@ -18,7 +18,7 @@
 #   apsi_native eval CODE                                        run code; the value of a last expression is printed
 #   apsi_native repl                                             an interactive prompt (each entry is built and run)
 #   apsi_native ast FILE / tokens FILE                          the syntax tree / the tokens, as apsi ast / apsi tokens
-#   apsi_native bundle FILE.apsi --format deb|tar|zip|app|sh [--name N] [--version V] [--description D]
+#   apsi_native bundle FILE.apsi --format deb|tar|zip|app|sh|setup|dmg [--name N] [--version V] [--description D]
 #                      [--maintainer M] [--add PATH ...] [-o DIR] [--target T] [--exe PROGRAM]
 #                                                           an installable file (apsi bundle; --exe: a program built before)
 #   apsi_native iso FOLDER [-o disk.iso] [--label L] [--boot IMG] | iso --list DISK.iso   an ISO 9660 image (apsi iso)
@@ -62,7 +62,7 @@ fn usage():
     print("       apsi_native eval CODE")
     print("       apsi_native repl")
     print("       apsi_native ast FILE | tokens FILE")
-    print("       apsi_native bundle FILE.apsi --format deb|tar|zip|app|sh [--name N] [--version V] [--add PATH] [-o DIR] [--exe PROGRAM]")
+    print("       apsi_native bundle FILE.apsi --format deb|tar|zip|app|sh|setup|dmg [--name N] [--version V] [--add PATH] [-o DIR] [--exe PROGRAM]")
     print("       apsi_native iso FOLDER [-o disk.iso] [--label L] [--boot IMG] | apsi_native iso --list DISK.iso")
     print("       apsi_native version")
     sys.exit(2)
@@ -1415,8 +1415,8 @@ fn bundle_cmd(argv):
         usage()
     let path = argv[1]
     let fmt = opt(argv, "--format", "tar")
-    if fmt not in ("deb", "tar", "zip", "app", "sh"):
-        print("apsi_native: --format deb, tar, zip, app or sh")
+    if fmt not in ("deb", "tar", "zip", "app", "sh", "setup", "dmg"):
+        print("apsi_native: --format deb, tar, zip, app, sh, setup or dmg")
         sys.exit(2)
     let name = opt(argv, "--name", os.path.splitext(os.path.basename(path))[0])
     let version = opt(argv, "--version", "1.0.0")
@@ -1426,7 +1426,7 @@ fn bundle_cmd(argv):
     var exe = opt(argv, "--exe", none)
     var work = none
     if exe == none:
-        let target = opt(argv, "--target", "macos" if fmt == "app" else HOST)
+        let target = opt(argv, "--target", "macos" if fmt == "app" or fmt == "dmg" else HOST)
         if target not in ("linux", "windows", "macos"):
             print("apsi_native: --target linux, windows or macos")
             sys.exit(2)
@@ -1444,6 +1444,25 @@ fn bundle_cmd(argv):
         out = make_zip(exe, out_dir, name, version, add, "windows-x86_64" if exe.lower().endswith(".exe") else "x86_64")
     elif fmt == "sh":
         out = make_sh(exe, out_dir, name, version, add)
+    elif fmt == "setup":
+        # the installer program: built here for the program's system, the files after it
+        let s = setup(argv)
+        let win = exe.lower().endswith(".exe")
+        let sdir = os.path.join(s[2], "setup-" + str(os.getpid()))
+        os.makedirs(sdir, exist_ok=true)
+        let ssrc = os.path.join(sdir, "setup.apsi")
+        write_text(ssrc, setup_source(name, version, os.path.basename(exe)))
+        let stub = os.path.join(sdir, "setup" + (".exe" if win else ""))
+        make_exe(ssrc, stub, "windows" if win else HOST, perms_of("all"), s[0], s[1], s[2], false, true)
+        out = make_setup(exe, stub, out_dir, name, version, add, win)
+        try:
+            os.remove(stub)
+            os.remove(ssrc)
+            os.rmdir(sdir)
+        except Exception:
+            pass
+    elif fmt == "dmg":
+        out = make_dmg(exe, out_dir, name, version, add, opt(argv, "--id", none))
     else:
         out = make_zip(exe, out_dir, name, version, add, "macos", true, opt(argv, "--id", none))
     if work != none:

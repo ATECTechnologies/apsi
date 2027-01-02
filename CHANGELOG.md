@@ -21,6 +21,18 @@
   tool on one program: the ISO image is the same bytes; the .deb, .tar.gz and .zip hold the same entries and bytes
   once unpacked. New format `sh` (also in `apsi bundle`): one script carrying the program. `--format app` in
   apsi_native needs a macOS program given with `--exe`.
+- `apsi_native bundle --format setup`: an installer program (Windows `NAME-VERSION-setup.exe`, checked under Wine,
+  or Linux), and `--format dmg` (Name.app in a UDTO disc image, not yet tried on a Mac). bytes / bytearray get
+  `rfind` and `rindex` (zipfile's reader needed them).
+- Apsi's C library: exp, exp2, expm1, log, log2, log10, log1p, pow, sin, cos, tan, atan, atan2, asin, acos, sinh,
+  cosh, tanh and erf try a fast way first (Ziv's: tables made at the first call by the double-double functions, a
+  short series and an error bound; the double-double way decides when the bound leaves the rounding in doubt), so
+  each gives the same correctly rounded bits as before: checked on 300,000 random arguments per function, and by
+  tests/test_libc_math.py. The two versions run in turn on the test machine: tanh 1,345 -> 185 ns, sin 1,282 ->
+  109, pow 2,557 -> 77, log1p 1,334 -> 43, expm1 1,236 -> 48, atan 1,777 -> 74, erf 4,927 -> 186, exp2 1,159 -> 40,
+  atan2 2,245 -> 178, log10 1,416 -> 161; exp and log, the double-double way and the fast way in one program:
+  1,250 -> 17 ns and 1,300 -> 31 ns.
+  tests/native_aot/llm_chat.apsi natively, the two builds run in turn: 162 s before, 10.1 s after (the same output).
 - Native programs: `tarfile` and `zipfile` (writing and reading), `gzip.GzipFile(fileobj=...)`, `time.gmtime`,
   `time.strftime`, `time.timegm` (UTC, the calendar computed in Apsi: the same results as CPython on the test).
 - `apsi_native --jobs N` (APSI_NATIVE_JOBS): how many C files compile at once.

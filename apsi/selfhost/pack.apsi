@@ -117,22 +117,52 @@ fn zip_put(z, arc, data, mode):
     zi.compress_type = zipfile.ZIP_DEFLATED
     z.writestr(zi, data)
 
+fn app_plist(name, version, ident):
+    let title = name[:1].upper() + name[1:]
+    let id = ident if ident != none else "org.apsi." + name
+    return ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" " +
+            "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>" +
+            f"<key>CFBundleName</key><string>{title}</string>" +
+            f"<key>CFBundleIdentifier</key><string>{id}</string>" +
+            f"<key>CFBundleVersion</key><string>{version}</string>" +
+            f"<key>CFBundleShortVersionString</key><string>{version}</string>" +
+            f"<key>CFBundleExecutable</key><string>{name}</string>" +
+            "<key>CFBundlePackageType</key><string>APPL</string>" +
+            "<key>LSMinimumSystemVersion</key><string>14.0</string></dict></plist>\n")
+
+fn make_dmg(exe, out_dir, name, version, add, ident=none):
+    # NAME-VERSION.dmg: Name.app in a read-only disc image of the kind hdiutil calls UDTO (a .cdr: ISO 9660 with
+    # Joliet names), which macOS opens as a disk image (double click, or hdiutil attach)
+    let title = name[:1].upper() + name[1:]
+    let work = os.path.join(out_dir, f".dmg-{name}-{os.getpid()}")
+    let root = os.path.join(work, f"{title}.app", "Contents")
+    os.makedirs(os.path.join(root, "MacOS"), exist_ok=true)
+    write_all(os.path.join(root, "Info.plist"), app_plist(name, version, ident).encode())
+    let prog = os.path.join(root, "MacOS", name)
+    write_all(prog, read_all(exe))
+    os.chmod(prog, 0o755)
+    for r in extra_files(add):
+        let p = os.path.join(root, "Resources", r[0])
+        os.makedirs(os.path.dirname(p), exist_ok=true)
+        write_all(p, r[1])
+    let path = os.path.join(out_dir, f"{name}-{version}.dmg")
+    write_iso(work, path, title[:32])
+    shutil_rmtree(work)
+    return path
+
+fn shutil_rmtree(d):
+    for w in sorted([x for x in os.walk(d)], key=fn(x) => -len(x[0])):
+        for f in w[2]:
+            os.remove(os.path.join(w[0], f))
+        os.rmdir(w[0])
+
 fn make_zip(exe, out_dir, name, version, add, platform="windows-x86_64", app=false, ident=none):
     let path = os.path.join(out_dir, f"{name}-{version}-{platform}.zip")
     let z = zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED)
     if app:                                     # a macOS application bundle
         let title = name[:1].upper() + name[1:]
         let root = f"{title}.app/Contents"
-        let id = ident if ident != none else "org.apsi." + name
-        let plist = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" " +
-                     "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>" +
-                     f"<key>CFBundleName</key><string>{title}</string>" +
-                     f"<key>CFBundleIdentifier</key><string>{id}</string>" +
-                     f"<key>CFBundleVersion</key><string>{version}</string>" +
-                     f"<key>CFBundleShortVersionString</key><string>{version}</string>" +
-                     f"<key>CFBundleExecutable</key><string>{name}</string>" +
-                     "<key>CFBundlePackageType</key><string>APPL</string>" +
-                     "<key>LSMinimumSystemVersion</key><string>14.0</string></dict></plist>\n")
+        let plist = app_plist(name, version, ident)
         zip_put(z, f"{root}/Info.plist", plist, 0o644)
         zip_put(z, f"{root}/MacOS/{name}", read_all(exe), 0o755)
         for r in extra_files(add):
@@ -479,3 +509,92 @@ fn read_iso(path, joliet=true):
             else:
                 files[w[2] + name] = img[e * SECTOR:e * SECTOR + sz]
     return files
+
+# ---- setup: an installer program (the program and its files in a zip after it); runs on Windows, Linux (and macOS)
+#   NAME-VERSION-setup.exe [--dir PATH] [--silent]   puts the files in %LOCALAPPDATA%\Programs\NAME (Windows) or
+#                                                  ~/.local/opt/NAME, with uninstall.bat / uninstall.sh beside them
+let SETUP_SOURCE = """# the installer of @NAME@ @VERSION@ (apsi bundle --format setup)
+let os = pyimport("os")
+let sys = pyimport("sys")
+let io = pyimport("io")
+let zipfile = pyimport("zipfile")
+let NAME = "@NAME@"
+let VERSION = "@VERSION@"
+let PROG = "@PROG@"
+let WIN = native_info().os == "windows"
+
+fn default_dir():
+    if WIN:
+        let base = os.environ.get("LOCALAPPDATA") or os.path.join(os.environ.get("USERPROFILE") or ".", "AppData", "Local")
+        return os.path.join(base, "Programs", NAME)
+    return os.path.join(os.environ.get("HOME") or ".", ".local", "opt", NAME)
+
+var dest = default_dir()
+var quiet = false
+let args = sys.argv[1:]
+var i = 0
+while i < len(args):
+    let a = args[i]
+    if (a == "--dir" or a == "/D") and i + 1 < len(args):
+        dest = args[i + 1]
+        i += 2
+        continue
+    if a == "--silent" or a == "/S":
+        quiet = true
+    elif a == "--help" or a == "/?":
+        print(f"{NAME} {VERSION} setup: [--dir PATH] [--silent]  (default: {default_dir()})")
+        sys.exit(0)
+    i += 1
+let f = open(__file__, "rb")
+let data = f.read()
+f.close()
+if len(data) < 16 or data[len(data) - 16:len(data) - 8] != b"APSIPAK1":
+    print("setup: the files are missing from this installer")
+    sys.exit(2)
+let at = int.from_bytes(data[len(data) - 8:], "little")
+let z = zipfile.ZipFile(io.BytesIO(data[at:len(data) - 16]))
+var n = 0
+for info in z.infolist():
+    let path = os.path.join(dest, info.filename.replace("/", os.sep))
+    if info.filename.endswith("/"):
+        os.makedirs(path, exist_ok=true)
+        continue
+    os.makedirs(os.path.dirname(path), exist_ok=true)
+    let out = open(path, "wb")
+    out.write(z.read(info.filename))
+    out.close()
+    if not WIN and ((info.external_attr >> 16) & 0o111):
+        os.chmod(path, 0o755)
+    n += 1
+if WIN:
+    let u = open(os.path.join(dest, "uninstall.bat"), "w")
+    u.write("@echo off\\r\\nrem removes " + NAME + "\\r\\ncd /d \\"%~dp0..\\"\\r\\nrmdir /s /q \\"%~dp0\\"\\r\\n")
+    u.close()
+else:
+    let u = open(os.path.join(dest, "uninstall.sh"), "w")
+    u.write("#!/bin/sh\\n# removes " + NAME + "\\nrm -rf \\"$(dirname \\"$0\\")\\"\\n")
+    u.close()
+    os.chmod(os.path.join(dest, "uninstall.sh"), 0o755)
+if not quiet:
+    print(f"{NAME} {VERSION}: {n} files installed in {dest}")
+    print(f"  run: {os.path.join(dest, PROG)}")
+"""
+
+fn setup_source(name, version, prog) = SETUP_SOURCE.replace("@NAME@", name).replace("@VERSION@", version).replace("@PROG@", prog)
+
+fn make_setup(exe, stub, out_dir, name, version, add, windows):
+    # stub: the installer program, built for the same system; the zip of the files goes after it, then
+    # b"APSIPAK1" and where the zip starts (8 bytes, little-endian)
+    let buf = io.BytesIO()
+    let z = zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED)
+    zip_put(z, os.path.basename(exe), read_all(exe), 0o755)
+    for r in extra_files(add):
+        zip_put(z, r[0].replace("\\", "/"), r[1], 0o644)
+    z.close()
+    let head = read_all(stub)
+    let payload = buf.getvalue()
+    let path = os.path.join(out_dir, f"{name}-{version}-setup" + (".exe" if windows else ""))
+    write_all(path, head + payload + b"APSIPAK1" + len(head).to_bytes(8, "little"))
+    if not windows:
+        os.chmod(path, 0o755)
+    return path

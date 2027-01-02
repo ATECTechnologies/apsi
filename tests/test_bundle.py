@@ -64,3 +64,19 @@ def test_sh(app):
     r = subprocess.run(["sh", s, "--install", str(app / "inst")], capture_output=True, text=True)
     assert (app / "inst/hello-1.0.0/notes.txt").read_text() == "notes\n"
     assert subprocess.run([str(app / "inst/hello-1.0.0/hello")], capture_output=True, text=True).stdout == "hello from a package\n"
+
+
+def test_setup_and_dmg(app):
+    s = _bundle(app, "--format", "setup", "--add", "notes.txt")
+    assert s.endswith("hello-1.0.0-setup")
+    r = subprocess.run([s, "--dir", str(app / "inst"), "--silent"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (app / "inst/notes.txt").read_text() == "notes\n"
+    assert subprocess.run([str(app / "inst/hello")], capture_output=True, text=True).stdout == "hello from a package\n"
+    assert os.access(str(app / "inst/uninstall.sh"), os.X_OK)
+    d = _bundle(app, "--format", "dmg", "--target", "x86_64-apple-darwin")
+    sys.path.insert(0, ROOT)
+    from apsi.isowriter import read_iso
+    files = read_iso(d)
+    assert "Hello.app/Contents/Info.plist" in files
+    assert files["Hello.app/Contents/MacOS/hello"][:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
