@@ -21,7 +21,7 @@ fn safe_div(a: Float, b: Float) -> Float = a / b
 '''
 
 
-@unittest.skipUnless(N.available(), "llvmlite is not installed")
+@unittest.skipUnless(N.available(), "the native compiler is not available")
 class Fma(unittest.TestCase):
     def setUp(self):
         self.env = Interpreter().run(SRC, "<fma>")

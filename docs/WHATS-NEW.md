@@ -47,5 +47,6 @@ objects with many fields, f-strings, `sorted()`, cached builds, `use pqc`, ANX's
 
 ## Tests
 
-`tools\test_all.bat` (Windows) runs every test, including 10,000 generated
-programs that must print the same with `apsi run` and with a native build ([tests/test_mass_diff.py](../tests/test_mass_diff.py)).
+`tools\test_all.bat` (Windows) runs the tests with every logical processor but two busy and the GPU tests alone on
+the card, in three tiers (main about 2,500 tests, full up to about 22,000, all about 50,000), and writes the time of
+every test to test_results/summary.txt ([TESTING.md](TESTING.md)).

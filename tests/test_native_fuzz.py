@@ -53,7 +53,7 @@ def program(R, n_fns):
     return src
 
 
-@unittest.skipUnless(N.available(), "llvmlite is not installed")
+@unittest.skipUnless(N.available(), "the native compiler is not available")
 class NativeFuzz(unittest.TestCase):
     def run_seed(self, seed, n_fns=60, calls=8):
         R = random.Random(seed)

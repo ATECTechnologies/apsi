@@ -11,7 +11,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_matrix as M  # noqa: E402
 from matrix_extra import extra_cases  # noqa: E402
 
-CASES = extra_cases()
+from tiers import sample  # noqa: E402
+CASES = sample(extra_cases(), "matrix_extra")        # (APSI_TEST_TIER: tests/tiers.py)
 BATCH = 1000
 INDEX = {cid: k for k, (cid, _s, _w) in enumerate(CASES)}
 _RESULTS = {}

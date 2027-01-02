@@ -1,7 +1,7 @@
 """10,000 generated programs (tests/mass_gen.py): each must print the same with `apsi run` and with a native build.
 
-Long (about 2 minutes a batch of 500 cases on a 2-core machine, 20 batches), so it runs only with APSI_MASS_TESTS=1
-(tools/test_all.bat sets it). APSI_MASS_CASES=N runs the first N cases. Each case is its own test: a
+Long (about 2 minutes a batch of 500 cases on a 2-core machine, 20 batches): the full tier (the default) runs the
+first 2,000, the all tier every one, the main tier none (tests/tiers.py). APSI_MASS_CASES=N runs the first N cases. Each case is its own test: a
 failure names the case, and `python tests/mass_gen.py START 1` prints its program."""
 import os
 import subprocess
@@ -15,9 +15,14 @@ sys.path.insert(0, HERE)
 import mass_gen  # noqa: E402
 
 BATCH = 500
-N = int(os.environ.get("APSI_MASS_CASES", "10000"))
-pytestmark = pytest.mark.skipif(os.environ.get("APSI_MASS_TESTS") != "1",
-                                reason="set APSI_MASS_TESTS=1 (tools/test_all.bat does)")
+from tiers import tier, BUDGET  # noqa: E402
+# how many: APSI_MASS_CASES, else the tier's share (tests/tiers.py: none in main, 2,000 in full, all in all);
+# APSI_MASS_TESTS=0 turns them off, =1 turns them on in the main tier too
+_T = tier()
+N = int(os.environ.get("APSI_MASS_CASES") or (10000 if _T == "all" else BUDGET[_T]["mass_diff"] or
+                                               (10000 if os.environ.get("APSI_MASS_TESTS") == "1" else 0)))
+pytestmark = pytest.mark.skipif(os.environ.get("APSI_MASS_TESTS") == "0" or N == 0,
+                                reason="none in this tier (APSI_TEST_TIER=full runs 2,000; APSI_MASS_TESTS=1 turns them on)")
 
 _done = {}
 

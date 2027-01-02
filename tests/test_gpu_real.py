@@ -1,6 +1,6 @@
 """@gpu on a real NVIDIA GPU: results against NumPy, the work really running on the GPU, many calls in a row.
 
-Skipped on machines without llvmlite or without a usable GPU (continuous integration has none). On a machine with a
+Skipped on machines without a usable GPU (continuous integration has none). On a machine with a
 GPU, run it on its own to see each check and the timings:
 
     python -m unittest tests.test_gpu_real -v
@@ -79,7 +79,7 @@ HAVE = N.available()
 
 def _gpu():
     if not HAVE:
-        return None, "llvmlite is not installed"
+        return None, "the native compiler is not available"
     try:
         from apsi.native.gpu import info
         g = info()

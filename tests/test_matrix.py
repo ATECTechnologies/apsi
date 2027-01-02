@@ -14,7 +14,8 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from matrix_cases import all_cases  # noqa: E402
 
-CASES = all_cases()
+from tiers import sample  # noqa: E402
+CASES = sample(all_cases(), "matrix")                # (APSI_TEST_TIER: tests/tiers.py)
 BATCH = 320
 INDEX = {cid: k for k, (cid, _s, _w) in enumerate(CASES)}
 

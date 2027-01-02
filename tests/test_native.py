@@ -264,7 +264,7 @@ def _same(a, b):
     return a == b
 
 
-@unittest.skipUnless(HAVE, "llvmlite is not installed")
+@unittest.skipUnless(HAVE, "the native compiler is not available")
 class NativeDifferential(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -531,7 +531,7 @@ def _raw(x):
     return x
 
 
-@unittest.skipUnless(HAVE, "llvmlite is not installed")
+@unittest.skipUnless(HAVE, "the native compiler is not available")
 class NativeLanguage(unittest.TestCase):
     def run_src(self, src):
         it = Interpreter()
@@ -609,7 +609,7 @@ fn no_loop(x) = x * 2.0
 '''
 
 
-@unittest.skipUnless(HAVE, "llvmlite is not installed")
+@unittest.skipUnless(HAVE, "the native compiler is not available")
 class Gpu(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -669,7 +669,7 @@ class NativeCli(unittest.TestCase):
         r = self.apsi("native", "info")
         self.assertIn("native compiler" if HAVE else "unavailable", r.stdout)
 
-    @unittest.skipUnless(HAVE, "llvmlite is not installed")
+    @unittest.skipUnless(HAVE, "the native compiler is not available")
     def test_explain_and_run_native(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:

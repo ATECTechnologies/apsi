@@ -79,7 +79,7 @@ def same_bits(a, b):
     return a.dtype == b.dtype and (a.view(np.uint16) == b.view(np.uint16)).all()
 
 
-@unittest.skipUnless(N.available(), "llvmlite is not installed")
+@unittest.skipUnless(N.available(), "the native compiler is not available")
 class Native16(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

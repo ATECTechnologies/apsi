@@ -153,7 +153,7 @@ class SameResults(unittest.TestCase):
         for a, b in zip(plain, jammed):
             self.assertTrue(np.array_equal(a.view(np.uint64), b.view(np.uint64)))
 
-    @unittest.skipUnless(N.available(), "llvmlite is not installed")
+    @unittest.skipUnless(N.available(), "the native compiler is not available")
     def test_native_is_bit_identical(self):
         plain = self.plain()
         env = Interpreter().run(PROGRAMS, "<native>")
@@ -197,7 +197,7 @@ fn by_python_float(x, s: Float) -> Float:
 '''
 
 
-@unittest.skipUnless(N.available(), "llvmlite is not installed")
+@unittest.skipUnless(N.available(), "the native compiler is not available")
 class VectorLanes(unittest.TestCase):
     """The jammed inner loop as SIMD vectors (Spec.jam_vector_for): same bits, same Python/NumPy scalar types."""
 

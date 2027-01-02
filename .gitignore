@@ -40,3 +40,4 @@ examples/cookbook/log.txt
 tests/native_aot/out/
 tests/native_aot/*.apsim
 tests/audio/*.wav
+test_results/
