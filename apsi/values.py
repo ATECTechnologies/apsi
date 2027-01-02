@@ -46,6 +46,26 @@ class StructType:
     def __call__(self, *args, **kwargs):
         return self.interp.construct(self, list(args), kwargs)
 
+    @property
+    def pattern_class(self):
+        """A Python class that stands for this struct in `case Point(x, y):` — instances of the struct are its
+        instances, and the positional sub-patterns take the fields in their declared order."""
+        pc = self.__dict__.get("_pc")
+        if pc is None:
+            st = self
+
+            class _Meta(type):
+                def __instancecheck__(cls, v):
+                    return isinstance(v, StructInstance) and v.type is st
+            pc = _Meta(self.name, (), {"__match_args__": tuple(f[0] for f in self.fields), "__module__": "__apsi__"})
+            self.__dict__["_pc"] = pc
+        return pc
+
+
+def pattern_class(v):
+    """What a class pattern matches against: a struct's stand-in class, or the value itself."""
+    return v.pattern_class if isinstance(v, StructType) else v
+
 
 class StructInstance:
     """An instance of a struct. Methods with the names below make it work with operators and built-ins, the way

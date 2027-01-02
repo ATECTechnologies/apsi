@@ -32,6 +32,16 @@ run unchanged. Every change, with its measurements: [CHANGELOG.md](../CHANGELOG.
 - The self-hosted front-end builds with machine code too: `@native` and typed functions, `@gpu` kernels,
   `@kernel` shaders and `parallel for` loops, with the same C as the Python front-end.
 
+## Learning the language (people and AI assistants)
+
+- `apsi guide`: the whole language in one text of about 250 lines (syntax, values, functions, structs, units,
+  tensors, errors, modules, commands). `apsi guide --full` adds the complete reference and every built-in and module
+  member; `apsi guide --json` gives the same as data (keywords, built-ins with signatures, modules with members,
+  commands, error kinds) for an AI assistant or an editor; `apsi guide --topic units` prints one part.
+- `apsi doc` now also knows the modules written in Apsi itself: `apsi doc llm`, `apsi doc llm.create`.
+- `case Point(x, y):` matches structs (it matched Python classes only), and alternatives that bind the same name
+  (`case Circle(r) | Point(r, 0.0):`) work.
+
 ## Converting code
 
 - `apsi convert file.c`: C to Apsi ([C.md](C.md)).

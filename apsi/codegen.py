@@ -685,11 +685,18 @@ class CodeGen:
 
     def s_Match(self, s, scope):
         """Python's match statement, emitted as Python (exact semantics; capture names are function variables)."""
-        self.emit(f"match {self.expr(s.subject, scope)}:")
-        self.indent += 1
+        subj = self.expr(s.subject, scope)
+        self._pcls = {}                                          # class patterns: dotted code -> hoisted name
+        texts = []
         for pat, guard, body in s.cases:
             inner = Scope(scope, scope.ctx)
-            text = self._pat(pat, scope, inner)
+            texts.append((self._pat(pat, scope, inner), inner))
+        for code, name in self._pcls.items():                    # structs stand in as real classes for Python's match
+            self.emit(f"{name} = {HELPER_PREFIX}pattern_class({code})")
+        self._pcls = None
+        self.emit(f"match {subj}:")
+        self.indent += 1
+        for (pat, guard, body), (text, inner) in zip(s.cases, texts):
             g = f" if {self.cond(self.expr(guard, inner))}" if guard is not None else ""
             self.emit(f"case {text}{g}:")
             self.indent += 1
@@ -708,16 +715,21 @@ class CodeGen:
             raise RuntimeErr(f"'{dotted}' cannot be used in a case pattern")
         return ".".join([code] + parts[1:])
 
+    def _pbind(self, inner, name):
+        """A capture name of a case: one variable even when several alternatives (a | b) bind it."""
+        b = inner.names.get(name)
+        return b.py if b is not None else self.declare(inner, name).py
+
     def _pat(self, p, scope, inner):
         k = p[0]
         if k == "wild":
             return "_"
         if k == "capture":
-            return self.declare(inner, p[1]).py
+            return self._pbind(inner, p[1])
         if k == "star":
-            return "*" + (self.declare(inner, p[1]).py if p[1] else "_")
+            return "*" + (self._pbind(inner, p[1]) if p[1] else "_")
         if k == "as":
-            return f"({self._pat(p[1], scope, inner)}) as {self.declare(inner, p[2]).py}"
+            return f"({self._pat(p[1], scope, inner)}) as {self._pbind(inner, p[2])}"
         if k == "or":
             return " | ".join(f"({self._pat(x, scope, inner)})" for x in p[1])
         if k == "seq":
@@ -727,11 +739,17 @@ class CodeGen:
         if k == "map":
             items = [f"{self._pat_lit(key, scope)}: {self._pat(v, scope, inner)}" for key, v in p[1]]
             if p[2]:
-                items.append("**" + self.declare(inner, p[2]).py)
+                items.append("**" + self._pbind(inner, p[2]))
             return "{" + ", ".join(items) + "}"
         if k == "class":
             args = [self._pat(x, scope, inner) for x in p[2]] + [f"{n}={self._pat(x, scope, inner)}" for n, x in p[3]]
-            return f"{self._dotted_code(p[1], scope)}({', '.join(args)})"
+            code = self._dotted_code(p[1], scope)
+            if not code.startswith(f"{HELPER_PREFIX}builtins."):
+                pc = self._pcls
+                if code not in pc:
+                    pc[code] = self.fresh("pc")
+                code = pc[code]
+            return f"{code}({', '.join(args)})"
         if k == "lit":
             return self._pat_lit(p[1], scope)
         raise RuntimeErr(f"unknown pattern {k}")
@@ -2285,6 +2303,7 @@ class Compiled:
             f"{HELPER_PREFIX}evolve": rt.evolve,
             f"{HELPER_PREFIX}add_test": lambda name, fn, line: tests.append((name, fn, line)),
             f"{HELPER_PREFIX}builtins": __import__("builtins"),     # built-in types in case patterns
+            f"{HELPER_PREFIX}pattern_class": __import__("apsi.values", fromlist=["x"]).pattern_class,
         })
         self.globals = g
 

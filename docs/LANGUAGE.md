@@ -1613,6 +1613,7 @@ computers where Apsi is installed in the same place.
 | `apsi new NAME [-t app\|lib\|physics\|ai\|server] [--no-vscode] [--force]` | create a project folder |
 | `apsi init [PATH] [--name N] [-t TEMPLATE]` | turn a folder into a project |
 | `apsi task [NAME] [ARGS…]` | list or run `apsi.toml` tasks |
+| `apsi guide [--full] [--json] [--topic T]` | the language in one text, for people new to it and for AI assistants; `--json` as data |
 | `apsi doc [NAME] [FILTER]` | modules, built-ins, or one name: `apsi doc`, `apsi doc nn`, `apsi doc nn adam`, `apsi doc sqrt` |
 | `apsi help [COMMAND]` · `apsi COMMAND --help` | help |
 | `apsi completion bash\|zsh\|fish\|powershell` | shell completion script |

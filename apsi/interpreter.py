@@ -1146,7 +1146,8 @@ class Interpreter:
             raise NameErr(f"'{parts[0]}' is not defined")
         for p in parts[1:]:
             v = self.get_attr(v, p)
-        return v
+        from .values import pattern_class
+        return pattern_class(v)
 
     def _pat_value(self, node, env):
         if isinstance(node, tuple) and node[0] == "value":

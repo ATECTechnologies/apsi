@@ -1654,6 +1654,8 @@ def _parser(light=False):
     _shtool.register(sub)
     from . import isowriter as _iso
     _iso.register(sub)
+    from . import guide as _guide
+    _guide.register(sub)
     return ap, sub
 
 

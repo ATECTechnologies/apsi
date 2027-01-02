@@ -2015,6 +2015,7 @@ Every command takes `--help` (`apsi help run` works too).
 | `apsi play` | run a game and start it again when its code or assets change (hot reload; window, borderless or full screen) |
 | `apsi watch` | re-run a program, tests or the checker whenever files change |
 | `apsi bench` | time a program over several runs (output suppressed) |
+| `apsi guide` | the language in one text (--full: everything, --json: as data, --topic NAME) |
 | `apsi doc` | documentation for built-ins and modules (apsi doc nn, apsi doc sqrt) |
 | `apsi completion` | print a shell completion script (bash, zsh, fish, powershell) |
 | `apsi help` | show help for a command (apsi help run) |

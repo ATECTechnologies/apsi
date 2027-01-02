@@ -301,6 +301,21 @@ def cmd_doc(args):
         if name in KEYWORDS:
             print(f"'{name}' is a keyword — see the 'Statements' chapter of docs/LANGUAGE.md")
             return 0
+        from .guide import library_modules
+        lib = library_modules()
+        mod, _, attr = name.rpartition(".")
+        if name in lib:
+            print(f"module {name}  —  `use {name}` (written in Apsi)")
+            for n, head, doc in lib[name]:
+                if args.filter and args.filter not in n:
+                    continue
+                print(f"  {head}" + (f"\n      {doc}" if doc else ""))
+            return 0
+        if mod in lib:
+            for n, head, doc in lib[mod]:
+                if n == attr:
+                    print(f"{name}   (module {mod} — `use {mod}`)\n  {head}" + (f"\n\n  {doc}" if doc else ""))
+                    return 0
         print(f"apsi doc: no built-in or module member named '{name}'" +
               (f"\n  did you mean: {', '.join(close)}" if close else ""), file=sys.stderr)
         return 1
