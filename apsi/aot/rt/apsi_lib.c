@@ -509,7 +509,7 @@ BI(lb_st_load) {
         if (holder && same && ((uintptr_t)(data + o0) % (uintptr_t)esz) == 0) {   /* a view on the mapped file */
             t = (ATensor *)a_alloc(sizeof(ATensor), O_TENSOR); t->dt = (uint8_t)dtn; t->nd = (uint8_t)sl->len; t->dev = 0;
             t->n = count; for (int64_t j = 0; j < sl->len; j++) t->sh[j] = sh[j];
-            t->p = (void *)(data + o0); t->base = (AObj *)holder; A_PUSH(a_obj(t));
+            t->p = (void *)(data + o0); t->base = (AObj *)holder; a_own(a_obj(holder)); A_PUSH(a_obj(t));
         } else {
             t = t_new(dtn, (int)sl->len, sh); A_PUSH(a_obj(t));
             if (same) memcpy(t->p, data + o0, (size_t)(count * esz));
@@ -724,7 +724,7 @@ BI(lb_npy_map) {      /* __npy_map(path, shape | none, dtype, mode): mode "w+" m
     int sp = a_ntmp; A_PUSH(a_obj(own));
     ATensor *t = (ATensor *)a_alloc(sizeof(ATensor), O_TENSOR);
     t->dt = (uint8_t)dt; t->nd = (uint8_t)nd; t->n = cnt; for (int i = 0; i < nd; i++) t->sh[i] = shp[i];
-    t->p = (char *)base + ho + hl; t->base = (AObj *)own; t->pad = write ? 3 : 4;   /* 4: read only */
+    t->p = (char *)base + ho + hl; t->base = (AObj *)own; a_own(a_obj(own)); t->pad = write ? 3 : 4;   /* 4: read only */
     a_ntmp = sp; return a_obj(t);
 }
 BI(lb_npy_flush) {                     /* the pages written so far, onto the disk */

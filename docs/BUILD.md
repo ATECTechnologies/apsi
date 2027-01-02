@@ -119,7 +119,15 @@ apsi bundle app.apsi --format deb --version 1.2.0 --add assets    # dist/app_1.2
 apsi bundle app.apsi --format tar                                 # dist/app-1.0.0-linux-x86_64.tar.gz
 apsi bundle app.apsi --format zip --target x86_64-pc-windows-gnu  # dist/app-1.0.0-windows-x86_64.zip with app.exe
 apsi bundle app.apsi --format app --target x86_64-apple-darwin    # dist/app-1.0.0-macos.zip with App.app
+apsi bundle app.apsi --format sh                                  # dist/app-1.0.0.sh: one script carrying the program
 ```
+
+`apsi_native bundle` and `apsi_native iso` make the same files with no Python (apsi/selfhost/pack.apsi): the
+.tar.gz, .zip and .deb hold the same entries and bytes once unpacked as the Python tool's (the deflate streams
+differ: Apsi's own compressor), and the ISO image is byte-identical. `apsi_native bundle --format app` needs a
+macOS program passed with `--exe` (apsi_native builds Linux and Windows programs). A `.sh` package runs with
+`sh app-1.0.0.sh ARGS` (unpacked once into `~/.cache/apsi-sh/`), or `sh app-1.0.0.sh --install DIR`; it needs
+sh, tail, tar and gzip on the machine.
 
 The program is built with `apsi build --native` (one file, no Python inside) and packed by Apsi itself: no
 dpkg, WiX or Xcode needed. A hello-world package is 1.4 MB here (the program 5.2 MB unpacked). A .deb installs the

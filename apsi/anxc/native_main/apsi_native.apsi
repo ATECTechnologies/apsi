@@ -2,11 +2,13 @@
 # ANX's C compiler and ANX's linker, all in this one native program (tools/native_anx.py --only native puts it
 # together).
 #
-#   apsi_native build FILE.apsi [-o OUT] [--target linux|windows] [--aot DIR] [--cache DIR] [--keep-c]
+#   apsi_native build FILE.apsi [-o OUT] [--target linux|windows] [--aot DIR] [--cache DIR] [--keep-c] [--jobs N]
 #                     [--permissions all | sandbox | env,net,ffi]   (what the program may do; default: files, internet)
-#     --target  the system the program is for (this one by default): x86-64 Linux (ELF) or Windows (PE, .exe)
+#     --target  the system the program is for (this one by default): x86-64 Linux (ELF), Windows (PE, .exe) or
+#               macOS (Mach-O, x86-64: Intel Macs, and Apple silicon through Rosetta 2)
 #     --aot     apsi/aot (prelude.apsi, lib/, rt/): next to this program by default (aot/)
 #     --cache   where the runtime's objects are kept (built once per target): ~/.apsi/native-cache by default
+#     --jobs    how many C files compile at once (APSI_NATIVE_JOBS): every processor by default, -1 all but one
 #   apsi_native run FILE.apsi [--permissions ...] [ARGS ...]   build (kept while the sources stay the same) and run
 #   apsi_native check FILE.apsi ...                             parse and check, without running
 #   apsi_native test FILE.apsi ...                              the files' test blocks, as apsi test
@@ -16,6 +18,10 @@
 #   apsi_native eval CODE                                        run code; the value of a last expression is printed
 #   apsi_native repl                                             an interactive prompt (each entry is built and run)
 #   apsi_native ast FILE / tokens FILE                          the syntax tree / the tokens, as apsi ast / apsi tokens
+#   apsi_native bundle FILE.apsi --format deb|tar|zip|app|sh [--name N] [--version V] [--description D]
+#                      [--maintainer M] [--add PATH ...] [-o DIR] [--target T] [--exe PROGRAM]
+#                                                           an installable file (apsi bundle; --exe: a program built before)
+#   apsi_native iso FOLDER [-o disk.iso] [--label L] [--boot IMG] | iso --list DISK.iso   an ISO 9660 image (apsi iso)
 #   apsi_native version
 #
 # A program's machine code (@native and typed functions, `parallel for`) comes from apsi_plan next to this program
@@ -25,12 +31,14 @@ use checker
 use cgen
 use lsp_index
 use lexer
+use pack
 import "anxc/__init__.apsi" as anxc
 import "native/x64.apsi" as x64
 import "anxld/elf.apsi" as elf
 import "anxld/elf_static.apsi" as elf_static
 import "anxld/startobj.apsi" as startobj
 import "anxld/pe.apsi" as pe
+import "anxld/macho.apsi" as macho
 import "anxld/winobj.apsi" as winobj
 import "anxc/ctype.apsi" as ctype
 import "fmt_text.apsi" as fmtx
@@ -44,7 +52,7 @@ let subprocess = pyimport("subprocess")
 let RT_SRC = ["apsi_rt.c", "apsi_tensor.c", "apsi_gpu.c", "apsi_gemm.c", "apsi_gemm_avx.c", "apsi_gemm_avx1.c"]
 
 fn usage():
-    print("usage: apsi_native build FILE.apsi [-o OUT] [--target linux|windows] [--permissions all|sandbox|env,net,ffi] [--aot DIR] [--cache DIR] [--keep-c]")
+    print("usage: apsi_native build FILE.apsi [-o OUT] [--target linux|windows|macos] [--permissions all|sandbox|env,net,ffi] [--aot DIR] [--cache DIR] [--keep-c]")
     print("       apsi_native run FILE.apsi [--permissions ...] [ARGS ...]")
     print("       apsi_native check FILE.apsi ...")
     print("       apsi_native test FILE.apsi ...")
@@ -54,6 +62,8 @@ fn usage():
     print("       apsi_native eval CODE")
     print("       apsi_native repl")
     print("       apsi_native ast FILE | tokens FILE")
+    print("       apsi_native bundle FILE.apsi --format deb|tar|zip|app|sh [--name N] [--version V] [--add PATH] [-o DIR] [--exe PROGRAM]")
+    print("       apsi_native iso FOLDER [-o disk.iso] [--label L] [--boot IMG] | apsi_native iso --list DISK.iso")
     print("       apsi_native version")
     sys.exit(2)
 
@@ -65,16 +75,17 @@ fn opt(argv, name, default):
         usage()
     return default
 
-let HOST = "windows" if native_info().os == "windows" else "linux"
+let HOST = native_info().os if native_info().os in ("windows", "macos") else "linux"
 
 let ANX_INC = []        # ANX's own C headers (<stdint.h> ...): the ones that came with this program
 
 fn compile_c_file(path, out, include_dirs, quick, target):
     # as apsi/aot/anx_build.compile_c_file (no AVX: the objects run on any x86-64)
     let win = target == "windows"
+    let tgt = ctype.Target("windows") if win else (ctype.Target("macos") if target == "macos" else none)
     # (the headers' folder goes in by name: an environment variable set by this program is not seen by every
     # runtime's os.environ.get, which failed with "cannot find the header <stdint.h>" on Windows)
-    let m = anxc.compile_file(path, target=ctype.Target("windows") if win else none, include_dirs=ANX_INC + include_dirs,
+    let m = anxc.compile_file(path, target=tgt, include_dirs=ANX_INC + include_dirs,
                               defines={"APSI_MS_ABI": 1} if win else {})
     var exported = {}
     for f in m.functions:
@@ -91,14 +102,21 @@ fn compile_c_file(path, out, include_dirs, quick, target):
         fh.write(obj)
     os.replace(tmp, out)
 
+var JOBS = none           # --jobs N (N at a time; -1: every core but one)
 fn cc_jobs(jobs):
     # [[C file, object, include folders, quick, target]]: compiled by copies of this program at once, one per
     # processor (APSI_NATIVE_JOBS=N: N at a time, 1: here, one after another)
-    var n = os.cpu_count() or 1
-    let want = os.environ.get("APSI_NATIVE_JOBS")
-    if want != none and want.isdigit():
-        n = int(want)
-    n = min(n, 8)
+    let cores = os.cpu_count() or 1
+    var n = cores
+    let want = JOBS ?? os.environ.get("APSI_NATIVE_JOBS")
+    if want != none and want != "":
+        var k = 0
+        try:
+            k = int(want)
+        except Exception:
+            k = 0
+        n = k if k > 0 else max(1, cores + k)         # (-1: every core but one)
+    n = min(n, 64)
     if n <= 1 or len(jobs) <= 1:
         for j in jobs:
             compile_c_file(j[0], j[1], j[2], j[3], j[4])
@@ -169,7 +187,7 @@ fn runtime(aot, cache, target):
     # (the key: every .c and .h of the runtime, the files the compiled ones include too: apsi_lib.c, apsi_tls.c ...)
     var hdrs = [os.path.join(rt, f) for f in os.listdir(rt) if (f.endswith(".h") or f.endswith(".c")) and not (f in RT_SRC)]
     let libc = os.path.join(rt, "libc")
-    if os.path.isdir(libc):
+    if os.path.isdir(libc) and target != "macos":          # (macOS programs use the system's libSystem)
         srcs = srcs + [os.path.join(libc, f) for f in sorted(os.listdir(libc)) if libc_file(f, target)]
         hdrs = hdrs + [os.path.join(libc, f) for f in os.listdir(libc) if f.endswith(".h") or (f.endswith(".c") and not libc_file(f, target))]
     let key = target + "-rt-" + stamp(srcs + sorted(hdrs))
@@ -299,6 +317,8 @@ fn win_exports(here, cache):
 
 fn setup(argv):
     # [here, aot, cache]: ANX's C headers, the Apsi library and runtime, and the cache, next to this program
+    if "--jobs" in argv:
+        JOBS = opt(argv, "--jobs", none)
     let here = os.path.dirname(os.path.abspath(sys.argv[0]))
     for inc in [os.path.join(here, "anxc", "include"), os.path.join(here, "include")]:
         if os.path.isfile(os.path.join(inc, "stdint.h")) and len(ANX_INC) == 0:
@@ -358,7 +378,7 @@ fn machine_plan(path, src, here, cache, target, quiet):
     let key = hashlib.sha256((target + "\n" + os.path.abspath(path)).encode()).hexdigest()[:16]
     let out = os.path.join(cache, f"plan-{key}.json")
     let saved = os.environ.get("APSI_ANX_TARGET")
-    os.environ["APSI_ANX_TARGET"] = "windows" if target == "windows" else "linux"
+    os.environ["APSI_ANX_TARGET"] = target if target in ("windows", "macos") else "linux"
     let rc = os.spawnv(os.P_WAIT, exe, [exe, path, out])
     os.environ["APSI_ANX_TARGET"] = saved ?? ""
     if rc != 0 or not os.path.isfile(out):
@@ -435,7 +455,9 @@ fn make_exe(path, out, target, perms, here, aot, cache, keep_c, quiet, shown=non
         print(f"  program: {time.time() - t1:.1f} s", flush=true)
     let t2 = time.time()
     let mobjs = mp[1] if mp != none else []
-    if target == "windows":
+    if target == "macos":
+        macho.link(pobjs + mobjs + [o for o in objs if not is_libc(o)], out)
+    elif target == "windows":
         pe.link(pobjs + mobjs + objs + [("setjmp.obj", winobj.object_bytes())], out, exports=win_exports(here, cache))
     elif wants_static(c):
         elf_static.link(pobjs + mobjs + objs + [("start.o", startobj.object_bytes())], out)
@@ -453,8 +475,8 @@ fn build(argv):
     let s = setup(argv)
     let stem = os.path.splitext(os.path.basename(path))[0]
     let target = opt(argv, "--target", HOST)
-    if target not in ("linux", "windows"):
-        print("apsi_native: --target linux or windows")
+    if target not in ("linux", "windows", "macos"):
+        print("apsi_native: --target linux, windows or macos")
         sys.exit(2)
     var out = opt(argv, "-o", stem)
     if target == "windows" and not out.lower().endswith(".exe"):
@@ -511,7 +533,7 @@ fn run(argv):
     var k = 1
     var want = ""
     var mine = ["run"]
-    while k < len(argv) and argv[k].startswith("--") and argv[k] in ("--permissions", "--aot", "--cache"):
+    while k < len(argv) and argv[k].startswith("--") and argv[k] in ("--permissions", "--aot", "--cache", "--jobs"):
         if argv[k] == "--permissions":
             want = argv[k + 1]
         mine = mine + [argv[k], argv[k + 1]]
@@ -572,7 +594,7 @@ fn strip_opts(argv):
     var out = []
     var k = 0
     while k < len(argv):
-        if argv[k] in ("--aot", "--cache") and k + 1 < len(argv):
+        if argv[k] in ("--aot", "--cache", "--jobs") and k + 1 < len(argv):
             k += 2
             continue
         out.append(argv[k])
@@ -1307,6 +1329,77 @@ fn tokens_cmd(argv):
         let v = py_str_repr(t[1], "b") if t[0] == "BYTES" else py_repr(t[1])
         print(f"{t[0]}({v}{u})@{t[2]}:{t[3]}")
 
+fn opts_all(argv, name):
+    # every value given after name (--add A --add B)
+    var out = []
+    for k in range(len(argv) - 1):
+        if argv[k] == name:
+            out.append(argv[k + 1])
+    return out
+
+fn bundle_cmd(argv):
+    # apsi_native bundle FILE --format F: the program built (or --exe: one built before) in an installable file
+    if len(argv) < 2:
+        usage()
+    let path = argv[1]
+    let fmt = opt(argv, "--format", "tar")
+    if fmt not in ("deb", "tar", "zip", "app", "sh"):
+        print("apsi_native: --format deb, tar, zip, app or sh")
+        sys.exit(2)
+    let name = opt(argv, "--name", os.path.splitext(os.path.basename(path))[0])
+    let version = opt(argv, "--version", "1.0.0")
+    let out_dir = os.path.abspath(opt(argv, "-o", "dist"))
+    os.makedirs(out_dir, exist_ok=true)
+    let add = opts_all(argv, "--add")
+    var exe = opt(argv, "--exe", none)
+    var work = none
+    if exe == none:
+        let target = opt(argv, "--target", "macos" if fmt == "app" else HOST)
+        if target not in ("linux", "windows", "macos"):
+            print("apsi_native: --target linux, windows or macos")
+            sys.exit(2)
+        let s = setup(argv)
+        work = os.path.join(s[2], "bundle-" + str(os.getpid()))
+        os.makedirs(work, exist_ok=true)
+        exe = os.path.join(work, name + (".exe" if target == "windows" else ""))
+        make_exe(path, exe, target, perms_of(opt(argv, "--permissions", "")), s[0], s[1], s[2], false, false)
+    var out = ""
+    if fmt == "deb":
+        out = make_deb(exe, out_dir, name, version, opt(argv, "--description", name), opt(argv, "--maintainer", "unknown <unknown@example.com>"), add)
+    elif fmt == "tar":
+        out = make_tar(exe, out_dir, name, version, add)
+    elif fmt == "zip":
+        out = make_zip(exe, out_dir, name, version, add, "windows-x86_64" if exe.lower().endswith(".exe") else "x86_64")
+    elif fmt == "sh":
+        out = make_sh(exe, out_dir, name, version, add)
+    else:
+        out = make_zip(exe, out_dir, name, version, add, "macos", true, opt(argv, "--id", none))
+    if work != none:
+        try:
+            os.remove(exe)
+            os.rmdir(work)
+        except Exception:
+            pass
+    let mb = os.path.getsize(out) / 1e6
+    print(f"{out}  ({mb:.1f} MB)")
+
+fn iso_cmd(argv):
+    if len(argv) < 2:
+        usage()
+    if "--list" in argv:
+        let disk = [a for a in argv[1:] if a != "--list"][0]
+        let files = read_iso(disk)
+        for k in sorted(files.keys()):
+            print(str(len(files[k])).rjust(10) + "  " + k)
+        return
+    let out = opt(argv, "-o", "disk.iso")
+    let boot = opt(argv, "--boot", none)
+    let r = write_iso(argv[1], out, opt(argv, "--label", "APSI"), boot)
+    let mb = r[1] / 1e6
+    print(f"{r[0]}  ({mb:.1f} MB{', bootable (El Torito, no emulation)' if boot != none else ''})")
+    print("  to a USB stick: Rufus or balenaEtcher (Windows, macOS), or on Linux / macOS, after checking the device " +
+          f"name twice: sudo dd if={r[0]} of=/dev/sdX bs=4M status=progress")
+
 fn check_cmd(argv):
     if len(argv) < 2:
         usage()
@@ -1348,6 +1441,10 @@ elif cmd == "ast":
     ast_cmd(argv)
 elif cmd == "tokens":
     tokens_cmd(argv)
+elif cmd == "bundle":
+    bundle_cmd(argv)
+elif cmd == "iso":
+    iso_cmd(argv)
 elif cmd == "version" or cmd == "--version":
     print(f"Apsi {apsi_version()} (native: no Python)")
 else:

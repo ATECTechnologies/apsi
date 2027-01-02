@@ -7,3 +7,118 @@ fn sleep(s):
     __sleep(float(s))
 fn time_ns() = int(__time() * 1e9)
 fn perf_counter_ns() = int(__time() * 1e9)
+
+# gmtime / strftime / timegm-style helpers (UTC; the calendar is computed here, no C library)
+let _WD = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+let _MN = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+           "November", "December"]
+
+class struct_time:
+    fn __init__(self, v):
+        self._v = tuple(v)
+        self.tm_year = v[0]
+        self.tm_mon = v[1]
+        self.tm_mday = v[2]
+        self.tm_hour = v[3]
+        self.tm_min = v[4]
+        self.tm_sec = v[5]
+        self.tm_wday = v[6]
+        self.tm_yday = v[7]
+        self.tm_isdst = v[8]
+    fn __getitem__(self, i) = self._v[i]
+    fn __len__(self) = 9
+    fn __iter__(self) = iter(self._v)
+    fn __eq__(self, o) = tuple(self) == tuple(o)
+    fn __repr__(self) = f"time.struct_time(tm_year={self.tm_year}, tm_mon={self.tm_mon}, tm_mday={self.tm_mday}, tm_hour={self.tm_hour}, tm_min={self.tm_min}, tm_sec={self.tm_sec}, tm_wday={self.tm_wday}, tm_yday={self.tm_yday}, tm_isdst={self.tm_isdst})"
+
+fn _civil(days):
+    # days since 1970-01-01 -> [year, month, day] (the proleptic Gregorian calendar)
+    let z = days + 719468
+    let era = (z if z >= 0 else z - 146096) // 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    let doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    let mp = (5 * doy + 2) // 153
+    let d = doy - (153 * mp + 2) // 5 + 1
+    let m = mp + 3 if mp < 10 else mp - 9
+    return [yoe + era * 400 + (1 if m <= 2 else 0), m, d]
+
+fn _days(y, m, d):
+    let yy = y - 1 if m <= 2 else y
+    let era = (yy if yy >= 0 else yy - 399) // 400
+    let yoe = yy - era * 400
+    let doy = (153 * (m - 3 if m > 2 else m + 9) + 2) // 5 + d - 1
+    let doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+fn gmtime(secs=none):
+    let t = int(__time()) if secs == none else int(secs // 1)
+    let days = t // 86400
+    let rem = t - days * 86400
+    let c = _civil(days)
+    let yday = days - _days(c[0], 1, 1) + 1
+    return struct_time([c[0], c[1], c[2], rem // 3600, rem % 3600 // 60, rem % 60, (days + 3) % 7, yday, 0])
+
+fn localtime(secs=none) = gmtime(secs)
+
+fn timegm(t) = _days(t[0], t[1], t[2]) * 86400 + t[3] * 3600 + t[4] * 60 + t[5]
+
+fn mktime(t) = float(timegm(t))
+
+fn _two(n) = ("0" + str(n))[-2:] if n < 100 else str(n)
+
+fn strftime(fmt, t=none):
+    let tm = gmtime() if t is none else t
+    var out = ""
+    var i = 0
+    while i < len(fmt):
+        let c = fmt[i]
+        if c != "%" or i + 1 >= len(fmt):
+            out += c
+            i += 1
+            continue
+        let k = fmt[i + 1]
+        i += 2
+        if k == "Y":
+            out += str(tm[0])
+        elif k == "y":
+            out += _two(tm[0] % 100)
+        elif k == "m":
+            out += _two(tm[1])
+        elif k == "d":
+            out += _two(tm[2])
+        elif k == "H":
+            out += _two(tm[3])
+        elif k == "I":
+            out += _two(12 if tm[3] % 12 == 0 else tm[3] % 12)
+        elif k == "p":
+            out += "AM" if tm[3] < 12 else "PM"
+        elif k == "M":
+            out += _two(tm[4])
+        elif k == "S":
+            out += _two(tm[5])
+        elif k == "j":
+            out += ("00" + str(tm[7]))[-3:]
+        elif k == "a":
+            out += _WD[tm[6]][:3]
+        elif k == "A":
+            out += _WD[tm[6]]
+        elif k == "b" or k == "h":
+            out += _MN[tm[1] - 1][:3]
+        elif k == "B":
+            out += _MN[tm[1] - 1]
+        elif k == "w":
+            out += str((tm[6] + 1) % 7)
+        elif k == "Z":
+            out += "UTC"
+        elif k == "z":
+            out += "+0000"
+        elif k == "F":
+            out += f"{tm[0]}-{_two(tm[1])}-{_two(tm[2])}"
+        elif k == "T":
+            out += f"{_two(tm[3])}:{_two(tm[4])}:{_two(tm[5])}"
+        elif k == "%":
+            out += "%"
+        else:
+            out += "%" + k
+    return out

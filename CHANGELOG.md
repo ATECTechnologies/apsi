@@ -9,6 +9,26 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- **No garbage collector**: native programs now free memory by reference counts (apsi_rt.c "How values live",
+  docs/NATIVE.md). A stored reference counts (list and dict items, attributes, cells, defaults, iterators, tensor
+  nodes); frames, globals and temporaries do not, and the objects whose count is 0 are freed at safe points every
+  4 MB allocated. There is no tracing collector left in the runtime. A cycle of objects that only reference each
+  other is not freed (documented). APSI_MEM_VERIFY=1 checks every count against the references really held and
+  names the kind of holder of a count that is too low; APSI_MEM_STATS=1 prints the passes. Measured on one test
+  program: 0.10 s and 26 MB peak, against 0.16 s and 190 MB with the collector.
+- `apsi_native bundle FILE --format deb|tar|zip|app|sh` and `apsi_native iso FOLDER` (apsi/selfhost/pack.apsi):
+  the installable files and disc images of `apsi bundle` / `apsi iso` with no Python. Checked against the Python
+  tool on one program: the ISO image is the same bytes; the .deb, .tar.gz and .zip hold the same entries and bytes
+  once unpacked. New format `sh` (also in `apsi bundle`): one script carrying the program. `--format app` in
+  apsi_native needs a macOS program given with `--exe`.
+- Native programs: `tarfile` and `zipfile` (writing and reading), `gzip.GzipFile(fileobj=...)`, `time.gmtime`,
+  `time.strftime`, `time.timegm` (UTC, the calendar computed in Apsi: the same results as CPython on the test).
+- `apsi_native --jobs N` (APSI_NATIVE_JOBS): how many C files compile at once.
+- `apsi_native build --target macos`: x86-64 Mach-O programs (ANX's Mach-O linker, converted) with no Python.
+  Built here; not run on a Mac yet.
+- ANX x64: `x % c` and `x // c` of a value that is never negative (a square, a counter from 0) skip Python's sign
+  correction; a multiply by 2^k +- 1 is a shift and an add. tri(200000000): 0.161 s before the first change, 0.159 s
+  after, on the same loaded machine (not an idle measurement).
 - **Machine code in `apsi_native`, no Python**: `apsi_plan` (tools/native_anx.py --only plan) is the planner of
   `apsi build --native` (the new apsi/aot/plan_gen.py, which cgen.py and selfhost.py now use too) with the native
   compiler and ANX x64, converted to Apsi over small stand-ins (apsi/aot/native_plan/stubs: no ctypes, NumPy or

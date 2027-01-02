@@ -115,7 +115,7 @@ PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/colle
              "types": "_py/types", "contextlib": "_py/contextlib",
              "hashlib": "_py/hashlib", "subprocess": "_py/subprocess", "shutil": "_py/shutil", "glob": "_py/glob",
              "fnmatch": "_py/fnmatch", "platform": "_py/platform", "shlex": "_py/shlex", "tempfile": "_py/tempfile",
-             "uuid": "_py/uuid", "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge", "signal": "_py/signal", "zlib": "_py/zlib", "gzip": "_py/gzip", "atexit": "_py/atexit", "io": "_py/io", "base64": "_py/base64", "textwrap": "_py/textwrap", "csv": "_py/csv", "urllib": "_py/urllib", "urllib.parse": "_py/urllib_parse", "fractions": "_py/fractions"}
+             "uuid": "_py/uuid", "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge", "signal": "_py/signal", "zlib": "_py/zlib", "gzip": "_py/gzip", "atexit": "_py/atexit", "io": "_py/io", "base64": "_py/base64", "textwrap": "_py/textwrap", "csv": "_py/csv", "urllib": "_py/urllib", "urllib.parse": "_py/urllib_parse", "fractions": "_py/fractions", "tarfile": "_py/tarfile", "zipfile": "_py/zipfile"}
 
 # C types in cload(...).fn(name, [types], result): C spelling, AV -> C, C -> AV
 FFI = {
@@ -1173,9 +1173,9 @@ class CGen:
         if w[0] == "local":
             self.emit(f"S[{w[1]}] = {val};")
         elif w[0] == "cell":
-            self.emit(f"((ACell *)S[{w[1]}].o)->v = {val};")
+            self.emit(f"a_put(&((ACell *)S[{w[1]}].o)->v, {val});")
         elif w[0] == "free":
-            self.emit(f"self->cells[{w[1]}]->v = {val};")
+            self.emit(f"a_put(&self->cells[{w[1]}]->v, {val});")
         elif w[0] == "global":
             self.emit(f"G[{w[1]}] = {val};")
         else:
@@ -1371,11 +1371,11 @@ class CGen:
         self.emit(f"((AFunc *){t}.o)->nreq = {nreq};")
         for i, nm in enumerate(scope.free):
             if nm in scope.snap:
-                self.emit(f"((AFunc *){t}.o)->cells[{i}] = a_cell({self.load(nm)});")
+                self.emit(f"a_fn_cell({t}, {i}, a_cell({self.load(nm)}));")
             else:
-                self.emit(f"((AFunc *){t}.o)->cells[{i}] = {self.cell_ref(nm)};")
+                self.emit(f"a_fn_cell({t}, {i}, {self.cell_ref(nm)});")
         for i, d in enumerate(dvals):
-            self.emit(f"((AFunc *){t}.o)->defaults[{i}] = {d};")
+            self.emit(f"a_fn_default({t}, {i}, {d});")
         return t
 
     def cell_ref(self, name):

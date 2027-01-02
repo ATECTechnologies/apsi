@@ -1,0 +1,204 @@
+# Python's zipfile for converted programs (native): ZipFile to write (write, writestr, ZipInfo; stored or deflated)
+# and to read (namelist, infolist, read, open, extractall), with the CRC of each member checked.
+let zlib = pyimport("zlib")
+let os = pyimport("os")
+let io = pyimport("io")
+let _st = pyimport("struct")
+
+let ZIP_STORED = 0
+let ZIP_DEFLATED = 8
+
+class BadZipFile(Exception):
+    pass
+
+let BadZipfile = BadZipFile
+
+class ZipInfo:
+    fn __init__(self, filename="NoName", date_time=(1980, 1, 1, 0, 0, 0)):
+        self.filename = filename
+        self.date_time = date_time
+        self.compress_type = ZIP_STORED
+        self.external_attr = 0
+        self.create_system = 3
+        self.file_size = 0
+        self.compress_size = 0
+        self.CRC = 0
+        self.header_offset = 0
+        self.flag_bits = 0
+        self.comment = b""
+        self.extra = b""
+    fn is_dir(self) = self.filename.endswith("/")
+    fn _dos(self):
+        let d = self.date_time
+        let date = ((d[0] - 1980) << 9) | (d[1] << 5) | d[2]
+        let tm = (d[3] << 11) | (d[4] << 5) | (d[5] // 2)
+        return [tm, date]
+
+class _Reader:
+    fn __init__(self, data):
+        self._b = io.BytesIO(data)
+    fn read(self, n=-1) = self._b.read(n)
+    fn close(self):
+        pass
+    fn __enter__(self) = self
+    fn __exit__(self, *a):
+        return false
+
+class ZipFile:
+    fn __init__(self, file, mode="r", compression=ZIP_STORED, allowZip64=true, compresslevel=none, **kw):
+        self.filename = file if isinstance(file, str) else none
+        self.mode = mode
+        self.compression = compression
+        self.compresslevel = compresslevel
+        self._infos = []
+        self._out = []
+        self._pos = 0
+        self._data = b""
+        self._fobj = none if isinstance(file, str) else file
+        if mode == "r":
+            self._data = read_bytes(file) if isinstance(file, str) else file.read()
+            self._read_dir()
+        elif mode == "a" and isinstance(file, str) and os.path.isfile(file):
+            self._data = read_bytes(file)
+            self._read_dir()
+            for i in self._infos:
+                let raw = self._raw_member(i)
+                self._emit(i, raw, true)
+    fn _read_dir(self):
+        let d = self._data
+        let e = d.rfind(b"PK\x05\x06")
+        if e < 0:
+            raise BadZipFile("File is not a zip file")
+        let n = _st.unpack("<H", d[e + 10:e + 12])[0]
+        var p = _st.unpack("<I", d[e + 16:e + 20])[0]
+        self._infos = []
+        for k in range(n):
+            if d[p:p + 4] != b"PK\x01\x02":
+                raise BadZipFile("Bad magic number for central directory")
+            let f = _st.unpack("<HHHHHHIIIHHHHHII", d[p + 4:p + 46])
+            let nl = f[9]
+            let el = f[10]
+            let cl = f[11]
+            let zi = ZipInfo(d[p + 46:p + 46 + nl].decode("utf-8"))
+            zi.compress_type = f[3]
+            zi.CRC = f[6]
+            zi.compress_size = f[7]
+            zi.file_size = f[8]
+            zi.external_attr = f[14]
+            zi.header_offset = f[15]
+            zi.flag_bits = f[2]
+            let tm = f[4]
+            let dt = f[5]
+            zi.date_time = ((dt >> 9) + 1980, (dt >> 5) & 15, dt & 31, tm >> 11, (tm >> 5) & 63, (tm & 31) * 2)
+            self._infos.append(zi)
+            p = p + 46 + nl + el + cl
+    fn _raw_member(self, zi):
+        let d = self._data
+        let h = zi.header_offset
+        let nl = _st.unpack("<H", d[h + 26:h + 28])[0]
+        let el = _st.unpack("<H", d[h + 28:h + 30])[0]
+        let start = h + 30 + nl + el
+        return d[start:start + zi.compress_size]
+    fn namelist(self) = [i.filename for i in self._infos]
+    fn infolist(self) = list(self._infos)
+    fn getinfo(self, name):
+        for i in self._infos:
+            if i.filename == name:
+                return i
+        raise KeyError(f"There is no item named {repr(name)} in the archive")
+    fn read(self, name, pwd=none):
+        let zi = name if isinstance(name, ZipInfo) else self.getinfo(name)
+        let raw = self._raw_member(zi)
+        var data = raw
+        if zi.compress_type == ZIP_DEFLATED:
+            data = zlib.decompress(raw, -15)
+        elif zi.compress_type != ZIP_STORED:
+            raise NotImplementedError(f"compression type {zi.compress_type}")
+        if (zlib.crc32(data) & 0xFFFFFFFF) != zi.CRC:
+            raise BadZipFile(f"Bad CRC-32 for file {repr(zi.filename)}")
+        return data
+    fn open(self, name, mode="r", pwd=none):
+        if mode == "r":
+            return _Reader(self.read(name))
+        raise NotImplementedError("ZipFile.open for writing")
+    fn extractall(self, path=".", members=none, pwd=none):
+        for i in self._infos:
+            if members != none and not (i.filename in members):
+                continue
+            let dest = os.path.join(path, i.filename)
+            if not os.path.abspath(dest).startswith(os.path.abspath(path)):
+                raise BadZipFile(f"{i.filename}: outside the destination")
+            if i.is_dir():
+                os.makedirs(dest, exist_ok=true)
+                continue
+            os.makedirs(os.path.dirname(dest) or ".", exist_ok=true)
+            write_bytes(dest, self.read(i))
+    fn extract(self, member, path="."):
+        self.extractall(path, [member if isinstance(member, str) else member.filename])
+    fn _emit(self, zi, raw, already):
+        # a local header and the member's (compressed) bytes
+        let dt = zi._dos()
+        let name = zi.filename.encode("utf-8")
+        zi.header_offset = self._pos
+        let head = b"PK\x03\x04" + _st.pack("<HHHHHIIIHH", 20, zi.flag_bits, zi.compress_type, dt[0], dt[1],
+                                                zi.CRC, zi.compress_size, zi.file_size, len(name), 0) + name
+        self._out.append(head)
+        self._out.append(raw)
+        self._pos += len(head) + len(raw)
+        if not already:
+            self._infos.append(zi)
+    fn writestr(self, zinfo_or_arcname, data, compress_type=none, compresslevel=none):
+        let b = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        var zi = zinfo_or_arcname
+        if isinstance(zi, str):
+            zi = ZipInfo(zi, (1980, 1, 1, 0, 0, 0))
+            zi.compress_type = self.compression
+            zi.external_attr = 0o600 << 16
+        if compress_type != none:
+            zi.compress_type = compress_type
+        zi.file_size = len(b)
+        zi.CRC = zlib.crc32(b) & 0xFFFFFFFF
+        var raw = b
+        if zi.compress_type == ZIP_DEFLATED:
+            let lv = compresslevel ?? self.compresslevel ?? -1
+            let c = zlib.compressobj(lv, 8, -15)
+            raw = c.compress(b) + c.flush()
+        zi.compress_size = len(raw)
+        self._emit(zi, raw, false)
+    fn write(self, filename, arcname=none, compress_type=none, compresslevel=none):
+        let arc = (arcname ?? filename).replace("\\", "/").lstrip("/")
+        let st = os.stat(filename)
+        let zi = ZipInfo(arc, (1980, 1, 1, 0, 0, 0))
+        zi.compress_type = compress_type ?? self.compression
+        zi.external_attr = (0o100000 | 0o644) << 16
+        self.writestr(zi, read_bytes(filename), compress_type, compresslevel)
+    fn close(self):
+        if self.mode == "r":
+            return
+        var cd = []
+        for zi in self._infos:
+            let dt = zi._dos()
+            let name = zi.filename.encode("utf-8")
+            cd.append(b"PK\x01\x02" + _st.pack("<HHHHHHIIIHHHHHII", (zi.create_system << 8) | 20, 20, zi.flag_bits,
+                                                  zi.compress_type, dt[0], dt[1], zi.CRC, zi.compress_size,
+                                                  zi.file_size, len(name), 0, 0, 0, 0, zi.external_attr,
+                                                  zi.header_offset) + name)
+        let body = b"".join(cd)
+        let end = b"PK\x05\x06" + _st.pack("<HHHHIIH", 0, 0, len(self._infos), len(self._infos), len(body), self._pos, 0)
+        let all = b"".join(self._out) + body + end
+        if self._fobj != none:
+            self._fobj.write(all)
+        else:
+            write_bytes(self.filename, all)
+        self.mode = "r"
+    fn __enter__(self) = self
+    fn __exit__(self, *a):
+        self.close()
+        return false
+
+fn is_zipfile(f):
+    try:
+        let d = read_bytes(f) if isinstance(f, str) else f.read()
+        return d.rfind(b"PK\x05\x06") >= 0
+    except Exception:
+        return false

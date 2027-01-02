@@ -53,3 +53,14 @@ def test_tar_zip_app(app):
     with zipfile.ZipFile(m) as zf:
         assert "Hello.app/Contents/Info.plist" in zf.namelist()
         assert zf.read("Hello.app/Contents/MacOS/hello")[:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+
+
+def test_sh(app):
+    s = _bundle(app, "--format", "sh", "--add", "notes.txt")
+    assert s.endswith("hello-1.0.0.sh")
+    env = dict(os.environ, XDG_CACHE_HOME=str(app / "cache"))
+    r = subprocess.run(["sh", s], capture_output=True, text=True, env=env)
+    assert r.stdout == "hello from a package\n", r.stderr
+    r = subprocess.run(["sh", s, "--install", str(app / "inst")], capture_output=True, text=True)
+    assert (app / "inst/hello-1.0.0/notes.txt").read_text() == "notes\n"
+    assert subprocess.run([str(app / "inst/hello-1.0.0/hello")], capture_output=True, text=True).stdout == "hello from a package\n"

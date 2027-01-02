@@ -293,7 +293,7 @@ BI(tb_rt_run) {               /* a short helper process (ffprobe, ffmpeg -list_d
      __rt_spawn(args) -> handle (-1: it did not start)   its standard error stays the program's
      __rt_write(handle, text)    __rt_readline(handle) -> the next line (without "\n"), none at the end
      __rt_kill(handle) */
-#define RT_PROCS 8
+#define RT_PROCS 64
 typedef struct {
     int used;
 #ifdef _WIN32

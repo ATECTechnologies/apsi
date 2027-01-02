@@ -36,8 +36,9 @@ class GzipFile:
         self._pos = 0
         self._data = b""
         self.closed = false
+        self.fileobj = fileobj
         if "r" in mode:
-            self._data = decompress(__fs("readb", self.name))
+            self._data = decompress(fileobj.read() if fileobj != none else __fs("readb", self.name))
     fn read(self, size=-1):
         let r = self._data[self._pos:] if size < 0 else self._data[self._pos:self._pos + size]
         self._pos = self._pos + len(r)
@@ -57,7 +58,9 @@ class GzipFile:
         self.closed = true
         if "w" in self.mode or "a" in self.mode or "x" in self.mode:
             let body = compress(b"".join(self._buf), self.level, self.mtime)
-            if "a" in self.mode and __fs("isfile", self.name):
+            if self.fileobj != none:
+                self.fileobj.write(body)
+            elif "a" in self.mode and __fs("isfile", self.name):
                 __fs("writeb", self.name, __fs("readb", self.name) + body)
             else:
                 __fs("writeb", self.name, body)

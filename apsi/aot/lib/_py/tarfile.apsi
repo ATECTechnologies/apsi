@@ -1,0 +1,232 @@
+# Python's tarfile for converted programs (native): writing an archive (open(..., "w" / "w:gz"), TarInfo,
+# addfile, add), the same bytes as CPython's GNU format for names up to 100 characters; reading one (getmembers,
+# extractfile, extractall) for plain and gzip archives.
+let gzip = pyimport("gzip")
+let io = pyimport("io")
+let os = pyimport("os")
+
+let REGTYPE = b"0"
+let AREGTYPE = b"\0"
+let DIRTYPE = b"5"
+let SYMTYPE = b"2"
+let GNU_FORMAT = 1
+let USTAR_FORMAT = 0
+let PAX_FORMAT = 2
+let DEFAULT_FORMAT = 2
+
+class TarError(Exception):
+    pass
+
+class ReadError(TarError):
+    pass
+
+fn __open_file(name, mode) = io.open(name, mode)
+
+fn _oct(n, width):
+    # a number as width-1 octal digits and a NUL (CPython's itn for the GNU format)
+    var s = ""
+    var v = int(n)
+    while v > 0:
+        s = "01234567"[v % 8] + s
+        v = v // 8
+    if s == "":
+        s = "0"
+    while len(s) < width - 1:
+        s = "0" + s
+    return s.encode("ascii") + b"\0"
+
+fn _field(b, width):
+    let raw = b if isinstance(b, bytes) else str(b).encode("utf-8")
+    if len(raw) >= width:
+        return raw[:width]
+    return raw + b"\0" * (width - len(raw))
+
+class TarInfo:
+    fn __init__(self, name=""):
+        self.name = name
+        self.mode = 0o644
+        self.uid = 0
+        self.gid = 0
+        self.size = 0
+        self.mtime = 0
+        self.type = REGTYPE
+        self.linkname = ""
+        self.uname = ""
+        self.gname = ""
+        self.devmajor = 0
+        self.devminor = 0
+        self.offset_data = 0
+    fn isdir(self) = self.type == DIRTYPE
+    fn isfile(self) = self.type == REGTYPE or self.type == AREGTYPE
+    fn issym(self) = self.type == SYMTYPE
+    fn tobuf(self, format=GNU_FORMAT, encoding="utf-8", errors="surrogateescape"):
+        var name = self.name
+        if self.type == DIRTYPE and not name.endswith("/"):
+            name = name + "/"
+        let nb = name.encode("utf-8")
+        var pre = b""
+        if len(nb) > 100:                              # (GNU: the long name first, as a ././@LongLink member)
+            let ll = TarInfo("././@LongLink")
+            ll.type = b"L"
+            ll.size = len(nb) + 1
+            ll.mode = 0
+            ll.uname = ""
+            ll.gname = ""
+            let data = nb + b"\0"
+            pre = ll._header(b"././@LongLink") + data + b"\0" * ((512 - len(data) % 512) % 512)
+        return pre + self._header(nb[:100])
+    fn _header(self, nb):
+        var h = _field(nb, 100) + _oct(self.mode & 0o7777, 8) + _oct(self.uid, 8) + _oct(self.gid, 8)
+        h = h + _oct(self.size if self.type != DIRTYPE else 0, 12) + _oct(int(self.mtime), 12) + b"        "
+        h = h + self.type + _field(self.linkname, 100) + b"ustar  \0" + _field(self.uname, 32) + _field(self.gname, 32)
+        h = h + b"\0" * 16 + b"\0" * 155                 # (devmajor, devminor: empty for files, as CPython)
+        h = h + b"\0" * (512 - len(h))
+        var total = 0
+        for c in h:
+            total += c
+        var ck = _oct(total, 7) + b" "
+        return h[:148] + ck + h[156:]
+
+class TarFile:
+    fn __init__(self, name=none, mode="r", fileobj=none, format=GNU_FORMAT, **kw):
+        self.name = name
+        self.mode = mode
+        self._own = false
+        self._gz = none
+        self._raw = none
+        self.members = []
+        var f = fileobj
+        if f == none:
+            self._own = true
+            f = __open_file(name, (mode[0] if mode[0] in "rwax" else "r") + "b")
+        self.fileobj = f
+        self.offset = 0
+        if mode[0] == "r":
+            self._load()
+    fn _load(self):
+        var data = self.fileobj.read()
+        if len(data) >= 2 and data[0] == 0x1f and data[1] == 0x8b:
+            data = gzip.decompress(data)
+        var pos = 0
+        var longname = none
+        while pos + 512 <= len(data):
+            let h = data[pos:pos + 512]
+            if h == b"\0" * 512:
+                break
+            let raw = h[0:100]
+            var name = raw[:raw.find(b"\0")] if b"\0" in raw else raw
+            let size = int(h[124:136].replace(b"\0", b"").strip() or b"0", 8)
+            let typ = h[156:157]
+            let body = pos + 512
+            if typ == b"L":
+                let s = data[body:body + size]
+                longname = s[:s.find(b"\0")] if b"\0" in s else s
+                pos = body + (size + 511) // 512 * 512
+                continue
+            if longname != none:
+                name = longname
+                longname = none
+            let ti = TarInfo(name.decode("utf-8").rstrip("/"))
+            ti.mode = int(h[100:108].replace(b"\0", b"").strip() or b"0", 8)
+            ti.size = size
+            ti.mtime = int(h[136:148].replace(b"\0", b"").strip() or b"0", 8)
+            ti.type = typ
+            ti.offset_data = body
+            self.members.append(ti)
+            pos = body + (size + 511) // 512 * 512
+        self._data = data
+    fn getmembers(self) = list(self.members)
+    fn getnames(self) = [m.name for m in self.members]
+    fn getmember(self, name):
+        for m in self.members:
+            if m.name == name:
+                return m
+        raise KeyError(f"filename {repr(name)} not found")
+    fn extractfile(self, member):
+        let m = member if isinstance(member, TarInfo) else self.getmember(member)
+        if m.isdir():
+            return none
+        return io.BytesIO(self._data[m.offset_data:m.offset_data + m.size])
+    fn extractall(self, path=".", members=none, **kw):
+        for m in (members ?? self.members):
+            let dest = os.path.join(path, m.name)
+            let full = os.path.abspath(dest)
+            if not full.startswith(os.path.abspath(path)):
+                raise TarError(f"{m.name}: outside the destination")
+            if m.isdir():
+                os.makedirs(dest, exist_ok=true)
+                continue
+            os.makedirs(os.path.dirname(dest) or ".", exist_ok=true)
+            write_bytes(dest, self._data[m.offset_data:m.offset_data + m.size])
+            try:
+                os.chmod(dest, m.mode)
+            except Exception:
+                pass
+    fn addfile(self, tarinfo, fileobj=none):
+        self.fileobj.write(tarinfo.tobuf())
+        self.offset += len(tarinfo.tobuf())
+        if fileobj != none and tarinfo.type != DIRTYPE:
+            let data = fileobj.read(tarinfo.size)
+            self.fileobj.write(data)
+            let pad = (512 - len(data) % 512) % 512
+            if pad:
+                self.fileobj.write(b"\0" * pad)
+            self.offset += len(data) + pad
+        self.members.append(tarinfo)
+    fn add(self, name, arcname=none, recursive=true, **kw):
+        let arc = arcname ?? name
+        let ti = TarInfo(arc)
+        if os.path.isdir(name):
+            ti.type = DIRTYPE
+            ti.mode = 0o755
+            self.addfile(ti)
+            if recursive:
+                for f in sorted(os.listdir(name)):
+                    self.add(os.path.join(name, f), arc + "/" + f, recursive)
+            return
+        let data = read_bytes(name)
+        ti.size = len(data)
+        ti.mtime = int(os.path.getmtime(name))
+        self.addfile(ti, io.BytesIO(data))
+    fn close(self):
+        if self.mode[0] in "wax":
+            self.fileobj.write(b"\0" * 1024)                # (the two empty blocks at the end)
+            self.offset += 1024
+            let rec = 10240                                  # (padded to a whole record, as CPython)
+            let extra = self.offset % rec
+            if extra:
+                self.fileobj.write(b"\0" * (rec - extra))
+        if self._gz != none:
+            self._gz.close()
+            if self._raw != none:
+                self._raw.close()
+        if self._own:
+            self.fileobj.close()
+    fn __enter__(self) = self
+    fn __exit__(self, *a):
+        self.close()
+        return false
+    fn __iter__(self) = iter(self.members)
+
+fn open(name=none, mode="r", fileobj=none, **kw):
+    # "r", "r:*", "r:gz", "w", "w:gz"
+    let parts = mode.split(":")
+    let m = parts[0]
+    let comp = parts[1] if len(parts) > 1 else ""
+    if comp == "gz" and m in ("w", "x", "a"):
+        let raw = fileobj ?? __open_file(name, "wb")
+        let gz = gzip.GzipFile(fileobj=raw, mode="wb", mtime=0)
+        let t = TarFile(name, "w", gz, **kw)
+        t._gz = gz
+        if fileobj == none:
+            t._raw = raw
+        return t
+    return TarFile(name, m, fileobj, **kw)
+
+fn is_tarfile(name):
+    try:
+        let t = TarFile(name, "r")
+        t.close()
+        return len(t.members) > 0
+    except Exception:
+        return false

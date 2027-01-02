@@ -15,10 +15,9 @@
 #include <sys/resource.h>
 #endif
 
-/* =================================================================== memory: mark and sweep at safe points */
+/* =================================================================== memory: reference counts, no collector */
 AFrame *a_frame = NULL;
-static AObj *a_objects = NULL;
-size_t a_allocated = 0, a_threshold = 4u << 20;      /* small: short pauses (a server's p99); grows to 2x the live heap */
+size_t a_allocated = 0, a_threshold = 4u << 20;      /* bytes allocated between two safe points that free (APSI_MEM_MB) */
 typedef struct ARoots { AV *slots; int n; struct ARoots *next; } ARoots;
 static ARoots *a_roots = NULL;
 AHandler *a_handler = NULL;
@@ -66,6 +65,32 @@ static void pool_refill(unsigned cls) {
 static void free_obj(AObj *o);
 static void *a_alloc_z(size_t size, AKind kind, size_t zero);
 void *a_alloc(size_t size, AKind kind) { return a_alloc_z(size, kind, (size_t)-1); }
+/* APSI_MEM_VERIFY=1: every live object in a set, and at each safe point every count checked against the
+   references objects really hold (a count too low is a store that was not counted: reported, then abort) */
+static int mem_stats = -1, mem_verify = -1;
+static uintptr_t *vs_k = NULL; static uint32_t *vs_c = NULL; static size_t vs_cap = 0, vs_n = 0;
+#define VS_DEAD ((uintptr_t)1)
+static size_t vs_slot(uintptr_t k) { uint64_t h = (uint64_t)k * 0x9e3779b97f4a7c15ull; return (size_t)(h >> 20) & (vs_cap - 1); }
+static void vs_add(AObj *o);
+static void vs_grow(void) {
+    uintptr_t *ok = vs_k; size_t oc = vs_cap;
+    vs_cap = vs_cap ? vs_cap * 2 : (1u << 16); vs_k = (uintptr_t *)calloc(vs_cap, sizeof(uintptr_t)); free(vs_c); vs_c = (uint32_t *)calloc(vs_cap, sizeof(uint32_t)); vs_n = 0;
+    for (size_t i = 0; i < oc; i++) if (ok[i] > VS_DEAD) vs_add((AObj *)ok[i]);
+    free(ok);
+}
+static void vs_add(AObj *o) {
+    if ((vs_n + 1) * 2 > vs_cap) vs_grow();
+    size_t p = vs_slot((uintptr_t)o);
+    while (vs_k[p] > VS_DEAD) p = (p + 1) & (vs_cap - 1);
+    vs_k[p] = (uintptr_t)o; vs_n++;
+}
+static long vs_find(AObj *o) {
+    if (!vs_cap) return -1;
+    size_t p = vs_slot((uintptr_t)o);
+    while (vs_k[p]) { if (vs_k[p] == (uintptr_t)o) return (long)p; p = (p + 1) & (vs_cap - 1); }
+    return -1;
+}
+static void vs_del(AObj *o) { long p = vs_find(o); if (p >= 0) { vs_k[p] = VS_DEAD; vs_n--; } }
 /* zero: how many leading bytes are cleared (the rest the caller fills; -1: all) */
 static void *a_alloc_z(size_t size, AKind kind, size_t zero) {
     AObj *o;
@@ -79,9 +104,10 @@ static void *a_alloc_z(size_t size, AKind kind, size_t zero) {
     o->slab = (uint8_t)slab;
     o->pool = (uint8_t)cls;
     o->kind = (uint8_t)kind;
-    o->mark = 0;                                   /* young: not marked, not remembered */
-    o->gcnext = a_objects;
-    a_objects = o;
+    o->mark = 0;
+    o->rc = 0;                                     /* no object holds it yet: in the table of the ones at 0 */
+    a_zct(o);
+    if (mem_verify) { if (mem_verify < 0) { const char *v = getenv("APSI_MEM_VERIFY"); mem_verify = v && *v && *v != '0'; } if (mem_verify > 0) vs_add(o); }
     a_allocated += size;
     return o;
 }
@@ -114,68 +140,11 @@ static const char *a_exc_names[A_NEXC] = {
 static const int a_exc_base[A_NEXC] = {-1, 0, 1, 2, 2, 1, 1, 1, 7, 7, 1, 1, 1, 12, 1, 1, 5, 1, 12, 0,
     2, 17, 17, 17, 17, 17, 5, 1, 1, 1, 5, 12, 17, 29, 26, 26, 25, 25, 25, 25, 17, 0, 0, 2, 3, 1, 11};
 
-static void mark(AV v);
-struct AGen; static void gen_mark(struct AGen *g); static void gen_free(struct AGen *g); static void gen_mark_callers(void); static const char *gen_name(AObj *o);
-static void mark_obj(AObj *o) {
-    while (o && !(o->mark & 1)) {
-        o->mark |= 1;
-        switch (o->kind) {
-        case O_LIST: case O_TUPLE: {
-            AList *l = (AList *)o;
-            for (int64_t i = 0; i < l->len; i++) mark(l->v[i]);
-            return;
-        }
-        case O_DICT: case O_SET: {
-            ADict *d = (ADict *)o;
-            if (d->owner) { o->mark &= (uint8_t)~1; o = d->owner; continue; }   /* (an object's own fields: the object) */
-            for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { mark(d->e[i].k); mark(d->e[i].v); }
-            return;
-        }
-        case O_FUNC: {
-            AFunc *f = (AFunc *)o;
-            for (int i = 0; i < f->ncells; i++) if (f->cells[i]) mark_obj((AObj *)f->cells[i]);
-            for (int i = 0; i < f->ndef; i++) mark(f->defaults[i]);
-            return;
-        }
-        case O_CELL: mark(((ACell *)o)->v); return;
-        case O_CLASS: {
-            AClass *c = (AClass *)o;
-            mark_obj((AObj *)c->name);
-            for (int i = 0; i < c->ntmpl; i++) mark_obj(c->tmpl[i]);
-            for (int64_t i = 0; i < c->bp_n; i++) mark_obj(c->bp_e[i].k.o);
-            for (int i = 0; i < c->nfields; i++) mark_obj((AObj *)c->fields[i]);
-            mark_obj((AObj *)c->attrs);
-            for (int i = 1; i < c->nbases; i++) mark_obj((AObj *)c->bases[i]);
-            o = (AObj *)c->base;
-            continue;
-        }
-        case O_INST: {
-            AInst *s = (AInst *)o; mark_obj((AObj *)s->cls);
-            ADict *d = s->attrs;
-            if (d->owner == o) {                       /* its fields' dict, made inside it: marked through it */
-                for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { mark(d->e[i].k); mark(d->e[i].v); }
-                return;
-            }
-            o = (AObj *)d; continue;
-        }
-        case O_BOUND: { ABound *b = (ABound *)o; mark(b->self); mark(b->fn); return; }
-        case O_BUILTIN: mark(((ABuiltin *)o)->self); return;
-        case O_ITER: { AIter *it = (AIter *)o; mark(it->src); mark(it->aux); return; }
-        case O_SLICE: { ASlice *s = (ASlice *)o; mark(s->lo); mark(s->hi); mark(s->step); return; }
-        case O_QTY: mark(((AQty *)o)->tv); o = (AObj *)((AQty *)o)->dtext; continue;
-        case O_GEN: gen_mark((struct AGen *)o); return;
-        case O_BYTEARRAY: o = ((ABArr *)o)->data.o; continue;
-        case O_NODE: case O_TENSOR: a_tensor_mark(o); return;
-        default: return;
-        }
-    }
-}
-static void mark(AV v) { if (v.t == T_OBJ && v.o) mark_obj(v.o); }
-void a_mark_value(AV v) { mark(v); }
-
+struct AGen; static void gen_free(struct AGen *g); static const char *gen_name(AObj *o);
 static AStr *off_str;
 static void free_obj(AObj *o) {
     if ((AObj *)off_str == o) off_str = NULL;           /* the remembered place belonged to this string */
+    if (mem_verify > 0) vs_del(o);
     switch (o->kind) {
     case O_LIST: case O_TUPLE: free(((AList *)o)->v); break;
     case O_DICT: case O_SET: { ADict *d = (ADict *)o; if (d->e != d->ie) free(d->e); if (d->idx != d->iidx) free(d->idx); break; }
@@ -195,56 +164,21 @@ static void free_obj(AObj *o) {
     free(o);
 }
 
-static double gc_now_s(void);
-static int gc_stats = -1, gc_lazy = -1; static double gc_total, gc_max, gc_sw; static size_t gc_left; static long gc_count; static size_t gc_live_last, gc_objs_last;
-static long gc_minor, gc_major;
-static void gc_report(void) { fprintf(stderr, "[apsi gc] %ld collections (%ld minor, %ld major), %.1f ms in all, longest %.2f ms\n", gc_count, gc_minor, gc_major, gc_total * 1e3, gc_max * 1e3); (void)gc_live_last; (void)gc_objs_last; (void)gc_left; (void)gc_sw; (void)gc_lazy; }
-/* Generational collection (no pause that grows with the heap): an object that survives a collection is old and
-   stays marked ("sticky mark bits"); a minor collection marks from the roots only what is young, plus what old
-   objects were given since the last one (the write barrier A_WB remembers those objects) and the old objects of kinds
-   the generated code writes into without a barrier (cells, functions, generators ...: scanned every time). Only the
-   young objects are swept. A major collection (everything marked again) runs when the old objects have doubled since
-   the last one, so the total work stays in proportion to what the program allocates. APSI_GC_VERIFY=1 checks every
-   minor collection against a full walk (a missing barrier is reported, with the kind of object that lacked it). */
-static AObj *a_old = NULL; static size_t old_n = 0, old_n_major = 0;
-/* the old objects' bytes too (a tensor's buffer with it): a few big objects that die old start a major collection
-   as surely as a million small ones */
-static size_t old_bytes = 0, old_bytes_major = 0;
-size_t a_tensor_bytes(AObj *o);
-static size_t obj_bytes(AObj *o) {
-    size_t b = o->pool ? (size_t)o->pool * 16 : 64;
-    switch (o->kind) {
-    case O_STR: case O_BYTES: if (!o->pool) b = sizeof(AStr) + (size_t)((AStr *)o)->len; break;
-    case O_LIST: case O_TUPLE: b += sizeof(AV) * (size_t)((AList *)o)->cap; break;
-    case O_DICT: case O_SET: { ADict *d = (ADict *)o; if (d->e != d->ie) b += sizeof(ADEnt) * (size_t)d->cap; break; }
-    case O_INST: { ADict *d = ((AInst *)o)->attrs; if (d && d->owner == o && d->e != d->ie) b += sizeof(ADEnt) * (size_t)d->cap; break; }
-    case O_TENSOR: b += a_tensor_bytes(o); break;
-    default: break;
-    }
-    return b;
-}
-static AObj **rem_set = NULL; static size_t rem_n = 0, rem_cap = 0;
-static AObj **sticky_set = NULL; static size_t st_n = 0, st_cap = 0;
-static int gc_verify = -1;
 static void push_obj(AObj ***v, size_t *n, size_t *cap, AObj *o) {
     if (*n == *cap) { *cap = *cap ? *cap * 2 : 1024; *v = (AObj **)xrealloc(*v, sizeof(AObj *) * *cap); }
     (*v)[(*n)++] = o;
 }
-void a_remember(AObj *o) { o->mark |= 2; push_obj(&rem_set, &rem_n, &rem_cap, o); }
-static int sticky_kind(int k) {
-    switch (k) {
-    case O_FUNC: case O_CELL: case O_CLASS: case O_BOUND: case O_BUILTIN: case O_ITER: case O_SLICE: case O_QTY:
-    case O_GEN: case O_BYTEARRAY: case O_NODE: return 1;
-    default: return 0;
-    }
-}
+/* An object's references to others: the ones its count is kept for (every store into a list, a dict, a field, a
+   cell ... counts the value it puts there: a_put / a_own). A generator's frames are not counted: while the
+   generator lives they are held the way a running function's frame is (below). */
 typedef void (*AVisit)(AV v);
+void a_tensor_each(AObj *o, void (*f)(AV));
 static void each_child(AObj *o, AVisit f) {
     switch (o->kind) {
     case O_LIST: case O_TUPLE: { AList *l = (AList *)o; for (int64_t i = 0; i < l->len; i++) f(l->v[i]); return; }
     case O_DICT: case O_SET: {
         ADict *d = (ADict *)o;
-        for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { f(d->e[i].k); f(d->e[i].v); }
+        for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { f(d->e[i].k); f(d->e[i].v); } else if ((uint8_t)d->e[i].v.tw == A_RESERVED) f(d->e[i].k);
         return;
     }
     case O_FUNC: {
@@ -258,17 +192,16 @@ static void each_child(AObj *o, AVisit f) {
         AClass *c = (AClass *)o;
         if (c->name) f(a_obj(c->name));
         for (int i = 0; i < c->ntmpl; i++) if (c->tmpl[i]) f(a_obj(c->tmpl[i]));
-        for (int64_t i = 0; i < c->bp_n; i++) if (c->bp_e[i].k.o) f(a_obj(c->bp_e[i].k.o));
+        for (int64_t i = 0; i < c->bp_n; i++) if (c->bp_e[i].k.t == T_OBJ && c->bp_e[i].k.o) f(c->bp_e[i].k);
         for (int i = 0; i < c->nfields; i++) if (c->fields[i]) f(a_obj(c->fields[i]));
         if (c->attrs) f(a_obj(c->attrs));
-        for (int i = 1; i < c->nbases; i++) if (c->bases[i]) f(a_obj(c->bases[i]));
-        if (c->base) f(a_obj(c->base));
+        for (int i = 0; i < c->nbases; i++) if (c->bases[i]) f(a_obj(c->bases[i]));
         return;
     }
     case O_INST: {
         AInst *s = (AInst *)o; f(a_obj(s->cls));
         ADict *d = s->attrs;
-        if (d->owner == o) { for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { f(d->e[i].k); f(d->e[i].v); } }
+        if (d->owner == o) { for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { f(d->e[i].k); f(d->e[i].v); } else if ((uint8_t)d->e[i].v.tw == A_RESERVED) f(d->e[i].k); }
         else f(a_obj(d));
         return;
     }
@@ -278,182 +211,117 @@ static void each_child(AObj *o, AVisit f) {
     case O_SLICE: { ASlice *sl = (ASlice *)o; f(sl->lo); f(sl->hi); f(sl->step); return; }
     case O_QTY: f(((AQty *)o)->tv); if (((AQty *)o)->dtext) f(a_obj(((AQty *)o)->dtext)); return;
     case O_BYTEARRAY: f(((ABArr *)o)->data); return;
+    case O_NODE: case O_TENSOR: a_tensor_each(o, f); return;
     default: return;
     }
 }
-static void scan_old(AObj *o) {                  /* an old object's children, marked (it is marked already) */
-    if (o->kind == O_GEN) { gen_mark((struct AGen *)o); return; }
-    if (o->kind == O_NODE || o->kind == O_TENSOR) { a_tensor_mark(o); return; }
-    each_child(o, mark);
-}
-static void mark_roots(void) {
-    for (AFrame *f = a_frame; f; f = f->prev) for (int i = 0; i < f->n; i++) mark(f->slots[i]);
-    for (ARoots *r = a_roots; r; r = r->next) for (int i = 0; i < r->n; i++) mark(r->slots[i]);
-    for (int i = 0; i < A_NEXC; i++) mark(a_exc_classes[i]);
-    mark(a_object_cls);
-    mark(a_exc);
-    for (int i = 0; i < a_ntmp; i++) mark(a_tmp[i]);
-    gen_mark_callers();
-}
-int a_major_on = 0;                              /* the old objects are being marked, a step at each minor collection */
-static AObj **gray = NULL; static size_t gray_n = 0, gray_cap = 0;
-void a_shade(AObj *o) { if (!(o->mark & 8)) { o->mark |= 8; push_obj(&gray, &gray_n, &gray_cap, o); } }
-static void shade_v(AV v) { if (v.t == T_OBJ && v.o) a_shade(v.o); }
-void a_tensor_each(AObj *o, void (*f)(AV));
-static void gen_each(struct AGen *g, AVisit f);
+/* the table of objects at 0 (held by no object): each is freed at a safe point unless a frame, a global, a
+   temporary or a live generator holds it; a freed object releases what it held, which may free those in turn */
+#define M_ZCT 16
+#define M_ROOT 32
+static AObj **zct = NULL; static size_t zct_n = 0, zct_cap = 0;
+void a_zct(AObj *o) { if (!(o->mark & M_ZCT)) { o->mark |= M_ZCT; push_obj(&zct, &zct_n, &zct_cap, o); } }
+static AObj **rooted = NULL; static size_t rooted_n = 0, rooted_cap = 0;
+static void root_v(AV v) { if (v.t == T_OBJ && v.o && !(v.o->mark & M_ROOT)) { v.o->mark |= M_ROOT; push_obj(&rooted, &rooted_n, &rooted_cap, v.o); } }
+static void gens_each(AVisit f);
 static void gen_callers_each(AVisit f);
-static void promote(AObj *o) {
-    o->mark = (uint8_t)(1 | (o->mark & 8)); o->gcnext = a_old; a_old = o; old_n++; old_bytes += obj_bytes(o);
-    if (a_major_on) a_shade(o);                       /* (promoted while the old objects are being marked: live) */
-    if (sticky_kind(o->kind)) push_obj(&sticky_set, &st_n, &st_cap, o);
+static void roots_each(AVisit f) {
+    for (AFrame *fr = a_frame; fr; fr = fr->prev) for (int i = 0; i < fr->n; i++) f(fr->slots[i]);
+    for (ARoots *r = a_roots; r; r = r->next) for (int i = 0; i < r->n; i++) f(r->slots[i]);
+    for (int i = 0; i < A_NEXC; i++) f(a_exc_classes[i]);
+    f(a_object_cls); f(a_exc);
+    for (int i = 0; i < a_ntmp; i++) f(a_tmp[i]);
+    gen_callers_each(f);
+    gens_each(f);
 }
-static void sweep_young(void) {
-    if (gray_n) {                                     /* a young object shaded by a barrier and dead since: it leaves */
-        size_t k = 0;                                 /* the gray stack before it is freed (old ones have bit 1) */
-        for (size_t i = 0; i < gray_n; i++) if (gray[i]->mark & 1) gray[k++] = gray[i];
-        gray_n = k;
-    }
-    AObj *o = a_objects; a_objects = NULL;
-    while (o) { AObj *nx = o->gcnext; if (o->mark & 1) promote(o); else free_obj(o); o = nx; }
-}
-/* the check (APSI_GC_VERIFY): a full walk over everything reachable; a young object it reaches that the minor
-   marking did not is a missing write barrier */
-static AObj **vf_stack; static size_t vf_n, vf_cap; static long vf_bad;
-static void vf_push(AV v) {
-    if (v.t != T_OBJ || !v.o) return;
-    AObj *o = v.o;
-    if (o->mark & 4) return;
-    o->mark |= 4; push_obj(&vf_stack, &vf_n, &vf_cap, o);
-}
-static int vf_parent_kind;
-static void vf_check(AV v) {
-    if (v.t == T_OBJ && v.o && !(v.o->mark & 1)) {
-        if (vf_bad++ < 20) fprintf(stderr, "[apsi gc verify] a young object of kind %d reached from a kind %d object was not marked (a missing write barrier)\n", v.o->kind, vf_parent_kind);
-    }
-    vf_push(v);
-}
-static void gc_verify_walk(void) {
-    vf_n = 0;
-    AV *tmp; (void)tmp;
-    for (AFrame *f = a_frame; f; f = f->prev) for (int i = 0; i < f->n; i++) vf_push(f->slots[i]);
-    for (ARoots *r = a_roots; r; r = r->next) for (int i = 0; i < r->n; i++) vf_push(r->slots[i]);
-    for (int i = 0; i < A_NEXC; i++) vf_push(a_exc_classes[i]);
-    vf_push(a_object_cls); vf_push(a_exc);
-    for (int i = 0; i < a_ntmp; i++) vf_push(a_tmp[i]);
-    AObj **seen = NULL; size_t seen_n = 0, seen_cap = 0;
-    while (vf_n) {
-        AObj *o = vf_stack[--vf_n];
-        push_obj(&seen, &seen_n, &seen_cap, o);
-        if (o->kind == O_GEN || o->kind == O_NODE || o->kind == O_TENSOR) continue;   /* (their own marking) */
-        vf_parent_kind = o->kind;
-        each_child(o, vf_check);
-    }
-    for (size_t i = 0; i < seen_n; i++) seen[i]->mark &= (uint8_t)~4;
-    free(seen);
-    if (vf_bad) { fprintf(stderr, "[apsi gc verify] %ld unmarked young objects reachable\n", vf_bad); abort(); }
-}
-static void a_collect_major(void) {
-    if (a_major_on) { gray_n = 0; for (AObj *o = a_old; o; o = o->gcnext) o->mark &= (uint8_t)~8; a_major_on = 0; }
-    for (AObj *o = a_old; o; o = o->gcnext) o->mark = 0;   /* everything is marked again */
-    for (size_t i = 0; i < rem_n; i++) rem_set[i]->mark &= (uint8_t)~2;
-    rem_n = 0; st_n = 0;
-    if (a_old) {                                         /* the old objects join the young ones for the sweep */
-        AObj *t = a_old; while (t->gcnext) t = t->gcnext;
-        t->gcnext = a_objects; a_objects = a_old; a_old = NULL;
-    }
-    old_n = 0; old_bytes = 0;
-    mark_roots();
-    sweep_young();
-    old_n_major = old_n; old_bytes_major = old_bytes; gc_major++;
-}
-static void shade_children(AObj *o) {
-    if (o->kind == O_GEN) gen_each((struct AGen *)o, shade_v);
-    else if (o->kind == O_NODE || o->kind == O_TENSOR) a_tensor_each(o, shade_v);
-    else if (o->kind == O_DICT || o->kind == O_SET) {
-        ADict *d = (ADict *)o;
-        if (d->owner) a_shade(d->owner);
-        each_child(o, shade_v);
-    } else each_child(o, shade_v);
-}
-static void shade_roots(void) {
-    for (AFrame *f = a_frame; f; f = f->prev) for (int i = 0; i < f->n; i++) shade_v(f->slots[i]);
-    for (ARoots *r = a_roots; r; r = r->next) for (int i = 0; i < r->n; i++) shade_v(r->slots[i]);
-    for (int i = 0; i < A_NEXC; i++) shade_v(a_exc_classes[i]);
-    shade_v(a_object_cls); shade_v(a_exc);
-    for (int i = 0; i < a_ntmp; i++) shade_v(a_tmp[i]);
-    gen_callers_each(shade_v);
-}
-static int drain_gray(size_t budget) {             /* 1 when nothing is left to mark */
-    while (gray_n && budget--) shade_children(gray[--gray_n]);
-    return gray_n == 0;
-}
-static void major_finish(void) {
-    /* the final step, with the young generation just swept (every object is old now): the roots and the objects
-       written without a barrier once more, then what that reaches; every old object not reached is garbage */
-    shade_roots();
-    for (size_t i = 0; i < st_n; i++)                  /* a marked one (only: the others are garbage) may have been */
-        if (sticky_set[i]->mark & 8) shade_children(sticky_set[i]);   /* given new values since its scan */
-    drain_gray((size_t)-1);
-    if (gc_verify) {                                   /* everything reachable must be marked now */
-        vf_n = 0; long bad = 0;
-        AObj **seen = NULL; size_t seen_n = 0, seen_cap = 0;
-        for (AFrame *f = a_frame; f; f = f->prev) for (int i = 0; i < f->n; i++) vf_push(f->slots[i]);
-        for (ARoots *r = a_roots; r; r = r->next) for (int i = 0; i < r->n; i++) vf_push(r->slots[i]);
-        for (int i = 0; i < a_ntmp; i++) vf_push(a_tmp[i]);
-        for (int i = 0; i < A_NEXC; i++) vf_push(a_exc_classes[i]);
-        vf_push(a_object_cls); vf_push(a_exc);
-        while (vf_n) {
-            AObj *o = vf_stack[--vf_n]; push_obj(&seen, &seen_n, &seen_cap, o);
-            if (!(o->mark & 8) && bad++ < 20) fprintf(stderr, "[apsi gc verify] a live old object of kind %d is not marked by the incremental marking\n", o->kind);
-            if (o->kind == O_GEN) gen_each((struct AGen *)o, vf_push);
-            else if (o->kind == O_NODE || o->kind == O_TENSOR) a_tensor_each(o, vf_push);
-            else each_child(o, vf_push);
+static long mem_passes; static double mem_total, mem_max; static long mem_freed;
+static double mem_now_s(void);
+static void mem_report(void) { fprintf(stderr, "[apsi mem] %ld passes, %ld objects freed, %.1f ms in all, longest %.2f ms\n", mem_passes, mem_freed, mem_total * 1e3, mem_max * 1e3); }
+static void mem_check(void);
+static void release(AV v) { a_drop(v); }
+static void a_reclaim(void) {
+    if (mem_stats < 0) { const char *e = getenv("APSI_MEM_STATS"); mem_stats = e && *e && *e != '0'; if (mem_stats) atexit(mem_report); }
+    double t0 = mem_stats ? mem_now_s() : 0;
+    if (mem_verify) mem_check();
+    rooted_n = 0;
+    roots_each(root_v);
+    for (size_t i = 0; i < zct_n; i++) {               /* (the table grows while it is read: released ones join it) */
+        AObj *o = zct[i];
+        if (o->rc == 0 && !(o->mark & M_ROOT)) {
+            if (o->kind == O_DICT && ((ADict *)o)->owner) { zct[i] = NULL; o->mark &= (uint8_t)~M_ZCT; continue; }   /* (an object's own fields: it) */
+            each_child(o, release);
+            free_obj(o); zct[i] = NULL; mem_freed++;
         }
-        for (size_t i = 0; i < seen_n; i++) seen[i]->mark &= (uint8_t)~4;
-        free(seen);
-        if (bad) { fprintf(stderr, "[apsi gc verify] %ld live objects missed\n", bad); abort(); }
     }
-    AObj *o = a_old; a_old = NULL; old_n = 0; old_bytes = 0; st_n = 0;
-    while (o) {
-        AObj *nx = o->gcnext;
-        if (o->mark & 8) {
-            o->mark = 1; o->gcnext = a_old; a_old = o; old_n++; old_bytes += obj_bytes(o);
-            if (sticky_kind(o->kind)) push_obj(&sticky_set, &st_n, &st_cap, o);
-        } else free_obj(o);
-        o = nx;
-    }
-    a_major_on = 0; old_n_major = old_n; old_bytes_major = old_bytes; gc_major++;
-}
-static void a_collect(void) {
-    if (gc_stats < 0) { const char *e = getenv("APSI_GC_STATS"); gc_stats = e && *e && *e != '0'; if (gc_stats) atexit(gc_report); }
-    if (gc_verify < 0) { const char *e = getenv("APSI_GC_VERIFY"); gc_verify = e && *e && *e != '0'; }
-    double gc_t0 = gc_stats ? gc_now_s() : 0;
-    if (!a_major_on && (old_n > 2 * old_n_major + 1000000 ||   /* the old objects doubled (and a million more), */
-                        old_bytes > 2 * old_bytes_major + 16 * a_threshold)) {   /* or their bytes did (and 16 nurseries more): */
-        a_major_on = 1;                                      /* their marking starts, in steps from now on */
-        shade_roots();
-    }
-    {
-        mark_roots();
-        for (size_t i = 0; i < rem_n; i++) scan_old(rem_set[i]);
-        for (size_t i = 0; i < st_n; i++) scan_old(sticky_set[i]);
-        if (gc_verify) gc_verify_walk();
-        for (size_t i = 0; i < rem_n; i++) rem_set[i]->mark &= (uint8_t)~2;
-        rem_n = 0;
-        sweep_young();
-        gc_minor++;
-        if (a_major_on && drain_gray(20000)) major_finish();   /* a step of the old objects' marking */
-    }
+    size_t k = 0;                                      /* the ones still at 0 (held by the stack) stay for the next time */
+    for (size_t i = 0; i < zct_n; i++) { AObj *o = zct[i]; if (!o) continue; if (o->rc == 0) zct[k++] = o; else o->mark &= (uint8_t)~M_ZCT; }
+    zct_n = k;
+    for (size_t i = 0; i < rooted_n; i++) rooted[i]->mark &= (uint8_t)~M_ROOT;
     a_allocated = 0;
-    if (gc_stats) { double dt = gc_now_s() - gc_t0; gc_total += dt; if (dt > gc_max) gc_max = dt; gc_count++; }
+    if (mem_stats) { double dt = mem_now_s() - t0; mem_total += dt; if (dt > mem_max) mem_max = dt; mem_passes++; }
 }
 #include <time.h>
-static double gc_now_s(void) { struct timespec ts; timespec_get(&ts, TIME_UTC); return ts.tv_sec + ts.tv_nsec * 1e-9; }
-void a_gc_full(void) { a_collect_major(); }
-/* APSI_GC_MB: megabytes allocated between collections (the floor; it grows to twice the live heap) */
-void a_gc_config(void) { const char *e = getenv("APSI_GC_MB"); if (e && atoi(e) > 0) a_threshold = (size_t)atoi(e) << 20; }
+static double mem_now_s(void) { struct timespec ts; timespec_get(&ts, TIME_UTC); return ts.tv_sec + ts.tv_nsec * 1e-9; }
+void a_gc_full(void) { a_reclaim(); }
+/* APSI_MEM_MB: megabytes allocated between two safe points that free */
+void a_gc_config(void) {
+    const char *e = getenv("APSI_MEM_MB"); if (e && atoi(e) > 0) a_threshold = (size_t)atoi(e) << 20;
+    if (mem_verify < 0) { const char *v = getenv("APSI_MEM_VERIFY"); mem_verify = v && *v && *v != '0'; }
+}
+static int vf_parent; static long vf_bad;
+static void vf_edge(AV v) {
+    if (v.t != T_OBJ || !v.o) return;
+    AObj *o = a_rc_of(v.o);
+    long p = vs_find(o);
+    if (p < 0) { if (vf_bad++ < 20) fprintf(stderr, "[apsi mem verify] an object of kind %d holds a freed object (or one made before the check began)\n", vf_parent); return; }
+    vs_c[p]++;
+}
+static AObj *vf_holder; static int vf_shown;
+static void vf_who(AV v) {
+    if (v.t != T_OBJ || !v.o || vf_shown >= 10) return;
+    AObj *o = a_rc_of(v.o); long p = vs_find(o);
+    if (p >= 0 && o->rc < vs_c[p]) {
+        vf_shown++;
+        if (vf_holder->kind == O_LIST) { AList *h = (AList *)vf_holder; fprintf(stderr, "[apsi mem verify]   holder rc %u items:", vf_holder->rc);
+            for (int64_t i = 0; i < h->len && i < 8; i++) fprintf(stderr, " %d/%lld", h->v[i].t == T_OBJ ? h->v[i].o->kind : -(int)h->v[i].t,
+                h->v[i].t == T_OBJ && (h->v[i].o->kind == O_LIST || h->v[i].o->kind == O_TUPLE) ? (long long)((AList *)h->v[i].o)->len : -1LL); fprintf(stderr, "\n"); }
+        fprintf(stderr, "[apsi mem verify]   held by a kind %d object (len %lld): kind %d%s%.40s%s len %lld, first kind %d\n", vf_holder->kind,
+                (vf_holder->kind == O_LIST || vf_holder->kind == O_TUPLE) ? (long long)((AList *)vf_holder)->len : -1LL, o->kind,
+                o->kind == O_STR ? " \"" : "", o->kind == O_STR ? ((AStr *)o)->s : "", o->kind == O_STR ? "\"" : "",
+                (o->kind == O_LIST || o->kind == O_TUPLE) ? (long long)((AList *)o)->len : -1LL,
+                (o->kind == O_LIST || o->kind == O_TUPLE) && ((AList *)o)->len ? (((AList *)o)->v[0].t == T_OBJ ? ((AList *)o)->v[0].o->kind : -(int)((AList *)o)->v[0].t) : 0);
+    }
+}
+static void mem_check(void) {                      /* every count against the references really held */
+    if (!vs_cap) return;
+    memset(vs_c, 0, sizeof(uint32_t) * vs_cap); vf_bad = 0;
+    for (size_t i = 0; i < vs_cap; i++) if (vs_k[i] > VS_DEAD) {
+        AObj *o = (AObj *)vs_k[i];
+        if (o->kind == O_DICT && ((ADict *)o)->owner) continue;     /* (its entries: the object's) */
+        vf_parent = o->kind; each_child(o, vf_edge);
+    }
+    long low = 0, high = 0;
+    for (size_t i = 0; i < vs_cap; i++) if (vs_k[i] > VS_DEAD) {
+        AObj *o = (AObj *)vs_k[i];
+        if (o->rc < vs_c[i]) { if (low++ < 20) fprintf(stderr, "[apsi mem verify] an object of kind %d counts %u references, %u are held (a store not counted)\n", o->kind, o->rc, vs_c[i]); }
+        else if (o->rc > vs_c[i]) high++;
+    }
+    if (high && getenv("APSI_MEM_VERIFY") && atoi(getenv("APSI_MEM_VERIFY")) > 1) fprintf(stderr, "[apsi mem verify] %ld objects count more references than are held (kept too long)\n", high);
+    if (low) {                                         /* who holds them: the kind of each holder */
+        int shown = 0;
+        for (size_t i = 0; i < vs_cap && shown < 10; i++) if (vs_k[i] > VS_DEAD) {
+            AObj *o = (AObj *)vs_k[i];
+            if (o->kind == O_DICT && ((ADict *)o)->owner) continue;
+            vf_holder = o; each_child(o, vf_who); shown = vf_shown;
+        }
+    }
+    if (low || vf_bad) {
+        for (AFrame *f = a_frame; f; f = f->prev) fprintf(stderr, "[apsi mem verify]   in %s (line %d)\n", f->name ? f->name : "?", f->pos >> 12);
+        fprintf(stderr, "[apsi mem verify] %ld counts too low, %ld references to freed objects\n", low, vf_bad); abort();
+    }
+}
 extern size_t a_dev_since, a_dev_limit;
-void a_gc_now(void) { int dev = a_dev_since > a_dev_limit; if (dev) a_collect_major(); else a_collect(); a_dev_since = 0; }
+void a_gc_now(void) { a_reclaim(); a_dev_since = 0; }
 
 static _Noreturn void a_key_error(AV k);
 #define QTY(v) ((AQty *)(v).o)
@@ -520,7 +388,7 @@ static AV ba_new(const char *s, int64_t n) {
     if (n) memcpy(o->s, s, (size_t)n);
     o->s[n] = 0; o->len = n; o->nchars = n; o->ascii = 1;
     A_PUSH(a_obj(o));
-    ABArr *b = (ABArr *)a_alloc(sizeof(ABArr), O_BYTEARRAY); b->data = a_obj(o); b->cap = cap;
+    ABArr *b = (ABArr *)a_alloc(sizeof(ABArr), O_BYTEARRAY); b->data = a_obj(o); a_own(b->data); b->cap = cap;
     a_ntmp = sp; return a_obj(b);
 }
 static void ba_reserve(AV v, int64_t need) {
@@ -529,7 +397,7 @@ static void ba_reserve(AV v, int64_t need) {
     AStr *old = STR(b->data);
     AStr *o = (AStr *)a_alloc(sizeof(AStr) + (size_t)cap + 1, O_BYTES);
     memcpy(o->s, old->s, (size_t)old->len); o->len = old->len; o->s[o->len] = 0; o->nchars = o->len; o->ascii = 1;
-    b->data = a_obj(o); b->cap = cap;
+    a_put(&b->data, a_obj(o)); b->cap = cap;
 }
 static AV ba_bytes(AV v) { return a_is(v, O_BYTEARRAY) ? BA(v)->data : v; }   /* the bytes in use (shared; read only) */
 static AV ba_from(AV bytes) { return ba_new(STR(bytes)->s, STR(bytes)->len); }
@@ -576,17 +444,17 @@ static AList *new_list(int64_t n, AKind kind) {
 }
 AV a_list(int64_t n, AV *items) {
     AList *l = new_list(n, O_LIST);
-    if (n) memcpy(l->v, items, sizeof(AV) * (size_t)n);
+    if (n) { memcpy(l->v, items, sizeof(AV) * (size_t)n); a_own_n(items, n); }
     return a_obj(l);
 }
 AV a_tuple(int64_t n, AV *items) {
     AList *l = new_list(n, O_TUPLE);
-    if (n) memcpy(l->v, items, sizeof(AV) * (size_t)n);
+    if (n) { memcpy(l->v, items, sizeof(AV) * (size_t)n); a_own_n(items, n); }
     return a_obj(l);
 }
 void a_list_append(AList *l, AV v) {
     if (l->len == l->cap) { l->cap *= 2; l->v = (AV *)xrealloc(l->v, sizeof(AV) * (size_t)l->cap); a_allocated += sizeof(AV) * (size_t)l->len; }
-    A_WB(l, v);
+    a_own(v);
     l->v[l->len++] = v;
 }
 
@@ -611,7 +479,10 @@ static inline uint64_t slot_of(uint64_t h) { h ^= h >> 32; h *= 0x9e3779b97f4a7c
 static void dict_rehash(ADict *d) {
     /* compact the entries, then rebuild the index at twice the room */
     int64_t j = 0;
-    for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) d->e[j++] = d->e[i];
+    for (int64_t i = 0; i < d->nent; i++) {
+        if (d->e[i].used) d->e[j++] = d->e[i];
+        else if ((uint8_t)d->e[i].v.tw == A_RESERVED) a_drop(d->e[i].k);       /* (a place held for a field: gone) */
+    }
     d->nent = j;
     int64_t old = d->icap;
     while (d->icap < (d->len + 1) * 3) d->icap *= 2;
@@ -644,13 +515,12 @@ void a_dict_set(ADict *d, AV k, AV v) {
     if (d->is_cls) a_cls_epoch++;
     uint64_t h = hash_of(k), slot;
     int64_t i = dict_find(d, k, h, &slot);
-    A_WBD(d, v); A_WBD(d, k);
-    if (i >= 0) { d->e[i].v = v; return; }
+    if (i >= 0) { a_put(&d->e[i].v, v); return; }
     if (d->len < d->nent && d->nent <= 32)             /* a place held for k (an object's field not yet set) */
         for (int64_t j = 0; j < d->nent; j++) {
             ADEnt *e = &d->e[j];
             if (!e->used && (uint8_t)e->v.tw == A_RESERVED && e->hash == h && a_eq(e->k, k)) {
-                e->v = v; e->used = 1; d->len++; return;
+                a_own(v); e->v = v; e->used = 1; d->len++; return;
             }
         }
     if ((d->nent + 1) * 3 > d->icap * 2 || d->nent + 1 > d->cap) {
@@ -663,6 +533,7 @@ void a_dict_set(ADict *d, AV k, AV v) {
         dict_find(d, k, h, &slot);
     }
     i = d->nent++;
+    a_own(k); a_own(v);
     d->e[i].k = k; d->e[i].v = v; d->e[i].hash = h; d->e[i].used = 1;
     d->idx[slot] = (int32_t)i; d->len++;
 }
@@ -694,7 +565,9 @@ int a_dict_del(ADict *d, AV k) {
     uint64_t slot;
     int64_t i = dict_find(d, k, a_hash(k), &slot);
     if (i < 0) return 0;
-    d->e[i].used = 0; d->idx[slot] = -2; d->len--;
+    AV ok = d->e[i].k, ov = d->e[i].v;
+    d->e[i].used = 0; d->e[i].k = A_NONE; d->e[i].v = A_NONE; d->idx[slot] = -2; d->len--;
+    a_drop(ok); a_drop(ov);
     return 1;
 }
 static AV dict_get_str(ADict *d, const char *name) {
@@ -711,7 +584,7 @@ AV a_range(int64_t a, int64_t b, int64_t step) {
 }
 AV a_slice(AV lo, AV hi, AV step) {
     ASlice *s = (ASlice *)a_alloc(sizeof(ASlice), O_SLICE);
-    s->lo = lo; s->hi = hi; s->step = step;
+    s->lo = lo; s->hi = hi; s->step = step; a_own(lo); a_own(hi); a_own(step);
     return a_obj(s);
 }
 AV a_func(const char *name, AFnCode code, int ncells, int ndef) {
@@ -754,15 +627,15 @@ AV a_func_fast(AV body, AFnCode code) {
     AFunc *b = (AFunc *)body.o;
     AV r = a_func(b->name, code, 1, b->ndef);
     AFunc *f = (AFunc *)r.o;
-    for (int i = 0; i < b->ndef; i++) f->defaults[i] = b->defaults[i];
+    for (int i = 0; i < b->ndef; i++) { f->defaults[i] = b->defaults[i]; a_own(f->defaults[i]); }
     f->nreq = b->nreq;
-    f->cells[0] = a_cell(body);
+    f->cells[0] = a_cell(body); a_own(a_obj(f->cells[0]));
     return r;
 }
-ACell *a_cell(AV v) { ACell *c = (ACell *)a_alloc(sizeof(ACell), O_CELL); c->v = v; return c; }
+ACell *a_cell(AV v) { ACell *c = (ACell *)a_alloc(sizeof(ACell), O_CELL); c->v = v; a_own(v); return c; }
 AV a_builtin(const char *name, ABuiltinFn fn, AV self) {
     ABuiltin *b = (ABuiltin *)a_alloc(sizeof(ABuiltin), O_BUILTIN);
-    b->name = name; b->fn = fn; b->self = self;
+    b->name = name; b->fn = fn; b->self = self; a_own(self);
     return a_obj(b);
 }
 static AClass **c3_mro(AClass *c) {          /* Python's C3 linearisation of c's bases; NULL when there is none */
@@ -821,9 +694,11 @@ AV a_class(const char *name, AV base, int is_struct, int nfields, const char **f
         for (int i = 0; i < c->nbases && k < 400; i++) k += snprintf(b + k, sizeof b - (size_t)k, "%s%s", i ? ", " : "", c->bases[i]->name->s);
         a_error("TypeError", "Cannot create a consistent method resolution order (MRO) for bases %s", b);
     }
-    c->attrs = new_dict(O_DICT); c->attrs->is_cls = 1; c->is_struct = is_struct; c->nfields = nfields;
+    c->attrs = new_dict(O_DICT); c->attrs->is_cls = 1; c->is_struct = is_struct; c->nfields = nfields; a_own(a_obj(c->attrs));
     c->fields = nfields ? (AStr **)xmalloc(sizeof(AStr *) * (size_t)nfields) : NULL;
-    for (int i = 0; i < nfields; i++) c->fields[i] = STR(a_str(fields[i]));
+    for (int i = 0; i < nfields; i++) { c->fields[i] = STR(a_str(fields[i])); a_own(a_obj(c->fields[i])); }
+    a_own(a_obj(c->name));
+    for (int i = 0; i < c->nbases; i++) a_own(a_obj(c->bases[i]));
     return a_obj(c);
 }
 static int _BIGPROTO_ON = 1;
@@ -833,7 +708,8 @@ static AV new_inst(AClass *c) {
         ADict *fd = (ADict *)(s + 1);
         memcpy((char *)fd + sizeof(AObj), (char *)c->proto + sizeof(AObj), sizeof(ADict) - sizeof(AObj));
         fd->h.kind = O_DICT; fd->e = fd->ie; fd->idx = fd->iidx; fd->owner = (AObj *)s;
-        s->cls = c; s->attrs = fd;
+        s->cls = c; s->attrs = fd; a_own(a_obj(c));
+        for (int64_t i = 0; i < fd->nent; i++) a_own(fd->e[i].k);      /* (the places held for its fields) */
         return a_obj(s);
     }
     /* the object and the dict of its fields in one allocation (one pool block): one allocation per object */
@@ -843,13 +719,14 @@ static AV new_inst(AClass *c) {
     fd->h.kind = O_DICT; fd->owner = (AObj *)s; fd->is_cls = 0;
     fd->cap = 4; fd->e = fd->ie; fd->icap = 8; fd->idx = fd->iidx;
     for (int i = 0; i < 8; i++) fd->iidx[i] = -1;
-    s->cls = c; s->attrs = fd;
+    s->cls = c; s->attrs = fd; a_own(a_obj(c));
     if (c->bp_e) {                                     /* 5 to 32 fields: their entries and index, copied whole */
         ADEnt *e = (ADEnt *)xmalloc(sizeof(ADEnt) * (size_t)c->bp_cap);
         int32_t *ix = (int32_t *)xmalloc(sizeof(int32_t) * (size_t)c->bp_icap);
         memcpy(e, c->bp_e, sizeof(ADEnt) * (size_t)c->bp_n);
         memcpy(ix, c->bp_idx, sizeof(int32_t) * (size_t)c->bp_icap);
         fd->e = e; fd->idx = ix; fd->cap = c->bp_cap; fd->icap = c->bp_icap; fd->nent = c->bp_n;
+        for (int64_t i = 0; i < fd->nent; i++) a_own(fd->e[i].k);
         a_note_alloc(sizeof(ADEnt) * (size_t)c->bp_cap + sizeof(int32_t) * (size_t)c->bp_icap);
     }
     if (c->ntmpl > 0) {                                /* places for the fields its objects set, in their order */
@@ -858,6 +735,7 @@ static AV new_inst(AClass *c) {
             ADEnt *e = &d->e[j];
             AStr *k = (AStr *)c->tmpl[j];
             e->k.tw = T_OBJ; e->k.o = (AObj *)k; e->v.tw = A_RESERVED; e->v.i = 0; e->hash = k->hash; e->used = 0;
+            a_own(e->k);
         }
         memcpy(d->iidx, c->tidx, sizeof d->iidx);       /* (the index as made once for the class) */
         d->nent = c->ntmpl;
@@ -876,7 +754,7 @@ AV a_inst_base(AV o) {                                 /* that value, or tw 255 
 }
 static AV a_bound(AV self, AV fn) {
     ABound *b = (ABound *)a_alloc(sizeof(ABound), O_BOUND);
-    b->self = self; b->fn = fn;
+    b->self = self; b->fn = fn; a_own(self); a_own(fn);
     return a_obj(b);
 }
 
@@ -1888,6 +1766,7 @@ AV a_qty(double v, const int16_t *dim, const char *text, double scale) {
     AQty *q = (AQty *)a_alloc(sizeof(AQty), O_QTY);
     q->v = v; memcpy(q->dim, dim, sizeof q->dim); q->tv = A_NONE;
     q->dtext = text ? STR(a_str(text)) : NULL; q->dscale = text ? scale : 1.0;
+    if (q->dtext) a_own(a_obj(q->dtext));
     return a_obj(q);
 }
 static void exp_str(SB *b, int e) {            /* an exponent in 60ths */
@@ -2023,7 +1902,7 @@ AV a_qty_make(AV val, const int16_t *dim) {
     if (val.t == T_FLOAT || val.t == T_INT) return a_qty(val.t == T_FLOAT ? val.f : (double)val.i, dim, NULL, 1);
     int sp = a_ntmp; A_PUSH(val);
     AQty *q = (AQty *)a_alloc(sizeof(AQty), O_QTY);
-    q->v = 0; memcpy(q->dim, dim, sizeof q->dim); q->tv = val; q->dtext = NULL; q->dscale = 1;
+    q->v = 0; memcpy(q->dim, dim, sizeof q->dim); q->tv = val; a_own(val); q->dtext = NULL; q->dscale = 1;
     a_ntmp = sp; return a_obj(q);
 }
 static void same_or_fail(AV a, AV b, const char *verb) {
@@ -2065,7 +1944,7 @@ static AV qty_builtin(ABuiltin *f, int n, AV *a, ADict *kw) {
     if ((!strcmp(nm, "stack") || !strcmp(nm, "concat") || !strcmp(nm, "tensor")) && n >= 1 && (a_is(a[0], O_LIST) || a_is(a[0], O_TUPLE))) {
         AList *l = LIST(a[0]); if (!l->len || !a_is(l->v[0], O_QTY)) return A_NONE;
         int sp = a_ntmp; AV vals = a_list(l->len, l->v); A_PUSH(vals);
-        for (int64_t i = 0; i < l->len; i++) { same_or_fail(l->v[0], l->v[i], "join"); { AV a_wv_ = qval(l->v[i]); A_WB(LIST(vals), a_wv_); LIST(vals)->v[i] = a_wv_; } }
+        for (int64_t i = 0; i < l->len; i++) { same_or_fail(l->v[0], l->v[i], "join"); { AV a_wv_ = qval(l->v[i]); a_put(&LIST(vals)->v[i], a_wv_); } }
         AV args[8]; args[0] = vals; for (int i = 1; i < n && i < 8; i++) args[i] = a[i];
         AV r = f->fn(n, args, kw, f->self); A_PUSH(r);
         r = a_qty_make(r, QTY(l->v[0])->dim); a_ntmp = sp; return r;
@@ -2094,7 +1973,7 @@ AV a_as_unit(AV v, const int16_t *dim, const char *text, double scale) {
     char x[96], y[96];
     if (qt(v)) {
         if (!same_dim(QTY(v)->dim, dim)) a_error("UnitError", "cannot express %s in [%s] (%s)", dim_desc(QTY(v)->dim, x, sizeof x), text, dim_desc(dim, y, sizeof y));
-        AV r = a_qty_make(QTY(v)->tv, dim); QTY(r)->dtext = STR(a_str(text)); QTY(r)->dscale = scale; return r;
+        AV r = a_qty_make(QTY(v)->tv, dim); if (a_is(r, O_QTY)) { int sp = a_ntmp; A_PUSH(r); AV t = a_str(text); a_ntmp = sp; if (QTY(r)->dtext) a_drop(a_obj(QTY(r)->dtext)); QTY(r)->dtext = STR(t); a_own(t); QTY(r)->dscale = scale; } return r;
     }
     if (a_is(v, O_QTY)) {
         if (!same_dim(QTY(v)->dim, dim)) a_error("UnitError", "cannot express %s in [%s] (%s)", dim_desc(QTY(v)->dim, x, sizeof x), text, dim_desc(dim, y, sizeof y));
@@ -2680,11 +2559,11 @@ void a_setitem_x(AV o, AV i, AV v) {
             for (int64_t k = 0; k < a; k++) a_list_append(nl, l->v[k]);
             while (a_next(src, &x)) a_list_append(nl, x);
             for (int64_t k = b; k < l->len; k++) a_list_append(nl, l->v[k]);
-            AV *tmp = l->v; l->v = nl->v; l->len = nl->len; l->cap = nl->cap; nl->v = tmp; nl->len = 0;
-            if ((((AObj *)l)->mark & 3) == 1) a_remember((AObj *)l);    /* (new items in an old list) */
+            AV *tmp = l->v; int64_t olen = l->len; l->v = nl->v; l->len = nl->len; l->cap = nl->cap; nl->v = tmp; nl->len = 0;
+            a_drop_n(tmp, olen);                                            /* (the old items leave l) */
             a_ntmp = sp; return;
         }
-        A_WB(l, v); l->v[norm_index_of(i, l->len, "list assignment index")] = v; return;
+        a_put(&l->v[norm_index_of(i, l->len, "list assignment index")], v); return;
     }
     if (a_is(o, O_DICT)) { a_dict_set(DICT(o), i, v); return; }
     if (a_is(o, O_INST)) { AV f = a_getattr(o, "__setitem__"); if (f.t != 255) { AV a2[2] = {i, v}; a_call(f, 2, a2, NULL); return; } }
@@ -2693,17 +2572,17 @@ void a_setitem_x(AV o, AV i, AV v) {
 void a_delitem(AV o, AV i) {
     if (a_is(o, O_LIST) && a_is(i, O_SLICE)) {          /* del xs[a:b:c] */
         AList *l = LIST(o); int64_t lo, hi, st; slice_bounds((ASlice *)i.o, l->len, &lo, &hi, &st);
-        if (st == 1) { if (hi < lo) hi = lo; memmove(l->v + lo, l->v + hi, sizeof(AV) * (size_t)(l->len - hi)); l->len -= hi - lo; return; }
+        if (st == 1) { if (hi < lo) hi = lo; a_drop_n(l->v + lo, hi - lo); memmove(l->v + lo, l->v + hi, sizeof(AV) * (size_t)(l->len - hi)); l->len -= hi - lo; return; }
         int64_t cnt = 0;                                /* a step: mark the indices, then close up */
         char *gone = (char *)calloc((size_t)l->len + 1, 1);
         if (st > 0) for (int64_t k = lo; k < hi; k += st) gone[k] = 1;
         else for (int64_t k = lo; k > hi; k += st) gone[k] = 1;
-        for (int64_t k = 0; k < l->len; k++) if (!gone[k]) l->v[cnt++] = l->v[k];
+        for (int64_t k = 0; k < l->len; k++) { if (!gone[k]) l->v[cnt++] = l->v[k]; else a_drop(l->v[k]); }
         l->len = cnt; free(gone); return;
     }
     if (a_is(o, O_LIST)) {
         AList *l = LIST(o); int64_t k = norm_index(i, l->len);
-        memmove(l->v + k, l->v + k + 1, sizeof(AV) * (size_t)(l->len - k - 1)); l->len--; return;
+        AV gone_ = l->v[k]; memmove(l->v + k, l->v + k + 1, sizeof(AV) * (size_t)(l->len - k - 1)); l->len--; a_drop(gone_); return;
     }
     if (a_is(o, O_DICT)) { if (!a_dict_del(DICT(o), i)) a_key_error(i); return; }
     if (a_is(o, O_BYTEARRAY)) {
@@ -2746,19 +2625,13 @@ typedef struct AGen {
     char *stack_lo, *caller_lo;
     uintptr_t floor, caller_floor;            /* machine code's recursion limit on its stack (apsi_native_stack_floor) */
     AV *tmp, *caller_tmp; int ntmp, tmpcap, caller_tmpcap;   /* each generator has its own temporary roots */
+    struct AGen *live_prev, *live_next;       /* the generators not freed yet: what they hold is held */
 } AGen;
 static AGen *a_cur_gen = NULL;
 extern uintptr_t apsi_native_stack_floor;
 static const char *gen_name(AObj *o) { return ((AGen *)o)->fn ? ((AGen *)o)->fn->name : "task"; }
 #define GEN_STACK (512 * 1024)
 
-static void gen_mark(AGen *g) {
-    mark_obj((AObj *)g->fn); mark(g->args); mark(g->kw); mark(g->value); mark(g->exc); mark(g->ret); mark(g->thrown);
-    if (g->state == 1) {
-        for (AFrame *f = g->top; f; f = f->prev) { for (int i = 0; i < f->n; i++) mark(f->slots[i]); if (f == g->base) break; }
-        for (int i = 0; i < g->ntmp; i++) mark(g->tmp[i]);
-    }
-}
 static void gen_each(AGen *g, AVisit f) {    /* (gen_mark with a visitor: the incremental marking) */
     if (g->fn) f(a_obj(g->fn));
     f(g->args); f(g->kw); f(g->value); f(g->exc); f(g->ret); f(g->thrown);
@@ -2770,10 +2643,14 @@ static void gen_each(AGen *g, AVisit f) {    /* (gen_mark with a visitor: the in
 static void gen_callers_each(AVisit f) {
     for (AGen *g = a_cur_gen; g; g = g->outer) for (int i = 0; i < g->caller_ntmp; i++) f(g->caller_tmp[i]);
 }
-static void gen_mark_callers(void) {          /* the temporaries of everything waiting on a running generator */
-    for (AGen *g = a_cur_gen; g; g = g->outer) for (int i = 0; i < g->caller_ntmp; i++) mark(g->caller_tmp[i]);
+static AGen *gens_live = NULL;
+static void gens_each(AVisit f) {             /* what every live generator holds: its fields, its frames, its temporaries */
+    for (AGen *g = gens_live; g; g = g->live_next) gen_each(g, f);
 }
 static void gen_free(AGen *g) {
+    if (g->live_prev) g->live_prev->live_next = g->live_next; else if (gens_live == g) gens_live = g->live_next;
+    if (g->live_next) g->live_next->live_prev = g->live_prev;
+    g->live_prev = g->live_next = NULL;
     free(g->tmp); g->tmp = NULL; g->ntmp = g->tmpcap = 0;
 #ifdef _WIN32
     if (g->fiber) DeleteFiber(g->fiber);
@@ -2813,6 +2690,7 @@ static void gen_entry(void) { gen_run(gen_starting); }
 #endif
 AV a_gen_new(AFunc *fn, AFnCode body, int n, AV *args, ADict *kw) {
     AGen *g = (AGen *)a_alloc(sizeof(AGen), O_GEN);
+    g->live_prev = NULL; g->live_next = gens_live; if (gens_live) gens_live->live_prev = g; gens_live = g;
     g->fn = fn; g->body = body; g->args = A_NONE; g->kw = A_NONE; g->value = A_NONE; g->exc = A_NONE; g->ret = A_NONE; g->coro = 0;
     int sp = a_ntmp; A_PUSH(a_obj(g));
     g->args = a_tuple(n, args);
@@ -2957,7 +2835,7 @@ static A_CC AV m_gen_send(int n, AV *a, ADict *kw, AV s) { (void)kw; AV v; if (!
 enum { IT_SEQ = 1, IT_STR, IT_DICT, IT_RANGE, IT_INST, IT_ENUM, IT_ZIP, IT_MAP, IT_FILTER, IT_REV, IT_BYTES, IT_SMAP };
 static AV new_iter(int kind, AV src) {
     AIter *it = (AIter *)a_alloc(sizeof(AIter), O_ITER);
-    it->kind = kind; it->src = src; it->aux = A_NONE;
+    it->kind = kind; it->src = src; it->aux = A_NONE; a_own(src);
     return a_obj(it);
 }
 AV a_iter(AV o) {
@@ -3037,7 +2915,7 @@ int a_next(AV itv, AV *out) {
     case IT_ZIP: {
         AList *its = LIST(it->aux); AList *t = new_list(its->len, O_TUPLE); int sp = a_ntmp; A_PUSH(a_obj(t));
         for (int64_t i = 0; i < its->len; i++) t->v[i] = A_NONE;
-        for (int64_t i = 0; i < its->len; i++) if (!a_next(its->v[i], &t->v[i])) { a_ntmp = sp; return 0; }
+        for (int64_t i = 0; i < its->len; i++) { AV x_; if (!a_next(its->v[i], &x_)) { a_ntmp = sp; return 0; } a_put(&t->v[i], x_); }
         a_ntmp = sp; *out = a_obj(t); return 1;
     }
     case IT_MAP: { AV v; if (!a_next(it->aux, &v)) return 0; *out = a_call(it->src, 1, &v, NULL); return 1; }
@@ -3551,7 +3429,7 @@ AV a_call_x(AV f, int n, AV *args, ADict *kw) {
                 if (ok && d->icap == 8) {
                     for (int i = 0; i < 8; i++) c->tidx[i] = -1;
                     for (int64_t j = 0; j < d->nent; j++) {
-                        c->tmpl[j] = d->e[j].k.o;
+                        c->tmpl[j] = d->e[j].k.o; a_own(d->e[j].k);
                         uint64_t h = d->e[j].hash, perturb = h, p = DPROBE_FIRST(h, 7u);
                         while (c->tidx[p] != -1) DPROBE_NEXT(p, perturb, 7u);
                         c->tidx[p] = (int32_t)j;
@@ -3581,7 +3459,7 @@ AV a_call_x(AV f, int n, AV *args, ADict *kw) {
                         int32_t *ix = (int32_t *)malloc(sizeof(int32_t) * (size_t)icap);
                         if (e && ix) {
                             for (int64_t j = 0; j < d->nent; j++) {
-                                e[j].k = d->e[j].k; e[j].hash = d->e[j].hash; e[j].used = 0;
+                                e[j].k = d->e[j].k; e[j].hash = d->e[j].hash; e[j].used = 0; a_own(e[j].k);
                                 e[j].v.tw = A_RESERVED; e[j].v.i = 0;
                             }
                             for (int64_t q = 0; q < icap; q++) ix[q] = -1;
@@ -3836,7 +3714,7 @@ BA_READ(m_bytes_count) BA_READ(m_bytes_index) BA_MAKE(m_bytes_join) BA_MAKE(m_by
 BA_MAKE(m_bytes_upper) BA_MAKE(m_bytes_lower)
 static A_CC AV m_bytes_split_ba(int n, AV *a, ADict *kw, AV s) {
     AV r = m_bytes_split(n, a, kw, ba_bytes(s)); int sp = a_ntmp; A_PUSH(r);
-    for (int64_t i = 0; i < LIST(r)->len; i++) { AV a_wv_ = ba_from(LIST(r)->v[i]); A_WB(LIST(r), a_wv_); LIST(r)->v[i] = a_wv_; }
+    for (int64_t i = 0; i < LIST(r)->len; i++) { AV a_wv_ = ba_from(LIST(r)->v[i]); a_put(&LIST(r)->v[i], a_wv_); }
     a_ntmp = sp; return r;
 }
 static int ba_byte(AV v) {
@@ -4161,20 +4039,20 @@ static A_CC AV m_list_pop(int n, AV *a, ADict *kw, AV s) {
     (void)kw; AList *l = LIST(s);
     if (!l->len) a_error("IndexError", "pop from empty list");
     int64_t k = n ? norm_index(a[0], l->len) : l->len - 1;
-    AV v = l->v[k]; memmove(l->v + k, l->v + k + 1, sizeof(AV) * (size_t)(l->len - k - 1)); l->len--;
+    AV v = l->v[k]; memmove(l->v + k, l->v + k + 1, sizeof(AV) * (size_t)(l->len - k - 1)); l->len--; a_drop(v);
     return v;
 }
 static A_CC AV m_list_insert(int n, AV *a, ADict *kw, AV s) {
     (void)n; (void)kw; AList *l = LIST(s); int64_t k = a[0].i;
     if (k < 0) k += l->len; if (k < 0) k = 0; if (k > l->len) k = l->len;
-    a_list_append(l, A_NONE); memmove(l->v + k + 1, l->v + k, sizeof(AV) * (size_t)(l->len - k - 1)); A_WB(l, a[1]); l->v[k] = a[1];
+    a_list_append(l, A_NONE); memmove(l->v + k + 1, l->v + k, sizeof(AV) * (size_t)(l->len - k - 1)); a_own(a[1]); l->v[k] = a[1];
     return A_NONE;
 }
 static A_CC AV m_list_index(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; for (int64_t i = 0; i < LIST(s)->len; i++) if (a_eq(LIST(s)->v[i], a[0])) return a_int(i); { AV r = a_repr(a[0]); a_error("ValueError", "%s is not in list", STR(r)->s); } }
 static A_CC AV m_list_count(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; int64_t c = 0; for (int64_t i = 0; i < LIST(s)->len; i++) if (a_eq(LIST(s)->v[i], a[0])) c++; return a_int(c); }
-static A_CC AV m_list_remove(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AList *l = LIST(s); for (int64_t i = 0; i < l->len; i++) if (a_eq(l->v[i], a[0])) { memmove(l->v + i, l->v + i + 1, sizeof(AV) * (size_t)(l->len - i - 1)); l->len--; return A_NONE; } a_error("ValueError", "list.remove(x): x not in list"); }
+static A_CC AV m_list_remove(int n, AV *a, ADict *kw, AV s) { (void)n; (void)kw; AList *l = LIST(s); for (int64_t i = 0; i < l->len; i++) if (a_eq(l->v[i], a[0])) { AV g_ = l->v[i]; memmove(l->v + i, l->v + i + 1, sizeof(AV) * (size_t)(l->len - i - 1)); l->len--; a_drop(g_); return A_NONE; } a_error("ValueError", "list.remove(x): x not in list"); }
 static A_CC AV m_list_reverse(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; AList *l = LIST(s); for (int64_t i = 0, j = l->len - 1; i < j; i++, j--) { AV t = l->v[i]; l->v[i] = l->v[j]; l->v[j] = t; } return A_NONE; }
-static A_CC AV m_list_clear(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (a_is(s, O_LIST)) LIST(s)->len = 0; else { ADict *d = DICT(s); d->len = d->nent = 0; for (int64_t i = 0; i < d->icap; i++) d->idx[i] = -1; } return A_NONE; }
+static A_CC AV m_list_clear(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (a_is(s, O_LIST)) { int64_t n_ = LIST(s)->len; LIST(s)->len = 0; a_drop_n(LIST(s)->v, n_); } else { ADict *d = DICT(s); int64_t ne_ = d->nent; d->len = d->nent = 0; for (int64_t i = 0; i < d->icap; i++) d->idx[i] = -1; for (int64_t i = 0; i < ne_; i++) { if (d->e[i].used) { a_drop(d->e[i].k); a_drop(d->e[i].v); } else if ((uint8_t)d->e[i].v.tw == A_RESERVED) a_drop(d->e[i].k); } } return A_NONE; }
 static A_CC AV m_list_copy(int n, AV *a, ADict *kw, AV s) { (void)n; (void)a; (void)kw; if (a_is(s, O_LIST)) return a_list(LIST(s)->len, LIST(s)->v); AV r = s.o->kind == O_SET ? a_set() : a_dict(); ADict *d = DICT(s); for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) a_dict_set(DICT(r), d->e[i].k, d->e[i].v); return r; }
 
 /* sort: a stable merge sort on (key, value) */
@@ -4291,7 +4169,7 @@ static void sort_list(AList *l, AV key, int rev) {
     int sp = a_ntmp; A_PUSH(a_obj(l));
     AList *keys = new_list(n, O_LIST); A_PUSH(a_obj(keys));     /* keys survive the key calls */
     for (int64_t i = 0; i < n; i++) keys->v[i] = A_NONE;
-    for (int64_t i = 0; i < n; i++) { AV a_wv_ = key.t == T_NONE ? l->v[i] : a_call(key, 1, &l->v[i], NULL); A_WB(keys, a_wv_); keys->v[i] = a_wv_; }
+    for (int64_t i = 0; i < n; i++) { AV a_wv_ = key.t == T_NONE ? l->v[i] : a_call(key, 1, &l->v[i], NULL); a_put(&keys->v[i], a_wv_); }
     AV *tk = (AV *)xmalloc(sizeof(AV) * (size_t)(n ? n : 1)), *tv = (AV *)xmalloc(sizeof(AV) * (size_t)(n ? n : 1));
     AV sk = sort_keyfn; int sr = sort_rev; sort_keyfn = key; sort_rev = rev;
     int kind = typed_kind(keys->v, n);
@@ -4779,13 +4657,13 @@ static A_CC AV b_sum(int n, AV *a, ADict *kw, AV self) { if (n && a_is_tn(a[0]))
 }
 static A_CC AV b_sorted(int n, AV *a, ADict *kw, AV self) { (void)n; (void)self; AV l = collect(a[0]); sort_list(LIST(l), kwarg(kw, "key", A_NONE), a_truthy(kwarg(kw, "reverse", a_bool(0)))); return l; }
 static A_CC AV b_reversed(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; AV l = (a_is(a[0], O_LIST) || a_is(a[0], O_TUPLE)) ? a[0] : collect(a[0]); AV it = new_iter(IT_REV, l); ((AIter *)it.o)->pos = LIST(l)->len - 1; return it; }
-static A_CC AV b_enumerate(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV src = a_iter(a[0]); AV it = new_iter(IT_ENUM, a[0]); ((AIter *)it.o)->aux = src; AV st; ((AIter *)it.o)->pos = n > 1 ? a[1].i : (kw && a_dict_get(kw, a_str("start"), &st) && st.t == T_INT) ? st.i : 0; return it; }
-static A_CC AV b_zip(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AList *its = new_list(n, O_LIST); int sp = a_ntmp; A_PUSH(a_obj(its)); for (int i = 0; i < n; i++) its->v[i] = A_NONE; for (int i = 0; i < n; i++) { AV a_wv_ = a_iter(a[i]); A_WB(its, a_wv_); its->v[i] = a_wv_; } a_ntmp = sp; AV it = new_iter(IT_ZIP, A_NONE); ((AIter *)it.o)->aux = a_obj(its); return it; }
+static A_CC AV b_enumerate(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AV src = a_iter(a[0]); AV it = new_iter(IT_ENUM, a[0]); a_put(&((AIter *)it.o)->aux, src); AV st; ((AIter *)it.o)->pos = n > 1 ? a[1].i : (kw && a_dict_get(kw, a_str("start"), &st) && st.t == T_INT) ? st.i : 0; return it; }
+static A_CC AV b_zip(int n, AV *a, ADict *kw, AV self) { (void)kw; (void)self; AList *its = new_list(n, O_LIST); int sp = a_ntmp; A_PUSH(a_obj(its)); for (int i = 0; i < n; i++) its->v[i] = A_NONE; for (int i = 0; i < n; i++) { AV a_wv_ = a_iter(a[i]); a_put(&its->v[i], a_wv_); } a_ntmp = sp; AV it = new_iter(IT_ZIP, A_NONE); a_put(&((AIter *)it.o)->aux, a_obj(its)); return it; }
 static A_CC AV b_zip(int n, AV *a, ADict *kw, AV self);
 static A_CC AV b_map(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self;
-    if (n > 2) { int sp = a_ntmp; AV z = b_zip(n - 1, a + 1, NULL, A_NONE); A_PUSH(z); AV it = new_iter(IT_SMAP, a[0]); ((AIter *)it.o)->aux = z; a_ntmp = sp; return it; }
-    AV src = a_iter(a[1]); AV it = new_iter(IT_MAP, a[0]); ((AIter *)it.o)->aux = src; return it; }
-static A_CC AV b_filter(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; AV src = a_iter(a[1]); AV it = new_iter(IT_FILTER, a[0]); ((AIter *)it.o)->aux = src; return it; }
+    if (n > 2) { int sp = a_ntmp; AV z = b_zip(n - 1, a + 1, NULL, A_NONE); A_PUSH(z); AV it = new_iter(IT_SMAP, a[0]); a_put(&((AIter *)it.o)->aux, z); a_ntmp = sp; return it; }
+    AV src = a_iter(a[1]); AV it = new_iter(IT_MAP, a[0]); a_put(&((AIter *)it.o)->aux, src); return it; }
+static A_CC AV b_filter(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; AV src = a_iter(a[1]); AV it = new_iter(IT_FILTER, a[0]); a_put(&((AIter *)it.o)->aux, src); return it; }
 static A_CC AV b_any(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; int sp = a_ntmp; AV it = a_iter(a[0]), x; A_PUSH(it); while (a_next(it, &x)) if (a_truthy(x)) { a_ntmp = sp; return a_bool(1); } a_ntmp = sp; return a_bool(0); }
 static A_CC AV b_all(int n, AV *a, ADict *kw, AV self) { (void)n; (void)kw; (void)self; int sp = a_ntmp; AV it = a_iter(a[0]), x; A_PUSH(it); while (a_next(it, &x)) if (!a_truthy(x)) { a_ntmp = sp; return a_bool(0); } a_ntmp = sp; return a_bool(1); }
 #define U_ROUND_ID 15                                           /* U_ROUND in apsi_tensor.c */
@@ -5462,7 +5340,7 @@ static A_CC AV b_program_dir(int n, AV *a, ADict *kw, AV self) {      /* the fol
 static A_CC AV b_with_unit_of(int n, AV *a, ADict *kw, AV self) {      /* val with q's unit (the unit it shows, too) */
     (void)n; (void)kw; (void)self; if (n < 2 || !a_is(a[1], O_QTY)) return a[0];
     AQty *q = (AQty *)a[1].o; AV r = a_qty_make(qval(a[0]), q->dim);
-    if (a_is(r, O_QTY)) { ((AQty *)r.o)->dtext = q->dtext; ((AQty *)r.o)->dscale = q->dscale; }
+    if (a_is(r, O_QTY)) { if (((AQty *)r.o)->dtext) a_drop(a_obj(((AQty *)r.o)->dtext)); ((AQty *)r.o)->dtext = q->dtext; if (q->dtext) a_own(a_obj(q->dtext)); ((AQty *)r.o)->dscale = q->dscale; }
     return r;
 }
 static A_CC AV b_qty_dim(int n, AV *a, ADict *kw, AV self) {          /* val with the dimension of like (SI display) */
@@ -5845,20 +5723,20 @@ static inline int inst_put(ADict *d, AV key, AV v) {
     AStr *ks = (AStr *)key.o;
     ADEnt *e = d->e, *end = d->e + d->nent;
     uint64_t h = ks->hash;
-    A_WBD(d, v); A_WBD(d, key);
     for (ADEnt *q = e; q < end; q++)
         if (q->k.o == key.o && q->k.t == T_OBJ) {                    /* (the same text) */
-            if (q->used) { q->v = v; return 1; }
-            if ((uint8_t)q->v.tw == A_RESERVED) { q->v = v; q->used = 1; d->len++; return 1; }
+            if (q->used) { a_put(&q->v, v); return 1; }
+            if ((uint8_t)q->v.tw == A_RESERVED) { a_own(v); q->v = v; q->used = 1; d->len++; return 1; }
         }
     for (ADEnt *q = e; q < end; q++)
         if (q->hash == h && q->used && q->k.t == T_OBJ && q->k.o->kind == O_STR && ((AStr *)q->k.o)->len == ks->len &&
-                !memcmp(((AStr *)q->k.o)->s, ks->s, (size_t)ks->len)) { q->v = v; return 1; }
+                !memcmp(((AStr *)q->k.o)->s, ks->s, (size_t)ks->len)) { a_put(&q->v, v); return 1; }
     if (!ks->hash || d->nent + 1 > d->cap || (d->nent + 1) * 3 > d->icap * 2) return 0;
     uint64_t mask = (uint64_t)(d->icap - 1), perturb = h, p = DPROBE_FIRST(h, mask);
     while (d->idx[p] != -1) DPROBE_NEXT(p, perturb, mask);   /* (no tombstone reuse: as a_dict_set) */
     int64_t i = d->nent++;
     ADEnt *ne = &d->e[i];
+    a_own(key); a_own(v);
     ne->k = key; ne->v = v; ne->hash = h; ne->used = 1;
     d->idx[p] = (int32_t)i; d->len++;
     return 1;

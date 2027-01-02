@@ -4,6 +4,7 @@
   apsi bundle app.apsi --format tar          # app-1.0.0-linux-x86_64.tar.gz: the program, files it ships, README
   apsi bundle app.apsi --format zip --target x86_64-pc-windows-gnu    # a Windows .zip with app.exe
   apsi bundle app.apsi --format app --target x86_64-apple-darwin      # App.app for macOS, zipped
+  apsi bundle app.apsi --format sh           # app-1.0.0.sh: one script carrying the program (sh app-1.0.0.sh ARGS)
 
 The program is built with `apsi build --native` (one file, no Python inside), so an installer holds the program
 and nothing else: a console program is a few megabytes. --name, --version, --description, --maintainer go into
@@ -129,6 +130,42 @@ def make_zip(exe, out_dir, name, version, add=(), platform="windows-x86_64", app
     return path
 
 
+def make_sh(exe, out_dir, name, version, add=()):
+    """one shell script: it unpacks the .tar.gz after it into a folder kept per version and runs the program
+    there (`--install DIR` copies the files to DIR instead); as apsi/selfhost/pack.apsi make_sh"""
+    base = f"{name}-{version}"
+    prog = os.path.basename(exe)
+    entries = [(f"{base}/{prog}", open(exe, "rb").read(), 0o755)]
+    for rel, b in _files(exe, add):
+        entries.append((f"{base}/{rel}", b, 0o644))
+    payload = _tar_gz(entries)
+    head, skip = "", 0
+    for _ in range(4):
+        head = ("#!/bin/sh\n# " + base + ": a program built with Apsi, packed as one script (apsi bundle --format sh)\n"
+                "set -e\n" "SKIP=" + str(skip) + "\n"
+                "if [ \"$1\" = \"--install\" ]; then\n"
+                "  dest=\"${2:-.}\"; mkdir -p \"$dest\"\n"
+                "  tail -c +$SKIP \"$0\" | tar -xzf - -C \"$dest\"\n"
+                "  echo \"installed: $dest/" + base + "/" + prog + "\"; exit 0\n"
+                "fi\n"
+                "dir=\"${XDG_CACHE_HOME:-$HOME/.cache}/apsi-sh/" + base + "\"\n"
+                "if [ ! -x \"$dir/" + base + "/" + prog + "\" ]; then\n"
+                "  mkdir -p \"$dir\"\n"
+                "  tail -c +$SKIP \"$0\" | tar -xzf - -C \"$dir\"\n"
+                "fi\n"
+                "exec \"$dir/" + base + "/" + prog + "\" \"$@\"\n"
+                "exit 0\n")
+        want = len(head.encode()) + 1
+        if want == skip:
+            break
+        skip = want
+    path = os.path.join(out_dir, f"{base}.sh")
+    with open(path, "wb") as fh:
+        fh.write(head.encode() + payload)
+    os.chmod(path, 0o755)
+    return path
+
+
 def cmd_bundle(args):
     import shutil
     import tempfile
@@ -146,6 +183,8 @@ def cmd_bundle(args):
                             args.maintainer or "unknown <unknown@example.com>", args.add)
         elif fmt == "tar":
             path = make_tar(exe, out_dir, name, args.version, args.add)
+        elif fmt == "sh":
+            path = make_sh(exe, out_dir, name, args.version, args.add)
         elif fmt == "zip":
             path = make_zip(exe, out_dir, name, args.version, args.add,
                             platform="windows-x86_64" if exe.lower().endswith(".exe") else "x86_64")
@@ -158,9 +197,9 @@ def cmd_bundle(args):
 
 
 def register(sub):
-    p = sub.add_parser("bundle", help="a native program as a .deb, .tar.gz, Windows .zip or macOS .app")
+    p = sub.add_parser("bundle", help="a native program as a .deb, .tar.gz, Windows .zip, macOS .app or one .sh script")
     p.add_argument("file")
-    p.add_argument("--format", choices=["deb", "tar", "zip", "app"], default="tar")
+    p.add_argument("--format", choices=["deb", "tar", "zip", "app", "sh"], default="tar")
     p.add_argument("--target", help="a target triple (x86_64-pc-windows-gnu, x86_64-apple-darwin, ...)")
     p.add_argument("--name")
     p.add_argument("--version", default="1.0.0")

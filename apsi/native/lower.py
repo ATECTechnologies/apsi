@@ -19,6 +19,7 @@ Indexing (`c[i][j]`, `c[i][j] += …`), `len()` and loops behave the same on bot
 copy of the function that is compiled; the bytecode version keeps the original code.
 """
 import copy
+import os
 
 import numpy as np
 
@@ -583,8 +584,10 @@ def _par_ok(loop, ints, made_here):
         return False
     iv = loop.targets[0]
     body = loop.body
-    if not any(isinstance(n, (A.For, A.While)) for n in _walk_all(body)):
-        return False                                  # (too little work per iteration to share out)
+    # (a loop without an inner loop too: apsi_parallel runs the first chunks on this thread and wakes the others
+    # only when work is left after 30 us, so a short loop costs no thread wake-up)
+    if not any(isinstance(n, (A.For, A.While)) for n in _walk_all(body)) and os.environ.get("APSI_PAR_FLAT") == "0":
+        return False
     for n in _walk_all(body):
         if isinstance(n, (A.Return, A.Yield, A.YieldExpr, A.Try, A.Raise, A.FnDef, A.Lambda, A.Await, A.Global,
                           A.With, A.Assert)):

@@ -27,6 +27,8 @@ apsi_native fmt [--check] FILE|FOLDER    # apsi fmt's layout (apsi/fmt_text.py c
 apsi_native lsp                          # the language server for editors (stdio)
 apsi_native debug app.apsi               # s n o c, b [FILE:]LINE, p NAME, l, g, w, ls, q
 apsi_native eval "let x = 6; x * 7"      # the value of a last expression is printed
+apsi_native bundle app.apsi --format deb # an installable file: deb, tar, zip, app (with --exe), sh
+apsi_native iso build/ -o disk.iso       # an ISO 9660 image (--boot IMG: El Torito), iso --list DISK
 apsi_native repl                         # each entry is built and run
 apsi_native version
 ```

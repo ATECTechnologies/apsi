@@ -1004,6 +1004,14 @@ def _floor_pow2(sel):
         return None
     x, d = r.operands
     k = const_int(d)
+    if k is not None and 0 < k < (1 << 62) and _int_nonneg(x):
+        # a dividend that is never negative (a square, a counter from 0): the truncating remainder and quotient
+        # are already Python's, the correction is never taken
+        if b is r and isinstance(a, Instr) and a.opname == "add" and a.operands[0] is r and const_int(a.operands[1]) == k:
+            return r
+        if isinstance(b, Instr) and b.opname == "sdiv" and b.operands[0] is x and const_int(b.operands[1]) == k and \
+                isinstance(a, Instr) and a.opname == "sub" and a.operands[0] is b and const_int(a.operands[1]) == 1:
+            return b
     if k is None or k <= 1 or k >= (1 << 62) or k & (k - 1):
         return None
     if b is r and isinstance(a, Instr) and a.opname == "add" and a.operands[0] is r and const_int(a.operands[1]) == k:
@@ -1675,8 +1683,13 @@ def _int_nonneg(v, depth=0, seen=None):
         # leaves on overflow, so where the value is used it is exact)
         c = v.operands[0]
         n = getattr(getattr(c, "callee", None), "name", "") if isinstance(c, Instr) else ""
+        if n == "llvm.smul.with.overflow.i64" and c.operands[0] is c.operands[1]:
+            return True                               # (a square)
         if n in ("llvm.sadd.with.overflow.i64", "llvm.smul.with.overflow.i64"):
             return _int_nonneg(c.operands[0], depth + 1, seen) and _int_nonneg(c.operands[1], depth + 1, seen)
+    if v.opname in ("srem", "sdiv"):
+        k = const_int(v.operands[1])
+        return k is not None and 0 < sx(k, v.type.width) and _int_nonneg(v.operands[0], depth + 1, seen)
     if v.opname == "mul":
         return False                                  # (a plain mul may wrap)
     return False

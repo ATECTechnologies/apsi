@@ -1012,7 +1012,7 @@ static AV reshape(AV v, int nd, int64_t *sh) {
     /* a view on the same buffer, as NumPy's reshape */
     ATensor *o = (ATensor *)a_alloc(sizeof(ATensor), O_TENSOR);
     o->dt = a->dt; o->nd = (uint8_t)nd; o->dev = a->dev; o->n = a->n; o->p = a->p;
-    o->base = a->base ? a->base : (AObj *)a;
+    o->base = a->base ? a->base : (AObj *)a; a_own(a_obj(o->base));
     for (int i = 0; i < nd; i++) o->sh[i] = sh[i];
     return a_obj(o);
 }
@@ -1060,7 +1060,7 @@ static AV t_concat(AV items, int ax, int stack) {
     for (int64_t i = 0; i < l->len; i++) if (on_dev(l->v[i])) any = 1;
     if (!any) return t_concat_host(items, ax, stack);
     int sp = a_ntmp; AV hs = a_list(l->len, l->v); A_PUSH(hs);
-    for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = to_host(l->v[i]); A_WB(hs.o, a_wv_); ((AList *)hs.o)->v[i] = a_wv_; }
+    for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = to_host(l->v[i]); a_put(&((AList *)hs.o)->v[i], a_wv_); }
     AV r = t_concat_host(hs, ax, stack); A_PUSH(r); r = to_dev(r); a_ntmp = sp; return r;
 }
 static AV t_concat_host(AV items, int ax, int stack) {
@@ -1070,7 +1070,7 @@ static AV t_concat_host(AV items, int ax, int stack) {
     AList *ts = (AList *)a_list(l->len, l->v).o; A_PUSH(a_obj(ts));
     int dt = DT_BOOL;
     for (int64_t i = 0; i < l->len; i++) {
-        { AV a_wv_ = as_tensor(l->v[i]); A_WB(ts, a_wv_); ts->v[i] = a_wv_; }
+        { AV a_wv_ = as_tensor(l->v[i]); a_put(&ts->v[i], a_wv_); }
         int d = TT(ts->v[i])->dt;
         if (d == DT_F64 || (d == DT_F32 && dt != DT_F64)) dt = d; else if (d == DT_I64 && dt == DT_BOOL) dt = d;
     }
@@ -1213,7 +1213,7 @@ static AV host_index(AV index) {
         for (int64_t i = 0; i < l->len; i++) if (on_dev(l->v[i])) any = 1;
         if (!any) return index;
         AV out = a_tuple(l->len, l->v); int sp = a_ntmp; A_PUSH(out);
-        for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = to_host(l->v[i]); A_WB(out.o, a_wv_); ((AList *)out.o)->v[i] = a_wv_; }
+        for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = to_host(l->v[i]); a_put(&((AList *)out.o)->v[i], a_wv_); }
         a_ntmp = sp; return out;
     }
     return index;
@@ -1265,7 +1265,7 @@ static AV row_view(ATensor *a, AV index) {
     for (int k = 0; k < a->nd; k++) o->sh[k] = a->sh[k];
     o->sh[0] = hi - lo; o->n = (hi - lo) * row;
     o->p = (char *)a->p + (size_t)(lo * row) * (size_t)dt_size[a->dt];
-    o->base = a->base ? a->base : (AObj *)a;
+    o->base = a->base ? a->base : (AObj *)a; a_own(a_obj(o->base));
     return a_obj(o);
 }
 static AV t_getitem_host(AV v, AV index) {
@@ -1633,6 +1633,7 @@ static int64_t node_ids = 0;
 static AV node_new(AV val, int op, AV a, AV b, AV x) {
     ANode *n = (ANode *)a_alloc(sizeof(ANode), O_NODE);
     n->val = val; n->op = op; n->a = a; n->b = b; n->x = x; n->grad = A_NONE; n->id = ++node_ids; n->lvl = 0;
+    a_own(val); a_own(a); a_own(b); a_own(x);
     if (a.t == T_OBJ && a.o->kind == O_NODE && ((ANode *)a.o)->lvl > n->lvl) n->lvl = ((ANode *)a.o)->lvl;
     if (b.t == T_OBJ && b.o->kind == O_NODE && ((ANode *)b.o)->lvl > n->lvl) n->lvl = ((ANode *)b.o)->lvl;
     if (a.t == T_OBJ && a.o->kind == O_LIST)
@@ -1684,7 +1685,7 @@ static AV unbroadcast(AV g, AV like) {
 static void acc_grad(AV node, AV g) {
     if (!is_n(node)) return;
     ANode *n = ND(node);
-    if (n->grad.t == T_NONE) n->grad = g; else n->grad = gv_add(n->grad, g);
+    if (n->grad.t == T_NONE) a_put(&n->grad, g); else a_put(&n->grad, gv_add(n->grad, g));
 }
 /* every node out depends on, inputs before the nodes made from them (iterative: deep graphs do not overflow the stack) */
 static void collect_nodes(AV v, AList *out) {
@@ -1936,7 +1937,7 @@ static void backward(AV out) {
     collect_nodes(out, order);
     for (int64_t i = 0; i < order->len; i++) ND(order->v[i])->seen = 0;
     AV ov = deepval(ND(out)->val);
-    ND(out)->grad = is_t(ov) ? a_binop(OP_ADD, a_obj(t_like(TT(ov), TT(ov)->dt == DT_F32 ? DT_F32 : DT_F64)), a_float(1.0)) : a_float(1.0);
+    a_put(&ND(out)->grad, is_t(ov) ? a_binop(OP_ADD, a_obj(t_like(TT(ov), TT(ov)->dt == DT_F32 ? DT_F32 : DT_F64)), a_float(1.0)) : a_float(1.0));
     for (int64_t i = order->len - 1; i >= 0; i--) {
         ANode *n = ND(order->v[i]);
         if (n->grad.t != T_NONE && n->op != N_LEAF) backward_one(n);
@@ -2331,11 +2332,11 @@ static AV join(int n, AV *a, ADict *kw, int stack) {
     for (int64_t i = 0; i < l->len; i++) if (is_n(l->v[i])) { if (L >= 0 && lvl_of(l->v[i]) != L) mixed = 1; if (lvl_of(l->v[i]) > L) L = lvl_of(l->v[i]); }
     if (mixed) {
         AV lifted = a_list(l->len, l->v); A_PUSH(lifted);
-        for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = lift(l->v[i], L); A_WB(lifted.o, a_wv_); ((AList *)lifted.o)->v[i] = a_wv_; }
+        for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = lift(l->v[i], L); a_put(&((AList *)lifted.o)->v[i], a_wv_); }
         items = lifted; l = (AList *)items.o;
     }
     AV vals = a_list(l->len, l->v); A_PUSH(vals);
-    for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = val_of(l->v[i]); A_WB(vals.o, a_wv_); ((AList *)vals.o)->v[i] = a_wv_; }
+    for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = val_of(l->v[i]); a_put(&((AList *)vals.o)->v[i], a_wv_); }
     AV v = join(2, (AV[]){vals, a_int(axi)}, NULL, stack); A_PUSH(v);
     AV keep = a_list(l->len, l->v); A_PUSH(keep);
     AV r = node_new(v, stack ? N_STACK : N_CONCAT, keep, A_NONE, a_int(axi)); a_ntmp = sp; return r;
@@ -2668,7 +2669,7 @@ static AV wrap_tree(AV v, AList *leaves) {           /* every number and tensor 
     if (a_is(v, O_LIST) || a_is(v, O_TUPLE)) {
         AList *l = (AList *)v.o; AV out = a_obj(v.o->kind == O_LIST ? (AList *)a_list(l->len, l->v).o : (AList *)a_tuple(l->len, l->v).o);
         int sp = a_ntmp; A_PUSH(out);
-        for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = wrap_tree(l->v[i], leaves); A_WB(out.o, a_wv_); ((AList *)out.o)->v[i] = a_wv_; }
+        for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = wrap_tree(l->v[i], leaves); a_put(&((AList *)out.o)->v[i], a_wv_); }
         a_ntmp = sp; return out;
     }
     if (a_is(v, O_DICT)) {
@@ -2697,7 +2698,7 @@ static AV grads_tree(AV v) {                         /* the same structure, with
     if (a_is(v, O_LIST) || a_is(v, O_TUPLE)) {
         AList *l = (AList *)v.o; AV out = v.o->kind == O_LIST ? a_list(l->len, l->v) : a_tuple(l->len, l->v);
         int sp = a_ntmp; A_PUSH(out);
-        for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = grads_tree(l->v[i]); A_WB(out.o, a_wv_); ((AList *)out.o)->v[i] = a_wv_; }
+        for (int64_t i = 0; i < l->len; i++) { AV a_wv_ = grads_tree(l->v[i]); a_put(&((AList *)out.o)->v[i], a_wv_); }
         a_ntmp = sp; return out;
     }
     if (a_is(v, O_DICT)) {
@@ -2734,7 +2735,7 @@ static AV run_grad(AV f, AV wrt, int n, AV *a, ADict *kw, int with_value) {
     int my_level = ++grad_level;
     for (int64_t j = 0; j < nw; j++) {
         int dup = 0; for (int64_t k = 0; k < j; k++) dup |= idx[k] == idx[j];
-        if (!dup) ((AList *)args.o)->v[idx[j]] = wrap_tree(((AList *)args.o)->v[idx[j]], (AList *)leaves.o);
+        if (!dup) { AV w_ = wrap_tree(((AList *)args.o)->v[idx[j]], (AList *)leaves.o); a_put(&((AList *)args.o)->v[idx[j]], w_); }
     }
     for (int64_t i = 0; i < ((AList *)leaves.o)->len; i++) ND(((AList *)leaves.o)->v[i])->lvl = my_level;
     AV out = a_call(f, n, ((AList *)args.o)->v, kw); A_PUSH(out);
@@ -2792,7 +2793,7 @@ static AV tree_map_rec(AV f, int k, AV *trees) {
                             a_is(trees[j], O_LIST) || a_is(trees[j], O_TUPLE) ? "a list of another length" : "something that is not a list");
                 sub[j] = ((AList *)trees[j].o)->v[i];
             }
-            { AV a_wv_ = tree_map_rec(f, k, sub); A_WB(out.o, a_wv_); ((AList *)out.o)->v[i] = a_wv_; }
+            { AV a_wv_ = tree_map_rec(f, k, sub); a_put(&((AList *)out.o)->v[i], a_wv_); }
         }
         a_ntmp = sp; return out;
     }
@@ -3496,10 +3497,6 @@ ABuiltinFn a_tensor_builtin(const char *name, int override_only) {
     for (const TEnt *e = lib_globals; e->name; e++) if (!strcmp(e->name, name)) return e->fn;
     for (const TEnt *e = tensor_builtins; e->name; e++) if (!strcmp(e->name, name)) return e->fn;
     return NULL;
-}
-void a_tensor_mark(AObj *o) {
-    if (o->kind == O_TENSOR) { if (((ATensor *)o)->base) a_mark_value(a_obj(((ATensor *)o)->base)); return; }
-    if (o->kind == O_NODE) { ANode *n = (ANode *)o; a_mark_value(n->val); a_mark_value(n->a); a_mark_value(n->b); a_mark_value(n->x); a_mark_value(n->grad); }
 }
 void a_tensor_each(AObj *o, void (*f)(AV)) {       /* its references, for the incremental old-object marking */
     if (o->kind == O_TENSOR) { if (((ATensor *)o)->base) f(a_obj(((ATensor *)o)->base)); return; }

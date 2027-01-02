@@ -82,12 +82,25 @@ program's build compiles only the program.
 
 ### How values live
 
-Every value a function holds is kept in a slot of its frame, and frames are linked, so the collector can run at any
-safe point: on entry to a function and at the end of each loop iteration. It frees what nothing reaches any more,
-including tensor buffers and GPU memory. A variable captured by an inner function lives in a cell. A loop variable
-captured by a `fn(...) => ...` gets a fresh cell on each iteration, as in `apsi run`. Exceptions unwind frames and
-handlers together. Generators run on stacks of their own (fibers on Windows), and the collector sees their
-suspended frames.
+There is no garbage collector. Every object counts the references other objects hold to it (a list's items, a
+dict's keys and values, an object's fields, a cell, a bound method, an iterator's source ...): each store into one
+of them counts the new value and releases the old one. References from frames, globals and temporaries are not
+counted, so a function call or an assignment to a local costs nothing extra. An object whose count falls to 0 waits
+in a table; at the next safe point (on entry to a function and at the end of each loop iteration, when 4 MB have
+been allocated since the last one) it is freed unless a frame, a global, a temporary or a live generator holds it,
+and what it held is released in turn. The work is in proportion to what was freed and to the frames, never to the
+live heap: nothing walks all objects. Tensor buffers and GPU memory are freed the same way.
+
+Objects that refer to each other in a ring (a parent and its child pointing back) are not freed while the program
+runs; a program that builds many such rings and drops them should break them (set the back reference to `none`).
+
+A variable captured by an inner function lives in a cell. A loop variable captured by a `fn(...) => ...` gets a
+fresh cell on each iteration, as in `apsi run`. Exceptions unwind frames and handlers together. Generators run on
+stacks of their own (fibers on Windows); what a live generator's suspended frames hold stays held.
+
+`APSI_MEM_STATS=1` prints the passes and the objects freed at the end; `APSI_MEM_VERIFY=1` checks every count
+against the references really held at each safe point (slow: for finding a store the runtime does not count);
+`APSI_MEM_MB=N` sets the megabytes between two freeing passes.
 
 ### Tensors and the GPU
 

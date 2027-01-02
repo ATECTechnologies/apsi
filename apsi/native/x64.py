@@ -163,6 +163,50 @@ def _scalar_int(t):
     return (_is_int(t) and t.width <= 64) or _is_ptr(t)
 
 
+def _nonneg(v, depth=0):
+    """an i64 value known to be 0 or more: x * x (checked for overflow: used only where it did not overflow), a
+    zero extension, an unsigned shift right by 1 or more, `and` with a non-negative constant, a remainder of a
+    non-negative value, a small constant"""
+    if depth > 4:
+        return False
+    n = getattr(v, "opname", None)
+    if _tn(v) == "Constant":
+        c = getattr(v, "constant", None)
+        return isinstance(c, int) and 0 <= c < (1 << 62)
+    if n == "extractvalue" and list(v.indices) == [0]:
+        c = v.operands[0]
+        if getattr(c, "opname", None) == "call" and _tn(c.callee) == "Function" and \
+                c.callee.name.startswith("llvm.smul.with.overflow") and c.operands[0] is c.operands[1]:
+            return True
+        return False
+    if n == "mul" and v.operands[0] is v.operands[1] and "nsw" in (getattr(v, "flags", None) or ()):
+        return True
+    if n == "zext" or n == "lshr" and _tn(v.operands[1]) == "Constant" and (v.operands[1].constant or 0) > 0:
+        return True
+    if n == "and":
+        return any(_tn(x) == "Constant" and isinstance(x.constant, int) and 0 <= x.constant < (1 << 63) for x in v.operands)
+    if n in ("srem", "urem", "sdiv", "udiv"):
+        return n[0] == "u" or _nonneg(v.operands[0], depth + 1) and _nonneg(v.operands[1], depth + 1)
+    return False
+
+
+def _mul_small(a, r, t, c):
+    """r = r * c for a constant c (t: a register it may use): 2^k +- 1 as a shift and an add or a subtract (one
+    cycle each, beside the multiplier: a remainder by 3, 5, 7, 9, 15, 17 ... keeps the multiply port free)"""
+    k1, k2 = (c - 1).bit_length() - 1, (c + 1).bit_length() - 1
+    if c > 2 and (c - 1) & (c - 2) == 0 and k1 > 0:          # c = 2^k + 1
+        a.mov_rr(t, r)
+        a.shift_imm("shl", r, k1)
+        a.alu("add", r, t)
+    elif c > 2 and (c + 1) & c == 0 and k2 > 0:              # c = 2^k - 1
+        a.mov_rr(t, r)
+        a.shift_imm("shl", r, k2)
+        a.alu("sub", r, t)
+    else:
+        a.mov_imm(t, c)
+        a.imul(r, t)
+
+
 def _sdiv_magic(d):
     """(M, s) for signed 64-bit division by d > 2 (not a power of two): q = (hi(M * n) [+ n when M < 0]) >> s,
     plus 1 when n < 0 (Hacker's Delight, figure 10-1)"""
@@ -2553,6 +2597,7 @@ class FnGen:
             # by another constant: a multiply by its magic number and shifts (Hacker's Delight 10-1), no idiv
             # (tens of cycles): rounding toward zero as idiv does
             M, sh = _sdiv_magic(c)
+            nonneg = _nonneg(ins.operands[0])
             self.int_into(RCX, ins.operands[0])
             a.mov_imm(RAX, M)
             if a.pending is not None:
@@ -2562,14 +2607,14 @@ class FnGen:
                 a.alu("add", RDX, RCX)
             if sh:
                 a.shift_imm("sar", RDX, sh)
-            a.mov_rr(RAX, RCX)
-            a.shift_imm("shr", RAX, 63)
-            a.alu("add", RDX, RAX)                          # (+1 for a negative dividend)
+            if not nonneg:                                  # (a square, a remainder ...: never negative)
+                a.mov_rr(RAX, RCX)
+                a.shift_imm("shr", RAX, 63)
+                a.alu("add", RDX, RAX)                      # (+1 for a negative dividend)
             if op == "sdiv":
                 a.mov_rr(RAX, RDX)
             else:
-                a.mov_imm(RAX, c)
-                a.imul(RDX, RAX)
+                _mul_small(a, RDX, RAX, c)                  # q * c (c = 2^k +- 1: a shift and an add, no multiply)
                 a.mov_rr(RAX, RCX)
                 a.alu("sub", RAX, RDX)
             return self.put_int(ins)
@@ -2603,8 +2648,7 @@ class FnGen:
                 if sh > 1:
                     a.shift_imm("shr", RAX, sh - 1)
             if op == "urem":
-                a.mov_imm(RDX, c)
-                a.imul(RAX, RDX)
+                _mul_small(a, RAX, RDX, c)
                 a.mov_rr(RDX, RAX)
                 a.mov_rr(RAX, RCX)
                 a.alu("sub", RAX, RDX)

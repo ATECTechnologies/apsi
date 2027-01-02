@@ -89,7 +89,7 @@ let PY_NATIVE = {"asyncio": "asyncio", "math": "_py/math", "collections": "_py/c
                  "contextlib": "_py/contextlib", "hashlib": "_py/hashlib",
                  "subprocess": "_py/subprocess", "shutil": "_py/shutil", "glob": "_py/glob", "fnmatch": "_py/fnmatch",
                  "platform": "_py/platform", "shlex": "_py/shlex", "tempfile": "_py/tempfile", "uuid": "_py/uuid",
-                 "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge", "signal": "_py/signal", "zlib": "_py/zlib", "gzip": "_py/gzip", "atexit": "_py/atexit", "io": "_py/io", "base64": "_py/base64", "textwrap": "_py/textwrap", "csv": "_py/csv", "urllib": "_py/urllib", "urllib.parse": "_py/urllib_parse", "fractions": "_py/fractions"}
+                 "argparse": "_py/argparse", "pathlib": "_py/pathlib", "_bridge": "_py/_bridge", "signal": "_py/signal", "zlib": "_py/zlib", "gzip": "_py/gzip", "atexit": "_py/atexit", "io": "_py/io", "base64": "_py/base64", "textwrap": "_py/textwrap", "csv": "_py/csv", "urllib": "_py/urllib", "urllib.parse": "_py/urllib_parse", "fractions": "_py/fractions", "tarfile": "_py/tarfile", "zipfile": "_py/zipfile"}
 
 let FFI = {
     "f64": ["double", "a_c_f64({})", "a_float({})"], "f32": ["float", "(float)a_c_f64({})", "a_float({})"],
@@ -1618,9 +1618,9 @@ fn store(name, val):
     if w[0] == "local":
         emit(f"S[{w[1]}] = {val};")
     elif w[0] == "cell":
-        emit(f"((ACell *)S[{w[1]}].o)->v = {val};")
+        emit(f"a_put(&((ACell *)S[{w[1]}].o)->v, {val});")
     elif w[0] == "free":
-        emit(f"self->cells[{w[1]}]->v = {val};")
+        emit(f"a_put(&self->cells[{w[1]}]->v, {val});")
     elif w[0] == "global":
         emit(f"G[{w[1]}] = {val};")
     else:
@@ -1881,13 +1881,13 @@ fn make_function(node, params, body, expr_body, name):
     var i = 0
     for nm in scope["free"]:
         if nm in scope["snap"]:
-            emit(f"((AFunc *){t}.o)->cells[{i}] = a_cell({load(nm)});")
+            emit(f"a_fn_cell({t}, {i}, a_cell({load(nm)}));")
         else:
-            emit(f"((AFunc *){t}.o)->cells[{i}] = {cell_ref(nm)};")
+            emit(f"a_fn_cell({t}, {i}, {cell_ref(nm)});")
         i += 1
     i = 0
     for d in dvals:
-        emit(f"((AFunc *){t}.o)->defaults[{i}] = {d};")
+        emit(f"a_fn_default({t}, {i}, {d});")
         i += 1
     return t
 

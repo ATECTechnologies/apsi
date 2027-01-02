@@ -44,7 +44,10 @@ typedef enum {
     O_BIG                                                    /* an Int beyond 64 bits (apsi_dec.c) */
 } AKind;
 
-typedef struct AObj { struct AObj *gcnext; uint8_t kind, mark, pool, slab; } AObj;   /* pool: its size class (0: malloc'd); slab: carved from a block, never free()d */
+/* rc: how many references other objects hold to it (the stack, globals and temporaries are not counted: an object
+   at 0 is freed at the next safe point unless one of those holds it). pool: its size class (0: malloc'd); slab:
+   carved from a block, never free()d. gcnext: the next one in the free list of its class */
+typedef struct AObj { struct AObj *gcnext; uint8_t kind, mark, pool, slab; uint32_t rc; } AObj;
 
 typedef struct AStr { AObj h; int64_t len; int64_t nchars; uint64_t hash; int ascii; char s[]; } AStr;
 typedef struct AList { AObj h; int64_t len, cap; AV *v; } AList;           /* list and tuple */
@@ -152,15 +155,22 @@ extern int a_unpack_from_dict;
 A_CC int a_exc_matches_named(AV exc, AV cls, const char *name, int pos);
 extern A_LOCAL size_t a_allocated, a_threshold, a_dev_since, a_dev_limit;
 A_CC void a_gc_now(void);
-/* the write barrier: an old (marked) object given a young one is remembered, so the next minor collection sees it */
-A_CC void a_remember(AObj *o);
-A_CC void a_shade(AObj *o);
-extern A_LOCAL int a_major_on;
-#define A_WB(p, val) do { AObj *a_wbp_ = (AObj *)(p); AV a_wbv_ = (val); \
-    if (a_wbv_.t == T_OBJ && a_wbv_.o) { \
-        if ((a_wbp_->mark & 3) == 1 && !(a_wbv_.o->mark & 1)) a_remember(a_wbp_); \
-        if (a_major_on && !(a_wbv_.o->mark & 8)) a_shade(a_wbv_.o); } } while (0)
-#define A_WBD(d, val) A_WB((d)->owner ? (d)->owner : (AObj *)(d), val)     /* a dict: its object when it is one's fields */
+/* reference counts (no collector): a_put stores a value into an object's field, list item or dict entry (the
+   new value counted, the old one released); a_own counts a value put into fresh storage; a_drop releases one that
+   leaves an object. An object whose count falls to 0 waits in a table for the next safe point, where it is freed
+   unless a frame, a global or a temporary still holds it (its own references are released then, in turn). */
+A_CC void a_zct(AObj *o);
+static inline AObj *a_rc_of(AObj *o) {              /* an object's own fields' dict (x.__dict__) counts as the object */
+    if (o->kind == O_DICT && ((struct ADict *)o)->owner) return ((struct ADict *)o)->owner;
+    return o;
+}
+static inline void a_own(AV v) { if (v.t == T_OBJ && v.o) a_rc_of(v.o)->rc++; }
+static inline void a_drop(AV v) { if (v.t == T_OBJ && v.o) { AObj *o = a_rc_of(v.o); if (--o->rc == 0) a_zct(o); } }
+static inline void a_put(AV *slot, AV v) { a_own(v); AV old_ = *slot; *slot = v; a_drop(old_); }
+static inline void a_own_n(const AV *v, int64_t n) { for (int64_t i = 0; i < n; i++) a_own(v[i]); }
+static inline void a_drop_n(const AV *v, int64_t n) { for (int64_t i = 0; i < n; i++) a_drop(v[i]); }
+static inline void a_fn_cell(AV f, int i, ACell *c) { ((AFunc *)f.o)->cells[i] = c; a_own(a_obj(c)); }   /* (made once) */
+static inline void a_fn_default(AV f, int i, AV v) { ((AFunc *)f.o)->defaults[i] = v; a_own(v); }
 static inline void a_gc_safe(void) { if (a_allocated > a_threshold || a_dev_since > a_dev_limit) a_gc_now(); }   /* the safe-point check, inline */
 A_CC void a_gc_full(void);                       /* collect now (the card ran out of memory) */                      /* a safe point: collects when enough was allocated */
 A_CC void a_root(AV *slots, int n);             /* module globals */
@@ -235,7 +245,7 @@ A_CC void a_setitem_x(AV o, AV i, AV v);
 static inline void a_setitem(AV o, AV i, AV v) {          /* a list with a whole number: no call */
     if (o.t == T_OBJ && o.o->kind == O_LIST && i.t == T_INT) {
         AList *l = (AList *)o.o; int64_t k = i.i < 0 ? i.i + l->len : i.i;
-        if (k >= 0 && k < l->len) { A_WB(l, v); l->v[k] = v; return; }
+        if (k >= 0 && k < l->len) { a_put(&l->v[k], v); return; }
     }
     a_setitem_x(o, i, v);
 }
@@ -291,8 +301,8 @@ static inline void a_setattrk(AV o, AV key, AV v) {   /* o.key = v: the place th
         if (ic->c == (void *)s->cls && ic->k == (void *)key.o && ic->i < d->nent) {
             ADEnt *e = &d->e[ic->i];
             if (e->k.t == T_OBJ && e->k.o == key.o) {
-                if (e->used) { A_WBD(d, v); e->v = v; return; }
-                if ((uint8_t)e->v.tw == A_RESERVED) { A_WBD(d, v); e->v = v; e->used = 1; d->len++; return; }
+                if (e->used) { a_put(&e->v, v); return; }
+                if ((uint8_t)e->v.tw == A_RESERVED) { a_own(v); e->v = v; e->used = 1; d->len++; return; }
             }
         }
     }
@@ -312,8 +322,8 @@ static inline void a_setattrk_at(AV o, AV key, AV v, int pos) {   /* o.key = v a
             if (i < d->nent) {
                 ADEnt *e = &d->e[i];
                 if (e->k.t == key.t && e->k.i == key.i) {
-                    if (e->used) { A_WBD(d, v); e->v = v; return; }
-                    if ((uint8_t)e->v.tw == A_RESERVED) { A_WBD(d, v); e->v = v; e->used = 1; d->len++; return; }
+                    if (e->used) { a_put(&e->v, v); return; }
+                    if ((uint8_t)e->v.tw == A_RESERVED) { a_own(v); e->v = v; e->used = 1; d->len++; return; }
                 }
             }
         }
@@ -328,7 +338,6 @@ A_CC AV a_gundef(const char *name);
 A_CC AV a_fmt_spec(AV v, AV spec);
 /* tensors and differentiation (apsi_tensor.c) */
 A_CC void a_note_alloc(size_t bytes);
-A_CC void a_mark_value(AV v);
 A_CC AV a_tensor_binop(int op, AV a, AV b);
 A_CC AV a_tensor_neg(AV a);
 A_CC AV a_tensor_binop_into(int op, AV a, AV b);
@@ -344,7 +353,6 @@ A_CC int a_tensor_eq(AV a, AV b);
 A_CC double a_tensor_float(AV v);
 A_CC AV a_tensor_attr(AV v, const char *name);
 A_CC ABuiltinFn a_tensor_builtin(const char *name, int override_only);
-A_CC void a_tensor_mark(AObj *o);
 A_CC void a_tensor_free(AObj *o);
 A_CC void a_tensor_init(void);
 static inline int a_is_tn(AV v) { return v.t == T_OBJ && (v.o->kind == O_TENSOR || v.o->kind == O_NODE); }
@@ -468,8 +476,8 @@ static inline void a_setattrk_atp(const AV *op, const AV *kp, const AV *vp, int 
             if (i < d->nent) {
                 ADEnt *e = &d->e[i];
                 if (e->k.i == kp->i && e->k.t == kp->t) {
-                    if (e->used) { A_WBD(d, *vp); e->v = *vp; return; }
-                    if ((uint8_t)e->v.tw == A_RESERVED) { A_WBD(d, *vp); e->v = *vp; e->used = 1; d->len++; return; }
+                    if (e->used) { a_put(&e->v, *vp); return; }
+                    if ((uint8_t)e->v.tw == A_RESERVED) { a_own(*vp); e->v = *vp; e->used = 1; d->len++; return; }
                 }
             }
         }

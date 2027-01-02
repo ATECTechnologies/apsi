@@ -120,7 +120,7 @@ class _Input:
 
 class Popen:
     # a program running beside this one (its standard output read through a pipe, its standard error this
-    # program's): poll() / wait() / communicate(); at most 8 at a time in a native program
+    # program's): poll() / wait() / communicate(); at most 64 at a time in a native program
     fn __init__(self, args, stdin=none, stdout=none, stderr=none, text=false, shell=false, cwd=none, env=none,
                  universal_newlines=false, bufsize=-1, encoding=none, errors=none, **kw):
         self.args = args
