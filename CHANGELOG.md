@@ -27,8 +27,8 @@
 - `apsi_native build --target macos`: x86-64 Mach-O programs (ANX's Mach-O linker, converted) with no Python.
   Built here; not run on a Mac yet.
 - ANX x64: `x % c` and `x // c` of a value that is never negative (a square, a counter from 0) skip Python's sign
-  correction; a multiply by 2^k +- 1 is a shift and an add. tri(200000000): 0.161 s before the first change, 0.159 s
-  after, on the same loaded machine (not an idle measurement).
+  correction; a multiply by 2^k +- 1 is a shift and an add. tri(200000000), the builds before and after run in turn on
+  the same loaded 2-core machine (load 3.2): 0.30-0.33 s before, 0.16 s after (not an idle measurement).
 - **Machine code in `apsi_native`, no Python**: `apsi_plan` (tools/native_anx.py --only plan) is the planner of
   `apsi build --native` (the new apsi/aot/plan_gen.py, which cgen.py and selfhost.py now use too) with the native
   compiler and ANX x64, converted to Apsi over small stand-ins (apsi/aot/native_plan/stubs: no ctypes, NumPy or
