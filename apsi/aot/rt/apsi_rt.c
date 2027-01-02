@@ -146,7 +146,7 @@ static void free_obj(AObj *o) {
     if ((AObj *)off_str == o) off_str = NULL;           /* the remembered place belonged to this string */
     if (mem_verify > 0) vs_del(o);
     switch (o->kind) {
-    case O_LIST: case O_TUPLE: free(((AList *)o)->v); break;
+    case O_LIST: case O_TUPLE: if (((AList *)o)->v != (AV *)((AList *)o + 1)) free(((AList *)o)->v); break;
     case O_DICT: case O_SET: { ADict *d = (ADict *)o; if (d->e != d->ie) free(d->e); if (d->idx != d->iidx) free(d->idx); break; }
     case O_INST: {                                     /* the fields' dict made inside it: its tables */
         ADict *d = ((AInst *)o)->attrs;
@@ -234,9 +234,16 @@ static void roots_each(AVisit f) {
     gen_callers_each(f);
     gens_each(f);
 }
-static long mem_passes; static double mem_total, mem_max; static long mem_freed;
+static long mem_passes; static double mem_total, mem_max; static long mem_freed, mem_kind[32];
 static double mem_now_s(void);
-static void mem_report(void) { fprintf(stderr, "[apsi mem] %ld passes, %ld objects freed, %.1f ms in all, longest %.2f ms\n", mem_passes, mem_freed, mem_total * 1e3, mem_max * 1e3); }
+static void mem_report(void) {
+    fprintf(stderr, "[apsi mem] %ld passes, %ld objects freed, %.1f ms in all, longest %.2f ms\n", mem_passes, mem_freed, mem_total * 1e3, mem_max * 1e3);
+    static const char *kn[] = {"?", "str", "list", "tuple", "dict", "set", "function", "class", "object", "bound method", "range",
+        "iterator", "cell", "builtin", "slice", "quantity", "generator", "tensor", "node", "bytes", "complex", "ctensor", "bytearray", "decimal", "big int"};
+    fprintf(stderr, "[apsi mem] freed by kind:");
+    for (int k = 0; k < 32; k++) if (mem_kind[k]) fprintf(stderr, " %s %ld", k < 25 ? kn[k] : "?", mem_kind[k]);
+    fprintf(stderr, "\n");
+}
 static void mem_check(void);
 static void release(AV v) { a_drop(v); }
 static void a_reclaim(void) {
@@ -250,6 +257,7 @@ static void a_reclaim(void) {
         if (o->rc == 0 && !(o->mark & M_ROOT)) {
             if (o->kind == O_DICT && ((ADict *)o)->owner) { zct[i] = NULL; o->mark &= (uint8_t)~M_ZCT; continue; }   /* (an object's own fields: it) */
             each_child(o, release);
+            if (mem_stats) mem_kind[o->kind & 31]++;
             free_obj(o); zct[i] = NULL; mem_freed++;
         }
     }
@@ -448,12 +456,23 @@ AV a_list(int64_t n, AV *items) {
     return a_obj(l);
 }
 AV a_tuple(int64_t n, AV *items) {
+    if (n > 0 && n <= 16) {                     /* a small tuple's items inside it: one allocation, not two */
+        AList *l = (AList *)a_alloc_z(sizeof(AList) + sizeof(AV) * (size_t)n, O_TUPLE, sizeof(AList));
+        l->len = l->cap = n; l->v = (AV *)(l + 1);
+        memcpy(l->v, items, sizeof(AV) * (size_t)n); a_own_n(items, n);
+        return a_obj(l);
+    }
     AList *l = new_list(n, O_TUPLE);
     if (n) { memcpy(l->v, items, sizeof(AV) * (size_t)n); a_own_n(items, n); }
     return a_obj(l);
 }
 void a_list_append(AList *l, AV v) {
-    if (l->len == l->cap) { l->cap *= 2; l->v = (AV *)xrealloc(l->v, sizeof(AV) * (size_t)l->cap); a_allocated += sizeof(AV) * (size_t)l->len; }
+    if (l->len == l->cap) {
+        if (l->v == (AV *)(l + 1)) {            /* (a tuple's inline items, grown by code that builds one) */
+            AV *nv = (AV *)xmalloc(sizeof(AV) * (size_t)(l->cap * 2 + 4)); memcpy(nv, l->v, sizeof(AV) * (size_t)l->len);
+            l->cap = l->cap * 2 + 4; l->v = nv; a_allocated += sizeof(AV) * (size_t)l->cap;
+        } else { l->cap *= 2; l->v = (AV *)xrealloc(l->v, sizeof(AV) * (size_t)l->cap); a_allocated += sizeof(AV) * (size_t)l->len; }
+    }
     a_own(v);
     l->v[l->len++] = v;
 }
@@ -2472,6 +2491,7 @@ AV a_getitem_x(AV o, AV i) {
         AStr *s = STR(o);
         if (a_is(i, O_SLICE)) {
             int64_t a, b, st; slice_bounds((ASlice *)i.o, s->len, &a, &b, &st);
+            if (st == 1) return a_bytes(s->s + a, b > a ? b - a : 0);     /* (a run of bytes: one copy) */
             SB sb = {0};
             for (int64_t k = a; st > 0 ? k < b : k > b; k += st) sb_put(&sb, s->s + k, 1);
             AV r = a_bytes(sb.p ? sb.p : "", sb.n); free(sb.p); return r;
@@ -2946,28 +2966,37 @@ void a_unpack(AV v, int n, AV *out) {
 }
 
 /* =================================================================== attributes and calls */
-/* names looked up by C code (class_lookup, descriptors): one string object each, made once */
-static AV intern_tab[2048]; static int intern_n = 0, intern_rooted = 0;
+/* names looked up by C code (class_lookup, descriptors): one string object each, made once and kept (owned: a
+   count that never drops), in a table that grows; a literal's address remembers its string */
+static AObj **intern_tab = NULL; static size_t intern_cap = 0, intern_n = 0;
 static AV a_intern_slow(const char *name);
-static int intern_tabled;
 static AV a_intern(const char *name) {         /* the same literal again: found by its address (then checked) */
-    static struct { const char *p; AV v; } memo[64];
-    unsigned k = (unsigned)(((uintptr_t)name >> 3) & 63);
-    if (memo[k].p == name && memo[k].v.t == T_OBJ && !strcmp(STR(memo[k].v)->s, name)) return memo[k].v;
+    static struct { const char *p; AObj *v; } memo[1024];
+    unsigned k = (unsigned)(((uintptr_t)name >> 3) * 0x9e3779b97f4a7c15ull >> 54);
+    if (memo[k].p == name && !strcmp(((AStr *)memo[k].v)->s, name)) return a_obj(memo[k].v);
     AV v = a_intern_slow(name);
-    if (intern_tabled) { memo[k].p = name; memo[k].v = v; }      /* only strings in the table: they stay alive */
+    memo[k].p = name; memo[k].v = v.o;
     return v;
 }
 static AV a_intern_slow(const char *name) {
     size_t len = strlen(name); uint64_t h = 1469598103934665603ULL; for (size_t i = 0; i < len; i++) h = (h ^ (unsigned char)name[i]) * 1099511628211ULL;
-    if (!intern_rooted) { for (int i = 0; i < 2048; i++) intern_tab[i] = A_NONE; a_root(intern_tab, 2048); intern_rooted = 1; }
-    size_t p = h & 2047;
-    for (int tries = 0; tries < 2048; tries++, p = (p + 1) & 2047) {
-        AV v = intern_tab[p];
-        if (v.t == T_NONE) { if (intern_n > 1500) { intern_tabled = 0; return a_str(name); } AV s = a_strn(name, (int64_t)len); intern_tab[p] = s; intern_n++; intern_tabled = 1; return s; }
-        if ((size_t)STR(v)->len == len && !memcmp(STR(v)->s, name, len)) { intern_tabled = 1; return v; }
+    if ((intern_n + 1) * 2 > intern_cap) {
+        size_t oc = intern_cap; AObj **old = intern_tab;
+        intern_cap = oc ? oc * 2 : 4096; intern_tab = (AObj **)calloc(intern_cap, sizeof(AObj *));
+        for (size_t i = 0; i < oc; i++) if (old[i]) {
+            AStr *t = (AStr *)old[i]; uint64_t g = 1469598103934665603ULL;
+            for (int64_t j = 0; j < t->len; j++) g = (g ^ (unsigned char)t->s[j]) * 1099511628211ULL;
+            size_t q = g & (intern_cap - 1); while (intern_tab[q]) q = (q + 1) & (intern_cap - 1);
+            intern_tab[q] = old[i];
+        }
+        free(old);
     }
-    intern_tabled = 0; return a_str(name);
+    size_t p = h & (intern_cap - 1);
+    for (;; p = (p + 1) & (intern_cap - 1)) {
+        AStr *t = (AStr *)intern_tab[p];
+        if (!t) { AV s = a_strn(name, (int64_t)len); a_own(s); intern_tab[p] = s.o; intern_n++; return s; }
+        if ((size_t)t->len == len && !memcmp(t->s, name, len)) return a_obj(&t->h);
+    }
 }
 static AV class_lookup(AClass *c, const char *name) {
     AV k = a_intern(name), v;
@@ -3001,12 +3030,13 @@ static int class_has_descr(AClass *c) {                        /* any property /
 static A_CC AV b_str_maketrans(int n, AV *a, ADict *kw, AV self);
 static A_CC AV b_dict_fromkeys(int n, AV *a, ADict *kw, AV self);
 AV a_getattr(AV o, const char *name) {
-    if (a_is(o, O_INST) && !strcmp(name, "__class__")) return a_obj(((AInst *)o.o)->cls);
-    if (a_is(o, O_INST) && !strcmp(name, "__dict__") && class_lookup(((AInst *)o.o)->cls, "__dict__").t == 255)
+    int dunder = name[0] == '_' && name[1] == '_';       /* (the special names below all start with __) */
+    if (dunder && a_is(o, O_INST) && !strcmp(name, "__class__")) return a_obj(((AInst *)o.o)->cls);
+    if (dunder && a_is(o, O_INST) && !strcmp(name, "__dict__") && class_lookup(((AInst *)o.o)->cls, "__dict__").t == 255)
         return a_obj(((AInst *)o.o)->attrs);          /* the object's own attributes, live (as Python's) */
-    if (a_is(o, O_CLASS) && !strcmp(name, "__dict__")) return a_obj(((AClass *)o.o)->attrs);
+    if (dunder && a_is(o, O_CLASS) && !strcmp(name, "__dict__")) return a_obj(((AClass *)o.o)->attrs);
     if (a_is(o, O_BUILTIN) && !strcmp(((ABuiltin *)o.o)->name, "bytes") && !strcmp(name, "fromhex")) return a_builtin("fromhex", b_bytes_fromhex, A_NONE);
-    if (a_is(o, O_STR) && !strcmp(name, "__name__")) return o;          /* type(x).__name__: type() gives the name */
+    if (dunder && a_is(o, O_STR) && !strcmp(name, "__name__")) return o;          /* type(x).__name__: type() gives the name */
     if (a_is(o, O_BUILTIN) && strcmp(name, "__name__")) {
         const char *bn = ((ABuiltin *)o.o)->name;
         if (!strcmp(bn, "int") && !strcmp(name, "from_bytes")) return a_builtin("from_bytes", b_int_from_bytes, A_NONE);
@@ -3016,7 +3046,7 @@ AV a_getattr(AV o, const char *name) {
         if (!strcmp(bn, "str") || !strcmp(bn, "list") || !strcmp(bn, "dict") || !strcmp(bn, "set") || !strcmp(bn, "bytes") || !strcmp(bn, "tuple") || !strcmp(bn, "int") || !strcmp(bn, "float"))
             return a_builtin(name, b_unbound, a_str(name));
     }
-    if (!strcmp(name, "__name__") && (a_is(o, O_FUNC) || a_is(o, O_BUILTIN) || a_is(o, O_BOUND))) {
+    if (dunder && !strcmp(name, "__name__") && (a_is(o, O_FUNC) || a_is(o, O_BUILTIN) || a_is(o, O_BOUND))) {
         AV f = a_is(o, O_BOUND) ? ((ABound *)o.o)->fn : o;
         if (a_is(f, O_FUNC)) return a_str(((AFunc *)f.o)->name);
         if (a_is(f, O_BUILTIN)) return a_str(((ABuiltin *)f.o)->name);
@@ -3383,7 +3413,9 @@ AV a_call_x(AV f, int n, AV *args, ADict *kw) {
     case O_FUNC: { AFunc *fn = (AFunc *)f.o; return fn->code(fn, n, args, kw); }
     case O_BUILTIN: {
         ABuiltin *b = (ABuiltin *)f.o;
-        if ((n >= 1 && (a_is(args[0], O_QTY) || a_is(args[0], O_LIST))) || (n >= 2 && a_is(args[1], O_QTY))) { AV r = qty_builtin(b, n, args, kw); if (r.t != T_NONE) return r; }
+        /* (a list only matters when it holds quantities: stack / concat / tensor of them) */
+        if ((n >= 1 && (a_is(args[0], O_QTY) || (a_is(args[0], O_LIST) && LIST(args[0])->len && a_is(LIST(args[0])->v[0], O_QTY)))) ||
+            (n >= 2 && a_is(args[1], O_QTY))) { AV r = qty_builtin(b, n, args, kw); if (r.t != T_NONE) return r; }
         if (n >= 1 && a_is(args[0], O_DEC) && a_dec_wants(b->name, n, args)) return a_dec_builtin(b->name, n, args);
         if (n >= 1 && a_is(args[0], O_BIG)) {
             const char *bn = b->name;
@@ -5823,7 +5855,18 @@ AV a_module(const char *name, int n, const char **names, AV *vals) {
 
 void a_module_fill(AV m, int n, const char **names, AV *vals) {   /* the names bound so far (unbound: left out) */
     if (!a_is(m, O_INST)) return;
-    for (int i = 0; i < n; i++) if ((uint8_t)vals[i].tw != 255) a_dict_set(((AInst *)m.o)->attrs, a_intern(names[i]), vals[i]);
+    /* the names' interned strings, made once per import statement (its names array is its own static one): an
+       import inside a function runs at every call */
+    static struct { const char **names; AV *keys; } mf_keys[512];
+    size_t slot = (size_t)(((uintptr_t)names >> 4) * 0x9e3779b97f4a7c15ull >> 55);
+    AV *keys = NULL;
+    if (mf_keys[slot].names == names) keys = mf_keys[slot].keys;
+    else if (n > 0) {
+        keys = (AV *)xmalloc(sizeof(AV) * (size_t)n);
+        for (int i = 0; i < n; i++) keys[i] = a_intern(names[i]);      /* (interned strings live as long as the program) */
+        free(mf_keys[slot].keys); mf_keys[slot].names = names; mf_keys[slot].keys = keys;
+    }
+    for (int i = 0; i < n; i++) if ((uint8_t)vals[i].tw != 255) a_dict_set(((AInst *)m.o)->attrs, keys[i], vals[i]);
 }
 
 /* ---- match statements */

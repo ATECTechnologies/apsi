@@ -27,8 +27,18 @@
 - `apsi_native build --target macos`: x86-64 Mach-O programs (ANX's Mach-O linker, converted) with no Python.
   Built here; not run on a Mac yet.
 - ANX x64: `x % c` and `x // c` of a value that is never negative (a square, a counter from 0) skip Python's sign
-  correction; a multiply by 2^k +- 1 is a shift and an add. tri(200000000), the builds before and after run in turn on
-  the same loaded 2-core machine (load 3.2): 0.30-0.33 s before, 0.16 s after (not an idle measurement).
+  correction; a multiply by 2^k +- 1 is a shift and an add. tri(200000000) on the idle 2-core test machine, the builds
+  before and after run in turn: 0.169 s before, 0.081 s after (both cores; 0.160 s on one core).
+- Compiling C with apsi_native (the object is the same bytes as the Python ANX makes): a small program's C
+  (apsi_rt.h and 117 lines) takes 3.77 billion instructions instead of 4.38 (valgrind, counted, the same on any
+  load): static functions of the headers are parsed only if something names them; the regular-expression cache
+  finds a pattern by its hash in one probe; the names C code looks up are interned in a table that grows (past
+  1,500 names each lookup made a new string); an import inside a function interns its names once; a call of a
+  built-in with a list no longer goes through the quantity checks unless the list holds quantities; small
+  tuples keep their items inside them (one allocation); `frozenset()` is one object, as in Python; re's Pattern
+  remembers the length of the last text; a slice of bytes with step 1 is one copy (it went byte by byte: 18% of
+  a whole `apsi_native build`, in the linker reading objects). A whole `apsi_native build` of that program:
+  6.11 billion instructions instead of 7.86. APSI_MEM_STATS=1 also prints the objects freed by kind.
 - **Machine code in `apsi_native`, no Python**: `apsi_plan` (tools/native_anx.py --only plan) is the planner of
   `apsi build --native` (the new apsi/aot/plan_gen.py, which cgen.py and selfhost.py now use too) with the native
   compiler and ANX x64, converted to Apsi over small stand-ins (apsi/aot/native_plan/stubs: no ctypes, NumPy or

@@ -23,7 +23,14 @@ class _FrozenSet:
     fn issuperset(self, o) = all([x in self.s for x in o])
     fn __repr__(self) = "frozenset()" if len(self.s) == 0 else "frozenset(" + repr(self.s) + ")"
     fn __str__(self) = self.__repr__()
-fn frozenset(xs=[]):
+let _NO_ITEMS = []
+var _EMPTY_FROZEN = none                         # frozenset(): one object, as Python's (it never changes)
+fn frozenset(xs=_NO_ITEMS):
+    if xs is _NO_ITEMS:
+        if _EMPTY_FROZEN is none:
+            _EMPTY_FROZEN = _FrozenSet()
+            __setraw(_EMPTY_FROZEN, "s", set())
+        return _EMPTY_FROZEN
     var f = _FrozenSet()
     __setraw(f, "s", set(xs))
     return f

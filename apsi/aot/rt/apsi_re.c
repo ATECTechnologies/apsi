@@ -425,8 +425,8 @@ static int rx_run(RxCtx *cx, RxProg *p, int pc, int pos, int *endpos) {
 }
 
 /* ------------------------------------------------------------------------------------------- the cache and __re */
-typedef struct { char *pat; int flags; RxProg *prog; } RxCache;
-static RxCache rx_cache[64]; static int rx_ncache = 0, rx_next = 0;
+typedef struct { char *pat; int64_t len; uint64_t h; int flags; RxProg *prog; } RxCache;
+static RxCache rx_cache[256];                             /* by the pattern's hash: one probe */
 static uint32_t *rx_decode(const char *s, int64_t len, int *n) {
     uint32_t *o = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(len + 1)); int k = 0; const unsigned char *p = (const unsigned char *)s, *e = p + len;
     while (p < e) {
@@ -439,7 +439,12 @@ static uint32_t *rx_decode(const char *s, int64_t len, int *n) {
     *n = k; return o;
 }
 static RxProg *rx_compile(const char *pat, int64_t plen, int flags) {
-    for (int i = 0; i < rx_ncache; i++) if (rx_cache[i].flags == flags && !strcmp(rx_cache[i].pat, pat)) return rx_cache[i].prog;
+    /* compiled patterns kept by a hash of the text (a compiler calls re.match thousands of times) */
+    uint64_t h = 1469598103934665603ull;
+    for (int64_t i = 0; i < plen; i++) h = (h ^ (unsigned char)pat[i]) * 1099511628211ull;
+    h ^= (uint64_t)(unsigned)flags * 0x9e3779b97f4a7c15ull;
+    RxCache *ce = &rx_cache[h & 255];
+    if (ce->pat && ce->h == h && ce->len == plen && ce->flags == flags && !memcmp(ce->pat, pat, (size_t)plen)) return ce->prog;
     RxParse ps; memset(&ps, 0, sizeof ps); int n; uint32_t *cp = rx_decode(pat, plen, &n);
     ps.p = cp; ps.n = n; ps.flags = flags; ps.prog = rx_new_prog();
     RxNode *root = rx_alt(&ps);
@@ -463,9 +468,9 @@ static RxProg *rx_compile(const char *pat, int64_t plen, int flags) {
     /* look-behind bodies must have one width */
     rx_free_node(root); free(cp);
     for (int i = 0; i < p->nsub; i++) if (!p->subahead[i] && p->sublen[i] < 0) { rx_prog_free(p, 1); a_error("ValueError", "re.error: look-behind requires fixed-width pattern"); }
-    if (rx_ncache == 64) { free(rx_cache[rx_next].pat); rx_prog_free(rx_cache[rx_next].prog, 1); } else rx_ncache++;
-    int slot = rx_ncache == 64 ? rx_next : rx_ncache - 1; if (rx_ncache == 64) rx_next = (rx_next + 1) % 64;
-    rx_cache[slot].pat = strdup(pat); rx_cache[slot].flags = flags; rx_cache[slot].prog = p;
+    if (ce->pat) { free(ce->pat); rx_prog_free(ce->prog, 1); }        /* (another pattern with the same slot) */
+    ce->pat = (char *)malloc((size_t)plen + 1); memcpy(ce->pat, pat, (size_t)plen); ce->pat[plen] = 0;
+    ce->len = plen; ce->h = h; ce->flags = flags; ce->prog = p;
     return p;
 }
 /* __re(op, pattern, flags, text, pos, endpos)

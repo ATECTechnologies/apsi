@@ -30,7 +30,7 @@ class Obj:
     """a variable or function"""
     __slots__ = ("name", "ty", "local", "static", "extern", "init", "is_def", "body", "params", "locals",
                  "inline", "noreturn", "returns_twice", "str_data", "used", "align", "va_obj", "tok", "tls", "rip",
-                 "shared")
+                 "shared", "lazy")
 
     def __init__(self, name, ty, local=False):
         self.name, self.ty, self.local = name, ty, local
@@ -48,6 +48,7 @@ class Obj:
         self.align = ty.align if ty is not None else 1
         self.va_obj = None
         self.tok = None
+        self.lazy = None                                     # (a static function's body tokens, parsed when used)
 
 
 class Init:
@@ -162,6 +163,8 @@ class Parser:
         self.brk = self.cont = None
         self.labels = None
         self.sw = None
+        self.lazy_fns = []
+        self.lazy_ok = True
         T = tgt
         self.t_void, self.t_bool, self.t_char = T.make("void"), T.make("bool", True), T.make("char", T.char_unsigned)
         self.t_int, self.t_uint, self.t_long = T.make("int"), T.make("int", True), T.make("long")
@@ -729,6 +732,10 @@ class Parser:
                 if not self.accept(","):
                     self.expect(";")
                     break
+        self.lazy_bodies()
+        for fn in self.lazy_fns:                             # (never named: no body, never written)
+            if fn.lazy is not None:
+                fn.is_def = False
         return self.globals
 
     def find_global(self, name):
@@ -757,6 +764,44 @@ class Parser:
         if not self.at("{"):
             return "decl"
         fn.is_def = True
+        if fn.static and self.fn is None and not fn.used and self.lazy_ok and \
+                not (st & {"used", "constructor", "destructor", "noinline", "weak"}):
+            # a static function (the headers' inline helpers: hundreds, a few used) is parsed only if something
+            # names it: its tokens are kept and parsed at the end of the file (program()), as here
+            start, depth = self.pos, 0
+            while True:
+                t = self.next()
+                if t[0] == "eof":
+                    raise CError("'{' is not closed", fn.tok)
+                if t[0] == "punct":
+                    if t[1] == "{":
+                        depth += 1
+                    elif t[1] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+            fn.lazy = self.toks[start:self.pos]
+            self.lazy_fns.append(fn)
+            return "body"
+        self.fn_body(fn, ty, name)
+        return "body"
+
+    def lazy_bodies(self):
+        """the bodies of the static functions something names (names found in them can ask for more)"""
+        k = 0
+        while k < len(self.lazy_fns):
+            fn = self.lazy_fns[k]
+            k += 1
+            if fn.lazy is None or not fn.used:
+                continue
+            toks, pos = self.toks, self.pos
+            self.toks, self.pos = fn.lazy + [("eof", "", "?", 0, frozenset(), True)], 0
+            fn.lazy = None
+            self.fn_body(fn, fn.ty, fn.name)
+            self.toks, self.pos = toks, pos
+            k = 0                                            # (it may have named one passed over)
+
+    def fn_body(self, fn, ty, name):
         self.fn = fn
         fn.locals = []
         self.labels = {}
@@ -775,7 +820,6 @@ class Parser:
         fn.body = self.compound(new_scope=False)
         self.pop()
         self.fn = None
-        return "body"
 
     def global_var(self, ty, name, st, attrs):
         o = self.find_global(name)

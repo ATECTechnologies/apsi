@@ -101,11 +101,21 @@ class Pattern:
         let info = __re("info", pattern, flags)
         self.groups = info[0]
         self.groupindex = info[1]
+        self._ls = none                         # (the last text and its length: a lexer matches one text often)
+        self._ln = 0
     fn _run(self, op, string, pos=0, endpos=none, adv=false):
         let r = __re(op, self.pattern, self.flags, string, pos, endpos, adv)
         if r == none:
             return none
-        return Match(self, string, r, pos, __re("len", self.pattern, self.flags, string) if endpos == none else endpos)
+        var n = endpos
+        if endpos == none:
+            if self._ls is string:
+                n = self._ln
+            else:
+                n = __re("len", self.pattern, self.flags, string)
+                self._ls = string
+                self._ln = n
+        return Match(self, string, r, pos, n)
     fn search(self, string, pos=0, endpos=none) = self._run("search", string, pos, endpos)
     fn match(self, string, pos=0, endpos=none) = self._run("match", string, pos, endpos)
     fn fullmatch(self, string, pos=0, endpos=none):
