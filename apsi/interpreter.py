@@ -253,6 +253,7 @@ def _no_attr(obj, name, msg=None, names=None):
             names = []
     err = RuntimeErr((msg or f"{type_name(obj)} has no attribute '{name}'") + did_you_mean(name, names))
     err.focus = "." + name
+    err.kind = "AttributeError"
     return err
 
 
@@ -345,9 +346,19 @@ class _Coroutine:
                 from_loop.put(("value", r))
 
 
+_SHOWN_KINDS = ("ZeroDivisionError", "IndexError", "KeyError", "TypeError", "AttributeError", "ValueError",
+                "RecursionError", "OverflowError", "NameError", "LookupError", "UnicodeDecodeError",
+                "UnicodeEncodeError", "StopIteration", "NotImplementedError", "FileNotFoundError", "IsADirectoryError",
+                "NotADirectoryError", "FileExistsError", "TimeoutError", "ConnectionError", "ConnectionRefusedError",
+                "ConnectionResetError", "OSError", "EOFError", "MemoryError", "ImportError", "ModuleNotFoundError")
+
+
 def wrap_python_error(e):
     err = _wrap_python_error(e)
     err.original = e                     # `except ValueError` still recognises the error after wrapping
+    k = type(e).__name__
+    if type(err) is RuntimeErr and k in _SHOWN_KINDS:
+        err.kind = k                     # the report names the kind a program catches: IndexError, not RuntimeError
     return err
 
 
@@ -389,7 +400,7 @@ def _wrap_python_error(e):
             return err
         if "unhashable type: 'numpy.ndarray'" in msg:      # a list of whole numbers as an index is read as a tensor
             msg = msg.replace("'numpy.ndarray'", "'list'")
-        err = RuntimeErr(f"type error: {msg}" + _type_hint(msg))
+        err = RuntimeErr(msg + _type_hint(msg))
         if "has no len()" in msg:
             err.focus = "len("
         elif "item assignment" in msg:
@@ -429,6 +440,8 @@ def _wrap_python_error(e):
             except Exception:                                 # noqa: BLE001 - the plain text still helps
                 parts.append(str(x))
         return RuntimeErr(f"a module this program uses has {len(e.errors)} error(s):\n" + "\n".join(parts))
+    if type(e).__name__ in _SHOWN_KINDS:
+        return RuntimeErr(msg)                     # the kind goes in front (wrap_python_error)
     return RuntimeErr(f"{type(e).__name__}: {msg}")
 
 

@@ -93,7 +93,7 @@ def test_default_is_the_own_runtime():
         r = run(d, "app.apsi", APSI_BUILD_WAIT="600")
         host = run(d, "app.apsi", mode="python")
         assert (r.returncode, r.stdout, r.stderr) == (host.returncode, host.stdout, host.stderr)
-        assert "app.apsi:3:9: RuntimeError: division by zero" in r.stderr
+        assert "app.apsi:3:9: ZeroDivisionError: division by zero" in r.stderr
     finally:
         shutil.rmtree(d, ignore_errors=True)
 

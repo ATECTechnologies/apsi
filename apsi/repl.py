@@ -396,7 +396,7 @@ class Repl:
             for x in e.errors:
                 self.error(x.format(src, filename))
         except RecursionError:
-            self.error("RuntimeError: maximum recursion depth exceeded")
+            self.error("RecursionError: maximum recursion depth exceeded")
         except KeyboardInterrupt:
             self.print(self.style.warn("KeyboardInterrupt"))
         except SystemExit as e:

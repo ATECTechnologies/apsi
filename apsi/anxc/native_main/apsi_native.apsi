@@ -261,13 +261,52 @@ fn runtime(aot, cache, target):
         if not os.path.isfile(o):
             jobs.append([s, o, [rt, os.path.dirname(s)], true, target])
         objs.append(o)
+    let lock = os.path.join(dir, ".building")
+    while len(jobs) > 0:
+        if wait_for_builder(dir):                          # another apsi_native built it meanwhile
+            jobs = [j for j in jobs if not os.path.isfile(j[1])]
+            continue
+        try:
+            os.mkdir(lock)                                 # only one process gets it
+            break
+        except OSError:
+            continue
     if len(jobs) > 0:
         let t0 = time.time()
         sys.stderr.write(f"  runtime: {len(jobs)} files (built once) ...\n")
         jobs = sorted(jobs, key=fn(j) => -os.path.getsize(j[0]))      # (the biggest first)
-        cc_jobs(jobs)
+        try:
+            cc_jobs(jobs)
+        finally:
+            try:
+                os.rmdir(lock)
+            except OSError:
+                pass
         sys.stderr.write(f"  runtime: {time.time() - t0:.1f} s\n")
     return objs
+
+fn wait_for_builder(dir):
+    # runs started side by side build the runtime once: the others wait for the first (its lock folder, younger
+    # than 30 minutes) instead of each compiling every file (the memory of several such builds runs out)
+    let lock = os.path.join(dir, ".building")
+    var said = false
+    while os.path.isdir(lock):
+        var age = 0.0
+        try:
+            age = time.time() - os.path.getmtime(lock)
+        except OSError:
+            return true
+        if age > 1800:
+            try:
+                os.rmdir(lock)                                  # left by a build that was stopped
+            except OSError:
+                pass
+            return false
+        if not said:
+            sys.stderr.write("  runtime: another build is compiling it; waiting ...\n")
+            said = true
+        time.sleep(0.5)
+    return said
 
 fn split_c(c, parts, target):
     # as apsi/aot/build.split_c: [declarations + the arrays + main, functions ..., functions ...] that compile one

@@ -39,6 +39,15 @@ run unchanged. Every change, with its measurements: [CHANGELOG.md](../CHANGELOG.
   member; `apsi guide --json` gives the same as data (keywords, built-ins with signatures, modules with members,
   commands, error kinds) for an AI assistant or an editor; `apsi guide --topic units` prints one part.
 - `apsi doc` now also knows the modules written in Apsi itself: `apsi doc llm`, `apsi doc llm.create`.
+- `apsi check` also warns about code that runs but is very likely wrong (W101–W111: code that never runs, a typed
+  function that can end without a return, a loop that never ends, "a" + 1, s.strip() with the result thrown away,
+  `x is 1`, a dict key written twice, x = x, an `except:` that drops every error). The editor shows them too;
+  `--strict` makes them fail the check; `# apsi: allow W103` or APSI_ALLOW=W103 turns one off.
+- An error report names its real kind, the one `except` catches: `IndexError: index out of range ...`,
+  `ZeroDivisionError: division by zero`, `ValueError: speed must be positive` (it said `RuntimeError: ...` and
+  `RuntimeError: ValueError: ...`), the same on every engine.
+- Runs started side by side share one runtime build instead of each compiling the runtime (which used all the
+  memory on small machines).
 - `case Point(x, y):` matches structs (it matched Python classes only), and alternatives that bind the same name
   (`case Circle(r) | Point(r, 0.0):`) work.
 

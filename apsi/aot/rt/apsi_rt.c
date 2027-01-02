@@ -1027,7 +1027,7 @@ static const char *friendly_text(const char *cls, const char *m, char *buf, size
         }
         if (strstr(m, "has no len()")) snprintf(focus, fn, "len(");
         else if (strstr(m, "item assignment")) snprintf(focus, fn, "[");
-        snprintf(buf, n, "type error: %s%s", m, type_hint(m));
+        snprintf(buf, n, "%s%s", m, type_hint(m));
         return buf;
     }
     if (!strcmp(cls, "ValueError")) {
@@ -1056,6 +1056,18 @@ static const char *friendly_text(const char *cls, const char *m, char *buf, size
     if (!strcmp(cls, "RecursionError") || (!strcmp(cls, "RuntimeError") && !strcmp(m, "maximum recursion depth exceeded")))
         return "maximum recursion depth exceeded";
     return NULL;
+}
+/* The kind named in an error report: the kind a program catches (IndexError, KeyError, ...), as apsi run shows it
+   (_SHOWN_KINDS in interpreter.py); any other kind is reported as RuntimeError. */
+static const char *shown_kind(AInst *s) {
+    static const char *kinds[] = {"ZeroDivisionError", "IndexError", "KeyError", "TypeError", "AttributeError", "ValueError",
+        "RecursionError", "OverflowError", "NameError", "LookupError", "UnicodeDecodeError", "UnicodeEncodeError",
+        "StopIteration", "NotImplementedError", "FileNotFoundError", "IsADirectoryError", "NotADirectoryError",
+        "FileExistsError", "TimeoutError", "ConnectionError", "ConnectionRefusedError", "ConnectionResetError", "OSError",
+        "EOFError", "MemoryError", "ImportError", "ModuleNotFoundError"};
+    if (!s || a_pymode) return "RuntimeError";
+    for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) if (!strcmp(s->cls->name->s, kinds[i])) return kinds[i];
+    return "RuntimeError";
 }
 static const char *const err_hints[][2] = {   /* as errors.ERROR_HINTS */
     {"No such file or directory", "the file or folder does not exist; a relative path starts from the program's folder, and exists(path) checks first"},
@@ -1161,7 +1173,9 @@ _Noreturn void a_raise(AV exc) {
         else if (s && !strcmp(s->cls->name->s, "AssertionError") && !a_pymode)          /* as apsi run */
             fprintf(stderr, "%s:%d:%d: AssertionError: %s\n", file, line, col, STR(msg)->s);
         else if (exc_reports_kind(s)) fprintf(stderr, "%s:%d:%d: %s: %s\n", file, line, col, s->cls->name->s, STR(msg)->s);
-        else if (shown) fprintf(stderr, "%s:%d:%d: RuntimeError: %s\n", file, line, col, shown);
+        else if (shown) fprintf(stderr, "%s:%d:%d: %s: %s\n", file, line, col,
+                                !a_pymode && !strcmp(shown, "maximum recursion depth exceeded") ? "RecursionError" : shown_kind(s), shown);
+        else if (s && shown_kind(s)[0] != 'R') fprintf(stderr, "%s:%d:%d: %s: %s\n", file, line, col, s->cls->name->s, STR(msg)->s);
         else fprintf(stderr, "%s:%d:%d: RuntimeError: %s: %s\n", file, line, col, s ? s->cls->name->s : "Exception", STR(msg)->s);
         print_line_of(src, line, col);
         print_trace(at);

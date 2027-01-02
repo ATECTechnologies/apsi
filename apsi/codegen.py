@@ -2327,6 +2327,7 @@ class Compiled:
             raise
         except RecursionError:
             err = RuntimeErr("maximum recursion depth exceeded")
+            err.kind = "RecursionError"
             self._locate(err, sys.exc_info()[2])
             raise err from None
         except Exception as e:

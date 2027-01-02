@@ -61,6 +61,14 @@ def _red(s):
     return f"\x1b[31m{head}\x1b[0m{nl}{rest}"
 
 
+def _yellow(s):
+    _red("")                                                  # (decides _COLOR)
+    if not _COLOR:
+        return s
+    head, nl, rest = s.partition("\n")
+    return f"\x1b[33m{head}\x1b[0m{nl}{rest}"
+
+
 def _report(err, source, filename):
     if isinstance(err, CheckFailed):
         for e in err.errors:
@@ -293,13 +301,15 @@ def _run_aot(args):
         # cores); this run answers at once on the Python host and the build goes on in the background
         os.makedirs(out_dir, exist_ok=True)
         lock = os.path.join(out_dir, "building")
-        try:
-            fresh = time.time() - os.path.getmtime(lock) < 900
-        except OSError:
-            fresh = False
+        rt_lock = os.path.join(os.path.dirname(out_dir), "runtime-building")   # one runtime build on the machine:
+        try:                                                               # runs of other programs meanwhile
+            fresh = any(time.time() - os.path.getmtime(f) < 900 for f in (lock, rt_lock) if os.path.exists(f))
+        except OSError:                                                    # start none (each would compile
+            fresh = False                                                  # the whole runtime and the memory)
         if not fresh:
-            with open(lock, "w", encoding="utf-8") as fh:
-                fh.write(str(os.getpid()))
+            for f in (lock, rt_lock):
+                with open(f, "w", encoding="utf-8") as fh:
+                    fh.write(str(os.getpid()))
             try:
                 _spawn(["_aot_build", entry, exe, str(perms)])
             except OSError:
@@ -553,7 +563,7 @@ def _aot_build(argv):
         _publish(quick, exe)
         return _aot_full([entry, exe, str(perms)])
     finally:
-        for f in (lock, quick):
+        for f in (lock, quick, os.path.join(os.path.dirname(out_dir), "runtime-building")):
             try:
                 os.remove(f)
             except OSError:
@@ -793,6 +803,8 @@ def cmd_check(args):
         return 2
     if getattr(args, "json", False):
         return _check_json(files)
+    from .lint import lint
+    nwarn = 0
     for f in files:
         src = _read(f)
         try:
@@ -802,17 +814,24 @@ def cmd_check(args):
             _report(e, src, f)
             status = 1
             continue
+        warns = [] if getattr(args, "no_warn", False) else lint(prog, src)
+        for w in warns:
+            print(_yellow(w.format(src, f)), file=sys.stderr)
+        nwarn += len(warns)
         if errs:
             _report(CheckFailed(errs), src, f)
             status = 1
         elif not args.quiet:
-            print(f"✓ {f}: no errors")
+            print(f"✓ {f}: no errors" + (f", {len(warns)} warning{'s' if len(warns) != 1 else ''}" if warns else ""))
+        if warns and getattr(args, "strict", False):
+            status = 1
         if not args.quiet:
             from .perfhints import lines_for
             for ln in lines_for(f, src):
                 print(ln)
     if args.quiet and status == 0:
-        print(f"✓ {len(files)} file{'s' if len(files) != 1 else ''}: no errors")
+        print(f"✓ {len(files)} file{'s' if len(files) != 1 else ''}: no errors" +
+              (f", {nwarn} warning{'s' if nwarn != 1 else ''}" if nwarn else ""))
     return status
 
 
@@ -844,14 +863,24 @@ def _check_json(files):
     out, status = [], 0
     for f in files:
         src = _read(f)
+        from .lint import lint
+        warns = []
         try:
-            errs = Checker(Interpreter(), os.path.dirname(os.path.abspath(f))).check(parse(src))
+            prog = parse(src)
+            errs = Checker(Interpreter(), os.path.dirname(os.path.abspath(f))).check(prog)
+            warns = lint(prog, src)
         except ApsiError as e:
             errs = [e]
-        out += [_diagnostic(e, src, f) for e in errs]
+        out += [dict(_diagnostic(e, src, f), severity="error") for e in errs]
+        for w in warns:
+            d = dict(_diagnostic(w, src, f), severity="warning", code=w.code)
+            d["message"] = w.msg.rsplit(" [", 1)[0]
+            out.append(d)
         if errs:
             status = 1
-    print(_json.dumps({"files": len(files), "errors": len(out), "diagnostics": out}, ensure_ascii=False, indent=1))
+    nerr = sum(1 for d in out if d["severity"] == "error")
+    print(_json.dumps({"files": len(files), "errors": nerr, "warnings": len(out) - nerr, "diagnostics": out},
+                      ensure_ascii=False, indent=1))
     return status
 
 
@@ -1444,6 +1473,8 @@ def _parser(light=False):
     p.add_argument("-q", "--quiet", action="store_true", help="print only errors and a summary")
     p.add_argument("--json", action="store_true", help="the diagnostics as JSON (editors, CI, AI tools): file, "
                                                        "line, column, kind, message, the line, hint, suggestion")
+    p.add_argument("--no-warn", action="store_true", help="errors only, no warnings (apsi guide: the W codes)")
+    p.add_argument("--strict", action="store_true", help="warnings fail the check too (exit status 1)")
     p.set_defaults(fn=cmd_check)
 
     p = sub.add_parser("test", help="run test blocks in files or folders")

@@ -166,8 +166,15 @@ RuntimeError NotImplementedError AssertionError StopIteration OSError FileNotFou
 TimeoutError OverflowError RecursionError, and Apsi's UnitError ShapeError.
 
 The checker (`apsi check FILE`) reports before the run: unknown names (with "did you mean"), wrong argument
-counts and names, unit and shape mismatches, types against annotations, assignments to constants, unreachable
-code. A run's error shows the file, line and column, the source line with a caret, and the calls that led there.
+counts and names, unit and shape mismatches, types against annotations, assignments to constants. It also warns
+(W codes; `# apsi: allow W103` on a line turns one off): code that never runs (W101), a typed function that can end
+without a return (W102), a loop that never ends (W103), operations that always fail such as "a" + 1 (W104), results
+thrown away such as s.strip() alone (W106), `x is 1` (W107), a dict key written twice (W108), x = x (W109), an
+`except:` that drops every error (W111). `apsi check --json` gives errors and warnings as data.
+
+A run's error names its kind (IndexError, KeyError, TypeError, ZeroDivisionError, AttributeError, ValueError ...,
+the kind `except` catches) and shows the file, line and column, the source line with a caret, the calls that led
+there, and a hint.
 """
 
 TOPICS["modules"] = r"""

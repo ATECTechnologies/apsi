@@ -30,4 +30,4 @@ def test_errors_as_data(tmp_path):
 def test_clean_file(tmp_path):
     p = tmp_path / "ok.apsi"
     p.write_text("print(1 + 2)\n")
-    assert _check(p) == (0, {"files": 1, "errors": 0, "diagnostics": []})
+    assert _check(p) == (0, {"files": 1, "errors": 0, "warnings": 0, "diagnostics": []})

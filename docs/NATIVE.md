@@ -276,7 +276,7 @@ same words, and the calls it was in (repeated calls folded). A misspelt attribut
 (`Str has no attribute 'uper' (did you mean 'upper'?)`), and so does a misspelt module name at build time:
 
 ```
-app.apsi:12:15: RuntimeError: index out of range for this List (positions start at 0; [-1] is the last element; len() gives the size)
+app.apsi:12:15: IndexError: index out of range for this List (positions start at 0; [-1] is the last element; len() gives the size)
         let y = xs[5]
                   ^
   in step()

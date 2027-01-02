@@ -33,7 +33,7 @@ class ApsiError(Exception):
                         out = f"{filename}:{self.line}:{col}: {self.kind}: {self.msg}"
                 out += f"\n    {src}\n    " + " " * max(col - 1, 0) + "^"
         out += _format_trace(self.trace)
-        hint = error_hint(f"{self.kind}: {self.msg}") if self.kind in ("RuntimeError", "RecursionError") else ""
+        hint = error_hint(f"{self.kind}: {self.msg}") if type(self) is RuntimeErr else ""
         if hint:
             out += f"\n  hint: {hint}"
         return out

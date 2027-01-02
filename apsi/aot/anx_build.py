@@ -276,19 +276,66 @@ def prune_cache(cache_root, keep_runtimes=4, max_bytes=2 << 30):
             pass
 
 
+class _FileLock:
+    """One process at a time (builds started side by side share one runtime build instead of each compiling it)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.fh = None
+
+    def __enter__(self):
+        self.fh = open(self.path, "a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.fh.seek(0)
+                while True:
+                    try:
+                        msvcrt.locking(self.fh.fileno(), msvcrt.LK_LOCK, 1)
+                        break
+                    except OSError:                     # LK_LOCK gives up after 10 s: keep waiting
+                        continue
+            else:
+                import fcntl
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            pass                                        # no locking here: build anyway (the writes are atomic)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.fh.seek(0)
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+        except (ImportError, OSError):
+            pass
+        self.fh.close()
+        return False
+
+
 def runtime_objects(cache_root, report=None):
-    """the runtime compiled by ANX once (side by side, one process per file) and kept by its sources and ANX's"""
+    """the runtime compiled by ANX once (side by side, one process per file) and kept by its sources and ANX's;
+    builds that start at the same time wait for the first one instead of compiling the runtime again"""
     outs, todo = _runtime_plan(cache_root)
     if not todo and report is not None:
         report.append((f"runtime ({len(outs)} objects, ANX)", "from the cache", 0.0))
     if todo:
-        if report is not None:
-            report.append(("runtime (ANX, once)", "building", 0.0))
-        try:
-            _compile_many(todo, quick=True)
-        except AnxUnsupported as e:
-            raise AnxUnsupported(f"the runtime does not compile with ANX yet: {e}")
-        prune_cache(cache_root)
+        with _FileLock(os.path.join(os.path.dirname(outs[0]), ".building")):
+            outs, todo = _runtime_plan(cache_root)          # another process may have built it meanwhile
+            if todo:
+                if report is not None:
+                    report.append(("runtime (ANX, once)", "building", 0.0))
+                try:
+                    _compile_many(todo, quick=True)
+                except AnxUnsupported as e:
+                    raise AnxUnsupported(f"the runtime does not compile with ANX yet: {e}")
+                prune_cache(cache_root)
+            elif report is not None:
+                report.append((f"runtime ({len(outs)} objects, ANX)", "from the cache", 0.0))
     return outs
 
 

@@ -17,6 +17,7 @@ from .lexer import KEYWORDS
 from .units import dim_name, UNITS, DIM_NAMES
 
 SEVERITY_ERROR = 1
+SEVERITY_WARNING = 2
 
 
 def _uri_to_path(uri):
@@ -190,6 +191,13 @@ class Server:
             doc.checker = ch
             for e in errs:
                 diags.append(self._diag(e, doc.text))
+            from .lint import lint
+            for w in lint(doc.prog, doc.text):
+                d = self._diag(w, doc.text)
+                d["severity"] = SEVERITY_WARNING
+                d["code"] = w.code
+                d["message"] = w.msg.rsplit(" [", 1)[0]
+                diags.append(d)
         except ApsiError as e:
             diags.append(self._diag(e, doc.text))
         self.notify("textDocument/publishDiagnostics", {"uri": uri, "diagnostics": diags})
