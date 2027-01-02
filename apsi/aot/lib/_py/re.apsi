@@ -42,6 +42,16 @@ class Match:
         self._spans = spans
         self.pos = pos
         self.endpos = endpos
+        # lastindex / lastgroup as fields (a lexer asks for lastgroup at every token)
+        var last = none
+        var best = -1
+        for k in range(1, rx.groups + 1):
+            let e = spans[2 * k + 1]
+            if e >= 0 and e > best:
+                best = e
+                last = k
+        self.lastindex = last
+        self.lastgroup = rx._gname.get(last) if last != none else none
     fn _idx(self, g):
         if isinstance(g, str):
             if not (g in self.re.groupindex):
@@ -76,20 +86,6 @@ class Match:
     fn expand(self, template) = _expand(template, self)
     fn __bool__(self) = true
     fn __getattr__(self, n):
-        if n == "lastindex":
-            var last = none
-            var best = -1
-            for k in range(1, self.re.groups + 1):
-                if self._spans[2 * k + 1] >= 0 and self._spans[2 * k + 1] > best:
-                    best = self._spans[2 * k + 1]
-                    last = k
-            return last
-        if n == "lastgroup":
-            let li = self.__getattr__("lastindex")
-            for name in self.re.groupindex:
-                if self.re.groupindex[name] == li:
-                    return name
-            return none
         raise AttributeError(f"'re.Match' object has no attribute '{n}'")
     fn __repr__(self) = f"<re.Match object; span=({self.start()}, {self.end()}), match={repr(self.group())}>"
     fn __str__(self) = self.__repr__()
@@ -101,6 +97,9 @@ class Pattern:
         let info = __re("info", pattern, flags)
         self.groups = info[0]
         self.groupindex = info[1]
+        self._gname = {}                        # group number -> name
+        for name in self.groupindex:
+            self._gname[self.groupindex[name]] = name
         self._ls = none                         # (the last text and its length: a lexer matches one text often)
         self._ln = 0
     fn _run(self, op, string, pos=0, endpos=none, adv=false):

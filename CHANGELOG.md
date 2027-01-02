@@ -57,6 +57,11 @@
   programs now has the fraction of a second (as Python). memcpy / memset of Apsi's C library copy four words a
   step (memmove keeps a forward copy for overlapping bytes); the class a name such as `int` stands for is
   looked up once (type(x) asked for it by name at every call); `==` of two strings is tested first.
+- The runtime for converted code: a method call remembers which class above holds the method (until some class's
+  attributes change); `Class.name` is found without the string path; two objects of a class with no `__eq__`
+  differ at once; the complex-number check of a built-in call is skipped unless it can apply; the freeing pass
+  releases an object's values with the count inline; re's Match has lastindex / lastgroup as fields. One
+  `apsi_native build` (valgrind, instructions): 6.56 billion before, 6.13 after.
 - `for x in LIST` / comprehensions over a list or a tuple walk it by index (a_iter_seq / a_next_seq): no
   iterator object. One `apsi_native build`: 429,475 iterators freed before, 125,523 after; 6.72 billion
   instructions before, 6.56 after (valgrind). Items appended during the loop are still reached, as in Python.

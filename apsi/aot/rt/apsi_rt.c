@@ -173,47 +173,54 @@ static void push_obj(AObj ***v, size_t *n, size_t *cap, AObj *o) {
    generator lives they are held the way a running function's frame is (below). */
 typedef void (*AVisit)(AV v);
 void a_tensor_each(AObj *o, void (*f)(AV));
+/* the values an object holds: each_child calls f on each; drop_children releases each (a_drop, inline: the
+   freeing pass does this for every object it frees) */
+#define EACH_CHILD_BODY(f) \
+    switch (o->kind) { \
+    case O_LIST: case O_TUPLE: { AList *l = (AList *)o; for (int64_t i = 0; i < l->len; i++) f(l->v[i]); return; } \
+    case O_DICT: case O_SET: { \
+        ADict *d = (ADict *)o; \
+        for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { f(d->e[i].k); f(d->e[i].v); } else if ((uint8_t)d->e[i].v.tw == A_RESERVED) f(d->e[i].k); \
+        return; \
+    } \
+    case O_FUNC: { \
+        AFunc *fn = (AFunc *)o; \
+        for (int i = 0; i < fn->ncells; i++) if (fn->cells[i]) f(a_obj(fn->cells[i])); \
+        for (int i = 0; i < fn->ndef; i++) f(fn->defaults[i]); \
+        return; \
+    } \
+    case O_CELL: f(((ACell *)o)->v); return; \
+    case O_CLASS: { \
+        AClass *c = (AClass *)o; \
+        if (c->name) f(a_obj(c->name)); \
+        for (int i = 0; i < c->ntmpl; i++) if (c->tmpl[i]) f(a_obj(c->tmpl[i])); \
+        for (int64_t i = 0; i < c->bp_n; i++) if (c->bp_e[i].k.t == T_OBJ && c->bp_e[i].k.o) f(c->bp_e[i].k); \
+        for (int i = 0; i < c->nfields; i++) if (c->fields[i]) f(a_obj(c->fields[i])); \
+        if (c->attrs) f(a_obj(c->attrs)); \
+        for (int i = 0; i < c->nbases; i++) if (c->bases[i]) f(a_obj(c->bases[i])); \
+        return; \
+    } \
+    case O_INST: { \
+        AInst *s = (AInst *)o; f(a_obj(s->cls)); \
+        ADict *d = s->attrs; \
+        if (d->owner == o) { for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { f(d->e[i].k); f(d->e[i].v); } else if ((uint8_t)d->e[i].v.tw == A_RESERVED) f(d->e[i].k); } \
+        else f(a_obj(d)); \
+        return; \
+    } \
+    case O_BOUND: { ABound *b = (ABound *)o; f(b->self); f(b->fn); return; } \
+    case O_BUILTIN: f(((ABuiltin *)o)->self); return; \
+    case O_ITER: { AIter *it = (AIter *)o; f(it->src); f(it->aux); return; } \
+    case O_SLICE: { ASlice *sl = (ASlice *)o; f(sl->lo); f(sl->hi); f(sl->step); return; } \
+    case O_QTY: f(((AQty *)o)->tv); if (((AQty *)o)->dtext) f(a_obj(((AQty *)o)->dtext)); return; \
+    case O_BYTEARRAY: f(((ABArr *)o)->data); return; \
+    case O_NODE: case O_TENSOR: a_tensor_each(o, f); return; \
+    default: return; \
+    }
 static void each_child(AObj *o, AVisit f) {
-    switch (o->kind) {
-    case O_LIST: case O_TUPLE: { AList *l = (AList *)o; for (int64_t i = 0; i < l->len; i++) f(l->v[i]); return; }
-    case O_DICT: case O_SET: {
-        ADict *d = (ADict *)o;
-        for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { f(d->e[i].k); f(d->e[i].v); } else if ((uint8_t)d->e[i].v.tw == A_RESERVED) f(d->e[i].k);
-        return;
-    }
-    case O_FUNC: {
-        AFunc *fn = (AFunc *)o;
-        for (int i = 0; i < fn->ncells; i++) if (fn->cells[i]) f(a_obj(fn->cells[i]));
-        for (int i = 0; i < fn->ndef; i++) f(fn->defaults[i]);
-        return;
-    }
-    case O_CELL: f(((ACell *)o)->v); return;
-    case O_CLASS: {
-        AClass *c = (AClass *)o;
-        if (c->name) f(a_obj(c->name));
-        for (int i = 0; i < c->ntmpl; i++) if (c->tmpl[i]) f(a_obj(c->tmpl[i]));
-        for (int64_t i = 0; i < c->bp_n; i++) if (c->bp_e[i].k.t == T_OBJ && c->bp_e[i].k.o) f(c->bp_e[i].k);
-        for (int i = 0; i < c->nfields; i++) if (c->fields[i]) f(a_obj(c->fields[i]));
-        if (c->attrs) f(a_obj(c->attrs));
-        for (int i = 0; i < c->nbases; i++) if (c->bases[i]) f(a_obj(c->bases[i]));
-        return;
-    }
-    case O_INST: {
-        AInst *s = (AInst *)o; f(a_obj(s->cls));
-        ADict *d = s->attrs;
-        if (d->owner == o) { for (int64_t i = 0; i < d->nent; i++) if (d->e[i].used) { f(d->e[i].k); f(d->e[i].v); } else if ((uint8_t)d->e[i].v.tw == A_RESERVED) f(d->e[i].k); }
-        else f(a_obj(d));
-        return;
-    }
-    case O_BOUND: { ABound *b = (ABound *)o; f(b->self); f(b->fn); return; }
-    case O_BUILTIN: f(((ABuiltin *)o)->self); return;
-    case O_ITER: { AIter *it = (AIter *)o; f(it->src); f(it->aux); return; }
-    case O_SLICE: { ASlice *sl = (ASlice *)o; f(sl->lo); f(sl->hi); f(sl->step); return; }
-    case O_QTY: f(((AQty *)o)->tv); if (((AQty *)o)->dtext) f(a_obj(((AQty *)o)->dtext)); return;
-    case O_BYTEARRAY: f(((ABArr *)o)->data); return;
-    case O_NODE: case O_TENSOR: a_tensor_each(o, f); return;
-    default: return;
-    }
+    EACH_CHILD_BODY(f)
+}
+static void drop_children(AObj *o) {
+    EACH_CHILD_BODY(a_drop)
 }
 /* the table of objects at 0 (held by no object): each is freed at a safe point unless a frame, a global, a
    temporary or a live generator holds it; a freed object releases what it held, which may free those in turn */
@@ -245,7 +252,6 @@ static void mem_report(void) {
     fprintf(stderr, "\n");
 }
 static void mem_check(void);
-static void release(AV v) { a_drop(v); }
 static void a_reclaim(void) {
     if (mem_stats < 0) { const char *e = getenv("APSI_MEM_STATS"); mem_stats = e && *e && *e != '0'; if (mem_stats) atexit(mem_report); }
     double t0 = mem_stats ? mem_now_s() : 0;
@@ -256,7 +262,7 @@ static void a_reclaim(void) {
         AObj *o = zct[i];
         if (o->rc == 0 && !(o->mark & M_ROOT)) {
             if (o->kind == O_DICT && ((ADict *)o)->owner) { zct[i] = NULL; o->mark &= (uint8_t)~M_ZCT; continue; }   /* (an object's own fields: it) */
-            each_child(o, release);
+            drop_children(o);
             if (mem_stats) mem_kind[o->kind & 31]++;
             free_obj(o); zct[i] = NULL; mem_freed++;
         }
@@ -1327,6 +1333,9 @@ int a_eq(AV a, AV b) {
         return 1;
     }
     case O_INST: {
+        AClass *ac = ((AInst *)a.o)->cls;                  /* no __eq__ in its class (cached): two objects differ */
+        if (ac->c_epoch != a_cls_epoch) class_cache(ac);
+        if (ac->c_eq.t == 255 && !ac->bkind) return 0;       /* (class C(dict) ...: the base's own __eq__) */
         AV eq = a_getattr(a, "__eq__");
         if (eq.t != 255) { AV r = a_call(eq, 1, &b, NULL); return a_truthy(r); }
         return 0;
@@ -3423,7 +3432,13 @@ AV a_call_x(AV f, int n, AV *args, ADict *kw) {
             if (!strcmp(bn, "float")) return a_float(a_big_float(args[0]));
             if (!strcmp(bn, "int") || (!strcmp(bn, "round") && (n < 2 || args[1].t == T_NONE || (args[1].t == T_INT && args[1].i >= 0)))) return args[0];
         }
-        if ((n >= 1 || kw) && a_cplx_wants(b->name, n, args, kw)) { AV r = a_cplx_builtin(b->name, n, args, kw); if (r.t != 255) return r; }
+        /* (a_cplx_wants' own first tests, here: a complex argument, a keyword, or one of its names' first letters) */
+        #define CPLX_ARG(v) ((v).t == T_OBJ && ((v).o->kind == O_COMPLEX || (v).o->kind == O_CTENSOR))
+        if ((kw || (n >= 1 && (CPLX_ARG(args[0]) || (n >= 2 && CPLX_ARG(args[1])) || b->name[0] == 't' || b->name[0] == 'a' ||
+             b->name[0] == 'c' || b->name[0] == 's'))) && a_cplx_wants(b->name, n, args, kw)) {
+            AV r = a_cplx_builtin(b->name, n, args, kw); if (r.t != 255) return r;
+        }
+        #undef CPLX_ARG
         return b->fn(n, args, kw, b->self);
     }
     case O_BOUND: {
@@ -5772,15 +5787,23 @@ AV a_callattr_any(AV o, AV key, int n, AV *args, ADict *kw) {
     }
     if (a_is(o, O_INST)) {
         AInst *s = (AInst *)o.o; AV v;
-        if (!a_dict_get(s->attrs, key, &v))
-            A_EACH_CLASS(c, s->cls) if (a_dict_get(c->attrs, key, &v)) {
-                if (a_is(v, O_FUNC)) {
-                    AV buf[n + 1]; buf[0] = o;
-                    for (int i = 0; i < n; i++) buf[i + 1] = args[i];
-                    return a_call(v, n + 1, buf, kw);
-                }
-                break;
+        if (!a_dict_get(s->attrs, key, &v)) {
+            /* the class's method for this name, remembered (until some class's attributes change): the classes
+               above it are not searched again at every call */
+            static struct { AClass *c; AObj *k; uint64_t ep; AV f; } mc[1024];
+            unsigned h = (unsigned)((((uintptr_t)s->cls >> 4) ^ ((uintptr_t)key.o >> 3) * 0x9e3779b97f4a7c15ull) >> 54);
+            if (mc[h].c == s->cls && key.t == T_OBJ && mc[h].k == key.o && mc[h].ep == a_cls_epoch) v = mc[h].f;
+            else {
+                v.tw = 255; v.i = 0;
+                A_EACH_CLASS(c, s->cls) if (a_dict_get(c->attrs, key, &v)) break;
+                if (a_is(v, O_FUNC) && key.t == T_OBJ) { mc[h].c = s->cls; mc[h].k = key.o; mc[h].ep = a_cls_epoch; mc[h].f = v; }
             }
+            if (a_is(v, O_FUNC)) {
+                AV buf[n + 1]; buf[0] = o;
+                for (int i = 0; i < n; i++) buf[i + 1] = args[i];
+                return a_call(v, n + 1, buf, kw);
+            }
+        }
     }
     return a_call(a_attrk(o, key), n, args, kw);
 }
@@ -6027,6 +6050,10 @@ A_CC AV a_attrk_at_x(AV o, AV key, int pos) {                   /* a_attrk; the 
             }
         } else if (a_dict_get(s->attrs, key, &v)) { if (!a_is(v, O_INST) || !descr_kind(v)) return v; goto general; }
         A_EACH_CLASS(c, s->cls) if (a_dict_get(c->attrs, key, &v)) { if (a_is(v, O_INST) && descr_kind(v)) goto general; return a_is(v, O_FUNC) ? a_bound(o, v) : v; }
+    } else if (a_is(o, O_CLASS) && key.t == T_OBJ && key.o->kind == O_STR && !(STR(key)->s[0] == '_' && STR(key)->s[1] == '_')) {
+        /* Class.name: its own or an ancestor's, as a_getattr finds it (special __names__: the general way) */
+        AV v;
+        A_EACH_CLASS(c, (AClass *)o.o) if (a_dict_get(c->attrs, key, &v)) { if (a_is(v, O_INST) && descr_kind(v)) goto general; return v; }
     }
 general:;
     AT_BEGIN(pos) AV r = a_attr(o, STR(key)->s); AT_END return r;
