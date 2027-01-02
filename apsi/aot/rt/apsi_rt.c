@@ -99,8 +99,15 @@ static void *a_alloc_z(size_t size, AKind kind, size_t zero) {
     int slab = 0;
     if (cls) { o = pool_free[cls]; pool_free[cls] = o->gcnext; pool_n[cls]--; slab = o->slab; }
     else o = (AObj *)xmalloc(size);
-    size_t z = cls ? cls * 16 : size;
-    memset(o, 0, zero < z ? zero : z);
+    size_t z = cls ? cls * 16 : size, nz = zero < z ? zero : z;
+    if (cls && nz == z) {                          /* a pool size: cleared by stores of a known count (no call) */
+        switch (cls) {
+        #define Z(k) case k: memset(o, 0, 16 * k); break;
+        Z(1) Z(2) Z(3) Z(4) Z(5) Z(6) Z(7) Z(8) Z(9) Z(10) Z(11) Z(12) Z(13) Z(14) Z(15) Z(16) Z(17) Z(18) Z(19) Z(20) Z(21) Z(22) Z(23) Z(24)
+        #undef Z
+        default: memset(o, 0, nz);
+        }
+    } else memset(o, 0, nz);
     o->slab = (uint8_t)slab;
     o->pool = (uint8_t)cls;
     o->kind = (uint8_t)kind;
@@ -465,7 +472,7 @@ AV a_tuple(int64_t n, AV *items) {
     if (n > 0 && n <= 16) {                     /* a small tuple's items inside it: one allocation, not two */
         AList *l = (AList *)a_alloc_z(sizeof(AList) + sizeof(AV) * (size_t)n, O_TUPLE, sizeof(AList));
         l->len = l->cap = n; l->v = (AV *)(l + 1);
-        memcpy(l->v, items, sizeof(AV) * (size_t)n); a_own_n(items, n);
+        for (int64_t i = 0; i < n; i++) { AV x = items[i]; a_own(x); l->v[i] = x; }   /* (a few items: no call) */
         return a_obj(l);
     }
     AList *l = new_list(n, O_TUPLE);

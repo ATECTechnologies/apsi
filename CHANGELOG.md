@@ -61,7 +61,8 @@
   attributes change); `Class.name` is found without the string path; two objects of a class with no `__eq__`
   differ at once; the complex-number check of a built-in call is skipped unless it can apply; the freeing pass
   releases an object's values with the count inline; re's Match has lastindex / lastgroup as fields. One
-  `apsi_native build` (valgrind, instructions): 6.56 billion before, 6.13 after.
+  `apsi_native build` (valgrind, instructions): 6.56 billion before, 6.13 after; then a new object of a pool size
+  is cleared by stores of a known count and a small tuple copies its items in a loop (no calls): 6.05.
 - `for x in LIST` / comprehensions over a list or a tuple walk it by index (a_iter_seq / a_next_seq): no
   iterator object. One `apsi_native build`: 429,475 iterators freed before, 125,523 after; 6.72 billion
   instructions before, 6.56 after (valgrind). Items appended during the loop are still reached, as in Python.
