@@ -98,7 +98,7 @@ A variable captured by an inner function lives in a cell. A loop variable captur
 fresh cell on each iteration, as in `apsi run`. Exceptions unwind frames and handlers together. Generators run on
 stacks of their own (fibers on Windows); what a live generator's suspended frames hold stays held.
 
-`APSI_MEM_STATS=1` prints the passes and the objects freed at the end; `APSI_MEM_VERIFY=1` checks every count
+`APSI_MEM_STATS=1` prints the passes and the objects freed (by kind) at the end; `APSI_MEM_VERIFY=1` checks every count
 against the references really held at each safe point (slow: for finding a store the runtime does not count);
 `APSI_MEM_MB=N` sets the megabytes between two freeing passes.
 

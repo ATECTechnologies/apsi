@@ -9,7 +9,24 @@ void *memcpy(void *d, const void *s, size_t n) {
     unsigned char *dp = (unsigned char *)d;
     const unsigned char *sp = (const unsigned char *)s;
     if (n >= 256) { __builtin_anx_movsb(dp, sp, n); return d; }
-    while (n >= 8) { *(u64 *)dp = *(const u64 *)sp; dp += 8; sp += 8; n -= 8; }
+    if (n >= 8) {                                        /* words, four at a time; the last ones end at the end */
+        unsigned char *e = dp + n; const unsigned char *se = sp + n;
+        if (n >= 32) {
+            while (dp + 32 <= e) {
+                u64 a0 = ((const u64 *)sp)[0], a1 = ((const u64 *)sp)[1], a2 = ((const u64 *)sp)[2], a3 = ((const u64 *)sp)[3];
+                ((u64 *)dp)[0] = a0; ((u64 *)dp)[1] = a1; ((u64 *)dp)[2] = a2; ((u64 *)dp)[3] = a3;
+                dp += 32; sp += 32;
+            }
+            if (dp < e) {                                /* (overlapping the words already copied: same bytes) */
+                u64 a0 = ((const u64 *)(se - 32))[0], a1 = ((const u64 *)(se - 32))[1], a2 = ((const u64 *)(se - 32))[2], a3 = ((const u64 *)(se - 32))[3];
+                ((u64 *)(e - 32))[0] = a0; ((u64 *)(e - 32))[1] = a1; ((u64 *)(e - 32))[2] = a2; ((u64 *)(e - 32))[3] = a3;
+            }
+            return d;
+        }
+        while (dp + 8 <= e) { *(u64 *)dp = *(const u64 *)sp; dp += 8; sp += 8; }
+        if (dp < e) *(u64 *)(e - 8) = *(const u64 *)(se - 8);
+        return d;
+    }
     while (n--) *dp++ = *sp++;
     return d;
 }
@@ -17,7 +34,12 @@ void *memmove(void *d, const void *s, size_t n) {
     unsigned char *dp = (unsigned char *)d;
     const unsigned char *sp = (const unsigned char *)s;
     if (dp == sp || !n) return d;
-    if (dp < sp || dp >= sp + n) return memcpy(d, s, n);   /* (copying forward is right) */
+    if (dp >= sp + n || dp + n <= sp) return memcpy(d, s, n);    /* (apart: memcpy, which may read its tail late) */
+    if (dp < sp) {                                       /* overlapping, forward: each word read before it is written */
+        while (n >= 8) { *(u64 *)dp = *(const u64 *)sp; dp += 8; sp += 8; n -= 8; }
+        while (n--) *dp++ = *sp++;
+        return d;
+    }
     dp += n; sp += n;
     while (n >= 8) { dp -= 8; sp -= 8; n -= 8; *(u64 *)dp = *(const u64 *)sp; }
     while (n--) *--dp = *--sp;
@@ -27,7 +49,17 @@ void *memset(void *d, int c, size_t n) {
     unsigned char *dp = (unsigned char *)d;
     if (n >= 256) { __builtin_anx_stosb(dp, (unsigned char)c, n); return d; }
     u64 w = 0x0101010101010101ULL * (unsigned char)c;
-    while (n >= 8) { *(u64 *)dp = w; dp += 8; n -= 8; }
+    if (n >= 8) {                                        /* words, four at a time; the last ones end at the end */
+        unsigned char *e = dp + n;
+        if (n >= 32) {
+            while (dp + 32 <= e) { ((u64 *)dp)[0] = w; ((u64 *)dp)[1] = w; ((u64 *)dp)[2] = w; ((u64 *)dp)[3] = w; dp += 32; }
+            if (dp < e) { ((u64 *)(e - 32))[0] = w; ((u64 *)(e - 32))[1] = w; ((u64 *)(e - 32))[2] = w; ((u64 *)(e - 32))[3] = w; }
+            return d;
+        }
+        while (dp + 8 <= e) { *(u64 *)dp = w; dp += 8; }
+        if (dp < e) *(u64 *)(e - 8) = w;
+        return d;
+    }
     while (n--) *dp++ = (unsigned char)c;
     return d;
 }

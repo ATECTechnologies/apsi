@@ -1265,13 +1265,13 @@ static AV tuple_side(AV x) {                   /* an object of class C(tuple) wi
 }
 int a_eq(AV a, AV b) {
     if (a.t == T_INT && b.t == T_INT) return a.i == b.i;                                  /* the common cases first */
-    a = tuple_side(a); b = tuple_side(b);
     if (a.t == T_OBJ && b.t == T_OBJ && a.o->kind == O_STR && b.o->kind == O_STR) {
         AStr *x = STR(a), *y = STR(b);
         if (x == y) return 1;
         if (x->len != y->len || (x->hash && y->hash && x->hash != y->hash)) return 0;
         return !memcmp(x->s, y->s, (size_t)x->len);
     }
+    a = tuple_side(a); b = tuple_side(b);
     if (a_is(a, O_DEC) || a_is(b, O_DEC)) { int ok; int c = a_dec_cmp(a, b, &ok); return ok && c == 0; }
     if (a_is(a, O_BIG) || a_is(b, O_BIG)) { AV o = a_is(a, O_BIG) ? b : a; if (o.t == T_INT || o.t == T_BOOL || o.t == T_FLOAT || a_is(o, O_BIG)) return a_truthy(a_big_binop(OP_EQ, a, b)); return 0; }
     if ((a.t == T_OBJ && (a.o->kind == O_COMPLEX || a.o->kind == O_CTENSOR)) || (b.t == T_OBJ && (b.o->kind == O_COMPLEX || b.o->kind == O_CTENSOR))) return a_cplx_eq(a, b);
@@ -5553,7 +5553,20 @@ static A_CC AV b_object_new(int n, AV *a, ADict *kw, AV self) {
     }
     return o;
 }
-AV a_global_builtin(const char *name) {
+static AV global_builtin_slow(const char *name);
+AV a_global_builtin(const char *name) {       /* type(x) asks for its class by name at every call: remembered */
+    static struct { const char *p; char *key; AV v; } memo[256];
+    unsigned k = (unsigned)(((uintptr_t)name >> 3) * 0x9e3779b97f4a7c15ull >> 56);
+    if (memo[k].p == name && !strcmp(memo[k].key, name)) return memo[k].v;
+    AV v = global_builtin_slow(name);
+    if ((uint8_t)v.tw != 255) {
+        a_own(v);
+        if (memo[k].key) { a_drop(memo[k].v); free(memo[k].key); }
+        memo[k].p = name; memo[k].key = strdup(name); memo[k].v = v;
+    }
+    return v;
+}
+static AV global_builtin_slow(const char *name) {
     if (!strcmp(name, "object")) return a_object_cls;
     for (int i = 0; i < A_NEXC; i++) if (!strcmp(a_exc_names[i], name)) return a_exc_classes[i];
     if (!strcmp(name, "Error")) return a_exc_classes[31];

@@ -144,13 +144,70 @@ fn cc_jobs(jobs):
                 let j = first[1]
                 compile_c_file(j[0], j[1], j[2], j[3], j[4])
 
+# digests of files kept while each file's size and modification time stay the same (the cache's digests.json):
+# the runtime's sources (2.4 MB) and this program (26 MB) are not hashed again at every build and run
+var DIGESTS = none
+var DIGESTS_FILE = ""
+var DIGESTS_DIRTY = false
+
+fn digests_open(cache):
+    if DIGESTS != none:
+        return
+    DIGESTS_FILE = os.path.join(cache, "digests.json")
+    DIGESTS = {}
+    try:
+        if os.path.isfile(DIGESTS_FILE):
+            DIGESTS = json_parse(read_text(DIGESTS_FILE))
+    except Exception:
+        DIGESTS = {}
+
+fn digests_save():
+    if DIGESTS == none or not DIGESTS_DIRTY:
+        return
+    try:
+        let tmp = DIGESTS_FILE + "." + str(os.getpid()) + ".tmp"
+        write_text(tmp, json_str(DIGESTS))
+        os.replace(tmp, DIGESTS_FILE)
+        DIGESTS_DIRTY = false
+    except Exception:
+        pass
+
+fn file_sig(p):
+    # [size, modification time] of a file, or none: none too when the time has no fraction of a second (a file
+    # system that keeps whole seconds could hold two versions of the same size in one second: hashed instead)
+    try:
+        let st = os.stat(p)
+        if st.st_mtime == float(int(st.st_mtime)):
+            return none
+        return [st.st_size, st.st_mtime]
+    except Exception:
+        return none
+
 fn stamp(paths):
     # the runtime's sources by their contents: a new version of them is a new runtime (prebuilt ones too)
+    var sig = none
+    if DIGESTS != none:
+        var parts = []
+        for p in paths:
+            let g = file_sig(p)
+            if g == none:
+                parts = none
+                break
+            parts.append(f"{os.path.abspath(p)}|{g[0]}|{g[1]}")
+        if parts != none:
+            sig = "stamp:" + hashlib.sha256("\n".join(parts).encode()).hexdigest()
+            let known = DIGESTS.get(sig)
+            if known != none:
+                return known
     let h = hashlib.sha256()
     for p in paths:
         h.update(os.path.basename(p).encode())
         h.update(read_bytes(p))
-    return h.hexdigest()[:16]
+    let r = h.hexdigest()[:16]
+    if sig != none:
+        DIGESTS[sig] = r
+        DIGESTS_DIRTY = true
+    return r
 
 fn obj_name(src):
     # libc/stdio.c -> libc_stdio.o (the C library's files beside the runtime's)
@@ -330,6 +387,8 @@ fn setup(argv):
     let aot = opt(argv, "--aot", os.path.join(here, "aot"))
     let home = os.environ.get("HOME") or os.environ.get("USERPROFILE") or "."   # (Windows: USERPROFILE)
     let cache = opt(argv, "--cache", os.environ.get("APSI_NATIVE_CACHE") or os.path.join(home, ".apsi", "native-cache"))
+    os.makedirs(cache, exist_ok=true)
+    digests_open(cache)
     return [here, aot, cache]
 
 fn perms_of(want):
@@ -467,6 +526,7 @@ fn make_exe(path, out, target, perms, here, aot, cache, keep_c, quiet, shown=non
         print(f"  link: {time.time() - t2:.1f} s", flush=true)
     if not keep_c:
         os.remove(cfile)
+    digests_save()
 
 fn build(argv):
     if len(argv) < 2:
@@ -486,7 +546,17 @@ fn build(argv):
 
 fn file_digest(p):
     try:
-        return hashlib.sha256(read_bytes(p)).hexdigest()
+        let k = os.path.abspath(p)
+        let g = file_sig(k)
+        if DIGESTS != none and g != none:
+            let e = DIGESTS.get(k)
+            if e != none and e[0] == g[0] and e[1] == g[1]:
+                return e[2]
+        let d = hashlib.sha256(read_bytes(p)).hexdigest()
+        if DIGESTS != none and g != none:
+            DIGESTS[k] = [g[0], g[1], d]
+            DIGESTS_DIRTY = true
+        return d
     except Exception:
         return "-"
 
@@ -506,6 +576,7 @@ fn cached_exe(path, perms, s, shown=none, debug=false):
                 same = false
                 break
         if same:
+            digests_save()
             return [exe, false]
     os.makedirs(dir, exist_ok=true)
     make_exe(path, exe, HOST, perms, s[0], s[1], s[2], false, true, shown, debug)
@@ -514,6 +585,7 @@ fn cached_exe(path, perms, s, shown=none, debug=false):
     for f in module_files():
         files[f] = file_digest(f)
     write_text(man, json_str(files))
+    digests_save()
     return [exe, true]
 
 fn debug_cmd(argv):

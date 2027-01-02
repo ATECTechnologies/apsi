@@ -39,6 +39,12 @@
   remembers the length of the last text; a slice of bytes with step 1 is one copy (it went byte by byte: 18% of
   a whole `apsi_native build`, in the linker reading objects). A whole `apsi_native build` of that program:
   6.11 billion instructions instead of 7.86. APSI_MEM_STATS=1 also prints the objects freed by kind.
+- `apsi_native run` of a program built before: 0.032 s instead of 0.09 s (the two versions run in turn, same
+  machine and load): the cache's digests.json keeps each file's SHA-256 with its size and modification time, so
+  the 26 MB tool and the runtime's sources are not hashed at every run. os.path.getmtime / os.stat in native
+  programs now has the fraction of a second (as Python). memcpy / memset of Apsi's C library copy four words a
+  step (memmove keeps a forward copy for overlapping bytes); the class a name such as `int` stands for is
+  looked up once (type(x) asked for it by name at every call); `==` of two strings is tested first.
 - **Machine code in `apsi_native`, no Python**: `apsi_plan` (tools/native_anx.py --only plan) is the planner of
   `apsi build --native` (the new apsi/aot/plan_gen.py, which cgen.py and selfhost.py now use too) with the native
   compiler and ANX x64, converted to Apsi over small stand-ins (apsi/aot/native_plan/stubs: no ctypes, NumPy or

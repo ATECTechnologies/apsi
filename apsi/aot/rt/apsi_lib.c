@@ -329,7 +329,16 @@ BI(lb_fs) {
     if (!strcmp(op, "isdir")) return a_bool(!stat(rp, &st) && S_ISDIR(st.st_mode));
     if (!strcmp(op, "isfile")) return a_bool(!stat(rp, &st) && S_ISREG(st.st_mode));
     if (!strcmp(op, "size")) { if (stat(rp, &st)) a_error("FileNotFoundError", "no file '%s'", path); return a_int((int64_t)st.st_size); }
-    if (!strcmp(op, "mtime")) { if (stat(rp, &st)) a_error("FileNotFoundError", "no file '%s'", path); return a_float((double)st.st_mtime); }
+    if (!strcmp(op, "mtime")) {                     /* (seconds with their fraction, as Python's getmtime) */
+        if (stat(rp, &st)) a_error("FileNotFoundError", "no file '%s'", path);
+#if defined(_WIN32)
+        return a_float((double)st.st_mtime);
+#elif defined(__APPLE__)
+        return a_float((double)st.st_mtimespec.tv_sec + st.st_mtimespec.tv_nsec * 1e-9);
+#else
+        return a_float((double)st.st_mtim.tv_sec + st.st_mtim.tv_nsec * 1e-9);
+#endif
+    }
     if (!strcmp(op, "atime")) { if (stat(rp, &st)) a_error("FileNotFoundError", "no file '%s'", path); return a_float((double)st.st_atime); }
     if (!strcmp(op, "ctime")) { if (stat(rp, &st)) a_error("FileNotFoundError", "no file '%s'", path); return a_float((double)st.st_ctime); }
     if (!strcmp(op, "mode")) { if (stat(rp, &st)) a_error("FileNotFoundError", "no file '%s'", path); return a_int((int64_t)st.st_mode); }

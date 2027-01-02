@@ -20,7 +20,7 @@ anyone else's; `file` says "statically linked"). It does the everyday commands:
 
 ```
 apsi_native run app.apsi [ARGS ...]      # built once and kept while its sources stay the same, then run
-apsi_native build app.apsi -o app        # [--target linux|windows] [--permissions all|sandbox|env,net,ffi]
+apsi_native build app.apsi -o app        # [--target linux|windows|macos] [--permissions all|sandbox|env,net,ffi] [--jobs N]
 apsi_native check app.apsi ...           # FILE:LINE:COL: KIND: MESSAGE, exit 1 when there are errors
 apsi_native test app.apsi ...            # the test blocks (after the file's own code), as apsi test reports them
 apsi_native fmt [--check] FILE|FOLDER    # apsi fmt's layout (apsi/fmt_text.py converted), only if the tree stays
@@ -37,7 +37,9 @@ Programs it builds for Linux are static too (Apsi's own C library) unless they l
 driver (the program's own code names `gpu` or `cuda`), `cload`, `gfx`, `audio`, `sqlite` / `db`; those link
 the system's C library, which the drivers need. The first build makes the runtime's objects once (about 8
 minutes on the 2-core test machine; `--prebuild linux,windows` ships them with the tool); `APSI_NATIVE_CACHE`
-or `--cache` says where they are kept.
+or `--cache` says where they are kept. The cache's `digests.json` keeps each file's SHA-256 with its size and modification
+time, so the runtime's sources and the tool itself are hashed again only when they change (a file system that
+keeps whole seconds only, such as FAT, is hashed every time).
 
 The language server (`apsi_native lsp`, `selfhost/lsp_index.apsi`) knows the names of the whole project: every
 function, class and struct with its members, parameter, `let` / `var`, loop and comprehension name, and import, with
