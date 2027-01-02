@@ -2426,7 +2426,8 @@ fn s_for(s):
         return
     let src = hold(expr(it))
     let itv = tmp()
-    emit(f"{itv} = a_iter({src});")
+    let ip = tmp()
+    emit(f"{itv} = a_iter_seq({src}, &{ip});")       # (a list or tuple: walked by index, no iterator)
     let cur = tmp()
     let tl = list_items(targets)
     let unpacks = len(tl) > 1 or is_pattern_list(tl[0])
@@ -2435,7 +2436,7 @@ fn s_for(s):
         flag = label("fromdict")
         emit(f"int {flag} = a_is({src}, O_DICT);")
     fn pre():
-        emit(f"if (!a_next({itv}, &{cur})) break;")
+        emit(f"if (!a_next_seq({itv}, &{ip}, &{cur})) break;")
         if unpacks:
             emit(f"a_unpack_from_dict = {flag};")
         bind_for(targets, cur)
@@ -3313,11 +3314,12 @@ fn comp_loops(e, inner):
         let src = hold(expr(cl[1]))
         let itv = tmp()
         let cur = tmp()
-        emit(f"{itv} = a_iter({src});")
+        let ip = tmp()
+        emit(f"{itv} = a_iter_seq({src}, &{ip});")
         emit("for (;;) {")
         G_fn["ind"] += 1
         opened += 1
-        emit(f"if (!a_next({itv}, &{cur})) break;")
+        emit(f"if (!a_next_seq({itv}, &{ip}, &{cur})) break;")
         bind_for(cl[0], cur)
         if cl[2] != none:
             let c = cond(cl[2])

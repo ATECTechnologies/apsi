@@ -372,6 +372,20 @@ A_CC AV a_cload_table(const ACSym *table);   /* the C sources built into this pr
 A_CC void *a_csym(AV lib, const char *name);
 A_CC double a_c_f64(AV v); A_CC int64_t a_c_i64(AV v); A_CC const char *a_c_str(AV v);
 A_CC void *a_tensor_ptr(AV v, int kind, const char *what);
+/* for loops over a list or a tuple: the sequence itself and an index (no iterator object); anything else: its
+   iterator (the index unused). As Python's list iterator: items appended during the loop are reached. */
+static inline AV a_iter_seq(AV o, AV *pos) {
+    pos->tw = T_INT; pos->i = 0;
+    if (o.t == T_OBJ && (o.o->kind == O_LIST || o.o->kind == O_TUPLE)) return o;
+    return a_iter(o);
+}
+static inline int a_next_seq(AV it, AV *pos, AV *out) {
+    if (it.o->kind == O_LIST || it.o->kind == O_TUPLE) {
+        AList *l = (AList *)it.o; if (pos->i >= l->len) return 0;
+        *out = l->v[pos->i++]; return 1;
+    }
+    return a_next(it, out);
+}
 A_CC void a_module_fill(AV m, int n, const char **names, AV *vals); A_CC void a_class_ready(AV cls); A_CC AV a_module(const char *name, int n, const char **names, AV *vals);
 A_CC uint64_t a_rand_u64(void); A_CC double a_rand_f(void); A_CC double a_rand_n(void); A_CC void a_seed(uint64_t x); A_CC int64_t a_rand_int(int64_t lo, int64_t hi); A_CC AV a_ellipsis(void); A_CC FILE *a_fopen_w(const char *path, const char *mode);
 extern AV (*a_tensor_random)(int kind, int n, AV *shape, AV lo, AV hi);           /* o.name, AttributeError if missing */

@@ -45,6 +45,9 @@
   programs now has the fraction of a second (as Python). memcpy / memset of Apsi's C library copy four words a
   step (memmove keeps a forward copy for overlapping bytes); the class a name such as `int` stands for is
   looked up once (type(x) asked for it by name at every call); `==` of two strings is tested first.
+- `for x in LIST` / comprehensions over a list or a tuple walk it by index (a_iter_seq / a_next_seq): no
+  iterator object. One `apsi_native build`: 429,475 iterators freed before, 125,523 after; 6.72 billion
+  instructions before, 6.56 after (valgrind). Items appended during the loop are still reached, as in Python.
 - **Machine code in `apsi_native`, no Python**: `apsi_plan` (tools/native_anx.py --only plan) is the planner of
   `apsi build --native` (the new apsi/aot/plan_gen.py, which cgen.py and selfhost.py now use too) with the native
   compiler and ANX x64, converted to Apsi over small stand-ins (apsi/aot/native_plan/stubs: no ctypes, NumPy or

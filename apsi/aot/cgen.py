@@ -1866,7 +1866,8 @@ if {done}:
             return
         src = self.hold(self.expr(it))
         itv = self.tmp()
-        self.emit(f"{itv} = a_iter({src});")
+        ip = self.tmp()
+        self.emit(f"{itv} = a_iter_seq({src}, &{ip});")       # (a list or tuple: walked by index, no iterator)
         cur = self.tmp()
         unpacks = len(targets) > 1 or isinstance(targets[0], list)
         if unpacks:
@@ -1874,7 +1875,7 @@ if {done}:
             self.emit(f"int {flag} = a_is({src}, O_DICT);")
 
         def pre():
-            self.emit(f"if (!a_next({itv}, &{cur})) break;")
+            self.emit(f"if (!a_next_seq({itv}, &{ip}, &{cur})) break;")
             if unpacks:
                 self.emit(f"a_unpack_from_dict = {flag};")    # an error then says how to get keys and values
             self.bind_for(targets, cur)
@@ -2699,11 +2700,12 @@ finally:
             src = self.hold(self.expr(it))
             itv = self.tmp()
             cur = self.tmp()
-            self.emit(f"{itv} = a_iter({src});")
+            ip = self.tmp()
+            self.emit(f"{itv} = a_iter_seq({src}, &{ip});")
             self.emit("for (;;) {")
             self.fn.ind += 1
             opened += 1
-            self.emit(f"if (!a_next({itv}, &{cur})) break;")
+            self.emit(f"if (!a_next_seq({itv}, &{ip}, &{cur})) break;")
             self.bind_for(targets, cur)
             if cond is not None:
                 c = self.cond(cond)
