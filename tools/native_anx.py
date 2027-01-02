@@ -116,7 +116,7 @@ def build_native(out, env):
 # the planner (aot/plan_gen.py) and the native compiler it drives: Python files converted for apsi_plan
 PLAN_FILES = ["ast.py", "errors.py", "units.py", "lexer.py", "parser.py", "idioms.py",
               "aot/plan_gen.py", "aot/llvm_native.py", "aot/native_loops.py", "aot/hoist.py", "aot/gpu_kernels.py",
-              "native/gpu_build.py", "native/ptx.py", "native/compiler.py", "native/lower.py", "native/types.py", "native/records.py", "native/jam.py",
+              "native/gpu_build.py", "native/nptx.py", "native/compiler.py", "native/lower.py", "native/types.py", "native/records.py", "native/jam.py",
               "native/x64.py", "native/x64opt.py"]
 
 

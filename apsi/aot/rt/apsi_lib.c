@@ -1687,7 +1687,7 @@ BI(lb_http_serve) {
 }
 
 /* ------------------------------------------------------------------ @gpu functions on the card */
-int a_gpu_user_kernel(const char *ptx, void **fn, void **mod); void *a_gpu_user_global(void *mod, const char *name, size_t *bytes);
+int a_gpu_user_kernel(const char *nptx, void **fn, void **mod); void *a_gpu_user_global(void *mod, const char *name, size_t *bytes);
 void a_gpu_user_launch(void *fn, unsigned grid, unsigned block, void *dargs); void a_gpu_free(void *p);
 void a_gpu_download(void *dst, const void *src, size_t n); void a_gpu_sync(void);
 static int gk_match(const char *kinds, int np, AV *a) {
@@ -1725,7 +1725,7 @@ int a_gpu_kernel_run(const AGk *g, AV *a, AV ranger, AV *out) {
     for (int i = 0; i < g->nvar && !v; i++) if (gk_match(g->vars[i].kinds, g->nparams, a)) v = &g->vars[i];
     if (!v) return 0;
     void *fn = NULL, *mod = NULL;
-    if (!a_gpu_user_kernel(v->ptx, &fn, &mod)) return 0;
+    if (!a_gpu_user_kernel(v->nptx, &fn, &mod)) return 0;
     int sp = a_ntmp;
     AV r = a_call(ranger, g->nparams, a, NULL); A_PUSH(r);
     AV st = a_getitem(r, a_int(0)), en = a_getitem(r, a_int(1)), sv = a_getitem(r, a_int(2));
@@ -1833,7 +1833,7 @@ int a_gpu_kernels_run(const AGk *const *gs, int n, AV *a, AV rangers, AV *out) {
         const AGkVar *v = NULL; void *fn, *mod;
         for (int i = 0; i < gs[p]->nvar && !v; i++) if (gk_match(gs[p]->vars[i].kinds, gs[p]->nparams, a)) v = &gs[p]->vars[i];
         GKT("%s: part %d of %d: %s", gs[p]->name, p + 1, n, v ? "loading the kernel" : "no variant for these arguments");
-        if (!v || !a_gpu_user_kernel(v->ptx, &fn, &mod)) return 0;
+        if (!v || !a_gpu_user_kernel(v->nptx, &fn, &mod)) return 0;
         GKT("%s: part %d of %d: kernel loaded", gs[p]->name, p + 1, n);
     }
     for (int p = 0; p < n; p++)

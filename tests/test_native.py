@@ -619,22 +619,22 @@ class Gpu(unittest.TestCase):
     def g(self, name):
         return self.env.lookup(name)
 
-    def test_ptx_is_generated_for_sm75(self):
+    def test_nptx_is_generated_for_sm75(self):
         for name, args in [("saxpy", (2.0, np.zeros(8), np.zeros(8))), ("sumsq", (np.zeros(8),)),
                            ("rows", (np.zeros((3, 4)), np.zeros(3)))]:
-            ptx = self.g(name).ptx(*args)
-            self.assertIn(".target sm_75", ptx)
-            self.assertIn(".entry apsi_kernel", ptx)
-        self.assertIn("atom.add.f64", self.g("sumsq").ptx(np.zeros(8)))
+            nptx = self.g(name).nptx(*args)
+            self.assertIn(".target sm_75", nptx)
+            self.assertIn(".entry apsi_kernel", nptx)
+        self.assertIn("atom.add.f64", self.g("sumsq").nptx(np.zeros(8)))
 
     def test_unsupported_kernels_are_refused_with_a_reason(self):
         from apsi.native.compiler import Unsupported
         # exp has no C library on the card: Apsi's own (gpu_math.c) is compiled into the kernel (inlined)
-        ptx = self.g("uses_exp").ptx(np.zeros(4))
-        self.assertIn(".entry apsi_kernel", ptx)
-        self.assertNotIn(".extern .func", ptx)
+        nptx = self.g("uses_exp").nptx(np.zeros(4))
+        self.assertIn(".entry apsi_kernel", nptx)
+        self.assertNotIn(".extern .func", nptx)
         with self.assertRaises(Unsupported):
-            self.g("no_loop").ptx(np.zeros(4))
+            self.g("no_loop").nptx(np.zeros(4))
 
     def test_cpu_fallback_gives_the_right_results(self):
         x = np.linspace(0, 1, 1001)

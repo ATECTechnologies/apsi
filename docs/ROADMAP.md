@@ -49,7 +49,7 @@
   (x86-64 AVX2/AVX-512, ARMv8 NEON), signed machine-code cache
 - units erased across native code (checked once, at compile time); bounds checks hoisted; kernel fusion of
   element-wise tensor expressions and reductions
-- `parallel for` on all cores with deterministic reductions; `@gpu` kernels through NVPTX → PTX and the CUDA driver,
+- `parallel for` on all cores with deterministic reductions; `@gpu` kernels through NVPTX → NPTX and the CUDA driver,
   multi-GPU row splitting
 - `apsi native info/explain/ir/asm`, `apsi run --native`
 
@@ -73,7 +73,7 @@
   tensors to avoid copies between calls, AMD GPUs through the AMDGPU backend, native `@` matmul with blocking,
   structs/records and strings in native code, ahead-of-time native code in `apsi build`
 - CPU through LLVM: **x86-64-v3** (AVX2 + FMA, Intel Core i5-7500 / Ryzen and newer) and ARMv8.2 NEON
-- GPU through MLIR → PTX: **sm_75 and newer** (Turing GTX 1660 / RTX 20xx → Ada/Blackwell), Tensor Cores for
+- GPU through MLIR → NPTX: **sm_75 and newer** (Turing GTX 1660 / RTX 20xx → Ada/Blackwell), Tensor Cores for
   f16/bf16, and native FP8/FP4 on sm_89/sm_90/sm_100 (the formats are already bit-exact but computed through FP32)
 - `@shard(devices=...)` to spread work over several GPUs and `@pipeline` for pipeline parallelism
 - automatic GPU memory management: memory pool, async copies overlapping computation

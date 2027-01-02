@@ -171,12 +171,12 @@ def gpu_wrapper(t, s, parts):
     k = _nth(t)
     lines = []
     for pi, gk in enumerate(parts):
-        for v, (ptx, code) in enumerate(gk["variants"]):
-            chunks = [ptx[i:i + 4000] for i in range(0, len(ptx), 4000)]
-            lines.append(f"static const char gk_ptx_{k}_{pi}_{v}[] =")
+        for v, (nptx, code) in enumerate(gk["variants"]):
+            chunks = [nptx[i:i + 4000] for i in range(0, len(nptx), 4000)]
+            lines.append(f"static const char gk_nptx_{k}_{pi}_{v}[] =")
             lines.extend(f"    {cstr(c)}" for c in chunks)
             lines[-1] += ";"
-        vars_ = ", ".join(f"{{gk_ptx_{k}_{pi}_{v}, {cstr(code)}}}" for v, (_, code) in enumerate(gk["variants"]))
+        vars_ = ", ".join(f"{{gk_nptx_{k}_{pi}_{v}, {cstr(code)}}}" for v, (_, code) in enumerate(gk["variants"]))
         lines.append(f"static const AGkVar gk_vars_{k}_{pi}[] = {{{vars_}}};")
         written = "".join("1" if w else "0" for w in gk["written"])
         lines.append(f"static const AGk gk_{k}_{pi} = {{{cstr(s.name)}, {len(s.params)}, {len(gk['variants'])}, "
@@ -477,7 +477,7 @@ def native_fns(body_stmts, g, sources_out, table):
 
 def machine_code_parts(prog, g, sources_out, shaders=None):
     """The parts of a program that run as machine code in a build (sources_out: the object files they add), into g:
-    @kernel SPIR-V (g.vk_shaders, from shaders(prog)), @gpu PTX with a helper function per kernel for its loop's
+    @kernel SPIR-V (g.vk_shaders, from shaders(prog)), @gpu NPTX with a helper function per kernel for its loop's
     bounds (put before the function in prog.body; g.gpu_kernels), `parallel for` loops (g.native_loops) and
     @native / typed functions (g.llvm_natives). Without a build (sources_out None): none, the ordinary compiled
     code runs."""
@@ -489,7 +489,7 @@ def machine_code_parts(prog, g, sources_out, shaders=None):
     body = []
     if os.environ.get("APSI_GPU_KERNELS", "1") != "0":
         from . import gpu_kernels as GK
-        for st in prog.body:                 # @gpu functions: their PTX, and a helper for the loop's bounds
+        for st in prog.body:                 # @gpu functions: their NPTX, and a helper for the loop's bounds
             if isinstance(st, A.FnDef) and GK.gpu_options(st) is not None:
                 parts = GK.build_parts(st, table)
                 if parts:

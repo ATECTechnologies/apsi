@@ -105,9 +105,9 @@ void a_py_need(const char *what, int all);
 int a_idiom_gemm(int mode, AV a, AV b, AV c, AV M, AV N, AV K);
 int a_idiom_gemv(int mode, int trans, AV a, AV x, AV y, AV M, AV N);
 AV a_idiom_reduce(AV s, AV a, AV b, AV N);     /* None: the loop runs */
-/* @gpu functions: PTX made at build time (aot/gpu_kernels.py); kinds per parameter: i f b, or S<n> / D<n> for a
+/* @gpu functions: NPTX made at build time (aot/gpu_kernels.py); kinds per parameter: i f b, or S<n> / D<n> for a
    float32 / float64 tensor of n dimensions */
-typedef struct { const char *ptx; const char *kinds; } AGkVar;
+typedef struct { const char *nptx; const char *kinds; } AGkVar;
 typedef struct { const char *name; int nparams, nvar; const AGkVar *vars; const char *written; int ret_red, nred; const char *red_types; } AGk;
 int a_gpu_kernel_run(const AGk *g, AV *a, AV ranger, AV *out);
 /* a @kernel function (the program's own SPIR-V, apsi/shader): kinds per argument after the grid: 'f' Float,

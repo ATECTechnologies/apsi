@@ -445,7 +445,7 @@ def doctor(verbose=True):
         if g["available"]:
             for d in g["devices"]:
                 print(f"  {ok(True)} @gpu        : GPU {d['index']} {d['name']} (sm {d['compute_capability']}, "
-                      f"{d['memory_gb']} GB) - driver PTX JIT, no toolkit needed")
+                      f"{d['memory_gb']} GB) - driver NPTX JIT, no toolkit needed")
             print(f"  {ok(True)} use hub     : language models run on GPU {g['devices'][0]['index']} by themselves"
                   " (nothing to install)")
         else:

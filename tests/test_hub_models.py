@@ -305,14 +305,14 @@ class DecoderOnGpu(unittest.TestCase):
         got = (hub_gpu.to_bf16_pairs(x).view(np.uint16).astype(np.uint32) << 16).view(np.float32)
         np.testing.assert_array_equal(got.reshape(-1), [1.0, 1.0, 1.015625, -2.5])
 
-    def test_ptx(self):
+    def test_nptx(self):
         from apsi import hub_gpu
         try:
-            ptx = hub_gpu._build_ptx()
+            nptx = hub_gpu._build_nptx()
         except ImportError:
             self.skipTest("llvmlite")
-        self.assertIn(".entry apsi_kernel", ptx)
-        self.assertIn("shfl.sync.bfly", ptx)
+        self.assertIn(".entry apsi_kernel", nptx)
+        self.assertIn("shfl.sync.bfly", nptx)
 
     @unittest.skipIf(os.environ.get("APSI_NO_GPU"), "APSI_NO_GPU")
     def test_real_gpu(self):

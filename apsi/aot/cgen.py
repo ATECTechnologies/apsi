@@ -831,7 +831,7 @@ class CGen:
         self.c_sources = []          # C / C++ files cload() builds into the program
         self.thunks = []             # C code: one caller per C function signature
         self.llvm_natives = {}       # id(FnDef) -> @native machine code (aot/llvm_native.py)
-        self.gpu_kernels = {}        # id(FnDef) -> @gpu PTX variants (aot/gpu_kernels.py)
+        self.gpu_kernels = {}        # id(FnDef) -> @gpu NPTX variants (aot/gpu_kernels.py)
         self.native_loops = {}       # id(For) -> parallel for of ordinary code as machine code (aot/native_loops.py)
         self.native_support = False
         self.gemm_done = set()       # loop nests already given their matrix-product fast path
@@ -1949,7 +1949,7 @@ if {done}:
             return
         t = self.make_function(s, params, None if s.is_expr else s.body, s.body if s.is_expr else None, s.name)
         gk = self.gpu_kernels.get(id(s))
-        if gk is not None:                   # @gpu: the program's own PTX on the card (aot/gpu_kernels.py), this body otherwise
+        if gk is not None:                   # @gpu: the program's own NPTX on the card (aot/gpu_kernels.py), this body otherwise
             rngs = [self.hold(self.expr(A.Name(p["helper"].name, line=s.line, col=s.col))) for p in gk]
             pair = self.tmp()
             self.emit(f"{{ AV pr[{len(gk) + 1}] = {{{', '.join([t] + rngs)}}}; {pair} = a_tuple({len(gk) + 1}, pr); }}")

@@ -1,5 +1,5 @@
-"""ANX PTX: Apsi's own back end for NVIDIA cards. IR modules (apsi/ir: the GPU kernel builders', the native
-compiler's @gpu kernels, ANX C's for C files) in, PTX text out; the CUDA driver compiles the PTX for the card it
+"""ANX NPTX: Apsi's own back end for NVIDIA cards. IR modules (apsi/ir: the GPU kernel builders', the native
+compiler's @gpu kernels, ANX C's for C files) in, NPTX text out; the CUDA driver compiles the NPTX for the card it
 finds. No LLVM.
 
     text = compile_modules([m], target="sm_80")
@@ -9,10 +9,10 @@ x64opt.py), then:
   * values: one virtual register per SSA value (ptxas allocates the real ones): i1 in .pred, i8 and i16 and half
     in .b16, i32 in .b32, i64 and pointers in .b64, float in .f32, double in .f64; a vector or an aggregate in
     one register per element
-  * control flow: PTX's branches; a phi is set on each edge into its block (through temporaries: a parallel copy)
+  * control flow: NPTX's branches; a phi is set on each edge into its block (through temporaries: a parallel copy)
   * memory: ld/st in the pointer's state space (addrspace 1 global, 3 shared, 4 const, 5 local, 0 generic);
     vector loads and stores as .v2 / .v4 when aligned; allocas that stay in memory in a .local frame
-  * kernels (calling convention ptx_kernel) are .entry, the rest .func with .param passing
+  * kernels (calling convention nptx_kernel) are .entry, the rest .func with .param passing
   * inline assembly: the template with $N replaced by the operands' registers
 """
 import struct
@@ -43,7 +43,7 @@ def leaves(t, off=0, path=()):
         s_ = _size(el)
         cnt = t.count
         if cnt > 256:
-            raise Unsupported(f"a value of {cnt} elements in PTX")
+            raise Unsupported(f"a value of {cnt} elements in NPTX")
         out = []
         for k in range(cnt):
             out += leaves(el, off + k * s_, path + (k,))
@@ -80,7 +80,7 @@ def rclass(t):
         return "rs"
     if n == "VoidType":
         return None
-    raise Unsupported(f"a value of type {t} in PTX")
+    raise Unsupported(f"a value of type {t} in NPTX")
 
 
 REG_DECL = {"p": ".pred", "rs": ".b16", "r": ".b32", "rd": ".b64", "f": ".f32", "fd": ".f64"}
@@ -115,7 +115,7 @@ def _f16bits(x):
     return struct.unpack("<H", struct.pack("<e", float(x)))[0]
 
 
-# the intrinsics: name -> (PTX instruction format, result class) for the simple ones
+# the intrinsics: name -> (NPTX instruction format, result class) for the simple ones
 _SREG = {"tid": "%tid", "ntid": "%ntid", "ctaid": "%ctaid", "nctaid": "%nctaid"}
 _F1 = {  # llvm.X.f32 / llvm.X.f64: one instruction
     "sqrt": "sqrt.rn", "fabs": "abs", "floor": "cvt.rmi", "ceil": "cvt.rpi", "trunc": "cvt.rzi", "rint": "cvt.rni",
@@ -137,7 +137,7 @@ class _Fn:
         self.count = {c: 0 for c in REG_DECL}
         self.regs = {}                                   # id(value) -> register name or list of names
         self.label = {}
-        self.kernel = getattr(f, "calling_convention", "") == "ptx_kernel"
+        self.kernel = getattr(f, "calling_convention", "") == "nptx_kernel"
         self.edge_k = 0
 
     # -- registers
@@ -162,7 +162,7 @@ class _Fn:
 
     # -- operands
     def opnd(self, v, want_reg=False):
-        """a scalar's operand: its register, or an immediate (in a register when want_reg, or when PTX takes none
+        """a scalar's operand: its register, or an immediate (in a register when want_reg, or when NPTX takes none
         there)"""
         n = _tn(v)
         t = v.type
@@ -206,7 +206,7 @@ class _Fn:
                 self.emit(f"cvta.{sp}.u64 {r}, {r};")
             return r
         if n == "Function":
-            raise Unsupported(f"the address of {v.name}() in PTX")
+            raise Unsupported(f"the address of {v.name}() in NPTX")
         r = self.reg_of(v)
         if isinstance(r, list):
             raise Unsupported("an aggregate where a scalar was expected")
@@ -268,7 +268,7 @@ class _Fn:
             self.emit(f"cvt.s16.s8 {r}, {op};")
             return r
         if w is not None and w not in (1, 8, 16, 32, 64):
-            raise Unsupported(f"i{w} in PTX")
+            raise Unsupported(f"i{w} in NPTX")
         if w == 8:
             x = int(op) & 0xFF
             return str(x - 256 if x >= 128 else x)
@@ -347,7 +347,7 @@ class _Fn:
             t = a.type
             if _tn(t) in _AGG:
                 if not self.kernel:
-                    raise Unsupported(f"an aggregate parameter of {f.name}() in PTX")
+                    raise Unsupported(f"an aggregate parameter of {f.name}() in NPTX")
                 size = _size(t)                          # (a struct passed by value: the launch's bytes)
                 params.append(f"\t.param .align 8 .b8 {pname}_{k}[{size}]")
                 regs = self.reg_of(a)
@@ -377,7 +377,7 @@ class _Fn:
         rt = f.function_type.return_type
         if not self.kernel and _tn(rt) != "VoidType":
             if _tn(rt) in _AGG:
-                raise Unsupported(f"an aggregate result of {f.name}() in PTX")
+                raise Unsupported(f"an aggregate result of {f.name}() in NPTX")
             c = rclass(rt)
             self.retp = (c, ".b32" if c == "p" else ".u64" if c == "rd" else ".f32" if c == "f"
                          else ".f64" if c == "fd" else ".b16" if c == "rs" else ".b32")
@@ -393,7 +393,7 @@ class _Fn:
                     if i.operands:
                         c0 = getattr(i.operands[0], "constant", None)
                         if not isinstance(c0, int):
-                            raise Unsupported("an alloca of a varying size in PTX")
+                            raise Unsupported("an alloca of a varying size in NPTX")
                         n = c0
                     self.frame = (self.frame + al - 1) // al * al
                     self.slots[id(i)] = self.frame
@@ -556,7 +556,7 @@ class _Fn:
             if op == "insertelement":
                 idx = getattr(i.operands[2], "constant", None)
                 if not isinstance(idx, int):
-                    raise Unsupported("insertelement at a varying index in PTX")
+                    raise Unsupported("insertelement at a varying index in NPTX")
                 idx = (idx,)
             else:
                 idx = tuple(i.idx)
@@ -586,7 +586,7 @@ class _Fn:
             return self.cmpxchg(i)
         if op == "fence":
             return e("fence.sc.gpu;" if self.mod.sm >= 70 else "membar.gl;")
-        raise Unsupported(f"{op} in PTX")
+        raise Unsupported(f"{op} in NPTX")
 
     def copy(self, i, v):
         if _tn(i.type) in _AGG:
@@ -625,7 +625,7 @@ class _Fn:
                 return e(f"xor.pred {d}, {pa}, {pb};")
             if op == "mul":
                 return e(f"and.pred {d}, {pa}, {pb};")
-            raise Unsupported(f"{op} on i1 in PTX")
+            raise Unsupported(f"{op} on i1 in NPTX")
         signed = op in ("sdiv", "srem", "ashr")
         x = self.opnd(a, want_reg=True)
         y = self.opnd(b)
@@ -685,7 +685,7 @@ class _Fn:
         ft = self.fty(t)
         x, y = self.opnd(a, want_reg=True), self.opnd(b, want_reg=ft == "f16")
         if op == "frem":
-            raise Unsupported("frem in PTX")
+            raise Unsupported("frem in NPTX")
         if ft == "f16":
             name = {"fadd": "add.f16", "fsub": "sub.f16", "fmul": "mul.f16"}.get(op)
             if name is None:                              # (a half division: in float)
@@ -703,7 +703,7 @@ class _Fn:
         p = i.op
         d = self.reg_of(i)
         if _tn(a.type) == "VectorType":
-            raise Unsupported("a vector comparison in PTX")
+            raise Unsupported("a vector comparison in NPTX")
         if rclass(a.type) == "p":
             x, y = self.opnd(a), self.opnd(b)
             if p in ("eq", "ne"):
@@ -711,7 +711,7 @@ class _Fn:
                 if p == "eq":
                     self.emit(f"not.pred {d}, {d};")
                 return
-            raise Unsupported(f"icmp {p} on i1 in PTX")
+            raise Unsupported(f"icmp {p} on i1 in NPTX")
         signed = p in ("slt", "sgt", "sle", "sge")
         x = self.opnd(a, want_reg=True)
         y = self.opnd(b)
@@ -789,7 +789,7 @@ class _Fn:
                 return self.canon(d, dt)
             if op == "inttoptr":
                 return e(f"cvt.u64.u{BITS[sc]} {d}, {s_};")
-            raise Unsupported(f"bitcast {st} to {dt} in PTX")
+            raise Unsupported(f"bitcast {st} to {dt} in NPTX")
         if op == "addrspacecast":
             sa, da = getattr(st, "addrspace", 0) or 0, getattr(dt, "addrspace", 0) or 0
             nm = {1: "global", 3: "shared", 4: "const", 5: "local"}
@@ -824,7 +824,7 @@ class _Fn:
                 return e(f"cvt.u{BITS[dc]}.u{BITS[sc]} {d}, {s_};")
             srct = f"s{sw}" if sw in (8, 16, 32, 64) else None
             if srct is None:
-                raise Unsupported(f"sext from i{sw} in PTX")
+                raise Unsupported(f"sext from i{sw} in NPTX")
             e(f"cvt.s{BITS[dc]}.{srct} {d}, {s_};")
             return self.canon(d, dt)
         ftd, fts = self.fty(dt), self.fty(st)
@@ -848,7 +848,7 @@ class _Fn:
             it = ("s" if op == "fptosi" else "u") + str(BITS[dc])
             e(f"cvt.rzi.{it}.{fts} {d}, {s_};")
             return self.canon(d, dt)
-        raise Unsupported(f"{op} in PTX")
+        raise Unsupported(f"{op} in NPTX")
 
     def cast_lanes(self, i):
         from .x64opt import Instr
@@ -910,7 +910,7 @@ class _Fn:
             return "f64"
         if n == "HalfType":
             return "b16"
-        raise Unsupported(f"a load or store of {t} in PTX")
+        raise Unsupported(f"a load or store of {t} in NPTX")
 
     def addr(self, p):
         """[address] of a pointer operand, folding a constant offset"""
@@ -1047,7 +1047,7 @@ class _Fn:
         ty = {"add": f"u{w}", "sub": f"u{w}", "xchg": f"b{w}", "and": f"b{w}", "or": f"b{w}", "xor": f"b{w}",
               "max": f"s{w}", "min": f"s{w}", "umax": f"u{w}", "umin": f"u{w}"}.get(o)
         if ty is None:
-            raise Unsupported(f"atomicrmw {o} in PTX")
+            raise Unsupported(f"atomicrmw {o} in NPTX")
         name = {"xchg": "exch", "umax": "max", "umin": "min"}.get(o, o)
         if o == "sub":
             neg = self.new(rclass(t))
@@ -1073,7 +1073,7 @@ class _Fn:
             return self.inline_asm(i, f)
         name = getattr(f, "name", None) if _tn(f) == "Function" else None
         if name is None:
-            raise Unsupported("a call through a pointer in PTX")
+            raise Unsupported("a call through a pointer in NPTX")
         args = list(i.operands)
         if name in self.mod.calls:
             tgt = self.mod.fns.get(self.mod.calls[name])
@@ -1213,7 +1213,7 @@ class _Fn:
             return self.memop(base, args)
         if base in ("sadd", "ssub", "uadd", "usub", "smul", "umul") and "with" in name:
             return self.overflow(i, base, args)
-        if base in ("fptosi", "fptoui") and "sat" in name:    # (PTX's cvt saturates, NaN -> 0)
+        if base in ("fptosi", "fptoui") and "sat" in name:    # (NPTX's cvt saturates, NaN -> 0)
             d = self.reg_of(i)
             w = BITS[rclass(rt)]
             return e(f"cvt.rzi.{'s' if base == 'fptosi' else 'u'}{w}.{self.fty(args[0].type)} {d}, "
@@ -1260,7 +1260,7 @@ class _Fn:
         d, s_, n = args[:3]
         ln = getattr(n, "constant", None)
         if not isinstance(ln, int) or ln > 4096:
-            raise Unsupported(f"{base} of a varying or large length in PTX")
+            raise Unsupported(f"{base} of a varying or large length in NPTX")
         dp = self.opnd(d, True)
         dsp = _space(d.type)
         if base == "memset":
@@ -1389,7 +1389,7 @@ def _global_decl(mod, key, g):
     from .x64 import _data_of
     (_n, data, align, _w_, _l, defined, rel, _tls), = _data_of([g])
     if rel:
-        raise Unsupported(f"addresses inside {g.name} in PTX")
+        raise Unsupported(f"addresses inside {g.name} in NPTX")
     if not defined:
         return f".extern {space} .align {al} .b8 {name}[{max(_size(t), 1)}];"
     init = ", ".join(str(b) for b in data)
@@ -1408,7 +1408,7 @@ class _Bodies(dict):
         self.src = {}
         for m_obj_id, key in mod.keyof.items():
             f = mod.fns.get(key)
-            if f is not None and getattr(f, "calling_convention", "") != "ptx_kernel" and \
+            if f is not None and getattr(f, "calling_convention", "") != "nptx_kernel" and \
                     not getattr(getattr(f, "function_type", None), "var_arg", False):
                 self.src[m_obj_id] = f
         for alias_id, target in mod.alias_ids.items():
@@ -1587,14 +1587,14 @@ def optimize_for_card(f, bodies=None):
 
 
 def compile_modules(modules, target="sm_75", version=None, entries=None, calls=None):
-    """PTX text for the kernels (ptx_kernel functions, or those named in entries) and what they call; calls:
+    """NPTX text for the kernels (nptx_kernel functions, or those named in entries) and what they call; calls:
     {name called: name of the function that answers} (llvm.exp.f64 -> apsi_gpu_exp)"""
     mod = _Module(modules, target, calls or {})
     kernels = [k for k, f in mod.fns.items()
-               if (entries is None and getattr(f, "calling_convention", "") == "ptx_kernel")
+               if (entries is None and getattr(f, "calling_convention", "") == "nptx_kernel")
                or (entries is not None and (k if isinstance(k, str) else k[1]) in entries)]
     for k in kernels:
-        mod.fns[k].calling_convention = "ptx_kernel"
+        mod.fns[k].calling_convention = "nptx_kernel"
     done, order, bodies = set(), list(kernels), {}
     inl = _Bodies(mod)
     while order:
@@ -1611,7 +1611,7 @@ def compile_modules(modules, target="sm_75", version=None, entries=None, calls=N
             if kind == "f" and key not in done:
                 order.append(key)
     ver = version or ("7.0" if mod.sm >= 80 else "6.5" if mod.sm >= 75 else "6.0")
-    out = ["//", "// Generated by ANX PTX (Apsi)", "//", "", f".version {ver}", f".target {target}",
+    out = ["//", "// Generated by ANX NPTX (Apsi)", "//", "", f".version {ver}", f".target {target}",
            ".address_size 64", ""]
     for kind, key in sorted(mod.used, key=str):
         if kind == "g":

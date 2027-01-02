@@ -9,6 +9,9 @@
   compiler of your own is used only when asked for (`APSI_BACKEND=c`).
 
 ### Toward an Apsi without Python
+- **NPTX**: Apsi's NVIDIA back end and everything named after it is now NPTX (NVIDIA's PTX assembly): ANX NPTX
+  (apsi/native/nptx.py), the card simulator (nptxsim.py), `kernel.nptx(...)`, tools/build_nptx.py, the shipped
+  kernels (apsi/nptx/*.nptx.gz: the same text as before apart from the header line), rt/kernels_nptx.h.
 - **No garbage collector**: native programs now free memory by reference counts (apsi_rt.c "How values live",
   docs/NATIVE.md). A stored reference counts (list and dict items, attributes, cells, defaults, iterators, tensor
   nodes); frames, globals and temporaries do not, and the objects whose count is 0 are freed at safe points every

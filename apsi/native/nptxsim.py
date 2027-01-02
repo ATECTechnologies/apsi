@@ -1,13 +1,13 @@
-"""A PTX interpreter: runs kernels on the processor, one Python generator per thread, so the card's code can be
-checked where there is no card (the tests: Apsi's own PTX against the reference results). Slow (about a million
+"""A NPTX interpreter: runs kernels on the processor, one Python generator per thread, so the card's code can be
+checked where there is no card (the tests: Apsi's own NPTX against the reference results). Slow (about a million
 instructions a second): for small launches.
 
-    sim = Sim(ptx_text)
+    sim = Sim(nptx_text)
     a = sim.alloc(4 * n); sim.write(a, bytes)
     sim.launch("kernel", grid=(g, 1, 1), block=(256, 1, 1), args=[a, n, 1.5], shared=0)
     sim.read(a, 4 * n)
 
-Covers the instructions Apsi's kernels use (both ANX PTX's and LLVM's): integer and float arithmetic, comparisons,
+Covers the instructions Apsi's kernels use (both ANX NPTX's and LLVM's): integer and float arithmetic, comparisons,
 conversions, loads and stores in every state space (vectors too), atomics, shuffles, barriers, calls, bf16 tensor
 core products (mma.sync m16n8k16), ldmatrix and cp.async. Threads of a warp meet at each warp-wide instruction;
 a block's threads at bar.sync.
@@ -23,7 +23,7 @@ PARAM_BASE = 0x4000_0000_0000            # a kernel parameter's address (mov r, 
 M64 = (1 << 64) - 1
 
 
-class PTXError(Exception):
+class NPTXError(Exception):
     pass
 
 
@@ -366,9 +366,9 @@ class Sim:
     def launch(self, name, grid, block, args, shared=0, max_instr=200_000_000):
         f = self.funcs.get(name)
         if f is None or not f.kernel:
-            raise PTXError(f"no kernel {name}")
+            raise NPTXError(f"no kernel {name}")
         if len(args) != len(f.params):
-            raise PTXError(f"{name} takes {len(f.params)} arguments, {len(args)} given")
+            raise NPTXError(f"{name} takes {len(f.params)} arguments, {len(args)} given")
         pvals = {}
         for (pn, ty, size), v in zip(f.params, args):
             pvals[pn] = _param_bytes(ty, size, v)
@@ -436,7 +436,7 @@ class Sim:
                     done_any = True
             if not done_any and not pending:
                 states = {str(waiting[t][:2]) for t in range(nthreads) if alive[t]}
-                raise PTXError(f"the threads of a block wait for each other: {states}")
+                raise NPTXError(f"the threads of a block wait for each other: {states}")
 
 
 def _param_bytes(ty, size, v):
@@ -484,7 +484,7 @@ class _Thread:
             return self.param_blob, addr - PARAM_BASE
         if space == "const":
             return self.sim.mem, addr - GLOBAL_BASE
-        raise PTXError(f"an address {addr:#x} in no state space")
+        raise NPTXError(f"an address {addr:#x} in no state space")
 
     def ld(self, addr, space, n):
         buf, o = self._where(addr, space)
@@ -492,7 +492,7 @@ class _Thread:
                 and space != "local" and not (space == "" and addr >= LOCAL_BASE):
             self.sim.trace.append(("ld" + space, (addr, bytes(buf[o:o + n]))))
         if o < 0 or o + n > len(buf):
-            raise PTXError(f"a load out of bounds: {addr:#x} ({space or 'generic'}) in {self.f.name}")
+            raise NPTXError(f"a load out of bounds: {addr:#x} ({space or 'generic'}) in {self.f.name}")
         return bytes(buf[o:o + n])
 
     def st(self, addr, space, data):
@@ -500,7 +500,7 @@ class _Thread:
             self.sim.trace.append((space, data))
         buf, o = self._where(addr, space)
         if o < 0 or o + len(data) > len(buf):
-            raise PTXError(f"a store out of bounds: {addr:#x} ({space or 'generic'}) in {self.f.name}")
+            raise NPTXError(f"a store out of bounds: {addr:#x} ({space or 'generic'}) in {self.f.name}")
         buf[o:o + len(data)] = data
 
     def run(self):
@@ -524,7 +524,7 @@ class _Thread:
             pc += 1
             sim.executed += 1
             if sim.executed > sim.max_instr:
-                raise PTXError("too many instructions (an endless loop?)")
+                raise NPTXError("too many instructions (an endless loop?)")
             if guard is not None:
                 g = regs.get(guard, False)
                 if g == neg:
@@ -552,10 +552,10 @@ class _Thread:
                 continue
             try:
                 _exec(self, op, ops, regs, params, local_vars, ret_store, call_params)
-            except PTXError:
+            except NPTXError:
                 raise
             except Exception as e:
-                raise PTXError(f"{f.name}: {op} {', '.join(ops)}: {type(e).__name__}: {e}") from None
+                raise NPTXError(f"{f.name}: {op} {', '.join(ops)}: {type(e).__name__}: {e}") from None
 
     def _do_call(self, op, ops, regs, call_params):
         # call.uni (retval0), name, (param0, param1);  or  call.uni name, (params);
@@ -569,7 +569,7 @@ class _Thread:
             args = [x.strip() for x in ops[1][1:-1].split(",") if x.strip()] if len(ops) > 1 else []
         f = self.sim.funcs.get(name)
         if f is None:
-            raise PTXError(f"no function {name}")
+            raise NPTXError(f"no function {name}")
         argb = {}
         for (pn, ty, size), a in zip(f.params, args):
             argb[pn] = bytes(call_params[a])
@@ -640,7 +640,7 @@ def _val(th, s, regs, ty, params):
         return th.dyn_base
     if params is not None and s in params:
         return s
-    raise PTXError(f"an unknown operand {s}")
+    raise NPTXError(f"an unknown operand {s}")
 
 
 def _as(v, ty):
@@ -766,7 +766,7 @@ def _rnd_int(x, mode):
 
 
 def _f2i(x, ty, mode):
-    """a float to an int type, saturating as PTX does (NaN -> 0)"""
+    """a float to an int type, saturating as NPTX does (NaN -> 0)"""
     w = _bits_of(ty)
     if math.isnan(x):
         return 0
@@ -1000,8 +1000,8 @@ def _float_op(th, op, parts, base, ops, regs, params, ty):
     if base == "tanh":
         return put(math.tanh(x))
     if base == "testp":
-        raise PTXError("testp")
-    raise PTXError(f"the float instruction {op}")
+        raise NPTXError("testp")
+    raise NPTXError(f"the float instruction {op}")
 
 
 def _int_op(th, op, parts, base, ops, regs, params, ty):
@@ -1010,9 +1010,9 @@ def _int_op(th, op, parts, base, ops, regs, params, ty):
             if base == "cp":
                 return _cp_async(th, op, parts, ops, regs, params)
             if base == "trap":
-                raise PTXError(f"trap in {th.f.name}")
+                raise NPTXError(f"trap in {th.f.name}")
             return
-        raise PTXError(f"the instruction {op}")
+        raise NPTXError(f"the instruction {op}")
     if base == "cp":
         return _cp_async(th, op, parts, ops, regs, params)
     w = _bits_of(ty)
@@ -1154,7 +1154,7 @@ def _int_op(th, op, parts, base, ops, regs, params, ty):
         return
     if base == "cvt":
         return _cvt(th, op, parts, ops, regs, params)
-    raise PTXError(f"the instruction {op}")
+    raise NPTXError(f"the instruction {op}")
 
 
 def _cvt(th, op, parts, ops, regs, params):
@@ -1215,7 +1215,7 @@ def _ldst(th, op, parts, ops, regs, params, local_vars, ret_store, call_params):
         if ad[0] == "p":
             src = params.get(ad[1]) if ad[1] in params else call_params.get(ad[1])
             if src is None:
-                raise PTXError(f"no parameter {ad[1]}")
+                raise NPTXError(f"no parameter {ad[1]}")
             raw = bytes(src[ad[2]:ad[2] + esz * vec])
         elif sp == "param" and not (PARAM_BASE <= ad[1] < PARAM_BASE + (1 << 32)):
             raw = bytes(call_params[a.strip()[1:-1]][:esz * vec])
@@ -1277,7 +1277,7 @@ def _atom(th, op, parts, ops, regs, params):
         elif kind in ("min", "max"):
             new = _fmin(old, x) if kind == "min" else _fmax(old, x)
         else:
-            raise PTXError(f"atom {kind} on floats")
+            raise NPTXError(f"atom {kind} on floats")
     else:
         m = (1 << (8 * esz)) - 1
         if kind == "add":
@@ -1358,17 +1358,17 @@ def _collective(sim, threads, waits):
             w[5][w[4][0]] = m
         return
     if op.startswith("vote"):
-        raise PTXError("vote")
+        raise NPTXError("vote")
     if op.startswith("mma.sync"):
         return _mma(threads, waits, op)
     if op.startswith("ldmatrix"):
         return _ldmatrix(threads, waits, op)
-    raise PTXError(f"the warp instruction {op}")
+    raise NPTXError(f"the warp instruction {op}")
 
 
 def _mma(threads, waits, op):
     if "m16n8k16" not in op or ".bf16.bf16.f32" not in op and ".f16.f16.f32" not in op:
-        raise PTXError(f"the product {op}")
+        raise NPTXError(f"the product {op}")
     conv = bits_bf16 if "bf16" in op else bits_f16
     A = [[0.0] * 16 for _ in range(16)]
     B = [[0.0] * 8 for _ in range(16)]

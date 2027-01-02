@@ -251,7 +251,7 @@ Encoders run on the CPU in float32 with NumPy's multi-threaded BLAS and handle s
 
 Decoders (`generate`, `chat`) run on an **NVIDIA graphics card by themselves** when one is present, with nothing
 to install but the display driver: no CUDA Toolkit, CuPy or PyTorch. The whole network runs on the card: the weights,
-the key/value cache, norms, rotary embeddings, attention and the MLP, in kernels that Apsi generates (as PTX, like
+the key/value cache, norms, rotary embeddings, attention and the MLP, in kernels that Apsi generates (as NPTX, like
 `@gpu`) and the driver compiles for the card in use. Per new token only its embedding goes to the card and the
 next-token scores come back. Any GPU from the GTX 1660 / RTX 20xx on (compute capability 7.5) works.
 

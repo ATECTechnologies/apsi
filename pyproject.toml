@@ -12,7 +12,7 @@ license = "LicenseRef-Apsi-License-2.0"
 license-files = ["LICENSE"]
 authors = [{name = "ATEC"}]
 # Apsi's own tool chain (apsi run, apsi build --native: ANX) needs nothing else. The Python host (apsi run --python,
-# the REPL's arithmetic on tensors) computes with NumPy: the "host" extra. No LLVM anywhere (the GPU's PTX too).
+# the REPL's arithmetic on tensors) computes with NumPy: the "host" extra. No LLVM anywhere (the GPU's NPTX too).
 dependencies = ["pyreadline3>=3.4; sys_platform == \"win32\""]
 
 [project.optional-dependencies]
@@ -29,7 +29,7 @@ packages = ["apsi", "apsi.native", "apsi.aot", "apsi.shader", "apsi.ir", "apsi.a
             "apsi.anxld"]
 
 [tool.setuptools.package-data]
-apsi = ["MANIFEST.json", "ptx/*.ptx.gz", "csrc/*", "selfhost/*.apsi"]
+apsi = ["MANIFEST.json", "nptx/*.nptx.gz", "csrc/*", "selfhost/*.apsi"]
 "apsi.aot" = ["prelude.apsi", "rt/*.c", "rt/*.h", "rt/libc/*.c", "rt/libc/*.h", "lib/*.apsi", "lib/*/*.apsi"]
 "apsi.native" = ["*.c"]
 "apsi.shader" = ["lib/*.apsi"]

@@ -1,6 +1,6 @@
 /* Apsi native runtime: the GPU. The CUDA driver is loaded when the program first asks for the card (nvcuda.dll /
- * libcuda.so: it comes with the NVIDIA driver, nothing else is needed); the kernels are PTX built into the program
- * (kernels.c, compiled by ANX C and ANX PTX), so the driver compiles them for whatever card it finds. With APSI_GPU_EMU=1 the
+ * libcuda.so: it comes with the NVIDIA driver, nothing else is needed); the kernels are NPTX built into the program
+ * (kernels.c, compiled by ANX C and ANX NPTX), so the driver compiles them for whatever card it finds. With APSI_GPU_EMU=1 the
  * same kernels run on host threads instead: the GPU path can be tested anywhere. */
 #include "apsi_rt.h"
 #include "kernels.h"
@@ -19,7 +19,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #endif
-#include "kernels_ptx.h"
+#include "kernels_nptx.h"
 
 typedef int CUresult; typedef int CUdevice; typedef void *CUcontext, *CUmodule, *CUfunction, *CUstream;
 typedef unsigned long long CUdeviceptr;
@@ -135,8 +135,8 @@ static int g_open(void) {
     if (getenv("APSI_GPU_COLLECT_MB")) a_dev_limit = (size_t)atoll(getenv("APSI_GPU_COLLECT_MB")) << 20;
     if (getenv("APSI_GPU_CACHE_MB")) cache_cap = (size_t)atoll(getenv("APSI_GPU_CACHE_MB")) << 20;
     char log[4096] = ""; int opts[2] = {5, 6}; void *vals[2] = {log, (void *)(size_t)sizeof log};   /* CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES */
-    CUresult r = cu.ModuleLoadDataEx(&g_mod, apsi_kernels_ptx, 2, opts, vals);
-    if (r == 1) { char keep[4096]; memcpy(keep, log, sizeof keep); r = cu.ModuleLoadDataEx(&g_mod, apsi_kernels_ptx, 0, NULL, NULL); if (r) memcpy(log, keep, sizeof keep); }   /* a driver that refuses the log options */
+    CUresult r = cu.ModuleLoadDataEx(&g_mod, apsi_kernels_nptx, 2, opts, vals);
+    if (r == 1) { char keep[4096]; memcpy(keep, log, sizeof keep); r = cu.ModuleLoadDataEx(&g_mod, apsi_kernels_nptx, 0, NULL, NULL); if (r) memcpy(log, keep, sizeof keep); }   /* a driver that refuses the log options */
     if (r) { g_state = -1; snprintf(g_why, sizeof g_why, "the driver did not take the kernels (error %d): %.180s", r, log); return 0; }
     g_state = 1;
     return 1;
@@ -233,15 +233,15 @@ void a_gpu_launch(const char *name, KArgs *k, unsigned grid, unsigned block) {
     void *params[1] = {k};
     check(cu.LaunchKernel(f, grid, 1, 1, block, 1, 1, 0, NULL, params, NULL), name);
 }
-/* @gpu functions of the program: their own PTX (made at build time), loaded once each; 0 when the driver refuses it
+/* @gpu functions of the program: their own NPTX (made at build time), loaded once each; 0 when the driver refuses it
    or this is the emulated card (the function then runs on the processor) */
-int a_gpu_user_kernel(const char *ptx, void **fn, void **mod) {
+int a_gpu_user_kernel(const char *nptx, void **fn, void **mod) {
     if (g_state != 1 || !cu.ModuleGetGlobal) return 0;
-    static struct { const char *ptx; CUmodule m; CUfunction f; } loaded[64]; static int nloaded = 0;
-    for (int i = 0; i < nloaded; i++) if (loaded[i].ptx == ptx) { *fn = loaded[i].f; *mod = loaded[i].m; return loaded[i].f != NULL; }
+    static struct { const char *nptx; CUmodule m; CUfunction f; } loaded[64]; static int nloaded = 0;
+    for (int i = 0; i < nloaded; i++) if (loaded[i].nptx == nptx) { *fn = loaded[i].f; *mod = loaded[i].m; return loaded[i].f != NULL; }
     CUmodule m = NULL; CUfunction f = NULL;
-    if (cu.ModuleLoadDataEx(&m, ptx, 0, NULL, NULL) || cu.ModuleGetFunction(&f, m, "apsi_kernel")) f = NULL;
-    if (nloaded < 64) { loaded[nloaded].ptx = ptx; loaded[nloaded].m = m; loaded[nloaded++].f = f; }
+    if (cu.ModuleLoadDataEx(&m, nptx, 0, NULL, NULL) || cu.ModuleGetFunction(&f, m, "apsi_kernel")) f = NULL;
+    if (nloaded < 64) { loaded[nloaded].nptx = nptx; loaded[nloaded].m = m; loaded[nloaded++].f = f; }
     *fn = f; *mod = m;
     return f != NULL;
 }

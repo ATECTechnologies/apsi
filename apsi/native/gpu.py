@@ -16,7 +16,7 @@ What a GPU function looks like: optional `let`/`var` lines, then one `parallel f
 `+=` reduction variable. The loop body may use arithmetic, comparisons, if/while, tensor element reads and writes,
 sqrt/abs/floor/ceil/min/max/where/clip and other functions that follow the same rules.
 
-* **No CUDA toolkit**: Apsi generates PTX for sm_75 itself (LLVM NVPTX); the NVIDIA driver compiles it for the GPU
+* **No CUDA toolkit**: Apsi generates NPTX for sm_75 itself (LLVM NVPTX); the NVIDIA driver compiles it for the GPU
   that is present (GTX 1660 / RTX 20xx and newer) and caches the result.
 * **Several GPUs**: the iterations are split evenly across all GPUs (or those in `APSI_GPUS=0,2`). Each GPU copies
   back only the rows it wrote, so results are combined without conflicts; reductions are summed.
@@ -317,8 +317,8 @@ class GpuFunction:
             self.plans[key] = plan
             return plan
 
-    def ptx(self, *args):
-        """The PTX assembly Apsi generates for these argument types (works without a GPU)."""
+    def nptx(self, *args):
+        """The NPTX assembly Apsi generates for these argument types (works without a GPU)."""
         key = tuple(_key_of(a) for a in args)
         return build_kernel(self, key)[0]
 
@@ -331,7 +331,7 @@ class GpuPlan:
     def __init__(self, gf, key, drv):
         self.gf, self.key, self.drv = gf, key, drv
         prelude, loop, ret = kernel_shape(gf.gpu_fndef)
-        self.ptx, self.root, self.mc, self.targs = build_kernel(gf, key)
+        self.nptx, self.root, self.mc, self.targs = build_kernel(gf, key)
         self.ret_name = ret
         self.reds = [k for k, _ in self.mc.gpu_reds]
         self.red_types = [t for _, t in self.mc.gpu_reds]
@@ -355,7 +355,7 @@ class GpuPlan:
         self.n_extra = len(extra)
         self.params = [p.name for p in gf.fndef.params]
         self.devices = list(drv.devices)
-        self.ptx_key = hash(self.ptx)
+        self.nptx_key = hash(self.nptx)
         self.timing = {}
         self.blas = self._blas_plan(gf, key)
 
@@ -554,7 +554,7 @@ class GpuPlan:
         try:
             for d, lo, hi in parts:
                 d.activate()
-                mod, fn = d.load(self.ptx_key, self.ptx)
+                mod, fn = d.load(self.nptx_key, self.nptx)
                 bufs = []
                 slots = []
                 for (t, _), (raw, dense) in zip(self.key, hosts):

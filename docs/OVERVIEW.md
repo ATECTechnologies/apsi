@@ -245,7 +245,7 @@ apsi/            the language
   interpreter.py reference tree-walking runtime
   native/        the native compiler (LLVM): compiler.py (specialiser, units, fusion, parallel for → IR),
                  engine.py (JIT, -O3 for the host CPU, signed machine-code cache, thread pool),
-                 __init__.py (@native, calling convention), gpu.py + cuda.py (@gpu: PTX, multi-GPU, CUDA driver)
+                 __init__.py (@native, calling convention), gpu.py + cuda.py (@gpu: NPTX, multi-GPU, CUDA driver)
   codegen.py     Apsi → Python bytecode compiler + erased twins
   compiler.py    closure compiler for evolve in the interpreter engine
   cli.py         the apsi command

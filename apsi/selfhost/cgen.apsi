@@ -2506,7 +2506,7 @@ fn s_fndef(s):
         store(F(s, 0), hold(f"a_builtin({cstr(F(s, 0))}, vkw_{k}, {pair})"))
         return
     var t = make_function(s, F(s, 2), fn_body_of(s), fn_expr_of(s), F(s, 0))
-    if pf != none and pf["kind"] == "gpu":   # @gpu: its PTX on the card, this body otherwise
+    if pf != none and pf["kind"] == "gpu":   # @gpu: its NPTX on the card, this body otherwise
         let rngs = [hold(expr(mk("Name", [h], LN(s), CL(s)))) for h in pf["helpers"]]
         let pair = tmp()
         emit(f"{{ AV pr[{len(rngs) + 1}] = {{{', '.join([t] + rngs)}}}; {pair} = a_tuple({len(rngs) + 1}, pr); }}")

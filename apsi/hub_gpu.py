@@ -2,7 +2,7 @@
 
 The whole decoder runs on the card: the weights (copied once, as bfloat16), the key/value cache, the norms, rotary
 embeddings, attention and the MLP. Per generated token only the token's embedding goes to the card and the scores of
-the next token come back. The kernels are generated with LLVM (already part of Apsi) as PTX, and the driver
+the next token come back. The kernels are generated with LLVM (already part of Apsi) as NPTX, and the driver
 (nvcuda.dll / libcuda.so) compiles them for the card that is present, exactly as `@gpu` does: no CUDA Toolkit, no
 CuPy, no PyTorch.
 
@@ -20,7 +20,7 @@ import threading
 import numpy as np
 
 _lock = threading.Lock()
-_ptx = None
+_nptx = None
 
 ROWS_PER_BLOCK = 8                      # matrix products: one warp per output row, 8 warps per block
 NT = 128                                # threads per block of the other kernels
@@ -42,35 +42,35 @@ NTA = 256                               # threads per attention block (8 warps)
 MAX_DH = 256                            # head sizes the attention kernel takes
 
 
-# ======================================================================================== kernels (IR -> PTX)
+# ======================================================================================== kernels (IR -> NPTX)
 def _cache_path():
     import hashlib
     try:
         from .security import config_dir
-        from .native import ptx as _ptxmod
-        with open(__file__, "rb") as fh, open(_ptxmod.__file__, "rb") as fh2:
+        from .native import nptx as _nptxmod
+        with open(__file__, "rb") as fh, open(_nptxmod.__file__, "rb") as fh2:
             key = hashlib.sha256(fh.read() + fh2.read()).hexdigest()[:20]
-        return os.path.join(config_dir(), "cache", "gpu", f"hub-kernels-{key}.ptx")
+        return os.path.join(config_dir(), "cache", "gpu", f"hub-kernels-{key}.nptx")
     except Exception:
         return None
 
 
-def _build_ptx():
-    """The kernels as PTX: from memory, else from the disk cache (keyed by this file and ANX PTX), else built."""
-    global _ptx
-    if _ptx is not None:
-        return _ptx
+def _build_nptx():
+    """The kernels as NPTX: from memory, else from the disk cache (keyed by this file and ANX NPTX), else built."""
+    global _nptx
+    if _nptx is not None:
+        return _nptx
     path = _cache_path()
     if path and os.environ.get("APSI_NO_CACHE", "").strip() not in ("1", "true", "yes"):
         try:
             with open(path, encoding="ascii") as fh:
                 text = fh.read()
             if ".entry apsi_kernel" in text:
-                _ptx = text
-                return _ptx
+                _nptx = text
+                return _nptx
         except OSError:
             pass
-    text = _generate_ptx()
+    text = _generate_nptx()
     if path:
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -80,11 +80,11 @@ def _build_ptx():
             os.replace(tmp, path)
         except OSError:
             pass
-    _ptx = text
-    return _ptx
+    _nptx = text
+    return _nptx
 
 
-def _generate_ptx():
+def _generate_nptx():
     from . import ir
 
     i32, i64, f32 = ir.IntType(32), ir.IntType(64), ir.FloatType()
@@ -111,7 +111,7 @@ def _generate_ptx():
 
         def __init__(self, name, params):
             fn = ir.Function(m, ir.FunctionType(ir.VoidType(), [t for _, t in params]), name=name)
-            fn.calling_convention = "ptx_kernel"
+            fn.calling_convention = "nptx_kernel"
             self.fn = fn
             self.top = fn.append_basic_block("allocas")             # variables; branches to entry at the end
             self.entry = fn.append_basic_block("entry")
@@ -955,7 +955,7 @@ def _generate_ptx():
         gemvq(f"gemvq{tag}n", bits, norm=True, fmt=fmt)
         deq(f"deq{tag}", bits, fmt)
 
-    from .native.ptx import compile_modules
+    from .native.nptx import compile_modules
     return compile_modules([m], "sm_75")
 
 
@@ -964,7 +964,7 @@ TC_TILE = 64                            # rows and columns of Y per block: 4 war
 TC_FAST = os.environ.get("APSI_TC_PRECISE", "1").strip() in ("0", "false", "no")
 
 
-def _generate_tc_ptx():
+def _generate_tc_nptx():
     """Y[T, O] (+)= X[T, I] @ W[O, I].T (+ bias) on tensor cores: mma.sync m16n8k16, bfloat16 inputs, float32 sums.
     W is bfloat16 already; X is split into two bfloat16 parts (high + low), so the result matches the float32
     product to about 1e-5 instead of the 1e-2 of plain bfloat16 inputs. Ampere and newer; I a multiple of 16."""
@@ -983,7 +983,7 @@ def _generate_tc_ptx():
     def kernel(kname, precise):
         fn = ir.Function(m, ir.FunctionType(ir.VoidType(), [G(i32), G(f32), G(f32), G(f32), i32, i32, i32, i32, i32]),
                          name=kname)
-        fn.calling_convention = "ptx_kernel"
+        fn.calling_convention = "nptx_kernel"
         Wp, X, Y, B, O, I, T, has_b, accum = fn.args
         top = fn.append_basic_block("top")
         b = ir.IRBuilder(top)
@@ -1080,36 +1080,36 @@ def _generate_tc_ptx():
 
     kernel("apsi_kernel", True)
     kernel("gemm_tc1", False)
-    from .native.ptx import compile_modules
+    from .native.nptx import compile_modules
     return compile_modules([m], "sm_80")
 
 
-_tc_ptx = None
+_tc_nptx = None
 
 
-def _build_tc_ptx():
-    global _tc_ptx
-    if _tc_ptx is None:
+def _build_tc_nptx():
+    global _tc_nptx
+    if _tc_nptx is None:
         path = _cache_path()
         path = path and path.replace("hub-kernels-", "hub-tc-")
         try:
             with open(path, encoding="ascii") as fh:
                 text = fh.read()
             if "mma.sync" in text and os.environ.get("APSI_NO_CACHE", "") not in ("1", "true", "yes"):
-                _tc_ptx = text
-                return _tc_ptx
+                _tc_nptx = text
+                return _tc_nptx
         except (OSError, TypeError):
             pass
-        _tc_ptx = _generate_tc_ptx()
+        _tc_nptx = _generate_tc_nptx()
         if path:
             try:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(f"{path}.{os.getpid()}.tmp", "w", encoding="ascii") as fh:
-                    fh.write(_tc_ptx)
+                    fh.write(_tc_nptx)
                 os.replace(f"{path}.{os.getpid()}.tmp", path)
             except OSError:
                 pass
-    return _tc_ptx
+    return _tc_nptx
 
 
 def to_bf16_pairs(w):
@@ -1352,7 +1352,7 @@ class Runner(_Base):
         self.name = dev.name
         lib = dev.drv.lib
         lib.cuMemcpyDtoD_v2.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_size_t]
-        mod, first = dev.load("apsi-hub-2", _build_ptx())
+        mod, first = dev.load("apsi-hub-2", _build_nptx())
         self._calls = {}
         self._launch = lib.cuLaunchKernel
         self.fn = {"apsi_kernel": first}
@@ -1365,13 +1365,13 @@ class Runner(_Base):
         if tuple(dev.cc) >= (8, 0) and os.environ.get("APSI_TENSOR_CORES", "1").strip() not in ("0", "false", "no"):
             try:
                 dev.activate()                      # this thread may not have the context yet
-                tcmod, self.fn["gemm_tc"] = dev.load("apsi-hub-tc-3", _build_tc_ptx())
+                tcmod, self.fn["gemm_tc"] = dev.load("apsi-hub-tc-3", _build_tc_nptx())
                 f1 = ctypes.c_void_p()
                 dev.drv.check(dev.drv.lib.cuModuleGetFunction(ctypes.byref(f1), tcmod, b"gemm_tc1"),
                               "cuModuleGetFunction(gemm_tc1)")
                 self.fn["gemm_tc1"] = f1
                 self.tc = self._check_tc()
-            except Exception as e:                  # an older driver or PTX it does not take: the float32 kernel
+            except Exception as e:                  # an older driver or NPTX it does not take: the float32 kernel
                 self.tc_why = f"{type(e).__name__}: {e}"
 
     def _check_tc(self):

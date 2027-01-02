@@ -309,7 +309,7 @@ other: GitHub picks the processor, and the same C program takes 14 ms on one run
 ## 17. Language models on your GPU and processor
 
 `use hub` runs Hugging Face decoders on NVIDIA cards with only the display driver: kernels are written by Apsi, compiled
-to PTX and cached, no CUDA toolkit or PyTorch. A model larger than the card runs its first layers on the GPU and the
+to NPTX and cached, no CUDA toolkit or PyTorch. A model larger than the card runs its first layers on the GPU and the
 rest on the processor, by itself.
 
 ```apsi

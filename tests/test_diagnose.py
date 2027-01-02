@@ -45,7 +45,7 @@ class Cache(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             gpu = os.path.join(home, "cache", "gpu")
             os.makedirs(gpu)
-            old = os.path.join(gpu, "hub-kernels-000000.ptx")
+            old = os.path.join(gpu, "hub-kernels-000000.nptx")
             with open(old, "w") as fh:
                 fh.write("x" * 1000)
             env = {**os.environ, "APSI_HOME": home, "APSI_HUB_CACHE": os.path.join(home, "hub"), "PYTHONPATH": ROOT}

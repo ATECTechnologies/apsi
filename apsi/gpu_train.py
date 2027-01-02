@@ -907,7 +907,7 @@ class Gpu(_Ops):
                 getattr(lib, fname).argtypes = at
             except AttributeError:
                 pass
-        mod, first = dev.load("apsi-train-1", KS.ptx("main"))
+        mod, first = dev.load("apsi-train-1", KS.nptx("main"))
         self.fn = {"fill": first}
         self._dyn = {}                                   # dynamic shared memory per kernel (the deep builds)
         for name in KS.MAIN[1:]:
@@ -918,7 +918,7 @@ class Gpu(_Ops):
         self.tc_why = None
         if tuple(dev.cc) >= (8, 0) and os.environ.get("APSI_TENSOR_CORES", "1").strip() not in ("0", "false", "no"):
             try:
-                tmod, self.fn["gemm_tc"] = dev.load("apsi-train-tc-1", KS.ptx("tc"))
+                tmod, self.fn["gemm_tc"] = dev.load("apsi-train-tc-1", KS.nptx("tc"))
                 f = ctypes.c_void_p()
                 dev.drv.check(lib.cuModuleGetFunction(ctypes.byref(f), tmod, b"gemm_tc3"), "cuModuleGetFunction")
                 self.fn["gemm_tc3"] = f
@@ -930,7 +930,7 @@ class Gpu(_Ops):
         self.tiled = False
         if self.tc and os.environ.get("APSI_TILED", "1").strip() not in ("0", "false", "no"):
             try:                                         # shared-memory tiles: the fast products
-                tmod, self.fn["gemm_tkn"] = dev.load("apsi-train-tiled-1", KS.ptx("tiled"))
+                tmod, self.fn["gemm_tkn"] = dev.load("apsi-train-tiled-1", KS.nptx("tiled"))
                 for name in KS.TILED[1:] + tuple(e[0] for e in KS.EPI_KERNELS) + \
                         tuple(f"gemm_tmn_aa{j}" for j in KS.EPI_ACTS) + KS.BF16_KERNELS + ("bf_lo", "to_bf16"):
                     f = ctypes.c_void_p()
@@ -948,7 +948,7 @@ class Gpu(_Ops):
                                ("d", "tiled_d"), ("e", "tiled_dw"), ("f", "tiled_d2"), ("g", "tiled_dw2"),
                                ("s", "tiled_sw")):
                 try:
-                    xmod, first = dev.load(f"apsi-train-tiled-{tag}", KS.ptx(which))
+                    xmod, first = dev.load(f"apsi-train-tiled-{tag}", KS.nptx(which))
                     xf = {f"gemm_tkn#{tag}": first}
                     for name in KS.TILED[1:] + tuple(e[0] for e in KS.EPI_KERNELS) + \
                             ((tuple(f"gemm_tmn_aa{j}" for j in KS.EPI_ACTS) + KS.BF16_KERNELS)
@@ -969,7 +969,7 @@ class Gpu(_Ops):
         self.flash = False
         if self.tc and os.environ.get("APSI_FLASH", "1").strip() not in ("0", "false", "no"):
             try:                                         # attention in one kernel each way
-                fmod, self.fn["flash_dot"] = dev.load("apsi-train-flash-1", KS.ptx("flash"))
+                fmod, self.fn["flash_dot"] = dev.load("apsi-train-flash-1", KS.nptx("flash"))
                 for hd in KS.FLASH_HD:
                     for kind in "fbkq":
                         f = ctypes.c_void_p()

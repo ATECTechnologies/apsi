@@ -1,6 +1,6 @@
 """Minimal CUDA driver API binding (ctypes): no CUDA toolkit needed, only the NVIDIA driver.
 
-The driver itself compiles the PTX that Apsi generates for sm_75 (GTX 1660 / RTX 20xx) to the machine code of
+The driver itself compiles the NPTX that Apsi generates for sm_75 (GTX 1660 / RTX 20xx) to the machine code of
 whatever GPU is present (Ampere, Ada, Hopper, Blackwell ...), and caches the result.
 Windows: nvcuda.dll (installed with the display driver). Linux: libcuda.so.1.
 """
@@ -63,12 +63,12 @@ class Device:
             self.activate()
 
     # ---------------------------------------------------------------- modules
-    def load(self, key, ptx):
+    def load(self, key, nptx):
         m = self.modules.get(key)
         if m is None:
             self.activate()
             mod = ctypes.c_void_p()
-            data = ptx.encode() + b"\0"
+            data = nptx.encode() + b"\0"
             log = ctypes.create_string_buffer(8192)
             # CU_JIT_ERROR_LOG_BUFFER = 5, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6
             opts = (ctypes.c_int * 2)(5, 6)

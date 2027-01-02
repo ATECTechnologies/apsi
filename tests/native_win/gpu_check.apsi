@@ -86,7 +86,7 @@ let gmv = to_gpu(tensor(gA, "float32")) @ to_gpu(tensor(gv, "float32"))
 let gvm = to_gpu(tensor(gw, "float32")) @ to_gpu(tensor(gA, "float32"))
 print("matrix @ vector on the card:", gmv.device, "PASS" if gmv.device == "gpu" and float(max(abs(gA @ gv - to_host(gmv)))) < 1e-3 else "FAIL")
 print("vector @ matrix on the card:", gvm.device, "PASS" if gvm.device == "gpu" and float(max(abs(gw @ gA - to_host(gvm)))) < 1e-3 else "FAIL")
-# @gpu functions of the program run on the card (their PTX is built into the program)
+# @gpu functions of the program run on the card (their NPTX is built into the program)
 @gpu
 fn g_saxpy(a: Float, x, y):
     parallel for i in 0..len(x):

@@ -1,9 +1,9 @@
-"""@gpu functions in programs built with Apsi's own runtime: their PTX is made at build time (no Python at run time).
+"""@gpu functions in programs built with Apsi's own runtime: their NPTX is made at build time (no Python at run time).
 
 The kernel compiler of the host (apsi/native/gpu.py: one GPU thread per iteration of the `parallel for`, LLVM
 NVPTX) runs on each top-level @gpu function while the program is built, for the argument types the function is
 called with: every tensor parameter float32 (tensors on the card always are) or every one float64, scalars as
-annotated (Int / Float / Bool; an unannotated parameter that is never indexed is a Float). The PTX goes into the
+annotated (Int / Float / Bool; an unannotated parameter that is never indexed is a Float). The NPTX goes into the
 program; at run time the runtime loads it into the card once, copies host tensors over, launches one thread per
 iteration, copies written tensors back and adds up `+=` reductions. Arguments of other types, no card, or a
 function the kernel compiler does not take: the function's ordinary body runs on every processor core, as before.
@@ -67,7 +67,7 @@ class _GF:
 
 
 def build(fd, table, kinds=None):
-    """{"variants": [(ptx, kinds)], "written": [bool per param], "ret_red", "red_types", "helper": FnDef} for a
+    """{"variants": [(nptx, kinds)], "written": [bool per param], "ret_red", "red_types", "helper": FnDef} for a
     top-level @gpu function, or None (its ordinary body runs)."""
     opts = gpu_options(fd)
     if opts is None or fd.is_expr or fd.shape_params or fd.is_async:
@@ -96,11 +96,11 @@ def build(fd, table, kinds=None):
             key = tuple(((("a", el, nd, True) if k == "a" else {"i": C.I64, "f": C.F64, "b": C.BOOL}[k]), DIMLESS)
                         for k, nd in kinds)
             try:
-                ptx, root, mc, _ = G.build_kernel(gf, key)
+                nptx, root, mc, _ = G.build_kernel(gf, key)
             except Exception:                      # noqa: BLE001 - this variant is not a kernel: the body runs
                 continue
             code = "".join((ELEM_CODE[el] + str(nd)) if k == "a" else k for k, nd in kinds)
-            variants.append((ptx, code))
+            variants.append((nptx, code))
             if reds is None:
                 reds = [k for k, _ in mc.gpu_reds]
                 red_types = "".join("i" if t == C.I64 else "f" for _, t in mc.gpu_reds)

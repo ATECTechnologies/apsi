@@ -1,4 +1,4 @@
-"""Check release files before they are published: every Apsi copy inside them has the shipped GPU kernels (PTX) of
+"""Check release files before they are published: every Apsi copy inside them has the shipped GPU kernels (NPTX) of
 this very source, the version of this source, and nothing that must never ship.
 
     python tools/check_release.py dist/linux/*.whl dist/linux/*.deb dist/linux/*.tar.gz installer/payload
@@ -18,12 +18,12 @@ FORBIDDEN = re.compile(r"(^|/)(\.env)$", re.I)
 
 
 def _expected():
-    h = hashlib.sha256()                              # (as gpu_train_kernels.source_key: the kernels and ANX PTX)
-    for p in (("apsi", "gpu_train_kernels.py"), ("apsi", "native", "ptx.py")):
+    h = hashlib.sha256()                              # (as gpu_train_kernels.source_key: the kernels and ANX NPTX)
+    for p in (("apsi", "gpu_train_kernels.py"), ("apsi", "native", "nptx.py")):
         with open(os.path.join(ROOT, *p), "rb") as f:
             h.update(f.read())
     src16 = h.hexdigest()[:16]
-    names = sorted(f for f in os.listdir(os.path.join(ROOT, "apsi", "ptx")) if f.endswith(f"-{src16}.ptx.gz"))
+    names = sorted(f for f in os.listdir(os.path.join(ROOT, "apsi", "nptx")) if f.endswith(f"-{src16}.nptx.gz"))
     version = re.search(r'__version__ = "([^"]+)"', open(os.path.join(ROOT, "apsi", "__init__.py")).read()).group(1)
     return src16, names, version
 
@@ -96,16 +96,16 @@ def _native_files():
 
 
 def check(path, src16, names, version):
-    problems, apsi_dirs, ptx, init_version, aot = [], set(), {}, {}, {}
+    problems, apsi_dirs, nptx, init_version, aot = [], set(), {}, {}, {}
     for name, read in _members(path):
         m = re.search(r"(.*?)(?:^|/)apsi/aot/(.+)$", name)
         if m:
             aot.setdefault(m.group(1), set()).add(m.group(2))
         if FORBIDDEN.search(name):
             problems.append(f"{name}: must not ship")
-        m = re.search(r"(.*?)(?:^|/)apsi/ptx/([^/]+\.ptx\.gz)$", name)
+        m = re.search(r"(.*?)(?:^|/)apsi/nptx/([^/]+\.nptx\.gz)$", name)
         if m:
-            ptx.setdefault(m.group(1), set()).add(m.group(2))
+            nptx.setdefault(m.group(1), set()).add(m.group(2))
         m = re.search(r"(.*?)(?:^|/)apsi/gpu_train_kernels\.py$", name)
         if m:
             apsi_dirs.add(m.group(1))
@@ -116,13 +116,13 @@ def check(path, src16, names, version):
             v = re.search(rb'__version__ = "([^"]+)"', read())
             init_version[m.group(1)] = v.group(1).decode() if v else "?"
     for d in sorted(apsi_dirs):
-        have = ptx.get(d, set())
+        have = nptx.get(d, set())
         missing = [n for n in names if n not in have]
         if missing:
-            problems.append(f"{d or '.'}/apsi/ptx: {len(missing)} of {len(names)} kernel files missing")
+            problems.append(f"{d or '.'}/apsi/nptx: {len(missing)} of {len(names)} kernel files missing")
         stale = [n for n in have if src16 not in n]
         if stale:
-            problems.append(f"{d or '.'}/apsi/ptx: {len(stale)} files of another source")
+            problems.append(f"{d or '.'}/apsi/nptx: {len(stale)} files of another source")
         missing = [f for f in _native_files() if f not in aot.get(d, set())]
         if missing:
             problems.append(f"{d or '.'}/apsi/aot: {len(missing)} files native programs need are missing "
@@ -137,7 +137,7 @@ def check(path, src16, names, version):
 def main(paths):
     src16, names, version = _expected()
     if not names:
-        print(f"apsi/ptx has no kernels for this source ({src16}): run python tools/build_ptx.py")
+        print(f"apsi/nptx has no kernels for this source ({src16}): run python tools/build_nptx.py")
         return 1
     bad = 0
     for p in paths:

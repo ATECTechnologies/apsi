@@ -1,4 +1,4 @@
-"""The kernels of Apsi's own GPU training (gpu_train.py): Apsi's IR -> PTX through ANX PTX (apsi/native/ptx.py),
+"""The kernels of Apsi's own GPU training (gpu_train.py): Apsi's IR -> NPTX through ANX NPTX (apsi/native/nptx.py),
 loaded with the CUDA driver.
 
 Two modules: the main one (sm_75: every NVIDIA GPU from the GTX 16xx / RTX 20xx on) with the element-wise,
@@ -49,18 +49,18 @@ def _setup(name):
 
 
 def source_key():
-    """what the shipped PTX (apsi/ptx/) is keyed by: this file and the back end that makes the PTX"""
+    """what the shipped NPTX (apsi/nptx/) is keyed by: this file and the back end that makes the NPTX"""
     import hashlib
-    from .native import ptx as _ptxmod
+    from .native import nptx as _nptxmod
     h = hashlib.sha256()
-    for p in (__file__, _ptxmod.__file__):
+    for p in (__file__, _nptxmod.__file__):
         with open(p, "rb") as fh:
             h.update(fh.read())
     return h.hexdigest()[:16]
 
 
 def _emit(m, cpu):
-    from .native.ptx import compile_modules
+    from .native.nptx import compile_modules
     return compile_modules([m], cpu)
 
 
@@ -113,7 +113,7 @@ def _main_module():
     class K:
         def __init__(self, name, params):
             fn = ir.Function(m, ir.FunctionType(ir.VoidType(), [t for _, t in params]), name=name)
-            fn.calling_convention = "ptx_kernel"
+            fn.calling_convention = "nptx_kernel"
             self.fn = fn
             self.top = fn.append_basic_block("allocas")
             self.entry = fn.append_basic_block("entry")
@@ -1751,7 +1751,7 @@ def _tc_module():
 
     def kernel(name, passes):
         fn = ir.Function(m, ir.FunctionType(ir.VoidType(), [t for _, t in gemm_args]), name=name)
-        fn.calling_convention = "ptx_kernel"
+        fn.calling_convention = "nptx_kernel"
         p = {n: a for (n, _), a in zip(gemm_args, fn.args)}
         allocas = fn.append_basic_block("allocas")
         top = fn.append_basic_block("top")
@@ -2049,7 +2049,7 @@ def _tiled_module(early=False, wide=False, h=False, deep=False, stages=None, swz
         """a16: A is stored in bfloat16 (2 bytes a value); x16: X2 (the kept pre-activation of epi 1 / 2) is
         bfloat16; c16: C is written in bfloat16. The hidden layer of an MLP kept this way moves half the bytes."""
         fn = ir.Function(m, ir.FunctionType(ir.VoidType(), [t for _, t in args]), name=name)
-        fn.calling_convention = "ptx_kernel"
+        fn.calling_convention = "nptx_kernel"
         if early and not deep:                    # two blocks per multiprocessor (at most 128 / 255 registers)
             for key, val in (("maxntidx", NTH), ("minctasm", 2)):
                 annotations.add(m.add_metadata([fn, ir.MetaDataString(m, key), C(val)]))
@@ -2532,7 +2532,7 @@ def _tiled_module(early=False, wide=False, h=False, deep=False, stages=None, swz
         return _emit(m, "sm_80")
     # to_bf16: Y16 = bfloat16(X), two values per thread (the operands of the h build)
     fn = ir.Function(m, ir.FunctionType(ir.VoidType(), [G(f32), G(i32), i32]), name="to_bf16")
-    fn.calling_convention = "ptx_kernel"
+    fn.calling_convention = "nptx_kernel"
     X_, Y_, n_ = fn.args
     b = ir.IRBuilder(fn.append_basic_block("top"))
     i = b.add(b.mul(b.call(g.ctax_f, []), C(256)), b.call(g.tid_f, []))
@@ -2545,7 +2545,7 @@ def _tiled_module(early=False, wide=False, h=False, deep=False, stages=None, swz
     # bf_lo: Y = X - bfloat16(X), the part bfloat16 drops. float32 products as three bfloat16 products on the
     # tensor cores: A B = hi(A) hi(B) + lo(A) hi(B) + hi(A) lo(B), with an error near float32's own
     fn = ir.Function(m, ir.FunctionType(ir.VoidType(), [G(f32), G(f32), i32]), name="bf_lo")
-    fn.calling_convention = "ptx_kernel"
+    fn.calling_convention = "nptx_kernel"
     X_, Y_, n_ = fn.args
     b = ir.IRBuilder(fn.append_basic_block("top"))
     i = b.add(b.mul(b.call(g.ctax_f, []), C(256)), b.call(g.tid_f, []))
@@ -2624,7 +2624,7 @@ def _flash_module():
             args = [("Q", G(f32)), ("K", G(f32)), ("V", G(f32)), ("O", G(f32)), ("L", G(f32)), ("T", i32), ("D", i32),
                     ("H", i32), ("scale2", f32), ("causal", i32)]
         fn = ir.Function(m, ir.FunctionType(ir.VoidType(), [t for _, t in args]), name=name)
-        fn.calling_convention = "ptx_kernel"
+        fn.calling_convention = "nptx_kernel"
         p = {n: a for (n, _), a in zip(args, fn.args)}
         allocas = fn.append_basic_block("allocas")
         top = fn.append_basic_block("top")
@@ -2953,7 +2953,7 @@ def _flash_module():
     # D[z, t] = sum over the head of dO * O: a warp a row (the 32 lanes read the row together), 4 rows a block
     fn = ir.Function(m, ir.FunctionType(ir.VoidType(), [G(f32), G(f32), G(f32), i32, i32, i32, i32, i32]),
                      name="apsi_kernel")
-    fn.calling_convention = "ptx_kernel"
+    fn.calling_convention = "nptx_kernel"
     DO_, O_, DD_, T_, D_, H_, hd_, rows_ = fn.args
     b = ir.IRBuilder(fn.append_basic_block("e"))
     tid = b.call(g.tid_f, [])
@@ -2984,18 +2984,18 @@ def _flash_module():
 _cache = {}
 
 
-def ptx(which):
-    """The PTX text of "main" or "tc": from memory, the disk cache (keyed by this file and LLVM), or built."""
+def nptx(which):
+    """The NPTX text of "main" or "tc": from memory, the disk cache (keyed by this file and LLVM), or built."""
     if which in _cache:
         return _cache[which]
     import hashlib
     path = None
     try:
         from .security import config_dir
-        from .native import ptx as _ptxmod
-        with open(__file__, "rb") as fh, open(_ptxmod.__file__, "rb") as fh2:
+        from .native import nptx as _nptxmod
+        with open(__file__, "rb") as fh, open(_nptxmod.__file__, "rb") as fh2:
             key = hashlib.sha256(fh.read() + fh2.read()).hexdigest()[:20]
-        path = os.path.join(config_dir(), "cache", "gpu", f"train-{which}-{key}.ptx")
+        path = os.path.join(config_dir(), "cache", "gpu", f"train-{which}-{key}.nptx")
         if os.environ.get("APSI_NO_CACHE", "").strip() not in ("1", "true", "yes"):
             with open(path, encoding="ascii") as fh:
                 text = fh.read()
@@ -3004,12 +3004,12 @@ def ptx(which):
                 return text
     except (OSError, ImportError):
         pass
-    # shipped with Apsi: the PTX built from this very file (apsi/ptx/, gzip), so a card needs no build at all
+    # shipped with Apsi: the NPTX built from this very file (apsi/nptx/, gzip), so a card needs no build at all
     try:
         import gzip
         import hashlib
         src = source_key()
-        shipped = os.path.join(os.path.dirname(__file__), "ptx", f"{which}-{src}.ptx.gz")
+        shipped = os.path.join(os.path.dirname(__file__), "nptx", f"{which}-{src}.nptx.gz")
         if os.path.exists(shipped):
             with gzip.open(shipped, "rt", encoding="ascii") as fh:
                 text = fh.read()

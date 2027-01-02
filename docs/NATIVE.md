@@ -120,7 +120,7 @@ if gpu_available():
 ```
 
 On the card, element-wise maths, reductions, softmax, permutes, `where`, gathers, scatters, optimizer steps and
-matrix products run as Apsi's own kernels, built into the program as PTX. Only the NVIDIA driver is needed, and the
+matrix products run as Apsi's own kernels, built into the program as NPTX. Only the NVIDIA driver is needed, and the
 driver compiles the kernels for whatever card it finds. Operations the card does not have yet run on the processor
 and the result returns to the card. `to_host` brings tensors and whole parameter trees back.
 
@@ -661,7 +661,7 @@ fn sum_of_squares(x) -> Float:
 A `@gpu` function runs its `parallel for` with one GPU thread per iteration.
 
 - **Requirements:** an NVIDIA GPU with compute capability 7.5 or newer (GTX 1660 / RTX 20xx and every newer
-  generation) and the normal NVIDIA display driver, on Windows 11 or later, or Linux. No CUDA toolkit: Apsi generates PTX
+  generation) and the normal NVIDIA display driver, on Windows 11 or later, or Linux. No CUDA toolkit: Apsi generates NPTX
   itself (LLVM NVPTX backend, `sm_75`), and the driver compiles it for the installed GPU and caches it.
 - **Several GPUs:** the iterations are split evenly across all GPUs (choose them with `APSI_GPUS=0,1`). When every
   tensor write is to row `i` of the loop (`out[i] = …`, `out[i, j] = …`), each GPU copies back only its own rows;
@@ -669,7 +669,7 @@ A `@gpu` function runs its `parallel for` with one GPU thread per iteration.
 - **Shape of a GPU function:** optional `let`/`var` lines, one or more `parallel for` loops over ranges (with
   `let`/`var` lines between them: one kernel per loop, run in order, all on the card or all on the processor), then
   optionally `return` of a `+=` reduction variable of the last loop. Programs on the own runtime carry the kernels'
-  PTX inside them (made at build time, float32 and float64 variants): no Python and no CUDA toolkit at run time. The loop body may use arithmetic, comparisons, `if`/`while`/`for`, tensor
+  NPTX inside them (made at build time, float32 and float64 variants): no Python and no CUDA toolkit at run time. The loop body may use arithmetic, comparisons, `if`/`while`/`for`, tensor
   element reads and writes, `sqrt abs floor ceil min max where clip round int float`, `exp log log2 log10 expm1
   log1p sin cos tan asin acos atan sinh cosh tanh cbrt`, `**` with any exponent, and functions that follow the same
   rules. The card has no C math library: these come with Apsi (apsi/native/gpu_math.c, fdlibm's algorithms; within
@@ -697,7 +697,7 @@ A `@gpu` function runs its `parallel for` with one GPU thread per iteration.
   per call, and `to_host(g)` brings the values back when you need them. Without a GPU, `to_gpu` returns the tensor
   itself, so the program runs everywhere.
 - **Precision:** IEEE arithmetic; `sqrt` is correctly rounded, as on the CPU.
-- **Status:** PTX generation, the kernel rules and the CPU path are covered by the test suite. The launch path
+- **Status:** NPTX generation, the kernel rules and the CPU path are covered by the test suite. The launch path
   uses the CUDA driver API (`nvcuda.dll` / `libcuda.so.1`) and needs a GPU to run, so it is not exercised by
   continuous integration on GPU-less machines. `apsi native info` and `gpu_info()` show the GPUs Apsi can use;
   `apsi doctor` reports them too.

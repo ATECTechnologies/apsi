@@ -175,12 +175,12 @@ class Native16(unittest.TestCase):
 
     def test_gpu_kernels_are_generated(self):
         x = np.zeros(8, np.float16)
-        ptx = self.env.lookup("gpu_scale").ptx(x, x, 2.0)
-        self.assertIn(".entry apsi_kernel", ptx)
+        nptx = self.env.lookup("gpu_scale").nptx(x, x, 2.0)
+        self.assertIn(".entry apsi_kernel", nptx)
         a = np.zeros((4, 3), np.float16)
         b = np.zeros((3, 5), np.float16)
         c = np.zeros((4, 5), np.float16)
-        self.assertIn(".entry apsi_kernel", self.env.lookup("gpu_mm").ptx(a, b, c))
+        self.assertIn(".entry apsi_kernel", self.env.lookup("gpu_mm").nptx(a, b, c))
         # the CPU fallback (no GPU on this machine) gives the same answers
         rng = np.random.default_rng(4)
         a = rng.standard_normal((20, 7)).astype(np.float16)

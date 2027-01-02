@@ -1,5 +1,5 @@
-"""The compile-time part of @gpu (apsi/native/gpu.py's analysis and PTX, no device): a function's `parallel for`
-split into kernels, their IR and their PTX through apsi/native/ptx.py. gpu.py runs them on the card; the AOT
+"""The compile-time part of @gpu (apsi/native/gpu.py's analysis and NPTX, no device): a function's `parallel for`
+split into kernels, their IR and their NPTX through apsi/native/nptx.py. gpu.py runs them on the card; the AOT
 build (aot/gpu_kernels.py, apsi_plan) only compiles them, with no CUDA driver, ctypes or threads."""
 import os
 
@@ -217,7 +217,7 @@ def _walk(nodes):
 
 # ----------------------------------------------------------------------------- the kernel
 def build_kernel(gf, key):
-    """(ptx text, root spec, module ctx) for these argument types."""
+    """(nptx text, root spec, module ctx) for these argument types."""
     from . import compiler as C
     fd = gf.gpu_fndef
     _, loop, _ = kernel_shape(fd)
@@ -236,7 +236,7 @@ def build_kernel(gf, key):
     mc.emit_all()
     ir = C.ir
     fn = ir.Function(mc.module, ir.FunctionType(ir.VoidType(), [C.i64t().as_pointer()]), name="apsi_kernel")
-    fn.calling_convention = "ptx_kernel"
+    fn.calling_convention = "nptx_kernel"
     b = ir.IRBuilder(fn.append_basic_block("entry"))
     pos = [0]
 
@@ -259,7 +259,7 @@ def build_kernel(gf, key):
             if not name.startswith(ALLOWED_DECL) and not name.startswith("apsi_gpu_"):
                 what = name.replace("llvm.", "").split(".")[0]
                 raise Unsupported_(f"{what}() is not available inside GPU kernels yet")
-    from .ptx import compile_modules
+    from .nptx import compile_modules
     # exp, log, sin ... : Apsi's own (gpu_math.c, compiled by ANX C), there is no libm on the card
     return compile_modules([mc.module, _gpu_math_module()], "sm_75", entries=["apsi_kernel"], calls=ren), \
         root, mc, targs

@@ -42,7 +42,7 @@ apsi build --native app.apsi        # app.exe on Windows, app on Linux and macOS
 | Apsi's runtime (C) | values, memory management (a collector that runs at safe points), strings, lists, dicts, sets, closures, classes and structs, exceptions, generators, quantities with units |
 | Tensors (C) | float64 / float32 / int64 / bool arrays with NumPy's broadcasting and indexing, reductions, matrix products on every core, vectorised `exp` / `tanh` |
 | Automatic differentiation (C) | `grad`, `value_and_grad`, gradients of gradients, on numbers, quantities, tensors and trees of parameters |
-| GPU (C + PTX) | tensors on NVIDIA cards through the driver alone: element-wise maths, reductions, softmax, matrix products, `where`; cuBLAS and Tensor Cores when CUDA 11–13 is installed |
+| GPU (C + NPTX) | tensors on NVIDIA cards through the driver alone: element-wise maths, reductions, softmax, matrix products, `where`; cuBLAS and Tensor Cores when CUDA 11–13 is installed |
 | Numerics (C) | LU, Cholesky, QR, eigenproblems and SVD; the FFT; incomplete gamma and beta functions; convolution and pooling with gradients |
 | Systems (C) | an HTTP/1.1 server on an event loop, SHA-2 / SHA-3 / BLAKE2 / HMAC / scrypt, safetensors and `.npy` files, files and folders |
 | Standard library (Apsi) | `linalg`, `stats`, `sci`, `data`, `layers`, `models`, `web`, `crypto`, `asyncio`, `nn`, the functional helpers, the `evolve` integrators, physical constants |
